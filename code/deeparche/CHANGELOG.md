@@ -12,6 +12,35 @@
 > 2. **每版必打 tag**（`v<版本号>`，annotated）并随推送一起推到远端——tag 自
 >    `v0.38.2` 起恢复（此前 `v0.32.3` 之后停过一段时间）。
 
+## 0.50.5（2026-12-04 公网自动发布）
+
+> 状态：**公开发布**（内网基线 + TestPyPI 首次自动发布验证 + 公网 PyPI 自动发布）。
+> 本版为发布自动化/发行元数据补丁：接入 GitHub Release/Trusted Publishing 自动发布，
+> 固化公开 PyPI 文档语义；不改运行时产品逻辑、协议适配、工具策略或配置语义。
+> refusal 三协议完善仍按 DEC-000117 后置，不在本版范围。
+
+### 发布自动化
+
+- `.github/workflows/publish.yml`：`release.published` / `workflow_dispatch`；
+  构建两档 wheel + sdist，经 `pypi` / `testpypi` Environment 审批后 Trusted Publishing；
+  不使用长期 PyPI Token。
+- 首次发布按 TestPyPI → 公网 PyPI 顺序验证；后续常规发布不再固定走 TestPyPI。
+- 公开文档 PyPI 状态与 release 说明同步更新。
+
+### 发行元数据
+
+- `__version__` 升级到 `0.50.5`。
+- 0.50.5 wheel/sdist 使用修正后的公开 README/RELEASE_POLICY 元数据，
+  修正 0.50.4 tag 快照中“尚未发布到公网 PyPI”的旧描述。
+
+### 缓存纪元
+
+| 项 | 0.50.4 | **0.50.5** |
+|---|---|---|
+| 工具数 | 39 | **39** |
+| `system_norm_sha256` | `c4e932604d074776…` | **`c4e932604d074776…`** |
+| `tools_sha256` | `81a2f07f130ad7d3…` | **`81a2f07f130ad7d3…`** |
+
 ## 0.50.4（2026-12-04 公网候选）
 
 > 状态：**公网候选**（未发布、未 tag、未 package、未 push 公网、未 GitHub Release、
