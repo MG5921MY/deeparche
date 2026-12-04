@@ -1,0 +1,107 @@
+name: Publish PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (vX.Y.Z)"
+        required: true
+      target:
+        description: "Target repository"
+        type: choice
+        options:
+          - testpypi
+          - pypi
+        default: testpypi
+      dry_run:
+        description: "Build and approve without uploading"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Install build tools
+        run: |
+          uv sync --frozen
+          uv pip install build hatchling
+
+      - name: Verify tag matches package version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          test -n "$RELEASE_TAG"
+          VER=$(python -c "import pathlib,re; t=pathlib.Path('code/deeparche/__init__.py').read_text(encoding='utf-8'); print(re.search(r'^__version__\s*=\s*"([^"]+)"', t, re.M).group(1))")
+          test "$RELEASE_TAG" = "v$VER"
+
+      - name: Build two wheels and sdist
+        run: |
+          uv run python code/deeparche/scripts/build_dists.py
+          uv run python -m build --sdist --no-isolation --outdir dist .
+          uv run python code/deeparche/scripts/check_dist_manifest.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pypi-dists
+          path: dist/*
+
+  publish-testpypi:
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: testpypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pypi-dists
+          path: dist
+
+      - name: Publish to TestPyPI
+        if: github.event_name == 'release' || inputs.dry_run == false
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist
+
+  publish-pypi:
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi')
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pypi-dists
+          path: dist
+
+      - name: Publish to PyPI
+        if: github.event_name == 'release' || inputs.dry_run == false
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
