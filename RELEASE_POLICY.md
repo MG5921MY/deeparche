@@ -11,14 +11,15 @@
 
 ## 当前发布状态
 
-- 当前尚未发布到公网 PyPI。
-- 公开仓库存在、CI 通过、构建成功或历史记录，均不构成 PyPI 已发布。
+- 公网 PyPI 已发布；具体版本与文件以 PyPI 项目页为准。
+- 产品档：https://pypi.org/project/deeparche/
+- 平台档：https://pypi.org/project/deeparche-platform/
 
 ## 发行方式
 
 - 源码：从官方公开仓库获取。
 - 版本与发行说明：GitHub Releases（对应 Git tag）。
-- 公网 PyPI：尚未发布；如未来发布，将另行说明。
+- 公网 PyPI：通过上述项目页发布；版本以 PyPI 与 Git tag / GitHub Release 为准。
 
 ## 官方仓库
 

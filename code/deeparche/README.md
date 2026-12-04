@@ -30,7 +30,7 @@ A modular AI agent framework with cache-friendly design and multi-protocol LLM s
 ## Installation
 
 ```bash
-# 当前为 0.x developer preview，尚未发布到公网 PyPI。
+# 当前为 0.x developer preview；PyPI 发布状态以 PyPI 项目页为准。
 # 源码安装（从公开仓库获取源码后）：
 uv sync
 ```

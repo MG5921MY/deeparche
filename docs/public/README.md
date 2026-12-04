@@ -11,7 +11,7 @@
 
 本仓库是 DeepArche 的官方公开仓库；代码、文档与发行记录均以本仓库为准。
 版本由 Git tag / GitHub Release 表示；本文不固定描述当前版本号。
-当前尚未发布到公网 PyPI。
+PyPI 发布状态以 [PyPI 项目页](https://pypi.org/project/deeparche/) 为准；安装版本以该页和 Git tag 为准。
 
 ## 文档索引
 

@@ -15,7 +15,7 @@ Agent   = Harness + LLM
 
 本仓库是 DeepArche 的官方公开仓库；代码、文档与发行记录均以本仓库为准。
 版本由 Git tag / GitHub Release 表示；本文不固定描述当前版本号。
-当前尚未发布到公网 PyPI。
+PyPI 发布状态以 [PyPI 项目页](https://pypi.org/project/deeparche/) 为准；安装版本以该页和 Git tag 为准。
 
 ## 不是什么
 
@@ -91,9 +91,9 @@ with Agent() as agent:
     print(agent.run("分析当前目录结构"))
 ```
 
-> 当前尚未发布到公网 PyPI；源码运行是主要方式。包内安装说明见 [`code/deeparche/README.md`](code/deeparche/README.md)。
+> PyPI 发布状态以 [PyPI 项目页](https://pypi.org/project/deeparche/) 为准；也可从源码运行。包内安装说明见 [`code/deeparche/README.md`](code/deeparche/README.md)。
 
-> **发布渠道**：版本通过 Git tag / GitHub Release 表示；当前尚未发布到公网 PyPI。
+> **发布渠道**：版本通过 Git tag / GitHub Release 与 PyPI 表示；以 PyPI 项目页为准。
 > 详见 [`RELEASE_POLICY.md`](RELEASE_POLICY.md)。
 
 ## 文档导航
@@ -136,4 +136,4 @@ uv run python code/deeparche/scripts/run_all_tests.py --concurrency 6
 
 - **状态**：0.x developer preview；开发期采用“零兼容”策略，旧路径直接删除，不维护双实现。
 - **许可证**：Apache License 2.0，见 [`LICENSE`](LICENSE)。
-- **发行**：版本通过 Git tag / GitHub Release 表示；当前尚未发布到公网 PyPI，详见 [`RELEASE_POLICY.md`](RELEASE_POLICY.md)。
+- **发行**：版本通过 Git tag / GitHub Release 与 PyPI 表示；以 PyPI 项目页为准，详见 [`RELEASE_POLICY.md`](RELEASE_POLICY.md)。

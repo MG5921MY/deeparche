@@ -16,7 +16,7 @@
 # 打包分发：
 #   uv build                    # 产出 dist/*.whl + sdist
 #   安装后入口：deeparche 命令 / python -m deeparche.product.cli.main
-# 版本由 Git tag / GitHub Release 表示；当前尚未发布到公网 PyPI；详见 RELEASE_POLICY.md。
+# 版本由 Git tag / GitHub Release 与 PyPI 表示；详见 RELEASE_POLICY.md。
 #
 # 版本策略：依赖与 requirements.txt 保持完全一致（== 精确锁定）。
 # 升级：改两处版本号 → uv lock 重新生成 → 两环境（python311/根）验证。
