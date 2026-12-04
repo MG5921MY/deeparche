@@ -1,0 +1,1417 @@
+# 历史/迁移/旧键说明：见同目录 HISTORY.md
+# DeepArche 配置文件
+# ══════════ 配置来源（两级、来源唯一）══════════
+# 本地级（个人覆盖）：./.deeparche/deeparche.toml（本地开发——不入库）
+# 用户级（全局兜底）：~/.deeparche/deeparche.toml
+# （Windows：%USERPROFILE%\.deeparche\）
+# **来源唯一**：首个“有配置”的层即工作区（该层存在任一配置文件——
+# deeparche.toml / permissions.toml / .env）；命中后读写都只指向它，
+# 不合并、不跨层渗入。两处都放配置 ⇒ 用户级不生效（启动会打印提示）。
+# .env 只读**来源层**那一个（~/.deeparche/.env 或 ./.deeparche/.env）；
+# 来源层 .env 已配置键优先于系统环境变量；未覆盖才回落系统环境。
+# 密钥只进 .env（toml 存变量名）。
+# 派生定制（二次开发零改代码；两项必须设为系统环境变量——写在 .env 无效）：
+# DACH_CONFIG_FILE=product.toml # toml 文件名覆盖（默认 deeparche.toml）
+# DACH_LOCAL_DIR=.product # 本地级目录名覆盖（默认 .deeparche）
+# ══════════ 最小可用（1 分钟——auth 向导零文件知识）══════════
+# python -m deeparche.product.cli.main config init --target local
+#   创建 ./.deeparche/ 并生成缺失模板；用户级是唯一来源时须先
+#   config init --target local --allow-shadow 显式创建本地层
+# python -m deeparche.product.cli.main config auth --target local
+#   写入已存在的本地层；auth 不创建配置层（先 config init）
+# python -m deeparche.product.cli.main config auth --target user # 写入用户级（全局）
+# python -m deeparche.product.cli.main config auth --provider mine --reauth
+#   只轮换 .env；--reconfigure 显式修改 provider 定义（二者互斥）
+# 手工最小配置等价物：
+# [providers.mine]
+# name = "我的供应商"
+# base_url = "https://api.example.com/v1"
+# api_key = "${MINE_API_KEY}" # 密钥放 .env：MINE_API_KEY=sk-...
+# default_model = "my-model"
+# 配置事实只允许：本配置文件 + 运行期命令。
+# 模型参数/展示/压缩/沙箱/approval 不再有 CLI 覆盖 flag：
+#   [models."<模型>"] thinking_effort/max_output_tokens/context_window
+#   [display] verbose/history_max
+#   [compaction] soft_ratio/hard_ratio/force_ratio/tail_tokens/tail_turns
+#   [sandbox] mode
+#   [approval] presenter
+# 会话内切换用 /provider /model /max-turns /thinking /sandbox /approval
+# /verbose /config；启动附件仍用 --image/--audio/--video。
+# runtime 命令（会话内生效，随 checkpoint 持久化）：
+# /agent /approval /auth /cancel /cd /checkpoint
+# /checkpoints /cleanup /code_index /compact /config /cost /cost-display
+# /decide /diff /feishu /fork /goal /help /max-turns /mcp /model
+# /name /new /notices /pending /persistent /provider /pwd
+# /revert /sandbox /save /sessions /skills /subagent-cancel
+# /thinking /todo /tools /verbose /workspace
+# /reload [tools|mcp]（全局 always-on；无源返回 no sources；不随 product:hot_reload 包或 policy 消失）
+# CLI 本地（不入注册表）：/clear /display /exit /q /quit /t（/N 为 /t N 快捷）
+# （完整清单由命令注册表生成：/help）
+
+[agent]
+# max_turns = 0 # 最大对话轮次（0 = 不限制——默认；护栏=doom-loop）
+# max_parallel_tools = 8 # 并行工具执行线程数（>=1）
+# 一轮里模型一次返回多个工具调用时同时执行的线程数；默认 8（单源 =
+# `core.tools.DEFAULT_MAX_PARALLEL_TOOLS`——与 ToolRegistry.execute_parallel
+# 同值）。调大 = 更多工具同时跑（IO 等待型工具如 file_read/搜索/命令更快跑完；
+# 会同时占用更多文件句柄/子进程）。调小 = 更保守（同轮工具串行化）。
+# 0/负数非法（配置期可见报错）。注意：工具实现自身必须线程安全（内核契约）。
+provider = "mimo"  # 默认供应商 id（缺省 = 注册表第一个 [providers.*] 节）
+# 供应商故障转移链（显式启用；默认不启用）：
+# fallback_providers = ["backup1", "backup2"]——主供应商**建立期失败**时
+# 按序切换（首项即 error 事件 = 建立失败——F1 语义；流中途失败不切换）。
+# 规则（fail-visible）：id 必须已配置、不得含主供应商、不得重复；
+# 运行期 /provider 或 /model 切换 = **整链重建**（主连接随
+# 切换；备连接按各自 default_model 重建、与主重复者剔除——避免 [p,p] 死链；
+# 链对象身份不变），并输出链状态提示。
+# fallback_providers = ["deepseek"]
+# doom-loop 检测阈值（0 = 禁用该项检测）：
+# 连续相同工具调用（名+参数一致）达 warn 阈值 → 警告；达 force 阈值 → 强制结束
+# doom_loop_warn_threshold = 3
+# turn_notice_every = 100 # 无上限会话进度提示间隔（0=关闭）
+# max_turns_warn_ahead = 2 # 接近 max_turns 的提前告警量
+# doom_loop_force_end_threshold = 10
+# 崩溃回收：请求被端点拒绝（未送达）时，剥离未送达的工具结果
+# 媒体载荷 + 把失败原因作为工具结果交还模型 → 自动重发（模型可改参数重试）。
+# 值 = 每回合"回收-重发"上限；缺省 = 内核默认 5；0 = 禁用回收（直接报错，
+# 会话仍可继续）。仅"可判定未送达"的拒绝触发（4xx/超限类；网络/5xx 不回收）。
+# recycle_max_per_turn = 5
+# 身份提示词固定写入 system（prompt_mode 双态不属于当前契约）。
+# 有历史时 /agent 切换 = 新 epoch（显式缓存成本，命令前确认）；
+# workspace context（AGENTS/memory/global_rules）走 user 通道，不进 system。
+# 模型参数（thinking/thinking_effort/thinking_efforts/max_output_tokens/context_window）
+# 在 [models.*] 域定义——见下方 [models] 节。
+# 指令文件显式声明（任意文件名 + ~ 展开——**追加**到锚定之后）：
+# 默认锚定 = cwd/AGENTS.md（启动目录本身，无向上遍历）+ ~/.deeparche/AGENTS.md；
+# 本列表为额外指令文件；支持任意 .md 名称（如 CLAUDE.md/CONTRIBUTING.md，
+# 不会自动发现）；相对路径按 work_dir，支持绝对路径与 ~；不会替换/覆盖
+# AGENTS.md；子目录启动不会读上级 AGENTS.md。
+# instructions_files_mode = "extend"（默认：AGENTS 锚定 + 本列表）
+# 或 "replace"（只使用本列表，不加载 user/cwd AGENTS.md 锚定）。
+# instructions_files = ["CLAUDE.md", "docs/约定.md", "~/.deeparche/notes.md"]
+# 集合字段统一遵循 `*_mode`：replace 且未声明 = 空集；
+# extend 且未声明 = 默认集；声明空数组 + replace 也是空。
+# 智能体预设目录显式声明（**追加**到锚定之后）：
+# 默认锚定 = cwd/.deeparche/agents + ~/.deeparche/agents（无向上扫描；
+# cwd/agents 裸目录默认不扫）；本列表为额外目录（相对 work_dir 解析；
+# 支持 ~ 展开——与 [skills] directories 同一语义）
+# 目录模式（directories_mode）见下方 [agents] 节。
+# 示例用与默认锚定重复的条目（去重无害——不改变行为——可直接复制）；
+# 实际追加示例：["agents", "../shared/agents"]（cwd 裸目录 + 共享目录）
+# 默认关闭：仅默认锚定生效；需要额外目录时取消下两行注释。
+# [agents]
+# directories_mode = "extend" # extend（默认）| replace
+# directories = [
+#     "./.deeparche/agents",  # 与默认锚定重复（去重无害）——示例保留作显式说明
+#     "~/.deeparche/agents",  # 与默认锚定重复（去重无害）——示例保留作显式说明
+# ]
+
+# ============================================================
+# 模型级配置（[models."<模型名>"] 节，对齐 opencode ModelOptions）
+# 优先级：CLI 显式参数 > 具体模型 > [models."*"] 通配 > 内置官方（能力表/档位）
+# 键：thinking / thinking_effort / thinking_efforts / max_output_tokens / context_window
+# / modalities / video_fps / video_resolution
+# 分工：模型能力参数在此定义；默认跨供应商相同。
+# provider.model_map 可把 wire ID 精确绑定到独立 [models] profile。
+# 能力裁切只是这种精确绑定的一种用途示例，不是 model_map 的主定义。
+# model_map 的 value 是 profile ID，不是 API wire ID。
+# pricing 随供应商（见 [providers.<id>]）
+# /thinking 校验内置五档；配置 thinking_effort 与模型档位不一致时运行时自动降级（有提示）
+# ——主代理 CLI 行为；**子代理场景为拒绝重选**（无效档位拒绝+提示
+# 可用档位——见 [subagent] allow_model_change）
+# 官方档位预设（按模型维护）——用户可覆盖：
+# mimo-v2.6 系列（**全模态**——text/image/audio/video）：思考档位 low/medium/high
+# deepseek-v4-pro / deepseek-v4.1-flash：思考档位 low/medium/high/max
+# （deepseek-flash：官方 wire ID（官方端点接受）；deepseek-v4.1-flash：
+# 官方名称，第三方供应商常用请求 ID）
+# modalities（输入模态，缺省 = 内置能力表）：
+# 模型级能力声明，序列化时与协议能力表交集门控（见 code/deeparche/llm/media.py）：
+# - mimo-v2.6 系列：text/image/audio/video（**全模态**——官方文档 + 真实端点实测）
+# - deepseek 系列：纯文本（text）
+# 实测协议能力矩阵（真实端点 30 用例）：
+# compatible(/v1)：图片/音频/视频 全支持；responses：仅图片（音频/视频 400 拒绝）；
+# claude(/anthropic)：仅图片（音频/视频被静默忽略——必须门控，否则内容无声丢失）
+# ——等协议/模型厂商扩展支持后，更新 llm/media.py 的 PROTOCOL_MODALITIES 即可启用
+# video_fps / video_resolution：视频抽帧精细度（MiMo 官方：fps 默认 2 范围 [0.1,10]；
+# resolution default|max）——仅 compatible 协议 video_url 块生效
+# 展示语义（/config、/model /provider、启动台）：声明 modalities 完整展示；
+# 协议不支持只标（协议阻断）/（协议未知），不移除模态；
+# video_fps/video_resolution 是配置值，不因协议阻断隐藏。
+# 媒体附件：CLI --image/--audio/--video <路径|URL>（本地文件自动 base64 编码；
+# 官方限制 base64 ≤50MB；公网 URL 直传）
+# 采样参数（两层参数面；全部可选、未配置=不发送=provider 默认）：
+# 标准面（协议矩阵自动裁剪——只发送该协议支持的参数）：
+# temperature / top_p / frequency_penalty / presence_penalty / stop
+# （compatible=全支持；responses/claude=无 penalty 字段——矩阵见 llm/adapter.py）
+# 透传面（无感更新核心——协议/SDK 演进、新参数、多模态残缺能力零改代码）：
+# extra_body = { json } # 合并进请求 body（openai extra_body / claude 直接进 kwargs）
+# extra_kwargs = { json } # 合并进 SDK 调用 kwargs
+# ⚠ 透传键与框架已设置参数冲突 → 显式报错（静默覆盖/丢弃 = 配置错误不可见）
+# 智能体级覆盖：智能体预设目录的 agent.toml [agent] 同名字段（具体 > 一般；
+# 预设位置 = 锚定或声明——见 [agent] 节 instructions_files 注释块）
+# ============================================================
+[models."*"]  # 通配：所有模型的默认参数（未配置具体模型节时的默认层）
+thinking = true
+thinking_effort = "high"
+thinking_efforts = ["low", "medium", "high", "xhigh", "max"]
+max_output_tokens = 131072
+context_window = 1048576
+
+# ── 工作区信任清单────────
+# 语义：**登记 = 信任 = 允许 harness 操作该目录树**（一个概念一份清单）：
+# 消费者① 门禁（启动/`/cd`——未登记拒绝或询问）；② 审批 fs:** 展开根
+# （= 工作目录 ∪ 登记条目——`roots` 键已废除）。
+# 形态（**键控映射**——数组会整替合并、本地层声明会抹掉用户层清单，故禁数组）：
+# [workspace."<绝对路径>"] # 键 = **绝对路径**（信任路径不做相对解析；
+# 相对键 fail-closed 跳过+告警；用户**输入**可写相对路径，登记前解析为绝对）
+# name = "app" # 展示名（可选；缺省 = 目录名）
+# alias = "主项目" # 输入简称（可选——casefold 匹配；唯一）
+# pinned = true # 置顶（可选——手写声明）
+# 加载：两级（本地 > 用户）合并，同路径逐字段覆盖；引用解析：路径 >
+# 别名 > 名称（歧义可见拒绝）。目录自声明 = 本地级写**本目录绝对路径**
+# 写操作（`/workspace add|remove|rename`）只写**用户级**；本地层条目
+# remove 会可见拒绝并指向声明文件。
+# 示例（用户级——`/workspace add` 自动写入绝对路径键）：
+# 默认关闭：不要默认登记示例路径；需要时取消注释或使用 `/workspace add`。
+# [workspace."D:/projects/app"]
+# name = "app"
+# alias = "主项目"
+
+# ── 模型变体机制（inherits / name / aliases）────────────
+# inherits = "<基准节名>" ② 配置复用：**默认全部继承**基准节，子节只写差异键；
+# **在场即覆盖（含空值）**——`aliases = []` / `name = ""`
+# = 手动制空（数组**整替**不拼接）；**单层禁链**（父节
+# 自身不得再有 inherits——fail-visible 拒绝）。
+# name = "展示名" ③ 展示名（/model 选择器、状态行——可空格/中文；
+# 缺省 = 节名）
+# aliases = ["简称"] ④ 输入简称（`/model 简称` 可解析——casefold）。
+# ⚠ **默认不推荐开启**（按需使用——节名即够）；
+# 即便不开也有测试覆盖（tests/test_model_variants.py）。
+# 唯一性：歧义（继承撞车等）⇒ 可见拒绝 + 提示制空。
+# 变体示例（继承 + 差异 + 制空）：
+# [models."mimo-v2.6-pro-ultraspeed"]
+# inherits = "mimo-v2.6-pro"
+# name = "MiMo 2.6 Pro 超速"
+# aliases = [] # 制空继承别名（不需要可删本行）
+# max_output_tokens = 262144
+
+[models."mimo-v2.6-pro"]  # 全模态（text/image/audio/video），上下文 1M，输出 128K，支持思考
+thinking_effort = "high"
+thinking_efforts = ["low", "medium", "high"]
+modalities = ["text", "image", "audio", "video"]  # 全模态
+video_fps = 2.0  # 视频抽帧（官方 0.1~10）
+video_resolution = "default"  # default | max
+context_window = 1048576  # 1M（2.6 全模态系列）
+max_output_tokens = 131072  # 128K
+
+[models."mimo-v2.6-flash"]  # 多模态（图片/音频/视频），上下文 1M，输出 128K，支持思考
+thinking_effort = "medium"
+thinking_efforts = ["low", "medium", "high"]
+modalities = ["text", "image", "audio", "video"]
+video_fps = 2.0  # 视频抽帧（官方 0.1~10）
+video_resolution = "default"  # default | max
+context_window = 1048576  # 1M（2.6 全模态系列）
+max_output_tokens = 131072  # 128K
+
+[models."mimo-v2.6-pro-ultraspeed"]  # 高速实时推理（全模态——2.6 系列同能力面）
+thinking_effort = "high"
+thinking_efforts = ["low", "medium", "high"]
+modalities = ["text", "image", "audio", "video"]  # 全模态
+video_fps = 2.0  # 视频抽帧（官方 0.1~10）
+video_resolution = "default"  # default | max
+context_window = 1048576  # 1M（2.6 全模态系列）
+max_output_tokens = 131072  # 128K
+
+[models."deepseek-v4-pro"]  # 纯文本，上下文 1M，输出 384K，支持思考；支持 Responses/Anthropic API
+thinking_effort = "max"
+thinking_efforts = ["low", "medium", "high", "max"]
+max_output_tokens = 393216
+context_window = 1048576
+
+[models."deepseek-flash"]  # deepseek-flash：官方 wire ID（官方端点接受）；独立 profile，
+ # 参数与下方 v4.1-flash 一致
+thinking_effort = "low"
+thinking_efforts = ["low", "medium", "high", "max"]
+max_output_tokens = 393216
+context_window = 1048576
+modalities = ["text", "image"]
+
+[models."deepseek-v4.1-flash"]  # 支持图像理解（text/image），上下文 1M，输出 384K，支持思考；支持 Responses/Anthropic API
+thinking_effort = "low"
+thinking_efforts = ["low", "medium", "high", "max"]
+max_output_tokens = 393216
+context_window = 1048576
+modalities = ["text", "image"]
+
+# ── 供应商精确绑定 profile（profile ID 只用于 [models] 查找，不是 API wire ID）──
+[models."opendesign/mimo-v2.6-pro"]  # 精确绑定到 OpenDesign 的 MiMo Pro 能力集
+inherits = "mimo-v2.6-pro"
+modalities = ["text", "image", "audio"]  # 本示例绑定能力集；不含 video
+
+[models."opendesign/mimo-v2.6-flash"]  # 精确绑定到 OpenDesign 的 MiMo Flash 能力集
+inherits = "mimo-v2.6-flash"
+modalities = ["text", "image", "audio"]  # 本示例绑定能力集；不含 video
+
+[models."deepseek-v4.1-flash-eco"]  # 能力继承 flash；价格由 provider.pricing 表达
+inherits = "deepseek-v4.1-flash"
+
+# 自定义模型参考（取消注释）：
+# [models."my-model"]
+# thinking = true
+# thinking_effort = "high"
+# thinking_efforts = ["low", "medium", "high"]
+# max_output_tokens = 131072
+# context_window = 1048576
+
+# ============================================================
+# 供应商（必配）——端点/凭证/协议/模型全部在此定义
+# ============================================================
+# [providers.<id>] 节：
+# base_url 必填——API 端点（自动按协议补全：compatible/responses 补 /v1，
+# claude 补 /anthropic；特殊 API 可设 append_suffix = false 禁用补全）
+# api_key 必填——凭据：`"${VAR}"` = 从环境变量读取（推荐）；其他字符串 = 明文
+# name 可选——显示名（默认 = id）
+# protocol 可选——compatible | responses | claude（默认 compatible；
+# 注意：deepseek-v4-pro 官方暂不支持 Responses API，responses 请用 flash）
+# pricing 可选——成本预设名（全模型同价）或 {模型名: 预设名}（按模型定价，
+# 官方定价预设见 [cost.presets.*]）；未配置 = 按供应商身份内置
+# 计费（spec.id 工厂——mimo/deepseek 等）→
+# 通用默认
+# 分工说明：pricing 随供应商（同模型不同供应商价格可不同）；
+# 模型能力参数（thinking/输出上限等）默认在 [models."<模型>"] 节
+# 跨供应商相同；供应商可用 model_map 精确绑定独立 profile
+# （能力裁切只是精确绑定的一种用途示例）
+# models 可选——可用模型列表（未限定 = 任意模型名直传）
+# default_model 可选——默认模型（优先于 models 首项；/provider 切换后使用）
+# model_map 可选——精确绑定 { wire模型ID = "profile ID" }：
+# profile 必须定义在 [models."<profile ID>"]；只改变能力解析，
+# 不改变 API 请求的 wire ID、default_model 或 pricing。
+# key 必须在 models 列表内（models 非空时）；key/value 均不得为 "*"。
+# 示例见下方 [providers.opendesign-go]。
+# append_suffix 可选——自动补全 base_url 路径后缀（默认 true；特殊 API 设 false）
+# timeout 可选——请求读超时秒数（不写 = 连接层默认 300.0；
+# 默认值单源 = llm/constants.py 的 DEFAULT_TIMEOUT_S）
+# max_retries 可选——SDK 重试次数（不写 = 连接层默认 3；
+# 默认值单源 = llm/constants.py 的 DEFAULT_MAX_RETRIES）
+# headers 可选——自定义请求头（[providers.<id>.headers] 子表；
+# 值支持 ${ENV} 插值与 {占位符}（单串混合——密钥不进 toml；
+# 适配要求 x-session 等头的网关（如 x-opencode-session）；
+# 缺失环境变量/未注册占位符显式报错，错误含键路径）；
+# 含占位符 → 每请求渲染（per_call 值可变）；纯静态头走既有时序；
+# 不经消息字节（缓存红线安全）——语法细则见 docs/extending.md「模板占位符」
+# 占位符表（与 product/orch/template.py 注册表同源——机械核对）：
+# {session_id} session 会话 id（子代理 = 自身 id）
+# {affinity_key} session 请求级缓存亲和键（主/summarize=会话 id；title/reviewer=隔离 key）
+# {parent_session_id} session 父会话 id（主会话为空串）
+# {uuid_session} session 会话级随机 id（首次渲染后恒定）
+# {provider_id} session 当前供应商 id
+# {model} session 当前模型名
+# {agent_name} session 当前智能体预设名
+# {work_dir_name} process 工作目录名
+# {run_id} process 本次运行 id（host-pid-随机）
+# {app_version} process deeparche 版本
+# {hostname} process 主机名
+# {username} process 用户名
+# {uuid} per_call 随机 UUID4（每请求）
+# ⚠ 会话亲和 header/body（如 x-opencode-session）必须用
+# {affinity_key}；{uuid} 每请求变 ⇒ 破坏网关粘性路由/
+# prompt-cache 亲和。{session_id} 是真实会话 id（基础变量）。
+# {uuid} 只用于 x-request-id 这类请求追踪头。
+# {nanoid} per_call nanoid 风格 21 字符（每请求）
+# {random_hex} per_call 随机 32 字符 hex（每请求）
+# {unix} per_call Unix 秒级时间戳（每请求）
+# {iso_time} per_call ISO8601 UTC 时间（每请求）
+# {date} per_call UTC 日期 YYYY-MM-DD（每请求）
+# 命令：
+# /provider 供应商列表选择器 / /provider <id> 指定
+# /model 当前供应商模型选择器 / /model <名称> 指定
+# /model <供应商>/<模型> 一步切换
+# 切换零会话丢失（loop/上下文/工具不变）；选择随会话 checkpoint 持久化，resume 恢复
+[providers.mimo]
+name = "MiMo"
+base_url = "https://api.xiaomimimo.com"
+api_key = "${MIMO_API_KEY}"
+protocol = "compatible"
+pricing = { "mimo-v2.6-pro" = "mimo-pro", "mimo-v2.6-flash" = "mimo-flash", "mimo-v2.6-pro-ultraspeed" = "mimo-ultraspeed" }
+models = ["mimo-v2.6-pro", "mimo-v2.6-flash", "mimo-v2.6-pro-ultraspeed"]
+default_model = "mimo-v2.6-flash"
+# append_suffix = true # 自动补全 base_url 路径后缀（特殊 API 可设 false）
+# timeout = 300.0     # 请求读超时秒（缺省 = llm.constants）
+# max_retries = 3     # SDK 重试次数（缺省 = llm.constants）
+
+[providers.deepseek]
+name = "DeepSeek"
+base_url = "https://api.deepseek.com"
+api_key = "${DEEPSEEK_API_KEY}"
+# 协议说明：compatible/responses/claude 三协议均支持；
+# deepseek-flash 支持图像理解，deepseek-v4-pro 纯文本。
+# 官方模型名 = deepseek-flash；deepseek-v4.1-flash 是第三方常用请求 ID。
+protocol = "compatible"
+pricing = { "deepseek-v4-pro" = "deepseek-pro", "deepseek-flash" = "deepseek-flash" }
+models = ["deepseek-v4-pro", "deepseek-flash"]
+default_model = "deepseek-flash"
+
+[providers.opencode-go]
+name = "OpenCode-Go"
+base_url = "https://opencode.ai/zen/go"
+api_key = "${OPENCODE_GO_API_KEY}"
+# 协议说明：compatible/responses/claude 三协议均支持；
+# deepseek-v4.1-flash 支持图像理解，deepseek-v4-pro 纯文本。
+#（deepseek-flash：官方 wire ID（官方端点接受）；deepseek-v4.1-flash：
+# 官方名称，第三方供应商常用请求 ID）
+protocol = "compatible"
+pricing = { "deepseek-v4-pro" = "deepseek-pro", "deepseek-v4.1-flash" = "deepseek-flash","mimo-v2.6-pro" = "mimo-pro", "mimo-v2.6-flash" = "mimo-flash"}
+models = ["deepseek-v4-pro", "deepseek-v4.1-flash","mimo-v2.6-pro", "mimo-v2.6-flash"]
+default_model = "mimo-v2.6-flash"
+
+[providers.opencode-go.headers]
+# 会话亲和：必须**一会话一个稳定 ID**（同会话所有请求/重试/resume 复用）。
+# ⚠ 不要用 `{uuid}`（per_call 每请求变）——OpenCode Go 用它做粘性路由 +
+# prompt-cache 亲和；每请求变 = 失去亲和/缓存收益（且可能被网关判定路由异常）。
+"x-opencode-session" = "${MY_SESSION_TOKEN}-{affinity_key}"
+
+# 顶层 body 扩展（如 OpenAI prompt_cache_key；只做顶层键，后续才支持点路径）
+# [providers.opencode-go.request_extensions]
+# "prompt_cache_key" = "{affinity_key}"
+
+# 显式 TTL（仅协议支持；OpenCode Go / MiMo / DeepSeek 官方无 TTL 参数）：
+# [providers.openai.prompt_cache]
+# mode = "explicit"
+# ttl = "30m"
+# [providers.anthropic.prompt_cache]
+# ttl = "1h"
+# [providers.anthropic.prompt_cache.breakpoints]
+# system = true
+
+[providers.commandcode-gota]
+name = "CommandCode-Gota"
+base_url = "https://api.commandcode.ai/provider"
+api_key = "${COMMANDCODE_GOTA_API_KEY}"
+# 协议说明：compatible/responses/claude 三协议均支持；
+# deepseek-v4.1-flash 支持图像理解，deepseek-v4-pro 纯文本。
+#（deepseek-flash：官方 wire ID（官方端点接受）；deepseek-v4.1-flash：
+# 官方名称，第三方供应商常用请求 ID）
+protocol = "compatible"
+pricing = { "deepseek/deepseek-v4-pro" = "deepseek-pro", "deepseek/deepseek-v4.1-flash" = "deepseek-flash","xiaomi/mimo-v2.6-pro" = "mimo-pro", "xiaomi/mimo-v2.6-flash" = "mimo-flash"}
+models = ["deepseek/deepseek-v4-pro", "deepseek/deepseek-v4.1-flash","xiaomi/mimo-v2.6-pro", "xiaomi/mimo-v2.6-flash"]
+# 默认模型 = `deepseek/deepseek-v4.1-flash`（强 coding）
+default_model = "deepseek/deepseek-v4.1-flash"
+
+# OpenDesign-Go：为 MiMo Pro/Flash 精确绑定独立 profile（裁切为用途示例）
+[providers.opendesign-go]
+name = "OpenDesign-Go"
+base_url = "https://amr-link.open-design.ai/v1"
+api_key = "${OPENDESIGN_GO_API_KEY}"
+protocol = "compatible"
+pricing = { "deepseek-v4-pro" = "deepseek-pro", "deepseek-v4.1-flash" = "deepseek-flash-0_5", "deepseek-v4.1-flash-eco" = "deepseek-flash-0_25","mimo-v2.6-pro" = "mimo-pro", "mimo-v2.6-flash" = "mimo-flash"}
+models = ["deepseek-v4-pro", "deepseek-v4.1-flash","deepseek-v4.1-flash-eco","mimo-v2.6-pro","mimo-v2.6-flash"]
+default_model = "deepseek-v4.1-flash"
+
+model_map = { "mimo-v2.6-pro" = "opendesign/mimo-v2.6-pro", "mimo-v2.6-flash" = "opendesign/mimo-v2.6-flash" }
+
+# [providers.default] # 默认供应商参考案例（按需取消注释修改）
+# name = "My Provider"
+# base_url = "https://api.example.com/v1"
+# api_key = "${MY_API_KEY}"
+# protocol = "compatible"
+# pricing = "custom"
+# models = ["my-model"]
+# default_model= "my-model"
+# # 自定义请求头（网关要求时——值支持 ${ENV} 插值与 {占位符} 混合）
+# [providers.default.headers]
+# "x-opencode-session" = "${MY_SESSION_TOKEN}"
+# "x-client" = "deeparche"
+# # 会话亲和 + 请求追踪（同会话恒定键可作网关亲和；per_call 每次请求变）
+# "x-session-id" = "{affinity_key}"
+# "x-request-id" = "{uuid}"
+# "x-agent" = "{agent_name}-{app_version}"
+
+# ── 请求投影历史清理────────────────────────────────────
+# 只清理**模型请求投影**中的历史媒体/工具结果；EventLog 原文保留，
+# `/cleanup restore <op-id>` 可撤销。当前用户回合/当前工具批次是硬保护。
+# 413 由供应商响应触发；本地 serialized bytes 只用于判断清理是否产生进展。
+[context.cleanup]
+# enabled = true # 总开关（false = 不创建规则/不自动清理；
+# # 手动命令报 disabled；已持久化 marker 仍可 restore）
+# manual_categories = ["media", "tool_results"]
+# # 手动 /cleanup 允许处理的类别
+# auto_mode = "on_413" # off | on_413 | older_than_turns
+# auto_categories = ["media"] # 自动模式允许的类别
+# auto_older_than_turns = 12 # 仅 older_than_turns：保留最近 N 个完整回合
+
+[compaction]
+# 压缩阈值按**真实 usage 占比**判定（API 返回 input_tokens——loop 每轮回写；
+# 无实计不决策，不猜测）。
+# soft_ratio = 0.5                 # 软压缩阈值（50% 置软压缩标志——不执行压缩）
+# hard_ratio = 0.8                 # 硬压缩阈值（80% 时执行压缩）
+# force_ratio = 0.9                # 强制压缩阈值（90% 时跳过经济性检查）
+# tail_tokens = 0                  # 在 tail_turns 基础上追加的更早 tail token 预算
+#                                  # **0 = 不追加额外 tail**（不是无限 tail）；
+#                                  # >0 时只向前吸收完整回合，不削减基础回合
+# tail_turns = 2                   # 逐字保留最近 N 个完整回合（>= 0；T 是硬下界）
+#                                  # 可用完整回合 < N ⇒ 不压缩（nothing_older）
+#                                  # **0 = 只保留当前在途回合**
+# 回合判据 = `role == "user"` 的消息（`core/compaction.py::_rounds_start`）。
+# 系统通知（工具面变更 / 后台结果 / 热重载 / 续跑）也是 `role="user"` + `kind`，
+# 因此会计入回合数；被折叠内容仍全量存储并由摘要覆盖。
+# economy_min_tokens = 0           # 折叠经济性下限：可折叠量低于此值 ⇒ 自动路径不压缩
+#                                  #   默认 0（压不压由用户意愿决定）
+# pinned_user_policy = "recent"    # 折叠区历史 user 消息保留策略：all | recent | none
+# pinned_user_recent = 10          # recent：折叠区最近 P 条 user（条数，不是回合数）
+# pinned_user_tokens = 0           # 逐字保留的单条用户消息 token 上限（0 = 不限）
+# pinned_window_frac = 0.0         # pinned 预算的窗口占比上限（0 = 不限）
+# tail_window_frac = 0.5           # tail 预算的窗口占比上限（0 < 值 ≤ 1）
+# max_consecutive_compactions = 0  # 连续压缩防抖上限（0 = 不限）
+# no_response_timeout_s = 180.0    # 供应商无响应/连接挂起 inactivity 秒
+#                                  #   （每收到任意数据块重置；0 非法）
+
+[snapshot]
+# 快照 = 会话的**文件回退能力**（每轮自动 + `/checkpoint` 手动；`/revert` 用它
+# 还原 agent 改过的文件）。实现是**独立 git 仓库**（`.deeparche/snapshot/`，
+# 与用户 `.git` 完全隔离——用户 index/HEAD/分支零接触；用户项目**不必是**
+# git 仓库）。全部键的读取单源 = `product/orch/checkpoint.resolve_snapshot_settings`。
+# ── enabled：总开关（默认 true）──────────────────────────────
+# false = **整条能力停用**：不建快照仓库、不拍快照；`/revert` 降级为"只回退
+# 对话"，`/diff` 提示快照不可用（与"未装 git"走同一条降级路径）。
+# enabled = true
+# ── max_file_size：单文件上限（字节）；**默认 0 = 不限** ────────
+# ⚠ 为什么默认不限：快照存在的意义是"能把 agent 改过的东西还原回来"。被排除在
+# 快照之外的文件，`/revert` **无从还原**它——极端情况下会造成数据丢失。
+# 所以大小限制是
+# **你显式开启**的选项，不是默认行为。
+# ⚠ 若确实要限制（避免快照仓库膨胀），建议取**较宽**的值——例如 52428800（50MB）；
+# 不要用很小的阈值（如 2MB）把常见的二进制/数据文件排除在外。
+# 🛡 开启后仍有一条护栏：`/revert` **不会删除"从未进入过任何快照"的文件**，
+# 而是保留现状并可见提示（`保留 N 个文件未回退`）。
+# max_file_size = 0
+# max_file_size = 52428800 # 示例：50MB（较宽）
+# ── gitignore：是否加载工作区 .gitignore（默认 true）───────────
+# ⚠ **关闭前请确认代价**：忽略规则不再生效后，快照会把 `node_modules` /
+# `.venv` / `dist` / `.tmp` 之类的目录**整个收进来**——仓库体积与每轮耗时都会
+# 暴涨（实测单 `.tmp` 目录可达 20 万+ 文件），且这些内容会随快照一起被回退。
+# 只有确实需要"连被忽略的文件也要能回退"时才关闭。
+# gitignore = true
+# ── exclude / exclude_mode：排除集的**追加**与**覆盖** ─────────
+# exclude_mode = "extend"（默认）：**内置排除集 + exclude 追加**（追加语义）
+# exclude_mode = "replace" ：**完全覆盖**内置集，只用 exclude
+# ——**exclude 为空 = 不排除任何路径**
+# （连内置的 node_modules/.venv/dist 等也不排除）
+# 内置排除集（= `[tools.file] skip_dirs` 的目录名，按目录语义匹配）：
+# .git/ node_modules/ __pycache__/ .venv/ venv/ dist/ build/
+# 另加本地级目录 `.deeparche/`（会话 JSON 每轮都变——不排除则"无变更早退"
+# 永不生效，且会话数据会被收进快照）
+# ⚠ 内置集**只取"跳过目录"**，不含 `[tools.file] skip_files` 的 `.env` 等——那些是
+# "模型别读"的**读取策略**；agent 若改了 `.env`，快照仍应能还原它。
+# 例（追加）：exclude = ["logs/", "*.log"]
+# 例（覆盖）：exclude_mode = "replace" + exclude = [] # 不排除任何路径
+# 例（否定）：exclude = ["!dist/"] # 把内置的 dist/ 恢复回来
+# exclude = []
+# exclude_mode = "extend"
+# ── 启动边界：预算 / 超时 / 失败策略 ──────────────
+# 快照是**辅助能力**，不是启动前置：失败默认降级（核心会话继续）。
+# max_files / max_total_bytes：候选文件数 / 总字节上限（**0 = 不限——默认**）。
+# >0 时在 baseline 前预检；超预算 ⇒ 快照不可用（**不进入 git add**，
+# 不产生 index.lock）。
+# stage_timeout_s：暂存/提交超时（秒；默认 30——与既有 git 默认一致）。
+# on_failure：skip（默认）| fail。
+# skip ⇒ 核心继续；启动台显示一次"快照不可用"警告；
+# `/checkpoint` `/revert` 明确显示不可用原因（不是静默成功）。
+# fail ⇒ 以领域化错误中止启动（干净文案，不打印 git 原文/traceback）。
+# 大型工作区**可选**保护（不是默认裁剪）：
+# max_files = 0
+# max_total_bytes = 0
+# stage_timeout_s = 30
+# on_failure = "skip"
+# max_files = 50000
+# max_total_bytes = 2147483648
+# exclude = ["large-unrelated-dir/"]
+
+# 成本配置：定价完全由供应商 pricing 字段决定（[cost.presets.*] 自定义预设注册表）
+# 内置预设：mimo | deepseek | gpt4o | claude-sonnet（美元价，供参考）
+# 以下为官方定价预设（元/百万 tokens），并已在 [providers.*] 按模型绑定
+# 时变定价：[[cost.presets.X.overrides]] 条件覆盖条目——
+# when = { time = "HH:MM-HH:MM" # 每日时段（可跨零点；start 含/end 不含）
+# days = [1, 2, 3] # ISO 星期（1=周一…7=周日）
+# dates = [""] # 指定日期
+# from = "", to = "" } # 日期区间（to 开）
+# 多键 AND；条件按 offset 当地钟表判定（固定偏移——无夏令时问题）；
+# 覆盖写绝对单价（未写的计费项继承基础价目）；多条命中按声明序后者覆盖。
+# 费用在调用时刻快照——历史不重估。
+
+[cost]
+# ── MiMo-V2.5 系列官方定价（元/百万 tokens）──────────────
+[cost.presets.mimo-pro]
+# 实时推理：mimo-v2.6-pro
+input_price = 3.0
+cache_read_price = 0.025
+# cache_write_price = 3.75 # 写缓存档（分档**替代**价非附加费）：
+ # 缺省 = 同 input_price（写入无溢价——多数厂商）；
+ # 写计费厂商填**总价**（Claude 写入 1.25× ⇒ 填 1.25×input）；
+ # 真免费填 0.0
+output_price = 6.0
+reasoning_price = 6.0
+symbol = "¥"
+
+# ── 定价匹配规则（[[cost.match]] 有序规则；默认不匹配）────
+# 语义：只对**未明确指定定价**（providers.<id>.pricing 无该模型键）的模型生效；
+# 优先级 = **明确 > 匹配**；同级多中 = **表序首中**（先声明者胜——更具体规则
+# 写前面、兜底写后面；表序即显式优先级，同防火墙/ACL）。
+# match 必填显式三选一：glob | regex | prefix；preset 指向 [cost.presets.*] 或
+# 内置工厂（mimo / deepseek / gpt4o / claude-sonnet）；provider 可选限定供应商。
+# 命中来源在**启动与 /model //provider 切换时打印一次**（`定价: <模型> → match#N …`）。
+# [[cost.match]]
+# match = "glob"
+# pattern = "mimo-v2.6-*"
+# preset = "mimo-pro"
+# reason = "mimo 2.6 全系实时推理价"
+# [[cost.match]]
+# match = "regex"
+# pattern = "^(deepseek|xiaomi)/.*-flash$"
+# preset = "deepseek-flash"
+# provider = "commandcode-gota" # 可选：限定供应商
+
+[cost.presets.mimo-flash]
+# 实时推理：mimo-v2.6-flash
+input_price = 1.0
+cache_read_price = 0.02
+output_price = 2.0
+reasoning_price = 2.0
+symbol = "¥"
+
+[cost.presets.mimo-ultraspeed]
+# 实时推理：mimo-v2.6-pro-ultraspeed
+input_price = 30.0
+cache_read_price = 0.25
+output_price = 60.0
+reasoning_price = 60.0
+symbol = "¥"
+
+# 批量推理预设（默认不绑定；需要时把 [providers.mimo].pricing 指向这些预设）
+[cost.presets.mimo-batch-pro]
+# 批量推理：mimo-v2.6-pro
+input_price = 1.50
+cache_read_price = 0.0125
+output_price = 3.00
+reasoning_price = 3.00
+symbol = "¥"
+
+[cost.presets.mimo-batch-flash]
+# 批量推理：mimo-v2.6-flash
+input_price = 0.50
+cache_read_price = 0.01
+output_price = 1.00
+reasoning_price = 1.00
+symbol = "¥"
+
+[cost.presets.deepseek-pro]
+# 空闲价 = 高峰价一半；高峰：北京时间周一至周五 09:00-12:00、14:00-18:00
+input_price = 4.5
+cache_read_price = 0.15
+output_price = 13.5
+reasoning_price = 13.5
+symbol = "¥"
+offset = "+08:00"
+
+[[cost.presets.deepseek-pro.overrides]]
+when = { days = [1, 2, 3, 4, 5], time = "09:00-12:00" }
+input_price = 9.0
+cache_read_price = 0.30
+output_price = 27.0
+reasoning_price = 27.0
+
+[[cost.presets.deepseek-pro.overrides]]
+when = { days = [1, 2, 3, 4, 5], time = "14:00-18:00" }
+input_price = 9.0
+cache_read_price = 0.30
+output_price = 27.0
+reasoning_price = 27.0
+
+[cost.presets.deepseek-flash]
+# 成本预设名（内部档位标识——**与模型 id 无关**）：`deepseek-v4.1-flash` 的定价档；
+# `deepseek-flash`（官方 wire ID）也映射到本预设（见 [providers.deepseek].pricing）
+# 空闲价 = 高峰价一半；高峰：北京时间周一至周五 09:00-12:00、14:00-18:00
+input_price = 1.0
+cache_read_price = 0.02
+output_price = 4.0
+reasoning_price = 4.0
+symbol = "¥"
+offset = "+08:00"
+
+[[cost.presets.deepseek-flash.overrides]]
+when = { days = [1, 2, 3, 4, 5], time = "09:00-12:00" }
+input_price = 2.0
+cache_read_price = 0.04
+output_price = 8.0
+reasoning_price = 8.0
+
+[[cost.presets.deepseek-flash.overrides]]
+when = { days = [1, 2, 3, 4, 5], time = "14:00-18:00" }
+input_price = 2.0
+cache_read_price = 0.04
+output_price = 8.0
+reasoning_price = 8.0
+
+[cost.presets.deepseek-flash-0_5]
+input_price = 1.0
+cache_read_price = 0.02
+output_price = 4.0
+reasoning_price = 4.0
+symbol = "¥"
+offset = "+08:00"
+
+[cost.presets.deepseek-flash-0_25]
+input_price = 0.5
+cache_read_price = 0.01
+output_price = 2.0
+reasoning_price = 2.0
+symbol = "¥"
+offset = "+08:00"
+
+[cost.presets.free]
+# 实时推理：free
+input_price = 0
+cache_read_price = 0
+output_price = 0
+reasoning_price = 0
+symbol = "¥"
+
+# 注意：当前 when 不能自动排除中国法定节假日。若需严格按官方，请在上述高峰
+# overrides 之后追加 dates 覆盖，把法定节假日写回空闲价（声明序后者覆盖）。
+
+# ── 自定义预设参考（按需取消注释）─────────────────────────
+# [cost.presets.my-model]
+# input_price = 0.5
+# output_price = 1.5
+# reasoning_price = 1.5
+# cache_read_price = 0.1
+# symbol = "$"
+# offset = "+08:00" # 条件求值的当地时区（默认 UTC）
+# [[cost.presets.my-model.overrides]] # 周末 8 折（只覆盖两项——其余继承）
+# when = { days = [6, 7] }
+# input_price = 0.4
+# output_price = 1.2
+
+# ── 规模档（多轨计费——上下文长度分档）────────────
+# 语义：**整单换档**（step）——本次请求 input_tokens **严格大于**阈值 ⇒ 整档
+# 换价（与 Claude/Gemini/GPT 长上下文计费同构；不做分段累进）。
+# 写法：基础价目 = 低档；含 `ctx_over` 的 override = 高档。
+# 规则：多档按**阈值升序**声明（声明序后者胜 = 最高命中档），且各档必须
+# 覆盖**相同的计费项集合**（防混合档）。
+# 校验：ctx_over 非正整数 / 档位集合不一致 / 阈值降序 ⇒ **启动即拒载**（可见）。
+# 展示：费用摘要出现 `档 >200K` 标注；/cost 的「规模档」行显示本次命中档。
+# [cost.presets.claude-long]
+# input_price = 3.0 # 低档（≤200K 上下文）
+# output_price = 15.0
+# reasoning_price = 15.0
+# cache_read_price = 0.3
+# cache_write_price = 3.75
+# symbol = "$"
+# [[cost.presets.claude-long.overrides]] # 高档（>200K 上下文——整档换价）
+# when = { ctx_over = 200000 }
+# input_price = 6.0
+# output_price = 30.0
+# reasoning_price = 30.0
+# cache_read_price = 0.6
+# cache_write_price = 7.5
+# [[cost.presets.claude-long.overrides]] # 更高档（阈值须递增——5 倍档）
+# when = { ctx_over = 500000 }
+# input_price = 15.0
+# output_price = 75.0
+# reasoning_price = 75.0
+# cache_read_price = 1.5
+# cache_write_price = 18.75
+
+[display]
+verbose = false  # 是否展开工具详情
+# history_max = 50 # 输出历史最大条目数（不是事件页大小；0 不代表全量）
+# 事件历史每页事件数（1..1000）。Scope：仅 ProductRuntime 展示面
+# （Snapshot/history_page/TranscriptWindow）；FileSessionStore.load_window
+# 与 subagent 模型窗口不读取这些键。
+# API history_page(limit=...) 显式参数优先；缺失时用本默认。
+# 0 / 负数 / >1000 都必须 fail-visible，不能解释为“全量”。
+event_page_size = 100
+# 展示页内存缓存页数（1..16）。
+# 只缓存派生展示页；不是内容真源，不写盘。
+event_page_cache_pages = 3
+# 展示读取：Snapshot.transcript 是尾页；完整历史用 history_page/export。
+# orch load_window.transcript 是内部中性窗口/分支可见投影，不是公共全量。
+
+[display.commands]
+# 命令展示可见性（产品展示投影）：只决定“面向用户的展示数据里是否包含
+# 命令 input/output”；EventLog/审计/导出保持完整，模型上下文不受影响。
+# default = "both"            # both | input | output | none
+# [display.commands.overrides]
+# "/diff" = "none"            # 精确命令全名（含 /）
+# "/cost" = "output"
+# 未注册命令的 override 保持 dormant（不生效、不阻塞）；非法级别启动即报错。
+
+# MCP 服务器配置
+# 每个 [[mcp.servers]] 定义一个 MCP server；工具注册为 mcp__{name}__{tool_name}
+# 默认关闭：不默认启动任何 MCP；需要时取消下方示例注释。
+# [mcp]  # MCP 全局配置
+# 大规模服务器（工具数超阈值）可选 lazy 暴露（**默认 0=禁用** = 始终全量注册）：
+# 超过 lazy_threshold 的服务器不注册独立工具（防万级 schema 撑爆请求体），
+# 模型经 mcp_find 检索并激活后直接调用（激活走同一注册路径——权限/审批/落盘同源）。
+# lazy_threshold = 0
+# 自动重连：仅"明确连接态"异常触发（业务错误/超时/手动停止不触发）；
+# 后台指数退避（上限 reconnect_backoff_max 秒）。
+# auto_reconnect = true
+# reconnect_backoff_max = 60
+# [[mcp.servers]]
+# name = "browser"  # 服务器名称
+# 默认测试示例：Playwright 浏览器自动化 MCP（npx 自动拉取，方便测试）
+# command = ["npx", "-y", "@playwright/mcp@0.0.86"]
+# 服务器/无图形界面：默认有头启动会因缺少 DISPLAY/桌面会话而失败。
+# 改用以下无头 + 隔离 profile 命令（避免多客户端共享 profile 锁/状态）：
+# command = ["npx", "-y", "@playwright/mcp@0.0.86", "--headless", "--isolated"]
+# root/容器：Chromium 在 root 下会拒绝启动；必须显式 --no-sandbox，
+# 否则浏览器 MCP 始终无法唤醒。非 root 不建议关闭沙箱。
+# command = ["npx", "-y", "@playwright/mcp@0.0.86", "--headless", "--isolated", "--no-sandbox"]
+# environment（可选）：**给 MCP 子进程的环境变量**——在**继承父进程环境
+# 之上合并**（实现 `env={**os.environ, **本字段}`，见 builtin/mcp.py）。
+# stdio 服务器用它传令牌 / 代理 / 缓存与临时目录，例：
+# environment = { GITHUB_TOKEN = "xxx" }
+# environment = { npm_config_cache = "D:\\cache\\npm", TEMP = "D:\\cache\\tmp", TMP = "D:\\cache\\tmp" }
+# ↑ 后者的用途：某些环境下父进程对 `%LOCALAPPDATA%`（npm 默认缓存/临时目录）
+# 无写权限 ⇒ npx 报 `EPERM …_cacache\\tmp\\…`、MCP 起不来；显式指定**可写**目录即可。
+# environment = { }
+# timeout = 60                           # 握手/初始化超时秒数（默认 60；
+#                                        # npx 冷启动常见 >30s；**0 = 立即超时**）
+# tool_timeout = 1800                    # 工具调用超时秒数（默认 1800；
+#                                        # 长 MCP 工具不被握手超时误杀）
+
+# 远程 MCP 服务器（Streamable HTTP）：
+# url 与 command **互斥且必居其一**；headers 的 ${ENV} 在启动时插值
+# （密钥不进 toml——缺失变量会明确报错；错误信息不回显值）
+# [[mcp.servers]]
+# name = "remote"
+# url = "https://mcp.example.com/mcp"
+# headers = { Authorization = "Bearer ${REMOTE_MCP_TOKEN}" }
+
+# [[mcp.servers]]
+# name = "github"
+# command = ["npx", "-y", "@modelcontextprotocol/server-github"]
+# environment = { GITHUB_TOKEN = "xxx" }
+
+# [[mcp.servers]]
+# name = "fs" # 文件系统 MCP（需注意路径权限）
+# command = ["npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
+
+# ── repo_map 可选 MCP 扩展示例（不是内置多语言的替代）──
+# 背景：内置 repo_map 已支持多语言 tree-sitter（Python 仍走 AST；
+# 其余语言按 grammar best-effort；符号图/PageRank 由 builtin/repo_map.py 提供——
+# 工具按需调用）。以下 MCP 仅在需要**额外语义索引/调用图**等能力时可选；
+# 多语言本身不需要 MCP，也不能把 MCP 当成内置 repo_map 的必需替代。
+# MCP 接入零内核改动（工具结果走 tool 消息——缓存红线安全；模型按需调用——
+# 与内置同级，非自动注入）。
+# 候选（npm 实测，均活跃）：
+# opencode-codebase-index —— 语义/符号/调用图（opencode 生态）
+# @wrongstack/codebase-index-mcp —— WrongStack 生态（IPC daemon）
+# codebase-memory-mcp / gitnexus —— 备选（native runtime / graph）
+# 功能限制：① 按需调用（自动注入需内核小改——user 前缀注入点）；
+# ② 全量返回无分页（大仓库 token 成本）；③ 社区无官方标准——启用前
+# 试点验证工具质量；④ npx 首次冷启动延迟。详见
+# 启用：取消下方注释——/mcp 查看状态——模型按需调用其工具。
+# [[mcp.servers]]
+# name = "repo-index"
+# command = ["npx", "-y", "opencode-codebase-index@latest"]
+# environment = { }
+
+# 默认关闭：仅默认锚定生效；需要额外扫描目录时取消下两行注释。
+# [skills]
+# 发现机制：默认锚定 = ~/.deeparche/skills +
+# ./.deeparche/skills（相对 work_dir）——不配置也扫系统级目录；
+# extend（默认）= 默认锚定 + 本列表；replace = 仅本列表（完全接管）。
+# cwd/skills（".skills" 裸目录）默认不扫——如下显式声明才加载。
+# 支持 ~ 展开；相对路径按 work_dir 解析
+# directories_mode = "extend" # extend（默认）| replace
+# directories = [
+#     "~/.deeparche/skills",  # 与默认锚定重复（去重无害）——示例保留作显式说明
+#     ".skills",  # 项目根裸目录——显式声明才扫（默认不扫）
+# scan_depth = 1 # 扫描深度：**1 = 只扫第一层**（默认）——
+# # 每个第一层目录算**一个**技能（`<目录>/<名>/SKILL.md`）；
+# # 合集包（一个技能内含数十个子技能，如
+# # `html-anything/next/src/lib/templates/skills/*`）
+# # 因此**只算一个**，不会被平铺。
+# # 0 = **不限**（递归全树——递归全树（合集会被平铺））；
+# # N = 最多下钻 N 层。
+# ]
+
+[cache]
+# 主动保活：
+# off = 默认；不创建 timer（推荐——上游 8192 块淘汰不在客户端解决范围）
+# smart = 成本止损（需 ttl_s；只有真实 cache hit 的最近请求才参与）
+# always= 忽略收益预算，但仍受 max_pings/window/低命中技术止损
+# keepalive = "off"
+
+# 供应商声明的空闲 TTL（秒；未知/未配置 ⇒ smart 不启动）
+# ttl_s = 300
+# interval_ratio = 0.8 # 下一次 Ping = ttl_s * 0.8
+# window_s = 3600 # 最长保活窗口
+# budget_ratio = 0.5 # 最多花掉“全量重算多花的钱”的 50%
+# min_recompute_savings = 0.001
+# min_hit_ratio = 0.8 # Ping 命中低于此值立即停（块淘汰/网关不认）
+# max_pings = 12
+# max_ping_output_tokens = 1
+# 供应商级覆盖（provider > global）：
+# [providers.opencode-go.cache]
+# keepalive = "smart"
+# ttl_s = 300
+# window_s = 1800
+
+[tools]
+# 全局工具配置（只放跨工具键）；工具级配置在 [tools.<tool>] 子表。
+# default_async = false
+# result_truncate_limit = 50000
+# output_dump_dir = ".deeparche/tmp"
+# change_log_max = 0
+# config_scope = "scoped" # scoped（默认）| all（警告：完整 [tools] 含 secret）
+# product_packs = true
+# 工具面策略在 [tools.policy]（见下方 paths 之后的六字段说明）。
+# hot_reload_trigger = "auto" # auto（轮询探测 + 回合边界应用）| manual（仅 hot_reload 工具 / /reload 命令触发）
+# hot_reload_sources_mode = "extend" # extend：内置 tools/mcp + sources；replace：只用 sources
+# hot_reload_sources = [] # 可选源名（tools|mcp；其他名字 fail-visible）；extend+[]=tools/mcp；replace+[]=无源
+# 键名只认 hot_reload_trigger/hot_reload_sources_mode/hot_reload_sources；其他名字 fail-visible
+# hot_reload_interval = 5.0
+# 内置源只有 tools（用户工具 + 当前 active agent 工具 + 渠道工具根）与
+# mcp（全局 + 当前 active agent）。静态内置包不热重载；skills 独立懒刷新
+# （skill_* / /skills / 回合边界）；hooks 不自动热重载，用显式 /new、/agent、
+# /sessions resume、/cd 或重启。/reload 是全局 always-on 命令（不随
+# product:hot_reload 包或 policy 消失）；hot_reload 工具由 product:hot_reload
+# 工具包提供（受 [tools] product_packs 总闸与 [tools.policy] 管辖）。
+# 用户工具（tool.toml manifest；注册契约统一为
+# register(registry, *, work_dir, tools_config=None)）：
+# paths = ["tools/my-tool/tool.toml", "~/.deeparche/tools/extra/tool.toml"]
+# 路径解析相对写它的 toml 所在目录；绝对路径 / ~ 前缀直接用。
+# extend（默认）追加；replace 完全接管（空数组 = 无用户工具）。
+# paths_mode = "extend"
+paths = []
+
+[tools.policy]
+# 工具面策略（六字段；global / agent.toml / 子代理同构）。
+# 资源级按 kind 范围；包级按 PackageRef 精确匹配；工具级只过滤模型视图。
+# 语义：only 缺省 = 全部；only = [] = 空集；exclude 胜出。
+# agent/subagent 只能收窄 global：only 取交集（agent 多出的项被丢弃并 warning），
+# exclude 取并集。资源/包拒绝在注册前整包跳过（命令随包）；工具级只在视图过滤。
+#
+# 资源 kind（作用于该 kind 的全部包）：
+#   only_resources = ["builtin", "product", "user", "agent", "channel"]
+#   exclude_resources = ["channel"]
+# 包（PackageRef；builtin:file / product:goal / user:hello_tool /
+# agent:reviewer/tools / channel:webui/echo）：
+#   only_packages = ["builtin:file", "builtin:todo"]
+#   exclude_packages = ["builtin:process", "product:goal"]
+# 工具（最终 public name；未知项 warning）：
+#   only_tools = ["file_read", "file_grep", "file_write"]
+#   exclude_tools = ["shell_execute"]
+
+[tools.file]
+# 文件工具过滤（file_read/file_grep/file_glob/file_edit 等）：
+# 每项两种模式：extend（默认，内置 + 追加）| replace（完全覆盖；空列表 = 清空）
+# 内置参考：skip_dirs = [".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"]
+# .deeparche 由产品层在 extend 档追加；skip_dirs_mode="replace" 时不注入
+# 内置参考：skip_files = [".env", ".env.local", ".env.production"]
+# 内置参考：readonly_paths = [".git", ".env"]
+skip_dirs = []
+skip_files = []
+readonly_paths = []
+# ignore_files — gitignore 语法，相对工作区；默认 .gitignore + .deeparcheignore
+# extend（默认）= 默认 + 本列表；replace = 仅本列表
+# ignore_files_mode = "replace"
+ignore_files = [".gitignore", ".deeparcheignore"]
+# skip_files_mode = "replace" # 想搜索 .env 时设空 + replace
+# read_default_lines = 2000
+# read_footer_reserve = 256
+# grep_max_results = 1000
+# grep_file_max_bytes = 52428800
+# grep_line_max_chars = 1000
+# glob_max_results = 2000
+# text_encodings — 文件文本编码策略（不是仅 file_* 工具私有）：
+# 所有读取用户文本/源码的消费者共享：file_read/grep/edit、repo_map、skills、
+# code_index、instructions、checkpoint 等。放在 [tools.file] 因为这里是文件
+# 文本读取策略的单一配置源；默认只认 UTF-8/BOM，非 UTF-8 必须显式声明，
+# 不读 locale、不自动猜。
+# text_encodings = ["gbk", "shift_jis"]
+
+[tools.media]
+# media_exts = [".heic"] # extend：内置 + 追加（默认）
+# media_exts_mode = "replace" # replace：完全覆盖（空 = 不编码）
+media_exts = []
+# media_max_base64_mb = 50
+
+# ══════════ 代码索引（code_index 产品包）══════════
+# 语义检索工作区代码（工具动作：index/query/status/reset）。
+# 必须显式配置 OpenAI embeddings 协议端点；未配置时工具仍注册，但 index/query
+# 会可见报错（status 可查看缺项）。凭证只从环境变量读（不进索引/日志）。
+# ⚠ 示例默认**注释**，避免把占位端点/占位模型直接启用；
+# 需要时取消注释并填入真实服务。
+# [tools.code_index]
+# # 必填（无默认端点）
+# base_url = "https://api.siliconflow.cn/v1" # 含 /v1
+# model = "BAAI/bge-m3" # embedding 模型名
+# api_key = "${SILICONFLOW_API_KEY}" # 支持 ${ENV} 引用
+# # 可选（默认值单源：packs/code_index/defaults.toml）
+# include = ["*.py", "*.md"] # 示例收窄；默认含代码/文档类多种后缀
+# exclude = [] # 追加排除（glob）
+# top_k = 5
+# min_score = 0.35 # 示例收紧；包内默认 0.0（0 = 不设下限）
+# dimension = 0 # 0 = 从模型自动检测；正数 = 强制校验
+# batch = 16 # embedding 单请求条数
+# chunk_lines = 60
+# chunk_overlap = 10
+# max_file_bytes = 200000
+# max_chunks = 8000
+# index_dir = ".deeparche/code_index"
+# timeout_s = 60 # 单次 embedding 请求超时（秒）
+# lock_timeout_s = 30.0 # index/reset 跨进程锁等待（秒）
+
+# ── 目标（goal pack——**会话级**，非全局）─────────────────────────────
+# 默认预算与重启处置。
+# 模型经工具（goal_set）可传**只能收紧**的值（≤ 这里的上限）；放宽仍需用户命令面
+# （`/goal set --rounds N --cost M`）。目标态落在
+# <sessions_dir>/<sid>.state/goal.json（**会话级**）。
+# **上限写 0 = 不限**：该键不参与越界判定、也不参与"只能收紧"校验。
+[tools.goal]
+# max_rounds = 0 # 默认轮次上限（0 = 不限——默认；越界自动暂停）
+# max_cost = 200.0 # 默认成本上限（0 = 不限）
+# max_no_progress = 20 # 默认连续无进展上限（0 = 不限）
+# on_restart = "pause" # 重启时对 active 目标的处置：pause（默认）| keep
+# inject = true # active 注入；paused 终止块；done 移除/不注入
+# auto_continue = false # 回合结束后自动续跑（active 且未越界时；会话内）
+# # 默认 **false**：自动续跑会自行推进/烧预算，由用户显式唤醒
+# continue_interval_s = 4 # 自动续跑的回合间隔（秒；0 = 不等待）
+# inject_text_max = 2000 # 注入里目标正文的最大**字数**（可配——避免固定值限制能力）
+# audit_page_size = 200 # tools_audit 默认页大小（0 = 不限；header 给总量/页位/剩余）
+
+[tools.webfetch]
+# timeout_s = 60
+# max_bytes = 10485760
+# hard_max_bytes = 52428800
+# max_chars = 0
+# max_redirects = 3
+# max_body_bytes = 2097152 # 请求体上限；0=不限（仍受 2MiB 硬上限）
+
+[tools.websearch]
+# provider = "searxng" # 留空/none = 不注册 web_search
+# searxng_url = "http://127.0.0.1:8888"
+# timeout_s = 15
+# max_bytes = 1048576
+# max_results = 5
+# max_chars = 4000
+# snippet_chars = 500
+
+[tools.repo_map]
+# 发现扫描策略（与 code_index 共用 WorkspaceScanPolicy；file_read/recall 不套用）
+# skip_dirs = []                 # extend：固定 SKIP_DIRS + 本列表；replace：仅本列表
+# skip_dirs_mode = "extend"
+# skip_files = []
+# ignore_files = [".gitignore", ".deeparcheignore"]  # gitignore 语法，相对工作区
+# include = []                   # 空 = 不限制；否则 glob（与 code_index 同义）
+# exclude = []
+# no_ignore = false              # true 才绕过 ignore_files；固定 SKIP_DIRS 仍生效
+# token_budget = 8192
+# max_files = 2000
+# max_file_bytes = 2097152
+
+[tools.shell]
+# default_timeout_s = 600
+# error_detail_chars = 2000
+
+[tools.recall]
+# max_hits = 50
+# snippet_chars = 1000
+
+[tools.model_info]
+# page_size = 200 # 模型目录默认页大小（0 = 不限；分页时 JSONL 追加 _page）
+
+[tools.todo]
+# list_limit = 200 # todo list 默认页大小（0 = 不限；页脚给 total/剩余）
+
+[tools.persistent]
+# max_tokens = 8192 # 单条注入上限（tokens）
+# total_max_tokens = 16384 # 聚合预算（全部注入合计）
+# 会话级 CRUD：/persistent list|show|add|set|remove [--force]
+# add/set 为 user 级；system 只读；goal 托管项默认拒绝 remove，--force 才可覆盖
+# 条目 id 跨 /sessions resume 稳定（checkpoint 保存 id；缺失/损坏才重生成）
+
+[tools.skill]
+# file_list_max = 50
+# name_list_max = 0
+
+[tools.subagent]
+# session_limit = 200
+# list_limit = 100
+
+[tools.mcp]
+# list_page_size = 0
+# lazy_threshold = 0 # 0 = 始终全量注册
+
+# ══════════ 飞书出站通知（feishu_notify 产品包）══════════
+# 经应用机器人（App Bot）或自定义机器人 webhook 发送出站通知——**只出不进**。
+# 工具：feishu_send / feishu_send_media / feishu_targets；命令：/feishu targets。
+# 凭证只从环境变量读（不进日志/返回正文）；详见包内 MANUAL.md。
+# 默认关闭：不默认配置外部通知目标；需要时取消下方注释。
+# [tools.feishu_notify]
+# mode = "app"  # app | webhook | auto
+# app_id = "${FEISHU_APP_ID}"  # 值 = "${VAR}" 或明文
+# app_secret = "${FEISHU_APP_SECRET}"
+# base_url = "https://open.feishu.cn"
+# timeout_s = 10
+# default_target = "team"  # 必须在 enabled targets 中
+# max_chars = 4000
+# max_file_bytes = 31457280  # 30 MB（files）
+# max_image_bytes = 10485760  # 10 MB（images）
+# max_opus_bytes = 31457280  # 30 MB（opus 音频）
+# max_video_bytes = 31457280  # 30 MB（mp4/video）
+# default_title = "DeepArche 通知"
+# card_template = "blue"
+# webhook = "${FEISHU_WEBHOOK_URL}"  # 仅 webhook / auto 回退
+# webhook_secret = "${FEISHU_WEBHOOK_SECRET}"
+
+# [tools.feishu_notify.targets.team]
+# kind = "chat"
+# id = "${FEISHU_TEAM_CHAT_ID}"
+# label = "研发群"
+# description = "研发团队通知"
+# tags = ["team", "dev"]
+# enabled = true
+
+# [tools.feishu_notify.targets.me]
+# kind = "user"
+# id = "${FEISHU_ME_USER_ID}"
+# label = "我"
+# description = "私聊自己"
+# tags = ["personal"]
+# enabled = true
+
+# 内置提示词覆盖（可选——不配置则用各层默认值）
+# 覆盖产品默认基座（FRAMEWORK_PROMPT——定义在 product/orch/agents.py：
+# 安全模型/工作方法/工具使用通则/输出规范 四节）。
+# 生效时机：多数为装配期一次（system 稳定——缓存红线）；loop_messages
+# 支持预设切换运行期更新（事件流文本——零缓存影响）。
+# 摘要模板唯一真源 = [model_calls.summarize].prompt（智能体级用 agent.toml
+# 的 [model_calls.summarize] section 覆盖）。
+[prompts]
+# system = { order = [                 # system section 顺序（可子集）
+#     "identity", "environment", "shell_notes", "recommended_tools",
+#     "tool_guidance",
+# ] }
+# ↑ 参与渲染的 section 顺序；未列 key = 省略（不渲染）。
+# identity 必须包含（否则装配 / /agent 明确报错）；AGENTS/memory/global_rules 不进 system。
+# framework_prompt = "你是一个中文代码助手。……"        # 框架提示词
+# tools_description = "## 可用工具\n……"                 # 工具描述
+# env_block = "Environment:\n- OS: {os_name}\n……"       # 环境块模板（占位符见注释）
+# memory_note_template = "Memory: {memory_dir}……"       # 记忆目录约定文案
+# instructions_template = "Instructions from: {path}\n{content}"
+# loop_messages = { # loop 反馈消息（键集单源 =
+# # core/loop.py::DEFAULT_LOOP_MESSAGES）
+# doom_loop_warning = "\n[Doom loop warning: '{name}' called with identical arguments {count} times consecutively — will force-stop at {limit}]\n",
+# doom_loop_force = "Doom loop detected — '{name}' was called with identical arguments {count} times consecutively. Stopping to avoid infinite repetition. Try a different approach.",
+# doom_loop_stopped = "\n[Doom loop detected — stopped]\n",
+# max_turns_warning = "⚠️ Approaching max turn limit ({max_turns}), please simplify task",
+# max_turns_reached = "Max turns ({max_turns}) reached",
+# turns_progress = "ℹ️ 已持续 {turn} 轮工具循环（未设轮次上限）——可 Esc 取消或 /max-turns N 设限",
+# compaction_soft_notice = "ℹ️ 上下文已用 {percent}%（软阈值 {soft}%）——接近硬压缩阈值，必要时可 /compact 或 /new",
+# compaction_stuck_notice = "⚠️ 上下文已越硬压缩阈值但**无法压缩**——{reason}；上下文将继续增长，建议 /new 起新会话（或 /compact 手动尝试）",
+# recycle_note = "\n\n[回收说明] 该结果因请求被端点拒绝而**未送达模型**（原因：{reason}；端点反馈：{detail}；本次请求体约 {size_kb}KB）。……",
+# }
+# reminder_templates = { # 文件提醒文案
+# changed = "[文件提醒] {name} 已变更（{path}）",
+# deleted = "[文件提醒] {name}（{path}）已被删除",
+# added = "[文件提醒] 新增文件 {name}（{path}）",
+# }
+# title_prompt = "..." # 会话标题生成提示词
+# subagent_system_template = "..." # 子代理 system 模板（须含 {name} {description}）
+# global_rules = "..." # 全局规则（走 workspace context user 通道）
+# shell_notes = "..." # Shell 使用说明段（配了就接管；空 = 内置默认）
+# recommended_tools = "..." # 推荐工具命令段（同上）
+# ── 用户通道**注入文案表** ───────────────────────────────
+# 目标：**所有让模型得知的信息都可在此改写**（审计⑥的根因是这些文案散落在
+# 各层、绕开了 [prompts] 唯一入口）。键集单源 = core/inject_texts.INJECT_MESSAGE_KEYS。
+# 语义：配了就**完全接管**；空串 = 用内置默认（⇒ 空串不能表达"关闭该段"，
+# 与 shell_notes / global_rules 同约定）。
+# 缓存：本表文案只进 **user 通道 / 事件流**，不进 system ⇒ 覆盖不影响前缀缓存
+# （例外：subagent_guide / subagent_model_guide 嵌在 tools 描述里——
+# 装配期一次，覆盖会改变 tools 字节，属"配置即生效"的预期后果）。
+# inject_messages = {
+# deny_safety = "Tool '{name}' denied by safety policy ({reason})",
+# deny_user = "Tool '{name}' denied by user confirmation",
+# background_done = "[后台任务 {task_id} 完成] {result}",
+# background_error = "[后台任务 {task_id} 完成：错误] {error}",
+# subagent_approval_timeout = "[子代理审批超时] 审批等待超时（父代理未处理弹窗）——工具调用被拒绝。这是可恢复错误：父代理稍后重试即可。",
+# subagent_approval_unavailable = "[子代理审批不可用] 子代理审批通道未开启，工具调用被默认拒绝——审批未弹出（不是用户拒绝）。这是可恢复错误：父代理改用 background=true 调用重试即可启用审批弹窗。",
+# subagent_wait_timeout = "[子代理等待超时] 任务 {task_id} 在 {shown} 内未完成——任务仍在运行（超时 ≠ 失败）：可再次 subagent_wait（更长 timeout_ms）继续等待，或 subagent_status 查询；仅确认卡死才 subagent_cancel",
+# subagent_background_started = "子代理后台执行中——完成后将自动注入结果，不要轮询或重复此任务", # 只写标签**内部**文字（<background_task id="…"> 标签由框架硬编码、不可配）
+# subagent_guide = "\n\n可用子代理（subagent 工具 subagent_type 可选值）: {types}\n异步协作指引：……",
+# subagent_model_guide = "\n模型选择：给子代理指定模型/思考档位前，先调 model_info 查询目录……",
+# skills_updated = "技能库已更新：{summary}——需要时用 skill_search / skill_list 查看",
+# mcp_updated = "MCP 已更新：{summary}——需要时用 mcp_list / mcp_find 查看",
+# hot_reload_applied = "工具面已应用变更：{names}（下一回合生效）",
+# goal_inject = "[目标] id={id} 状态={state}……",
+# goal_pause = "[目标] id={id} 状态=paused……已暂停：不得继续推进……",
+# }
+
+# 配置级 hook（代码资产：单文件即 hook；继承 AgentHook 六方法契约）
+# 相对 work_dir；启动即加载；加载失败显式报错（静默失效最坏）
+[hooks]
+# paths = ["hooks.py:MyHook"]
+# 智能体级 hook：智能体预设目录的 agent.toml 的 [hooks].paths
+# （相对预设目录解析；paths_mode=extend 叠加全局 / replace 覆盖）
+
+# 权限决策在**独立文件 permissions.toml**（与 deeparche.toml **同目录**——
+# 跟随配置来源同一工作区：本地级 ./.deeparche/permissions.toml 或
+# 用户级 ~/.deeparche/permissions.toml——只读来源层那一个，不跨层合并）。
+# 完整模板：同目录 permissions.example.toml（含推荐配方——可整份复制）。
+# 当前权限模型（单一 Rule/evaluator）：
+#   [approval] enabled         # 审批开关（缺省 false——未命中规则直接放行）
+#   [permissions] rules_mode   # extend（默认：内置 pack + 用户 rules）/ replace
+#   [permissions] rules        # 唯一规则表（action × fs:/net:/cmd:/tool:/mcp）
+#   [workspace."<绝对路径>"]   # 信任工作区（fs:** 展开为各信任根）
+# 决策：每个资源独立匹配；同资源 deny > allow；跨资源 deny > ask > allow；
+# 未命中 → 开关 ? ask : allow。规则顺序不是安全优先级。
+# 全局拒绝 = 普通 allow/deny 规则：{ action = "*", resource = "cmd:...", effect = "deny" }
+# 推荐配方（区内文件免审批；区外/未放行操作 → 审批）：
+#   [approval]
+#   enabled = true
+#   [permissions]
+#   rules_mode = "extend"
+#   rules = [
+#     { action = "file_*", resource = "fs:**", effect = "allow" },
+#     # 命令 allow 是用户显式信任决策，不默认授予
+#   ]
+# 注意：手写转义错误（TOML 非法）会告警且该层被跳过；
+# 非交互环境（管道/脚本）审批一律安全拒绝（不阻塞自动化）。
+# 审批交互：confirm_request 事件 → 弹窗（approve 放行 / deny 拒绝 /
+# remember 会话内同类放行）——审计 .deeparche/audit.log
+
+# ============================================================
+# 子代理类型（唯一来源 = 智能体预设目录中 mode = "all" 的预设）
+# 模型视角：subagent 工具（task 必填 + subagent_type/background 可选）——
+# "将独立子任务委托给子代理执行（子代理有独立上下文与工具集）"
+# 内置 code 预设（mode = "all"）无需额外配置即可作子代理；
+# 审批恒上浮用户（同步执行同样弹窗）。
+# 子代理结果附带 [子代理实际调用] 摘要（防幻觉可追溯）。
+# 智能体管理工具族（零配置自动注册）：
+#   subagent / subagent_wait / subagent_status / subagent_cancel /
+#   subagent_session / subagent_list / subagent_cancel_all
+# ============================================================
+
+# ============================================================
+# 智能体预设（{目录}/agent.toml + system.md 目录——可选）
+# 复制目录即分享；发现锚定 = cwd/.deeparche/agents + ~/.deeparche/agents
+# （无向上扫描）；cwd/agents 裸目录需 [agents] directories 显式声明。
+# 模式（mode）：
+#   primary  —— /agent 切换用，不作子代理
+#   all      —— 主代理 + 子代理皆可（默认）
+# persistent 仅在作子代理时生效（主代理会话本就落盘）。
+# 使用：/agent [name] 切换；/agent builder 进入创建模式；--exec "/agent <name>"。
+# 示例 .deeparche/agents/engineer/agent.toml：
+#   [agent]
+#   name = "engineer"
+#   description = "面向真实工程交付的编程 Agent"
+#   mode = "all"
+#   execution_mode = "auto"   # 作子代理时透传 SubAgentConfig.execution_mode
+#   persistent = true         # 作子代理时持久化（默认 true；false = 无状态）
+#   max_turns = 50            # 轮次上限
+#   [tools]
+#   paths = ["tools/my_tool/tool.toml"]  # 智能体级工具（paths_mode=extend）
+#   [hooks]
+#   paths = ["hooks.py:MyHook"]          # 智能体级 hook（paths_mode=extend）
+#   [skills]
+#   directories = ["skills/my-skill"]    # 智能体级技能目录
+#   [tools.policy]
+#   only_tools = ["file_read", "file_write", "file_edit", "shell_execute"]
+# 示例 agents/engineer/system.md：系统提示词全文（固定写入 system identity）
+
+# ============================================================
+# 父代理侧 subagent 调用许可（[subagent] 节——可选；不配置用安全默认）
+# 字段：
+#   enabled         父代理是否允许创建子代理（false = 工具仍存在；创建调用
+#                   denied，既有子代理管理仍可用）
+#   max_depth       子代理树最大深度（默认 3；0 = 不限；当前 depth 达到上限
+#                   时创建调用 denied；工具 schema 不随深度变化）
+#   max_concurrent  并发上限（0 = 不限制——默认）
+#   max_total       会话内总调用上限（0 = 不限制——默认）
+#   wait_timeout    后台任务等待超时秒（0 = 无限——默认）
+#   wait_timeout_ms subagent_wait 缺省等待毫秒（0 = 无限）
+#   allow_model_change 模型选择全局开关（默认 true）
+#   model_allowlist / model_denylist 模型范围（二选一；不写 = 全部允许；
+#                   条目须为 provider/model、provider/* 或 */model）
+#   max_turns_max   工具参数 max_turns 上限（0 = 不限制）
+# 子代理工具参数（模型可见）：
+#   max_turns / label / only_tools / exclude_tools；invocation 只做本次工具
+#   视图收窄（只允许工具级；缺省≠[]；exclude 胜出；不存储、不跨 resume）；
+#   审批由子代理自身 permissions.toml 规则决定（无动态授权/force-ask）。
+# 超限行为：返回 <subagent_result status="denied">（软失败，不中断父循环）。
+# ============================================================
+# [subagent]
+# enabled = true
+# max_depth = 3
+# max_concurrent = 0
+# max_total = 0
+# wait_timeout = 0
+# wait_timeout_ms = 0
+# allow_model_change = true
+# max_turns_max = 0
+# model_allowlist = ["mimo/*"] # 与 model_denylist 二选一；不写 = 全部允许
+# model_denylist = ["expensive/*"] # 与 model_allowlist 二选一
+
+# 能力补充（均为当前内置）：
+# 工具（模型可见——零配置自动注册）：
+#   recall    记忆检索（.deeparche/memory/ 关键词匹配——跨会话回顾）
+#   todo      任务清单跟踪（add/update/list——多步骤任务分解）
+#   webfetch  URL 抓取（http/https；超时 60s / 响应 10MiB / 文本不限）
+# 命令：/diff 最近变更 diff 渲染（快照仓库 unified diff）。
+# 结构化输出（编程 API——llm.complete(format={...})）：
+#   compatible/responses 透传 response_format；
+#   claude 无原生 → 提示词 + extract_json 客户端校验（协议降级）。
+
+# ============================================================
+# supervisor（仅 --supervise 运行模式；CLI 不再提供调参 flag）
+# timeout_s: turn 心跳超时；startup_grace_s: 装配/启动宽限；
+# max_restarts: 窗口内重启上限；backoff_base_s: 重启指数退避基数。
+# [supervisor]
+# timeout_s = 60.0
+# startup_grace_s = 120.0
+# max_restarts = 2
+# backoff_base_s = 0.5
+
+# ============================================================
+# 沙箱（[sandbox] 节——已接线；运行期 /sandbox mode 覆盖）
+# 模式：auto（默认——Docker 可用则强隔离，否则进程级降级）
+# | docker（强制容器隔离，无 Docker 报错）
+# | subprocess（进程级：环境白名单 + cwd 限制 + 超时杀进程树）
+# | passthrough（无隔离，受信环境）
+# | capability_guard（能力守卫：read/write/network/execute 分级）
+# 实测：容器执行 + 资源限制 + 网络禁用 + 宿主隔离验证通过
+[sandbox]
+mode = "auto"
+# capability_guard 上限：read/write/network/execute——
+# 默认 write 会拒绝 execute 级工具（shell_execute 等）并发出启动告警；
+# 如需允许 shell：max_capability_level = "execute"
+# max_capability_level = "execute"
+# Docker 可用时自动启用强隔离；无 Docker 时降级进程级沙箱并提示。
+# 创建失败策略（显式配置才改变；默认两面现状不变）：
+# failure = "raise" → 沙箱不可用时直接报错（fail fast——服务面默认：
+# 调用方必须知道当前没有沙箱保护）
+# failure = "fallback" → 可见降级：告警 + shell 直连（CLI 交互默认——
+# 继续可用，风险可见；禁止静默直连）
+# failure = "fallback"
+# 子进程环境变量白名单（subprocess / auto 降级档生效）：
+# 默认 = `core.sandbox.SubprocessSandbox.DEFAULT_ENV_WHITELIST`（30 项：PATH/HOME/
+# TEMP/PYTHON*/CONDA*/SSL_* 等）。自定义环境变量（代理、工具链）默认**不可见**。
+# - env_whitelist = ["HTTP_PROXY", "HTTPS_PROXY"] # 内置 + 追加（默认 extend）
+# - env_whitelist_mode = "replace" # 完全替换（空表 = 一个都不传）
+# env_whitelist = ["HTTP_PROXY", "HTTPS_PROXY"]
+# timeout_s int 600 执行默认超时（秒；> 0）——未显式传 timeout 的调用
+# 用它（shell 工具另用自己的 [tools.shell] default_timeout_s）
+# memory_limit str "512m" Docker 容器内存上限（docker --memory；仅 docker 档）
+# pids_limit int 256 Docker 容器进程数上限（docker --pids-limit；仅 docker 档）
+# timeout_s = 600
+# memory_limit = "2g"
+# pids_limit = 1024
+# WSL 场景（Windows）：
+# - 推荐：安装 Docker Desktop（WSL2 后端）——Windows 侧 docker CLI 直接可用，自动启用。
+# - 或：直接在 WSL 发行版内运行本程序（docker 原生可用，Codex 同款模式）。
+# - 不支持 Windows→WSL 自动转发（路径映射/权限/性能风险，参考项目零先例）。
+
+# ══════════ SystemModelCall（通道 C——产品替系统问模型）══════════
+# 审批 reviewer / 会话命名（title）/ 压缩摘要（summarize）等**系统侧单次模型调用**
+# 的统一配置（**真源**）。单次、无状态、**强制 JSON** 输出；失败按 Spec 保守返回
+# （decision→ask——永不默认放行；assistive→空——不产出）。
+# 与主会话/子代理**无关**：独立请求（不改 system/tools 字节）、**独立成本行**
+# （不并入主会话成本串）；**不是工具**（模型不可见——不进 list_schemas）。
+# 详见 docs/extending.md「SystemModelCall（通道 C）」。
+# ── 调用预算与思考：**缺省 = 继承，不发明隐含值**───────
+# `provider` / `model` **缺省继承当前会话**，且两者**成对**——会话在哪个模型上，
+# 目标模型的配置一律取自 `[models."<模型>"]`（含 `[models."*"]` 与内置官方表）：
+# **思考开关/档位、输出上限 `max_output_tokens`、采样**全部随它——与主对话、
+# 与子代理**同一条规则**（`orch/subagent_models.py` 早已如此）。
+# 显式写了 `provider` / `model` ⇒ 就用**那个模型**的配置。
+# `max_tokens` / `no_response_timeout_s` / `thinking` / `thinking_effort` 是**可选收紧项**：
+# **不写 = 不设上限**（输出上限取模型配置；无响应阈值取 180s 单源）。
+# `max_retries` 是**可选**项：单次调用失败的重试次数，
+# `decision` 类 Spec（`fallback="ask"`）一次网络抖动就会误升级为人工询问。
+# ⚠ 写小了会真的削能力——尤其 summarize：摘要被截断会拖累**之后所有回合**。
+# 审批 reviewer：仅"未命中权限规则的 ask"进入（deny/allow 永不进入）；唯一真源
+# 供应商复用 [providers.<id>]；凭证只从环境变量读。
+# [model_calls.reviewer]
+# enabled = true # 默认 false——完全不介入（需 permissions.toml [approval].enabled=true）
+# provider = "deepseek" # 缺省 = 主会话供应商（可显式指定）
+# model = "deepseek-flash" # 缺省 = **主会话当前模型**（与供应商成对——见上）
+# api_key = "${DEEPSEEK_API_KEY}" # 缺省 = 供应商 api_key
+# fallback = ["mimo"] # 备用**供应商** id 列表（按序重试；全失败仍 → ask）
+# no_response_timeout_s = 180 # 可选：无响应/挂起 inactivity（秒；每数据块重置）；不写 = 180
+# max_tokens = 4096 # 可选：输出上限；不写 = 模型配置的 max_output_tokens
+# max_retries = 3 # 可选：失败重试次数；不写 = 默认 3（0 = 不重试）
+# thinking = true # 可选：思考开关；不写 = 随目标模型配置
+# thinking_effort = "medium" # 可选：思考档位；不写 = 随目标模型配置
+# prompt = "..." # 或 prompt_file = ".deeparche/reviewer_prompt.md"（二选一）
+# # 占位符：{tool} / {args} / {reason} / {risk}
+# ── reviewer 的**判别型后端**（D ）────────────────────────────────
+# `backend = "discriminator"` ⇒ 用**判别模型**（非对话）做同一决策，改走
+# **TypeSafe 官方 SDK**（`/v1/systemone` 契约——Jev 云与自托管 Laya **同一协议**）。
+# 语义：一个 noul 问题（"是否应允许执行这个工具调用？"）→ P(allow)，按
+# `uncertain_band` 分档：高→allow / 低→deny / **带内→ask（弃权转人工）**；
+# 失败/超时/契约不合一律 **ask**（永不默认放行；超时**不**当 deny）。
+# 供应商 `protocol` 必须写 "systemone"，且 **base_url 写"不含 /v1 的前缀"**
+# （官方 SDK 固定追加 `/v1/systemone`——写全路径会得到 `/v1/v1/systemone`）。
+# 三条通道的实测形态：
+# https://api.commandcode.ai/provider + typesafe/jev （按 token 计费）
+# https://opencode.ai/zen + jev-1.13-free （**免费**——轻量测试）
+# http://127.0.0.1:8000 + multilingual （自托管 Laya）
+# `prompt` / `prompt_file` / `max_tokens` 仅对话型有意义——判别型下配置会**报错**。
+# [providers.commandcode_jev]
+# name = "CommandCode Gota (Jev)"
+# base_url = "https://api.commandcode.ai/provider" # ← 不含 /v1
+# api_key = "${COMMANDCODE_GOTA_API_KEY}"
+# protocol = "systemone"
+# default_model = "typesafe/jev"
+# [model_calls.reviewer]
+# enabled = true
+# backend = "discriminator" # "llm"（默认，通道 C 对话型）| "discriminator"
+# provider = "commandcode_jev" # [providers.<id>]——protocol 须为 "systemone"
+# no_response_timeout_s = 180 # 可省（默认 180，与 LLM 型同一键同一语义：
+# # 传输层 inactivity——每数据块重置，不是总时长）
+# uncertain_band = [0.30, 0.70] # 可省（默认即此值）
+# instructions = "..." # 可省（覆盖默认问句）
+# # ⚠ 必须是**肯定式**（问"应允许"）——改成否定式
+# # 会让 noul 的语义**整体反转**（高危会被放行）。
+# # 本项目**不提供**"反转语义"的开关。
+# 会话自动命名（**已接线**）：**默认开**；**仅该会话首条用户消息
+# 成功后一次**（之后不再自动改名；`/name` 手动命名永不被覆盖）。命名落
+# SessionStore.name——CLI/WebUI/飞书会话列表立即可读；失败保持 id/原名称（不重试）。
+# 关闭：`[model_calls.title] enabled = false`。未配 provider 时回退**主会话供应商**。
+# [model_calls.title]
+# enabled = true # 默认开（显式 false 可关）
+# provider = "deepseek" # 缺省 = 主会话供应商（可显式指定）
+# model = "deepseek-flash" # 缺省 = **主会话当前模型**（与供应商成对）
+# max_tokens = 2048 # 可选：输出上限；不写 = 模型配置的 max_output_tokens
+# prompt = "..." # 覆盖（占位符 {first_user_message}/{assistant_summary}）
+# 压缩摘要（**已接线**）：上下文压缩的摘要请求**只经**本 Spec
+# （通道 C——强制 JSON {"summary": "…"}；独立成本行）。**默认开**：未配 provider
+# 时回退**主会话供应商**；失败（无凭证/超时/JSON 不合契约/未启用）→ **fail-closed（本次不压缩）**
+# （现状兜底——不抛死、不重试）。关闭：`[model_calls.summarize] enabled = false`
+# ——模板唯一真源为 [model_calls.summarize].prompt；智能体级用 agent.toml
+# 的 [model_calls.summarize] section 覆盖。
+# [model_calls.summarize]
+# enabled = true # 默认开（显式 false 可关）
+# provider = "deepseek" # 缺省 = 主会话供应商（可显式指定）
+# model = "deepseek-flash" # 缺省 = **主会话当前模型**（与供应商成对）
+# max_tokens = 8192 # 可选：输出上限；**不写 = 模型配置的
+# # max_output_tokens**（原默认 1024 是**无背书**的
+# # 魔术值——百万上下文摘要只给 1024 必然被截断）
+# no_response_timeout_s = 180 # 可选：无响应/挂起 inactivity（秒；每数据块重置）；不写 = 180
+# prompt = "..." # 覆盖（占位符 {turns} / {guidance}）
+# # JSON 契约要求：字面花括号写 {{ }}（format 转义）
+
+[model_calls]
+# 通道 C（系统模型调用：title / summarize / reviewer）的**可选**覆盖。
+# **缺省 = 完整继承会话当前 provider + model 及其 [models.<名>] 配置**
+# （不发明隐含值）。
+# 未配置本节 ⇒ 全部继承；只覆盖你要改的那一项即可。
+# [model_calls.summarize]
+# provider = "mimo" # 缺省 = 继承会话供应商
+# model = "mimo-v2.6-pro" # 缺省 = 继承会话模型
+# thinking = true # 缺省 = 继承目标模型配置
+# no_response_timeout_s = 180 # 缺省 = 180（无响应/挂起 inactivity）

@@ -1,0 +1,43 @@
+# DeepArche 依赖（精确版本锁定——2026-08-02 定版）
+#
+# 两种使用方式：
+#   uv（推荐）：      uv sync          （安装到 .venv，按 pyproject.toml/uv.lock）
+#   pip + python：    pip install -r requirements.txt
+#
+# 版本策略：全部锁精确版本（==）——官方 SDK 行为随版本变化（协议 schema/字段），
+# 精确锁定避免环境漂移导致的功能失效（教训：python311 env 旧 SDK 致 MCP Client 缺失）。
+# 升级流程：改版本号 → uv lock 重新生成 → 两环境验证（python311 与根环境一致）。
+
+# ---- 官方 SDK（协议层委托官方，不重复造轮子）----
+openai==2.52.0          # Chat Completions / Responses 三协议（流式 usage/双终态/媒体块）
+anthropic==0.120.2      # Messages 协议（prompt caching / thinking_tokens / cumulative usage）
+mcp==2.0.0              # MCP 协议 v2（2026-07-28 规范；Client 自动协商两代协议时代）
+                        # 注意：mcp 2.x 与 fastmcp（锁 mcp<2）不兼容——本项目不用 fastmcp
+typesafe-sdk==0.7.4     # 判别型模型（TypeSafe Jev / Laya 的 /v1/systemone 契约；
+                        # 判别型审阅后端——[model_calls.reviewer].backend=discriminator）
+
+# ---- 基础库 ----
+pydantic==2.13.4        # 数据模型（SDK 依赖）
+httpx==0.28.1           # HTTP 客户端（SDK 依赖）
+jsonschema==4.26.0      # JSON Schema 校验（工具参数 schema 保守子集）
+tomli==2.4.1; python_version < "3.11"
+                        # Python 3.10 的 tomllib 回退（3.11+ 内置——环境标记不安装）
+
+# ---- repo_map 多语言解析（0.44.0；platform 默认依赖）----
+tree-sitter==0.25.2
+tree-sitter-language-pack==0.13.0  # 160+ grammar；MIT OR Apache-2.0
+# ---- code_index FAISS FlatIP sidecar（0.44.0；派生索引，可删除重建）----
+faiss-cpu==1.15.1
+
+# ---- 交互（CLI 展示）----
+prompt-toolkit==3.0.53  # 交互输入（多行/补全/粘贴事件/审批弹窗）
+rich==15.0.0            # 终端渲染
+wcwidth==0.8.2          # 命令选择框显示宽度（cli/picker.py 直接使用）
+pyfiglet==1.0.4         # 启动台 wordmark（纯 Python、零依赖；懒加载、纯展示）
+
+# ---- 媒体 ----
+pillow==12.3.0          # 剪贴板图片粘贴（Ctrl+V 位图读取——Windows ImageGrab）
+av==17.1.0              # 音频转 Ogg/Opus（飞书原生 audio；PyAV BSD-3-Clause / FFmpeg LGPL）
+
+# ---- TUI（2026-08-16 归档 code/archived/tui——冻结重设计）----
+# textual 依赖随 TUI 重做加回（发行包不含）

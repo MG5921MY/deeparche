@@ -1,0 +1,1234 @@
+{
+  "always_on": {
+    "commands": [
+      "/agent",
+      "/approval",
+      "/auth",
+      "/cancel",
+      "/cd",
+      "/checkpoint",
+      "/checkpoints",
+      "/cleanup",
+      "/compact",
+      "/config",
+      "/cost",
+      "/cost-display",
+      "/decide",
+      "/diff",
+      "/fork",
+      "/help",
+      "/max-turns",
+      "/model",
+      "/name",
+      "/new",
+      "/notices",
+      "/pending",
+      "/provider",
+      "/pwd",
+      "/reload",
+      "/revert",
+      "/sandbox",
+      "/save",
+      "/sessions",
+      "/thinking",
+      "/tools",
+      "/verbose",
+      "/workspace"
+    ]
+  },
+  "commands": {
+    "/agent": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/approval": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/auth": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/cancel": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/cd": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/checkpoint": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/checkpoints": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/cleanup": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/code_index": {
+      "layer": "package",
+      "source": "product:code_index"
+    },
+    "/compact": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/config": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/cost": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/cost-display": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/decide": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/diff": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/feishu": {
+      "layer": "package",
+      "source": "product:feishu_notify"
+    },
+    "/fork": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/goal": {
+      "layer": "package",
+      "source": "product:goal"
+    },
+    "/help": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/max-turns": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/mcp": {
+      "layer": "package",
+      "source": "builtin:mcp"
+    },
+    "/model": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/name": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/new": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/notices": {
+      "layer": "always_on",
+      "source": "builtin:notices"
+    },
+    "/pending": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/persistent": {
+      "layer": "package",
+      "source": "builtin:persistent"
+    },
+    "/provider": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/pwd": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/reload": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/revert": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/sandbox": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/save": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/sessions": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/skills": {
+      "layer": "package",
+      "source": "builtin:skills"
+    },
+    "/subagent-cancel": {
+      "layer": "package",
+      "source": "builtin:subagent"
+    },
+    "/thinking": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/todo": {
+      "layer": "package",
+      "source": "builtin:todo"
+    },
+    "/tools": {
+      "layer": "always_on",
+      "source": "builtin:tools"
+    },
+    "/verbose": {
+      "layer": "always_on",
+      "source": "product:commands"
+    },
+    "/workspace": {
+      "layer": "always_on",
+      "source": "product:commands"
+    }
+  },
+  "definition": {
+    "commands": [
+      "/code_index",
+      "/feishu",
+      "/goal",
+      "/notices",
+      "/persistent",
+      "/skills",
+      "/subagent-cancel",
+      "/todo",
+      "/tools"
+    ],
+    "tools": [
+      "code_index",
+      "config_info",
+      "feishu_send",
+      "feishu_send_media",
+      "feishu_targets",
+      "file_edit",
+      "file_glob",
+      "file_grep",
+      "file_read",
+      "file_write",
+      "goal_done",
+      "goal_pause",
+      "goal_resume",
+      "goal_set",
+      "goal_status",
+      "goal_update",
+      "hot_reload",
+      "model_info",
+      "persistent_add",
+      "persistent_list",
+      "persistent_remove",
+      "process_output",
+      "process_start",
+      "process_status",
+      "process_stop",
+      "recall",
+      "repo_map",
+      "shell_execute",
+      "shell_manual",
+      "skill_changes",
+      "skill_count",
+      "skill_get",
+      "skill_list",
+      "skill_search",
+      "subagent",
+      "subagent_cancel",
+      "subagent_cancel_all",
+      "subagent_list",
+      "subagent_session",
+      "subagent_status",
+      "subagent_steer",
+      "subagent_wait",
+      "todo",
+      "tools_audit",
+      "webfetch",
+      "webfetch_mutate",
+      "workspace_scaffold"
+    ]
+  },
+  "local": {
+    "commands": [
+      "/clear",
+      "/display",
+      "/exit",
+      "/q",
+      "/quit",
+      "/t"
+    ]
+  },
+  "mcp": {
+    "management": [
+      "mcp_changes",
+      "mcp_list",
+      "mcp_restart"
+    ],
+    "servers": {
+      "browser": {
+        "environment": "外部浏览器 MCP server（Playwright/Chrome）；hermetic 基线不启动，动态工具集不进入默认断言",
+        "optional": true,
+        "tools": []
+      }
+    }
+  },
+  "scenarios": {
+    "ask": {
+      "commands": [
+        "/agent",
+        "/approval",
+        "/auth",
+        "/cancel",
+        "/cd",
+        "/checkpoint",
+        "/checkpoints",
+        "/cleanup",
+        "/code_index",
+        "/compact",
+        "/config",
+        "/cost",
+        "/cost-display",
+        "/decide",
+        "/diff",
+        "/feishu",
+        "/fork",
+        "/goal",
+        "/help",
+        "/max-turns",
+        "/model",
+        "/name",
+        "/new",
+        "/notices",
+        "/pending",
+        "/persistent",
+        "/provider",
+        "/pwd",
+        "/reload",
+        "/revert",
+        "/sandbox",
+        "/save",
+        "/sessions",
+        "/skills",
+        "/subagent-cancel",
+        "/thinking",
+        "/todo",
+        "/tools",
+        "/verbose",
+        "/workspace"
+      ],
+      "denied_packages": [
+        "builtin:mcp"
+      ],
+      "mcp_servers": [],
+      "policy": {
+        "exclude_packages": [
+          "builtin:mcp"
+        ],
+        "exclude_resources": [],
+        "exclude_tools": [
+          "file_edit",
+          "file_write",
+          "shell_execute",
+          "shell_manual",
+          "todo"
+        ],
+        "only_packages": null,
+        "only_resources": null,
+        "only_tools": null
+      },
+      "tools": [
+        "code_index",
+        "config_info",
+        "feishu_send",
+        "feishu_send_media",
+        "feishu_targets",
+        "file_glob",
+        "file_grep",
+        "file_read",
+        "goal_done",
+        "goal_pause",
+        "goal_resume",
+        "goal_set",
+        "goal_status",
+        "goal_update",
+        "hot_reload",
+        "model_info",
+        "persistent_add",
+        "persistent_list",
+        "persistent_remove",
+        "process_output",
+        "process_start",
+        "process_status",
+        "process_stop",
+        "recall",
+        "repo_map",
+        "skill_changes",
+        "skill_count",
+        "skill_get",
+        "skill_list",
+        "skill_search",
+        "subagent",
+        "subagent_cancel",
+        "subagent_cancel_all",
+        "subagent_list",
+        "subagent_session",
+        "subagent_status",
+        "subagent_steer",
+        "subagent_wait",
+        "tools_audit",
+        "webfetch",
+        "webfetch_mutate",
+        "workspace_scaffold"
+      ]
+    },
+    "code": {
+      "commands": [
+        "/agent",
+        "/approval",
+        "/auth",
+        "/cancel",
+        "/cd",
+        "/checkpoint",
+        "/checkpoints",
+        "/cleanup",
+        "/code_index",
+        "/compact",
+        "/config",
+        "/cost",
+        "/cost-display",
+        "/decide",
+        "/diff",
+        "/feishu",
+        "/fork",
+        "/goal",
+        "/help",
+        "/max-turns",
+        "/mcp",
+        "/model",
+        "/name",
+        "/new",
+        "/notices",
+        "/pending",
+        "/persistent",
+        "/provider",
+        "/pwd",
+        "/reload",
+        "/revert",
+        "/sandbox",
+        "/save",
+        "/sessions",
+        "/skills",
+        "/subagent-cancel",
+        "/thinking",
+        "/todo",
+        "/tools",
+        "/verbose",
+        "/workspace"
+      ],
+      "denied_packages": [],
+      "mcp_servers": [],
+      "policy": {
+        "exclude_packages": [],
+        "exclude_resources": [],
+        "exclude_tools": [],
+        "only_packages": null,
+        "only_resources": null,
+        "only_tools": null
+      },
+      "tools": [
+        "code_index",
+        "config_info",
+        "feishu_send",
+        "feishu_send_media",
+        "feishu_targets",
+        "file_edit",
+        "file_glob",
+        "file_grep",
+        "file_read",
+        "file_write",
+        "goal_done",
+        "goal_pause",
+        "goal_resume",
+        "goal_set",
+        "goal_status",
+        "goal_update",
+        "hot_reload",
+        "mcp_changes",
+        "mcp_list",
+        "mcp_restart",
+        "model_info",
+        "persistent_add",
+        "persistent_list",
+        "persistent_remove",
+        "process_output",
+        "process_start",
+        "process_status",
+        "process_stop",
+        "recall",
+        "repo_map",
+        "shell_execute",
+        "shell_manual",
+        "skill_changes",
+        "skill_count",
+        "skill_get",
+        "skill_list",
+        "skill_search",
+        "subagent",
+        "subagent_cancel",
+        "subagent_cancel_all",
+        "subagent_list",
+        "subagent_session",
+        "subagent_status",
+        "subagent_steer",
+        "subagent_wait",
+        "todo",
+        "tools_audit",
+        "webfetch",
+        "webfetch_mutate",
+        "workspace_scaffold"
+      ]
+    },
+    "default": {
+      "commands": [
+        "/agent",
+        "/approval",
+        "/auth",
+        "/cancel",
+        "/cd",
+        "/checkpoint",
+        "/checkpoints",
+        "/cleanup",
+        "/code_index",
+        "/compact",
+        "/config",
+        "/cost",
+        "/cost-display",
+        "/decide",
+        "/diff",
+        "/feishu",
+        "/fork",
+        "/goal",
+        "/help",
+        "/max-turns",
+        "/mcp",
+        "/model",
+        "/name",
+        "/new",
+        "/notices",
+        "/pending",
+        "/persistent",
+        "/provider",
+        "/pwd",
+        "/reload",
+        "/revert",
+        "/sandbox",
+        "/save",
+        "/sessions",
+        "/skills",
+        "/subagent-cancel",
+        "/thinking",
+        "/todo",
+        "/tools",
+        "/verbose",
+        "/workspace"
+      ],
+      "denied_packages": [],
+      "mcp_servers": [],
+      "policy": {
+        "exclude_packages": [],
+        "exclude_resources": [],
+        "exclude_tools": [],
+        "only_packages": null,
+        "only_resources": null,
+        "only_tools": null
+      },
+      "tools": [
+        "code_index",
+        "config_info",
+        "feishu_send",
+        "feishu_send_media",
+        "feishu_targets",
+        "file_edit",
+        "file_glob",
+        "file_grep",
+        "file_read",
+        "file_write",
+        "goal_done",
+        "goal_pause",
+        "goal_resume",
+        "goal_set",
+        "goal_status",
+        "goal_update",
+        "hot_reload",
+        "mcp_changes",
+        "mcp_list",
+        "mcp_restart",
+        "model_info",
+        "persistent_add",
+        "persistent_list",
+        "persistent_remove",
+        "process_output",
+        "process_start",
+        "process_status",
+        "process_stop",
+        "recall",
+        "repo_map",
+        "shell_execute",
+        "shell_manual",
+        "skill_changes",
+        "skill_count",
+        "skill_get",
+        "skill_list",
+        "skill_search",
+        "subagent",
+        "subagent_cancel",
+        "subagent_cancel_all",
+        "subagent_list",
+        "subagent_session",
+        "subagent_status",
+        "subagent_steer",
+        "subagent_wait",
+        "todo",
+        "tools_audit",
+        "webfetch",
+        "webfetch_mutate",
+        "workspace_scaffold"
+      ]
+    },
+    "plan": {
+      "commands": [
+        "/agent",
+        "/approval",
+        "/auth",
+        "/cancel",
+        "/cd",
+        "/checkpoint",
+        "/checkpoints",
+        "/cleanup",
+        "/code_index",
+        "/compact",
+        "/config",
+        "/cost",
+        "/cost-display",
+        "/decide",
+        "/diff",
+        "/feishu",
+        "/fork",
+        "/goal",
+        "/help",
+        "/max-turns",
+        "/model",
+        "/name",
+        "/new",
+        "/notices",
+        "/pending",
+        "/persistent",
+        "/provider",
+        "/pwd",
+        "/reload",
+        "/revert",
+        "/sandbox",
+        "/save",
+        "/sessions",
+        "/skills",
+        "/subagent-cancel",
+        "/thinking",
+        "/todo",
+        "/tools",
+        "/verbose",
+        "/workspace"
+      ],
+      "denied_packages": [
+        "builtin:mcp"
+      ],
+      "mcp_servers": [],
+      "policy": {
+        "exclude_packages": [
+          "builtin:mcp"
+        ],
+        "exclude_resources": [],
+        "exclude_tools": [
+          "file_edit",
+          "file_write",
+          "shell_execute",
+          "shell_manual",
+          "todo"
+        ],
+        "only_packages": null,
+        "only_resources": null,
+        "only_tools": null
+      },
+      "tools": [
+        "code_index",
+        "config_info",
+        "feishu_send",
+        "feishu_send_media",
+        "feishu_targets",
+        "file_glob",
+        "file_grep",
+        "file_read",
+        "goal_done",
+        "goal_pause",
+        "goal_resume",
+        "goal_set",
+        "goal_status",
+        "goal_update",
+        "hot_reload",
+        "model_info",
+        "persistent_add",
+        "persistent_list",
+        "persistent_remove",
+        "plan_list",
+        "plan_read",
+        "plan_write",
+        "process_output",
+        "process_start",
+        "process_status",
+        "process_stop",
+        "recall",
+        "repo_map",
+        "skill_changes",
+        "skill_count",
+        "skill_get",
+        "skill_list",
+        "skill_search",
+        "subagent",
+        "subagent_cancel",
+        "subagent_cancel_all",
+        "subagent_list",
+        "subagent_session",
+        "subagent_status",
+        "subagent_steer",
+        "subagent_wait",
+        "tools_audit",
+        "webfetch",
+        "webfetch_mutate",
+        "workspace_scaffold"
+      ]
+    },
+    "reviewer": {
+      "commands": [
+        "/agent",
+        "/approval",
+        "/auth",
+        "/cancel",
+        "/cd",
+        "/checkpoint",
+        "/checkpoints",
+        "/cleanup",
+        "/code_index",
+        "/compact",
+        "/config",
+        "/cost",
+        "/cost-display",
+        "/decide",
+        "/diff",
+        "/feishu",
+        "/fork",
+        "/goal",
+        "/help",
+        "/max-turns",
+        "/mcp",
+        "/model",
+        "/name",
+        "/new",
+        "/notices",
+        "/pending",
+        "/persistent",
+        "/provider",
+        "/pwd",
+        "/reload",
+        "/revert",
+        "/sandbox",
+        "/save",
+        "/sessions",
+        "/skills",
+        "/subagent-cancel",
+        "/thinking",
+        "/todo",
+        "/tools",
+        "/verbose",
+        "/workspace"
+      ],
+      "denied_packages": [],
+      "mcp_servers": [],
+      "policy": {
+        "exclude_packages": [],
+        "exclude_resources": [],
+        "exclude_tools": [],
+        "only_packages": null,
+        "only_resources": null,
+        "only_tools": null
+      },
+      "tools": [
+        "code_index",
+        "config_info",
+        "feishu_send",
+        "feishu_send_media",
+        "feishu_targets",
+        "file_edit",
+        "file_glob",
+        "file_grep",
+        "file_read",
+        "file_write",
+        "goal_done",
+        "goal_pause",
+        "goal_resume",
+        "goal_set",
+        "goal_status",
+        "goal_update",
+        "hot_reload",
+        "mcp_changes",
+        "mcp_list",
+        "mcp_restart",
+        "model_info",
+        "persistent_add",
+        "persistent_list",
+        "persistent_remove",
+        "process_output",
+        "process_start",
+        "process_status",
+        "process_stop",
+        "recall",
+        "repo_map",
+        "shell_execute",
+        "shell_manual",
+        "skill_changes",
+        "skill_count",
+        "skill_get",
+        "skill_list",
+        "skill_search",
+        "subagent",
+        "subagent_cancel",
+        "subagent_cancel_all",
+        "subagent_list",
+        "subagent_session",
+        "subagent_status",
+        "subagent_steer",
+        "subagent_wait",
+        "todo",
+        "tools_audit",
+        "webfetch",
+        "webfetch_mutate",
+        "workspace_scaffold"
+      ]
+    }
+  },
+  "schema": 1,
+  "tools": {
+    "code_index": {
+      "capabilities": [
+        "writes_local",
+        "network_access"
+      ],
+      "risk": "medium",
+      "scope": "global",
+      "source": "product:code_index"
+    },
+    "config_info": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "product:config_info"
+    },
+    "feishu_send": {
+      "capabilities": [
+        "network_access"
+      ],
+      "risk": "medium",
+      "scope": "global",
+      "source": "product:feishu_notify"
+    },
+    "feishu_send_media": {
+      "capabilities": [
+        "network_access"
+      ],
+      "risk": "high",
+      "scope": "global",
+      "source": "product:feishu_notify"
+    },
+    "feishu_targets": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "product:feishu_notify"
+    },
+    "file_edit": {
+      "capabilities": [
+        "writes_local"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "builtin:file"
+    },
+    "file_glob": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "builtin:file"
+    },
+    "file_grep": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "builtin:file"
+    },
+    "file_read": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "builtin:file"
+    },
+    "file_write": {
+      "capabilities": [
+        "writes_local"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "builtin:file"
+    },
+    "goal_done": {
+      "capabilities": [
+        "writes_local"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "product:goal"
+    },
+    "goal_pause": {
+      "capabilities": [
+        "writes_local"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "product:goal"
+    },
+    "goal_resume": {
+      "capabilities": [
+        "writes_local"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "product:goal"
+    },
+    "goal_set": {
+      "capabilities": [
+        "writes_local"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "product:goal"
+    },
+    "goal_status": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "product:goal"
+    },
+    "goal_update": {
+      "capabilities": [
+        "writes_local"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "product:goal"
+    },
+    "hot_reload": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "product:hot_reload"
+    },
+    "mcp_changes": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "builtin",
+      "source": "builtin:mcp"
+    },
+    "mcp_list": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "builtin",
+      "source": "builtin:mcp"
+    },
+    "mcp_restart": {
+      "capabilities": [],
+      "risk": "medium",
+      "scope": "builtin",
+      "source": "builtin:mcp"
+    },
+    "model_info": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "builtin:model_info"
+    },
+    "persistent_add": {
+      "capabilities": [],
+      "risk": "medium",
+      "scope": "builtin",
+      "source": "builtin:persistent"
+    },
+    "persistent_list": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "builtin",
+      "source": "builtin:persistent"
+    },
+    "persistent_remove": {
+      "capabilities": [],
+      "risk": "medium",
+      "scope": "builtin",
+      "source": "builtin:persistent"
+    },
+    "plan_list": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "agent:plan",
+      "source": "agent:plan/plan_writer"
+    },
+    "plan_read": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "agent:plan",
+      "source": "agent:plan/plan_writer"
+    },
+    "plan_write": {
+      "capabilities": [],
+      "risk": "medium",
+      "scope": "agent:plan",
+      "source": "agent:plan/plan_writer"
+    },
+    "process_output": {
+      "capabilities": [],
+      "risk": "low",
+      "scope": "global",
+      "source": "builtin:process"
+    },
+    "process_start": {
+      "capabilities": [
+        "executes_code"
+      ],
+      "risk": "medium",
+      "scope": "global",
+      "source": "builtin:process"
+    },
+    "process_status": {
+      "capabilities": [],
+      "risk": "low",
+      "scope": "global",
+      "source": "builtin:process"
+    },
+    "process_stop": {
+      "capabilities": [
+        "executes_code"
+      ],
+      "risk": "medium",
+      "scope": "global",
+      "source": "builtin:process"
+    },
+    "recall": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "builtin:recall"
+    },
+    "repo_map": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "builtin",
+      "source": "builtin:repo_map"
+    },
+    "shell_execute": {
+      "capabilities": [
+        "executes_code"
+      ],
+      "risk": "medium",
+      "scope": "global",
+      "source": "builtin:shell"
+    },
+    "shell_manual": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "builtin:shell"
+    },
+    "skill_changes": {
+      "capabilities": [],
+      "risk": "low",
+      "scope": "builtin",
+      "source": "builtin:skills"
+    },
+    "skill_count": {
+      "capabilities": [],
+      "risk": "low",
+      "scope": "builtin",
+      "source": "builtin:skills"
+    },
+    "skill_get": {
+      "capabilities": [],
+      "risk": "low",
+      "scope": "builtin",
+      "source": "builtin:skills"
+    },
+    "skill_list": {
+      "capabilities": [],
+      "risk": "low",
+      "scope": "builtin",
+      "source": "builtin:skills"
+    },
+    "skill_search": {
+      "capabilities": [],
+      "risk": "low",
+      "scope": "builtin",
+      "source": "builtin:skills"
+    },
+    "subagent": {
+      "capabilities": [],
+      "risk": "medium",
+      "scope": "global",
+      "source": "builtin:subagent"
+    },
+    "subagent_cancel": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "builtin:subagent"
+    },
+    "subagent_cancel_all": {
+      "capabilities": [],
+      "risk": "medium",
+      "scope": "global",
+      "source": "builtin:subagent"
+    },
+    "subagent_list": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "builtin:subagent"
+    },
+    "subagent_session": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "builtin:subagent"
+    },
+    "subagent_status": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "builtin:subagent"
+    },
+    "subagent_steer": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "builtin:subagent"
+    },
+    "subagent_wait": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "builtin:subagent"
+    },
+    "todo": {
+      "capabilities": [],
+      "risk": "low",
+      "scope": "global",
+      "source": "builtin:todo"
+    },
+    "tools_audit": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "product:goal"
+    },
+    "webfetch": {
+      "capabilities": [
+        "read_only",
+        "network_access"
+      ],
+      "risk": "medium",
+      "scope": "global",
+      "source": "builtin:web"
+    },
+    "webfetch_mutate": {
+      "capabilities": [
+        "network_access"
+      ],
+      "risk": "high",
+      "scope": "global",
+      "source": "builtin:web"
+    },
+    "workspace_scaffold": {
+      "capabilities": [
+        "writes_local"
+      ],
+      "risk": "medium",
+      "scope": "global",
+      "source": "product:workspace_scaffold"
+    }
+  }
+}

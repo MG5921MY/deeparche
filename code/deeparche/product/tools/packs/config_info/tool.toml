@@ -1,0 +1,25 @@
+# config_info —— 产品包 manifest（P2 扫描：product/tools/packs/*/tool.toml）
+#
+# 约定（product/tools/registry.py::_load_product_packs——批 C1 起走统一清单 loader）：
+# - name 必须等于目录名（config_info）——不一致即失败（fail-visible）
+# - enabled=false → 本包不注册（总闸 [tools] product_packs=false → 全部不注册）
+# - description 必须与同目录 config_info_tool.py::register_config_info_tool 内的说明
+#   **逐字一致**（单源守卫见 tests/test_config_info_pack.py）
+#
+# W1-1a（2026-10-06）：本工具此前在 product/tools/registry.py **内联注册且在总闸之外**
+# ——[tools] product_packs=false 时它仍在，与文档口径「总闸 → 全部不加载」不一致。
+# 迁入 packs 后受总闸管辖（说明书随产品资产一并开关），是期望语义（发行说明须记）。
+# - name = namespace/owner_key（必须与目录名一致）
+# - prefix = false|true（默认 false；内部 pack 必须 false）
+# - tools = prefix=false 最终名 / prefix=true local name（不得为空）
+# - commands = 本包命令（/name；参与全局冲突检测）
+# - config_requires = scoped 视图额外需要的 [tools] 子表（可空）
+[tool]
+name = "config_info"
+prefix = false
+tools = ["config_info"]
+commands = []
+config_requires = []
+description = "DeepArche 配置说明书。只读参考：不读取用户当前配置，不写文件。何时使用：用户问某功能“怎么配置”、某节/键是什么意思、需要唯一示例源中的可粘贴 TOML 片段、查看包目录（topic=packages）或 /tools 包状态（topic=tools），或需要扩展契约（topic=extend）。何时不要使用：查询当前生效值用 /config show|list；修改配置用 /config set|unset；创建工作区/项目用 workspace_scaffold；当前上下文已能回答时不要重复调用。每次问题最多查一次；不要因为存在配置文件就调用；不要把它当配置诊断器。输出：说明、片段、示例资产路径、当前生效配置层；未知主题列出可用主题，不编造。生成配置模板用 deeparche config init。"
+entry = "entry.py:register"
+enabled = true

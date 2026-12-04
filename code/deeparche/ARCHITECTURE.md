@@ -1,0 +1,1700 @@
+# DeepArche Architecture
+
+## Overview
+
+DeepArche is organized into a layered modular architecture with strict dependency rules to ensure maintainability and prevent circular dependencies.
+
+**核心理论（2026-08-16 文档化——理解本项目只需这几行）**：
+
+- `Harness = Context Manager + Tool Registry + Agent Loop`；`Agent = Harness + LLM`——
+  控制层与推理层分离，框架不绑定任何特定 LLM
+- 三模块硬边界：上下文管理 / 工具接入 / 循环控制——职责不混
+- 缓存红线：发给模型的开头部分（system）字节稳定；动态内容只经 user 消息注入
+- 8 段式提示词组装：每轮 LLM 看到的上下文由 ContextManager 精细控制
+- 平台/产品边界（S3 2026-09-12）：平台（core/llm/orch/builtin）零约定、
+  不依赖产品；产品（product/*）读取约定并组合平台能力——依赖单向
+  （core → llm → orch/builtin → product），守卫全绿（白名单为空）
+
+**分层（2026-09-12 平台/产品定版）**：
+
+> 2026-08-16：TUI 已归档至 `code/archived/tui/`（冻结单独重设计——交互
+> 未达生产水平；发行包不含）。当前唯一受支持展示层为 CLI（product/cli）。
+
+```
+平台（零约定）: core（引擎） → llm（协议） → orch（通用编排） + builtin（通用工具）
+产品（吃约定）: product（产品编排 assembly/config/agents/actions/approval/
+              checkpoint/revert/instructions → api 服务契约 → cli 展示 + tools 接线）
+```
+
+## Layer Structure（机器生成区——2026-08-16 起由 gen_feature_tree.py 维护）
+
+> 本节全部内容由 `python scripts/gen_feature_tree.py --write` 生成：
+> 分层模块树（模块 docstring 首行 = 功能一句话）+ 接入点总览（命令/
+> 工具/CLI 参数/配置键/公开 API/测试套件）+ Mermaid 图（依赖图与
+> 模块树——纯可选输出，由同一脚本渲染）。
+> 漂移检测：`python scripts/check_feature_tree.py`（挂全量回归——
+> 手工修改本节或代码新增模块未同步 → 立即红，提示运行 --write）。
+
+<!-- FEATURE-TREE:START -->
+
+### 分层模块树
+
+*由 gen_feature_tree.py 生成（235 个模块）——模块 docstring 首行 = 功能一句话；每层折叠块，点击展开*
+
+<details open><summary>🧠 <b>core/</b> —— 内核（引擎——零外部依赖）（35 模块）</summary>
+
+| 模块 | 功能 |
+|------|------|
+| approval.py | 审批端口（M1.2c 2026-10-24）。 |
+| atomic.py | 原子替换的**有界重试**（Windows 瞬时占用——**单源**）。 |
+| background.py | 后台任务执行底座——工具异步执行的内核能力。 |
+| call_grant.py | 运行期工具调用授权（M1.3a 2026-10-23）。 |
+| call_lease.py | 工具调用资源租约（M1.3b 2026-10-25）。 |
+| command_grammar.py | slash 命令语法：纯数据 + lexer/parser（**core 纯净**）。 |
+| command_surface.py | 命令面数据契约（core——不依赖任何 parser/第三方库）。 |
+| compaction.py | 上下文压缩模块，支持基于 LLM 的摘要 |
+| context.py | 上下文管理模块（缓存友好的对话历史 + 消息序列化） |
+| environment.py | Shell 环境探测与执行参数（单源）——供环境快照与工具执行共用。 |
+| errors.py | 结构化工具错误码（2026-08-14——dsh 借鉴项 ①：错误码集中单源）。 |
+| event_window.py | 有界事件窗口的纯契约（Phase 0）。 |
+| filters.py | Agent 输出的流式过滤器模块 |
+| hooks.py | 钩子系统，用于可观测性和控制 |
+| inject_texts.py | 用户通道**注入文案**单源（D2 2026-10-16——提示词可达性收编）。 |
+| invariants.py | 运行时不变量 helper（2026-08-14——dsh 借鉴项 ③：不变量文化）。 |
+| loop.py | Agent 主循环模块：思考 → 行动 → 观察 |
+| media.py | 媒体基础常量与格式判定（core 层——通用文件格式知识，零依赖）。 |
+| permission.py | 权限决策最小内核（2026-08-26——最终精简——用户定稿）。 |
+| process.py | 进程生命周期单源（2026-10-21——shell 挂起根治）。 |
+| provider_error.py | ProviderError —— LLM 传输/认证/配额错误的 durable 分类（0.45.6 Phase 2）。 |
+| request_cleanup.py | 请求投影历史清理（请求体预算 / 历史媒体 / 历史工具结果）。 |
+| sandbox.py | 沙箱执行——工具执行隔离后端（执行后端定位，非内核六件事）。 |
+| session_state.py | SessionState —— 从 EventLog 重建的 durable 会话状态（0.45.6 Phase 3）。 |
+| state.py | 状态存储**协议**（内核——纯抽象：零约定、零 I/O）。 |
+| subagent_result.py | 子代理结构化结果单源（0.8.0 审计 B5——消除双实现）。 |
+| token_estimate.py | Token 估算单源（路线 B 2026-09-13——**回退口径；不参与行为决策**）。 |
+| tool_attempt.py | ToolAttempt —— 从 EventLog 派生的工具尝试状态（0.45.6 Phase 1）。 |
+| tool_host.py | P6.1 ToolHost：独立 worker process + 一行 JSON IPC。 |
+| tool_ipc.py | ToolHost 进程协议 codec：UTF-8 JSON Lines 字节流。 |
+| tool_worker.py | P6.1 process worker：module:func + UTF-8 JSON Lines 字节协议。 |
+| tools.py | 工具注册与执行模块 |
+| turn_token.py | TurnToken —— 回合取消的一等凭据（0.45.6 Phase 1）。 |
+| turn_transaction.py | TurnTransaction —— 回合终态的显式所有者（0.45.6 Phase 1b）。 |
+| types.py | DeepArche 框架核心数据类型定义 |
+
+</details>
+
+<details open><summary>🔌 <b>llm/</b> —— 协议（LLM 适配——只依赖 core）（11 模块）</summary>
+
+| 模块 | 功能 |
+|------|------|
+| adapter.py | 协议适配器——三协议翻译 + 官方 SDK 委托（非必要不自己做轮子）。 |
+| client.py | LLM 客户端——流式事件归一化（SDK 委托后的薄壳）。 |
+| constants.py | LLM 连接层默认值单源（2026-09-13——工具默认与信息可见性批次·子项 22）。 |
+| fallback.py | FallbackLLM——多 LLM 客户端自动故障转移。 |
+| media.py | 媒体协议层——多模态内容到各协议 wire 块的转换与能力门控（llm 层）。 |
+| pricing.py | 模型定价和成本跟踪模块 |
+| stream_parser.py | SSE 解析公共 helper 模块 |
+| protocols/claude.py | claude 协议策略（Phase 2 2026-10-21）。 |
+| protocols/common.py | 协议公共转换（Phase 2 2026-10-21）。 |
+| protocols/compatible.py | compatible 协议策略（Phase 2 2026-10-21）。 |
+| protocols/responses.py | responses 协议策略（Phase 2 2026-10-21）。 |
+
+</details>
+
+<details open><summary>🎛️ <b>orch/</b> —— 平台·通用编排（装配/会话/子代理/服务契约——依赖 core+llm，零约定）（33 模块）</summary>
+
+| 模块 | 功能 |
+|------|------|
+| approval.py | 审批编排层（2026-08-26——最终精简——规则 + 策略 + 接线；S3 2026-09-12 路径显式化）。 |
+| bootstrap.py | Agent 装配（Bootstrap）——编排层的总装工厂 |
+| event_journal.py | EventJournal——会话事件日志的唯一磁盘写者（阶段 A，2026-10-22）。 |
+| log.py | 会话消息日志（2026-08-05——/revert /sessions resume /save /checkpoint 的数据源； |
+| messages.py | 消息 ↔ Turn 重建（平台·纯函数——S3 2026-09-12 自 product/orch/checkpoint 上收）。 |
+| model_config.py | 模型配置解析（纯函数——平台零约定：S3 2026-09-12）。 |
+| model_descriptor.py | 模型语义描述（平台语义层——展示面的唯一模型编码）。 |
+| persist.py | 回合落盘核心（2026-08-19 #5 步骤2——主/子代理共用单源）。 |
+| providers.py | 多供应商注册与运行时切换（对齐 Kilo provider 机制）。 |
+| resume.py | 会话恢复核心原语（2026-08-19 阶段2——主/子代理共用单源）。 |
+| runtime.py | 编排运行时（A′4 2026-09-12——底座卓越核心）。 |
+| scope.py | 会话级所有权边界（M1.1 2026-10-23）。 |
+| session.py | 会话管理模块，支持缓存友好设计 |
+| session_assembler.py | SessionAssembler 通用协议（orch 层；零产品依赖）。 |
+| session_journal.py | 会话级 EventJournal 生命周期（orch 单一 helper）。 |
+| session_lock.py | 跨进程会话写租约（RES-089——同一 session 单 writable owner）。 |
+| stream.py | 流式消费业务逻辑（2026-08-26——自 api/stream.py 迁入——编排层单源）。 |
+| subagent.py | 子代理（Subagent）编排模块——多 Agent 调度的编排层归属。 |
+| subagent_approval.py | 子代理审批：树级 ApprovalBroker + manager 侧单视图适配。 |
+| subagent_background.py | subagent_background —— subagent.py 拆分（批 A，纯搬运）。 |
+| subagent_config.py | subagent_config —— subagent.py 拆分（批 A，纯搬运）：类型/结果/解析。 |
+| subagent_models.py | subagent_models —— subagent.py 拆分（批 A，纯搬运）。 |
+| subagent_sessions.py | subagent_sessions —— subagent.py 拆分（批 A，纯搬运）。 |
+| supervisor.py | P6.2 local Supervisor v1：单机 child 托管 + 心跳 + 预算重启。 |
+| title.py | 会话标题生成（orch 层——2026-08-19 阶段1 合并：主/子代理共用）。 |
+| tool_families.py | 工具族名单（视图元数据——2026-09-10 自 core/tools.py 外迁）。 |
+| transcript.py | UI/审计转录与展示投影（Phase B 2026-10-23；T3 2026-10-31 重写投影）。 |
+| turn.py | 回合服务（2026-08-05——api 层创建；2026-08-26 迁入 orch 层并收敛 run_turn）。 |
+| watcher.py | 文件变更监视器（平台通用——S3 2026-09-12 自 product.orch.instructions 上收）。 |
+| service/contract.py | 渲染安全契约（2026-08-05——api 层：展示层的不可信内容处理规则）。 |
+| service/events.py | 展示事件协议（2026-08-05——api 层：展示无关的"展示就绪事件"）。 |
+| service/media.py | 媒体附件构建（2026-08-05 P4——api 展示服务：CLI/TUI 共用的附件解析）。 |
+| service/stream.py | 统一流式消费器（2026-08-05——api 层：core.run_stream 原始事件 → 展示就绪事件； |
+
+</details>
+
+<details open><summary>🧰 <b>builtin/</b> —— 平台·通用工具（只依赖 core.tools——约定工具归 product/tools）（22 模块）</summary>
+
+| 模块 | 功能 |
+|------|------|
+| command_surface.py | 命令面平台 parser（tree-sitter Bash/PowerShell；best-effort，不是完整 shell）。 |
+| file_io.py | 文件读写**保真层**（2026-10-03——file_tools 根本修复的底座）。 |
+| file_tools.py | DeepArche 内置文件工具模块 |
+| ignore_rules.py | ignore 规则单源（gitignore 语义——`file_grep` / `file_glob` 共用）。 |
+| limits.py | 内置工具默认值单源（2026-09-13——工具默认与信息可见性批次·子任务 A/B）。 |
+| mcp.py | MCP（Model Context Protocol）客户端——官方 SDK v2（mcp 2.0.0） |
+| minimal_subagent.py | 极简子代理执行器（通道一——只依赖内核，前台同步执行）。 |
+| model_info_tool.py | model_info 工具注册——模型目录查询（builtin 薄封装——2026-08-19 P3'）。 |
+| output_store.py | 工具输出落盘（统一能力——2026-09-13 工具默认与信息可见性批次·子任务 B）。 |
+| paging.py | 分页渲染小助手（builtin 共享单源——2026-09-15）。 |
+| persistent_tool.py | persistent 管理工具族（2026-08-24——模型侧——agent 级——权限链审批） |
+| process_tool.py | 常驻进程能力（Phase 2——2026-10-21）。 |
+| recall_tool.py | recall 工具——记忆目录显式检索（对齐 opencode recall / kilo recall 语义）。 |
+| registry.py | 通用内置工具全集注册（2026-08-04——单一事实源，防工具漂移）。 |
+| repo_map.py | Repo Map — 多语言代码符号图 + PageRank 重要性排序（builtin 内置工具）。 |
+| shell_manual.py | Shell 操作手册工具（按需阅读，零常驻上下文）。 |
+| shell_tool.py | DeepArche 内置 Shell 工具模块 |
+| skills.py | 技能管理器与工具族（builtin 独立工具域——2026-08-24 方案 C 定稿） |
+| subagent_tool.py | subagent 工具注册——模型可见的子代理调用接口（builtin 薄封装）。 |
+| todo_tool.py | todo 工具——任务清单跟踪（对齐 kilo todo.ts：任务分解/状态跟踪）。 |
+| webfetch_tool.py | webfetch 工具——URL 抓取（对齐 kilo webfetch.ts：简单文本提取）。 |
+| websearch_tool.py | web_search 工具（0.44.0）。 |
+
+</details>
+
+<details open><summary>📦 <b>product/</b> —— 产品层（产品编排/服务契约/展示——第一个产品：harness/CLI）（95 模块）</summary>
+
+| 模块 | 功能 |
+|------|------|
+| agent.py | DeepArche Agent 门面（生产级同构调用层——教学/嵌入入口）。 |
+| api/commands.py | 命令注册表（2026-08-05——api 层：业务命令装配；2026-08-26 薄壳化）。 |
+| api/config.py | 前端配置组合适配（API 稳定面薄包装——2026-11-17 OUT-000308）。 |
+| api/display.py | API 展示面值对象与错误（不依赖具体 Display/Channel）。 |
+| api/owner.py | RuntimeOwner：展示层的唯一 ProductRuntime 创建/关闭入口。 |
+| api/runtime.py | 产品运行时（B3 2026-09-12——对外服务面：任意前端）。 |
+| assets/example_assets.py | 示例资产定位器（**单源**——T8 2026-10-06）。 |
+| channels/builtin.py | 内置渠道声明（仅 CLI；不启动运行时）。 |
+| channels/contract.py | 渠道契约（扩展层；不依赖 product.orch 业务）。 |
+| channels/launcher.py | 薄渠道 Launcher：只做发现后的工厂激活与 Display 生命周期。 |
+| channels/registry.py | 渠道注册/发现（只登记声明；不 import entry、不启动 transport）。 |
+| cli/__main__.py | DeepArche CLI 统一入口（2026-08-16——pip 发行版落地：python -m deeparche.product.cli）。 |
+| cli/approval_ui.py | CLI 审批与确认对话框（B3 2026-09-12——自 cli/main.py 拆出）。 |
+| cli/auth.py | auth 快速配置向导（2026-08-15 配置层级 v2——R11-b）。 |
+| cli/banner.py | CLI 信任展示与历史渲染（B3 2026-09-12——自 cli/main.py 拆出）。 |
+| cli/colors.py | CLI ANSI 颜色常量（单源——2026-08-14 P3 边角清理）。 |
+| cli/commands.py | CLI 命令处理器模块 |
+| cli/consume.py | CLI 反馈与流式消费（B3 2026-09-12——自 cli/main.py 拆出）。 |
+| cli/display_state.py | CLI 显示模式状态（B3 2026-09-12——跨模块单源）。 |
+| cli/history.py | 输出历史（product/cli——Phase 4 2026-10-21 由 core.display 迁入）。 |
+| cli/input_stack.py | CLI 输入栈（B3 2026-09-12——自 cli/main.py 拆出）。 |
+| cli/main.py | DeepArche CLI 入口点模块 |
+| cli/media.py | CLI 媒体与剪贴板输入（B3 2026-09-12——自 cli/main.py 拆出）。 |
+| cli/picker.py | 可复用交互式选择器 |
+| cli/queue_wiring.py | CLI 输入队列接线（批5 2026-09-22——四类 handler 全部指向既有 CLI 路径）。 |
+| cli/renderer.py | CLI 输出显示渲染器模块 |
+| cli/repl.py | CLI 交互循环（B3 2026-09-12——自 cli/main.py 拆出）。 |
+| cli/startup.py | 启动台统一渲染（2026-10-20 · item 2）。 |
+| cli/supervise.py | P6.2 CLI adapter：`--supervise` 包装现有 --task / `/sessions resume` 路径。 |
+| cli/tasks.py | CLI 任务模式（B3 2026-09-12——自 cli/main.py 拆出）。 |
+| host/lifecycle.py | 渠道宿主生命周期与终端中断适配（组合根内部状态机）。 |
+| host/options.py | 渠道宿主启动选项（中性值对象——不依赖 argparse/CLI 命名空间）。 |
+| host/runtime_host.py | 渠道宿主运行时组合根：`launch_host(options, registry=...)`。 |
+| manifest/discover.py | 清单包发现（批 C2 2026-09-22）。 |
+| manifest/loader.py | 统一清单包加载器（Manifest Pack——批 C1 2026-09-22）。 |
+| orch/agent_config.py | 智能体配置字段注册表与合并状态机（0.50.0 PLAN-000351 Phase 2）。 |
+| orch/agents.py | 智能体预设（Agent Preset）编排模块——用户快速设计/编排/分享智能体。 |
+| orch/app.py | 产品应用装配层（B3 2026-09-12——自 cli/main.py 下沉）。 |
+| orch/approval.py | 产品审批接线（S3 2026-09-12——平台闭包评估 + 产品路径约定）。 |
+| orch/approval_api.py | approval_api —— 审批的**统一契约 / 注册点 / 跨进程总线**（T3-P1，产品层）。 |
+| orch/approval_command.py | approval_command —— 审批的**命令式展示面**与总线同步桥（T3-P1 第 2 批）。 |
+| orch/approval_modes.py | 审批模式单源（2026-09-29——`/approval` 命令 + 三端接线）。 |
+| orch/approval_pending.py | scope-owned approval service（M1.2c 2026-10-24）。 |
+| orch/approval_presenters.py | approval_presenters —— 审批**展示方**的选择单源（P2.5，产品层）。 |
+| orch/approval_relay.py | approval_relay —— 跨 agent / 跨会话的审批转交与作答（T3-P2，产品层）。 |
+| orch/assembly.py | 会话装配服务（2026-08-04——编排服务化：统一编排层）。 |
+| orch/auto_title.py | 会话自动命名（S2 2026-09-23——通道 C `title` Spec；2026-10-13 接线根治）。 |
+| orch/cache_keeper.py | Prompt Cache 保活（2026-10-21 AUDIT-CACHE-TTL-002）。 |
+| orch/capabilities.py | 能力快照与变更通知（A5——2026-09-15 用户定稿）。 |
+| orch/channel.py | 渠道契约（Phase 4 2026-10-21）。 |
+| orch/checkpoint.py | 检查点与代码回滚——git 快照仓库方案（对齐 Kilo Snapshot 服务，零用户 git 冲突）。 |
+| orch/command_args.py | 命令参数候选解析（S3 2026-09-26）——**唯一候选源**。 |
+| orch/command_audit.py | 命令审计落盘（**单源**——CLI 与服务面共用，2026-10-17）。 |
+| orch/command_completion.py | slash 命令补全 resolver（CLI/API **同一入口**）。 |
+| orch/command_visibility.py | 命令展示可见性策略（产品展示投影——2026-12-01 OUT-000566）。 |
+| orch/completion_view.py | 只读补全数据视图（**不读盘/不改状态**）。 |
+| orch/config.py | 产品配置管理——两级来源（2026-10-03 配置来源统一；S3 2026-09-12 自 orch/config.py 迁入产品层）。 |
+| orch/config_compose.py | 配置字段组合语义（产品层单点——2026-11-17 OUT-000308）。 |
+| orch/config_manager.py | 统一配置管理器（2026-09-30 新建 —— 目标 ③ 内核切片）。 |
+| orch/config_write.py | 配置写回（2026-09-30 新建）——**唯一的 TOML 写入口**（路径单一）。 |
+| orch/console.py | 终端控制台卫生（产品级共享——终端入口单源：CLI 主入口 / 桌面/服务型入口）。 |
+| orch/continuation.py | 会话内「回合间续跑」的**统一入口**（2026-10-11 用户裁定）。 |
+| orch/cost_view.py | 父成本只读派生视图（M1.1b 2026-10-23）。 |
+| orch/env.py | 产品环境变量加载（A′5 2026-09-12——自 cli/main.py 抽出，CLI 与 Agent 门面共用）。 |
+| orch/goal.py | goal —— **会话级目标状态机**（P3，产品层）。 |
+| orch/goal_lifecycle.py | goal 生命周期单一入口（F1，2026-11-23）。 |
+| orch/goal_projection.py | goal 状态投影（**唯一 writer**：goal.json → user 前缀块）。 |
+| orch/hooks_loader.py | Hook 配置级加载器（2026-08-16——A2：配置级 hook 注册通道）。 |
+| orch/hot_reload.py | 热重载管理器（2026-08-24 建；2026-11-30 P2b 改为 always-on 配置）。 |
+| orch/input_queue.py | 单会话输入队列（批4 2026-09-22——产品/服务面；不进 core 六件事）。 |
+| orch/instructions.py | 指令加载与文件监视——Kilo SystemContext 同构实现（更省 token 版本）。 |
+| orch/internal_events.py | 内部事件通道（**用户可见、模型不可见**——2026-10-17）。 |
+| orch/model_presentation.py | 模型展示投影（产品展示层——只消费 ModelDescriptor）。 |
+| orch/model_state.py | 模型派生状态的**单点解析与应用**（2026-10-20 装配链审计 · S1）。 |
+| orch/paths.py | 产品路径约定（单源——平台零约定：S3 2026-09-12）。 |
+| orch/reload.py | 工作区切换（重装配 + 新会话）——序列单源（2026-10-15）。 |
+| orch/restore.py | 会话恢复单源（2026-09-14——"产品级单入口"）。 |
+| orch/revert.py | 回滚/撤销引擎——**event_id / seq 单坐标**（0.44.4 T4）。 |
+| orch/reviewer.py | 审批 reviewer 决策器（产品——**通道 C `reviewer` Spec**；批 S1 迁移 2026-09-23）。 |
+| orch/roles.py | 存储 role 词表（**产品自持**——2026-10-17）。 |
+| orch/sandbox_policy.py | 沙箱失败策略（产品层单点——2026-09-18 批 A 硬化）。 |
+| orch/session_store.py | 会话存储装配（**构造单源**）+ 会话旁路产物名册（**生命周期单源**）。 |
+| orch/system_notice.py | 系统通知标记（**单源**——2026-10-14 用户裁定）。 |
+| orch/template.py | 统一模板占位符（H1 2026-09-25）——**唯一 render 入口**。 |
+| orch/tool_risk.py | 工具风险行（单源）——ToolDef 元数据 → 人可读风险描述。 |
+| orch/tools_loader.py | 用户工具配置级加载器（2026-08-18 v2——tool.toml 目录包方案）。 |
+| orch/transcript_view.py | 中性 transcript → 展示消息（Phase B 2026-10-23）。 |
+| orch/turn_boundary.py | 回合边界刷新（`detach` 语义配套）——**单源**（2026-10-13）。 |
+| orch/workspaces.py | 工作区信任清单（`deeparche.toml` `[workspace]` 键控条目——**配置即声明**）。 |
+| tools/_state.py | 工具状态存储策略（**工具自持** —— 完整落盘策略，供同层工具共享）。 |
+| tools/capability_set.py | scoped registry 构建（0.50.0 Phase 3——DEC-000099 D19/D20a/D26）。 |
+| tools/hot_reload_tool.py | 热重载工具（product:hot_reload pack）与 `/reload` 全局命令（2026-12-02 P4）。 |
+| tools/namespace.py | 工具命名空间与注册计划（0.44.0 D）。 |
+| tools/policy.py | 工具面策略（0.50.0——`[tools.policy]` 六字段的唯一实现）。 |
+| tools/registry.py | 产品工具管理器/注册器（S3 2026-09-12——平台零约定 + 产品默认接线）。 |
+
+</details>
+
+<details open><summary>🛠️ <b>scripts/</b> —— 工具脚本（检查器/生成器/基准——零运行路径）（39 模块）</summary>
+
+| 模块 | 功能 |
+|------|------|
+| bench_session_io.py | — |
+| benchmark.py | 微基准（B2 2026-09-12——底座性能回归基线）。 |
+| build_dists.py | — |
+| capability_surface.py | — |
+| check_cache_epoch.py | — |
+| check_capability_matrix.py | — |
+| check_command_completion.py | 命令补全体系 —— **端到端检查**（P0-1，2026-10-12）。 |
+| check_dependencies.py | — |
+| check_dist_manifest.py | — |
+| check_doc_drift.py | — |
+| check_face_residue.py | — |
+| check_feature_tree.py | — |
+| check_lint.py | — |
+| check_model_state_single_source.py | — |
+| check_python_syntax.py | check_python_syntax —— 解释器契约 + 全量语法闸门（2026-10-09）。 |
+| check_retired_symbols.py | — |
+| check_scratch_isolation.py | — |
+| check_single_source.py | — |
+| check_spawn_no_window.py | — |
+| check_temp_dir_source.py | — |
+| check_terminology.py | 术语/语义一致性检查——防止双名称与**语义漂移**导致维护性崩塌。 |
+| check_test_ownership.py | — |
+| check_tests_hermetic.py | — |
+| check_transcript_paths.py | — |
+| check_workdir_source.py | — |
+| cli_interactive_check.py | — |
+| contracts_snapshot_lib.py | 公共 API 契约快照构建（Phase 0 2026-10-21）。 |
+| eval_basic.py | — |
+| gen_contracts_snapshot.py | — |
+| gen_feature_tree.py | — |
+| manual_session_lock_check.py | — |
+| probe_multimodal.py | — |
+| public_snapshot_check.py | — |
+| run_all_tests.py | — |
+| scratch.py | — |
+| scratch_run.py | — |
+| smoke_api.py | — |
+| stress_session.py | — |
+| tool_conflicts.py | — |
+
+</details>
+
+### 接入点总览
+
+#### 业务命令（api CommandRegistry——31 个）
+
+| 命令 | 说明 |
+|------|------|
+| `/agent` | 切换智能体预设 |
+| `/approval` | 审批两轴：status \| mode &lt;full\|reviewer\|manual\|status\|reset&gt;（谁判）\| presenter &lt;auto\|local\|bus\|status\|reset&gt;（怎么问） |
+| `/auth` | API 密钥快速配置指引：guide\|status\|reauth &lt;id&gt;\|reconfigure &lt;id&gt;\|help（只读；真实写入用 deeparche config auth） |
+| `/cancel` | 中断当前回合（与 Ctrl+C 同源） |
+| `/cd` | /cd &lt;路径&gt;：切换工作目录（未登记目录需先 /workspace add） |
+| `/checkpoint` | 记录代码检查点（git 快照仓库） |
+| `/checkpoints` | 列出全部检查点 |
+| `/cleanup` | 上下文清理：status [--ids] \| preview &lt;media\|tool_results\|all&gt; &lt;before_current\|older_than:N（示例 older_than:12）&gt; \| apply ... \| restore &lt;op-id&gt;（只改模型请求投影，不改 EventLog 原文） |
+| `/compact` | 立即压缩上下文 |
+| `/config` | 显示当前配置（list/show/set/unset/backups [--ids]/restore；flag：--file deeparche\|permissions；list packages = 包目录/来源/状态；restore 备份不存在 = 用户错误） |
+| `/cost` | 显示成本统计 |
+| `/cost-display` | 成本显示开关：/cost-display [on\|off\|status]（无参 = 切换） |
+| `/decide` | 审批作答：/decide &lt;id&gt; allow\|deny\|remember [--as &lt;agent-id&gt;] |
+| `/diff` | 查看最近变更 diff（git unified diff） |
+| `/fork` | 从当前会话分叉出新会话 |
+| `/help` | 列出全部命令（注册表单源）；/help &lt;命令&gt; 看单条详情与参数候选 |
+| `/max-turns` | 设置本会话最大轮次 &lt;N&gt;（0 = 不限制；常用 0/10/20/50/100） |
+| `/model` | 切换模型 |
+| `/name` | 给当前会话命名：/name &lt;名称&gt;（指定会话用 /sessions rename；名称可任意，含空格请加引号） |
+| `/new` | 开始新对话（原会话保留，上下文重置） |
+| `/pending` | 列出待批审批（跨进程总线）；/pending [&lt;id&gt; \| --ids] |
+| `/provider` | 切换供应商 |
+| `/pwd` | 显示生效工作目录 + 命中的工作区 |
+| `/reload` | 触发一次工具面热重载（/reload [tools\|mcp]；全局 always-on，不随 product:hot_reload 策略消失） |
+| `/revert` | 回退分层：status（只读栈/用法）\| both [n\|检查点]（文件+上下文，默认 1）\| context [n\|检查点]（仅上下文，文件保持现状）\| files [n\|检查点]（仅文件，上下文保持现状）\| undo [n]（按栈条目 scope 撤销，默认 1）；根 /revert 无参只显示状态/用法 |
+| `/sandbox` | 沙箱：status（状态）\| mode &lt;auto\|docker\|subprocess\|passthrough\|capability_guard&gt;（切换并写回 [sandbox].mode） |
+| `/save` | 保存会话 |
+| `/sessions` | 会话：list [main\|subagent\|all] [--limit N] [--tree\|--flat] [--ids] \| resume &lt;main\|subagent\|all&gt; [&lt;完整id&gt;] [--detach\|--promote] \| show &lt;完整id&gt; [--limit N] \| rename &lt;完整id&gt; &lt;名称&gt; \| copy [&lt;完整id&gt;] --to &lt;工作区&gt; [--move] \| delete &lt;完整id&gt; |
+| `/thinking` | 切换思考深度（无参循环/带参指定） |
+| `/verbose` | 明细显示开关：/verbose [on\|off\|status]（无参 = 切换） |
+| `/workspace` | 工作区登记（tree/list [--ids]/add [路径]/remove/use/rename；add 缺省 = 当前工作目录） |
+
+#### 模型可见工具（builtin 注册面——30 个）
+
+> subagent 工具族（subagent/subagent_wait/subagent_status/subagent_cancel/subagent_session/subagent_list/subagent_cancel_all——2026-08-19 管理工具集完备）经展示层回调注入；MCP 工具（mcp__{name}__{tool}）随配置动态。
+
+| 工具 | 说明 |
+|------|------|
+| `code_index` | 语义检索工作区代码：index 建立/更新向量索引，query 按语义相似度返回相关代码位置（path:行区间 + score），status 查看索引状态，reset 删除本工具索引。需在 deeparche.toml 配置 [tools.code_index]（embedding 接口与模型）。 |
+| `config_info` | DeepArche 配置说明书。只读参考：不读取用户当前配置，不写文件。何时使用：用户问某功能“怎么配置”、某节/键是什么意思、需要唯一示例源中的可粘贴 TOML 片段、查看包目录（topic=packages）或 /tools 包状态（topic=tools），或需要扩展契约（topic=extend）。何时不要使用：查询当前生效值用 /config show\|list；修改配置用 /conf… |
+| `feishu_send` | 经飞书应用机器人或自定义机器人发送出站通知：文本/Markdown/post/卡片、命名 target、reply/thread/mentions。 |
+| `feishu_send_media` | 经飞书发送本地图片/文件/音频/视频（视频原生 media 消息；可选 cover_path 作为视频封面）；路径只能是 work_dir 内本地文件，不接受 URL。若提供 text，会先单独发送一条文本，再发送媒体；每个媒体条目各发一条消息（消息数 = (text?1:0) + 媒体条目数）。 |
+| `feishu_targets` | 列出飞书 enabled 命名目标（name/kind/label/tags/default）。 |
+| `file_edit` | 编辑文件。用 new_string 替换 old_string（精确匹配，且必须唯一）；匹配按 LF 语义（CRLF 文件同样可用），写回**保持原文件的编码与换行风格**。未命中时返回最相近的行与相似度（**仅提示**，不会自动改动文件）；多匹配时回出现行号；成功后附带变更行摘要（无需再读一遍确认）。 |
+| `file_glob` | 文件名模式匹配（内置 glob）。支持 **/*.py、src/**/*.ts 等模式；返回匹配文件路径（**稳定排序**），默认上限 2000 条（max_results；0=不限）。默认遵守工作区 ignore 文件并跳过 .git/node_modules 等目录；需要连同被忽略的文件一起找时传 no_ignore=true（同时不跳过隐藏项；skip_dirs 仍由配置决定）。 |
+| `file_grep` | 内容搜索（内置正则，任何环境可用）。递归搜索目录内文件，支持 include/exclude 过滤（如 *.py、*.{ts,tsx}）。命中行格式 文件:行号:内容，上下文行格式 文件-行号-内容，块间以 -- 分隔；结果按路径与行号**稳定排序**。multiline=true 跨行匹配（如整块标签/结构）；literal=true 按字面量搜索（免手工转义）。需要看命中附近代码时直接用 b… |
+| `file_read` | 读取文件或目录。文件：支持 offset/limit 分页（默认 500 行；limit&lt;=0 = 全部行），每行带**行号前缀**（line_numbers 默认 true；行号仅供定位，**不要**写进 file_edit 的 old_string）；页脚给出总行数、续读 offset 与编码/换行/大小事实。文本按**原文件编码**解码（UTF-8 家族；其它编码需在 [tools.fil… |
+| `file_write` | 写入文件（覆盖已有内容）。覆盖时**保持原文件的编码与换行风格**（原文件编码无法识别 ⇒ 拒绝覆盖，不损坏原文）；新建文件为 UTF-8 + LF。 |
+| `goal_done` | **结项**本会话目标（此后不再有「待唤醒」语义；可再建新目标）。**目标被用户锁定时**：不结项，而是**降级为暂停**（把决定权交回用户）。 |
+| `goal_pause` | **暂停**本会话目标（此后不记回合；继续需唤醒）。 |
+| `goal_resume` | **唤醒**本会话目标（仅对暂停态有效）。因轮次/成本越界自动暂停的目标**需用户加预算**（`/goal resume --rounds +N/--cost +M`）——本工具不接受预算，避免模型自行放宽上限。 |
+| `goal_set` | 建立**本会话的目标**（状态机；同一时刻仅 1 个活跃目标）。预算可选：**只能传收紧值**（≤ 配置 `[tools.goal]` 上限；超过即拒绝；配置为 0 时该键**无上限**，可传任意值）——放宽预算请由用户 `/goal set --rounds/--cost`。状态属**本会话**（随会话保存：`/sessions resume` 恢复、`/fork` 复制；`/new` 开新会… |
+| `goal_status` | 查看**本会话目标**当前状态（状态/预算/已用轮次与成本/连续无进展/最近唤醒记录；越界时给出续跑指引）。 |
+| `goal_update` | **修改**本会话目标正文（实现过程微调）。**锁定态 ⇒ 拒绝**（用户 `/goal lock` 之后，模型不得修改/变更/关闭目标；**暂停与继续推进不受限**）。只能改正文——**预算属用户**（本工具不接受预算参数）。 |
+| `hot_reload` | 触发一次**工具面热重载**（源：tools = 用户工具 / 当前智能体工具 / 渠道工具根；mcp = 全局 + 当前智能体 MCP）——重新读取磁盘并应用，**无需重启进程**。无源时明确返回 no sources。源集合由 `[tools] hot_reload_sources_mode`（extend\|replace）与 `hot_reload_sources`（tools\|mcp）决… |
+| `process_output` | 读取常驻进程日志尾部（默认 200 行，最多 2000 行；只返回尾部以避免输出撑爆上下文）。 |
+| `process_start` | 启动常驻进程（开发服务器、监听端口、watch、长任务）。返回 id/pid/log 路径；用 process_status / process_output / process_stop 管理。**不要**用 shell_execute 的 Start-Process / nohup / &amp; 启动常驻进程——前台命令结束会清理后代。 |
+| `process_status` | 查询常驻进程状态；省略 id 列出当前工作区全部进程。active&gt;0 表示直接进程已退出但仍有后代存活，可用 process_stop 清理。 |
+| `process_stop` | 停止常驻进程及其后代（Job Object / 进程组；有界回收）。已退出的进程也可调用，用于清理残留后代。 |
+| `recall` | 检索长期记忆目录中的历史记录——关键词匹配返回命中片段（默认上限 50 条；max_hits=0 不限；含总数页脚）；用于跨会话回顾决策/约定/教训 |
+| `repo_map` | Scan the project and return a multi-language code symbol map (Python/JavaScript/TypeScript/Go/Rust/Java/C/C++/C#/Ruby/PHP; classes, functions, methods, types ranked by importance) to understand proje… |
+| `shell_execute` | 执行 shell 命令（平台 shell），返回 stdout + stderr。文件读写/搜索优先用专用工具（file_read/file_write/file_edit、repo_map），内容搜索用 rg（三端互通）勿用 grep；目录树用 Get-ChildItem -Recurse 勿用 tree；不确定命令用法或推荐命令时先调用 shell_manual 阅读手册。 |
+| `shell_manual` | Shell 操作手册（按需阅读）：三端互通命令优先（rg/fd/jq），PowerShell/cmd/Unix 语法要点与命令对照表。不确定命令用法或想确认推荐命令时调用。 |
+| `todo` | 任务清单跟踪：add 添加 / update 更新状态 / edit 改描述 / delete 删除 / list 列出（可过滤）——状态 pending/in_progress/completed/cancelled；用于多步骤任务分解与进度跟踪 |
+| `tools_audit` | **harness 工具审计**：列出当前 工具面/命令面 与各工具声明的能力（只读/写本地/网络/执行、作用域、风险等级），供用户核对「引入了什么、能做什么、风险多高」。只读；top/offset 分页。 |
+| `webfetch` | 只读抓取 URL（http/https；仅 GET/HEAD）。支持 headers/API-key header；format=text\|markdown\|raw；返回状态码/最终 URL/content-type/charset/title。超预算自动落盘（返回预览+路径）。 |
+| `webfetch_mutate` | 对 URL 执行有副作用的 HTTP 方法（POST/PUT/PATCH/DELETE）。高风险、需审批；支持 headers/body/API-key header；不跟随重定向、不自动重试；不托管 cookie/session/OAuth。 |
+| `workspace_scaffold` | 创建新的 DeepArche 项目/Agent 工作区骨架。仅在用户明确要求新建工作区，或已批准创建计划后调用。模式：library（可运行的最小项目）、vendor（复制运行时代码，深度定制）、docs_only（只生成说明）。不要用于：配置问答、修改已有项目、添加单个工具/Skill、只是讨论架构或方案。副作用：写入 path/name 目录（path 缺省=装配期 work_dir；相对… |
+
+#### CLI 参数（--xxx——16 个）
+
+| 参数 | 说明 |
+|------|------|
+| `--version` | 显示版本并退出 |
+| `--task` | 执行任务步骤后退出（可重复——与 --exec 按 argv 顺序全部执行） |
+| `--exec` | 启动即执行命令（可重复——按 argv 顺序执行；与交互输入 /xxx 同一命令注册表、同 handler；可与 --task 混排按序执行；示例 --exec "/sessions resume all &lt;id&gt;"、--exec "/c… |
+| `--session` | 启动前恢复精确会话 ID，再进入 REPL/--task/--exec |
+| `--supervise` | P6.2 本地 supervisor：托管 --task 或 --exec "/sessions resume &lt;main\|subagent\|all&gt; &lt;id&gt;" 子进程，崩溃/挂起后按预算重启（不自动重放任务；调参见 [supervis… |
+| `--work-dir` | 工作目录（缺省 = 当前目录）。与运行时 /cd 同源（resolve_work_dir 单源，见 product/orch/config.py） |
+| `--allow-workdir` | 显式授权未登记的启动工作目录（本次启动生效——记入审计日志）。语义：'我确认允许 harness 操作该目录'；路径须与实际工作目录一致（防复制粘贴误授权其他目录） |
+| `--image` | 图片附件（可多次；本地文件自动 base64，URL 直传） |
+| `--audio` | 音频附件（可多次；本地文件自动 base64，URL 直传） |
+| `--video` | 视频附件（可多次；本地文件自动 base64，URL 直传） |
+| `--channel` | 启动渠道（缺省 cli；可选值由当前工作区 enabled 渠道动态给出） |
+| `--allow-shadow` | 仅与 config init --target local 搭配：非交互确认创建 local 并遮蔽 user（交互模式优先询问 y/N） |
+| `--provider` | 指定 provider id（配合 --reauth/--reconfigure） |
+| `--reauth` | 只轮换 .env 凭证，不改 TOML 定义 |
+| `--reconfigure` | 显式修改 provider 定义并写 .env |
+| `--target` | config init/auth 的写入层：local=.deeparche / user=~/.deeparche；auth 要求所选层已存在（先 config init）；init --target local 可在 user 唯一来… |
+
+#### 配置键（deeparche.example.toml——权威基准；来源唯一：本地级 > 用户级）
+
+```
+[agent]
+    provider = mimo
+[models]
+    [models.*]
+        thinking = True
+        thinking_effort = high
+        thinking_efforts = [...]（5 项）
+        max_output_tokens = 131072
+        context_window = 1048576
+    [models.mimo-v2.6-pro]
+        thinking_effort = high
+        thinking_efforts = [...]（3 项）
+        modalities = [...]（4 项）
+        video_fps = 2.0
+        video_resolution = default
+        context_window = 1048576
+        max_output_tokens = 131072
+    [models.mimo-v2.6-flash]
+        thinking_effort = medium
+        thinking_efforts = [...]（3 项）
+        modalities = [...]（4 项）
+        video_fps = 2.0
+        video_resolution = default
+        context_window = 1048576
+        max_output_tokens = 131072
+    [models.mimo-v2.6-pro-ultraspeed]
+        thinking_effort = high
+        thinking_efforts = [...]（3 项）
+        modalities = [...]（4 项）
+        video_fps = 2.0
+        video_resolution = default
+        context_window = 1048576
+        max_output_tokens = 131072
+    [models.deepseek-v4-pro]
+        thinking_effort = max
+        thinking_efforts = [...]（4 项）
+        max_output_tokens = 393216
+        context_window = 1048576
+    [models.deepseek-flash]
+        thinking_effort = low
+        thinking_efforts = [...]（4 项）
+        max_output_tokens = 393216
+        context_window = 1048576
+        modalities = [...]（2 项）
+    [models.deepseek-v4.1-flash]
+        thinking_effort = low
+        thinking_efforts = [...]（4 项）
+        max_output_tokens = 393216
+        context_window = 1048576
+        modalities = [...]（2 项）
+    [models.opendesign/mimo-v2.6-pro]
+        inherits = mimo-v2.6-pro
+        modalities = [...]（3 项）
+    [models.opendesign/mimo-v2.6-flash]
+        inherits = mimo-v2.6-flash
+        modalities = [...]（3 项）
+    [models.deepseek-v4.1-flash-eco]
+        inherits = deepseek-v4.1-flash
+[providers]
+    [providers.mimo]
+        name = MiMo
+        base_url = https://api.xiaomimimo.com
+        api_key = ${MIMO_API_KEY}
+        protocol = compatible
+        [providers.mimo.pricing]
+            mimo-v2.6-pro = mimo-pro
+            mimo-v2.6-flash = mimo-flash
+            mimo-v2.6-pro-ultraspeed = mimo-ultraspeed
+        models = [...]（3 项）
+        default_model = mimo-v2.6-flash
+    [providers.deepseek]
+        name = DeepSeek
+        base_url = https://api.deepseek.com
+        api_key = ${DEEPSEEK_API_KEY}
+        protocol = compatible
+        [providers.deepseek.pricing]
+            deepseek-v4-pro = deepseek-pro
+            deepseek-flash = deepseek-flash
+        models = [...]（2 项）
+        default_model = deepseek-flash
+    [providers.opencode-go]
+        name = OpenCode-Go
+        base_url = https://opencode.ai/zen/go
+        api_key = ${OPENCODE_GO_API_KEY}
+        protocol = compatible
+        [providers.opencode-go.pricing]
+            deepseek-v4-pro = deepseek-pro
+            deepseek-v4.1-flash = deepseek-flash
+            mimo-v2.6-pro = mimo-pro
+            mimo-v2.6-flash = mimo-flash
+        models = [...]（4 项）
+        default_model = mimo-v2.6-flash
+        [providers.opencode-go.headers]
+            x-opencode-session = ${MY_SESSION_TOKEN}-{affinity_key}
+    [providers.commandcode-gota]
+        name = CommandCode-Gota
+        base_url = https://api.commandcode.ai/provider
+        api_key = ${COMMANDCODE_GOTA_API_KEY}
+        protocol = compatible
+        [providers.commandcode-gota.pricing]
+            deepseek/deepseek-v4-pro = deepseek-pro
+            deepseek/deepseek-v4.1-flash = deepseek-flash
+            xiaomi/mimo-v2.6-pro = mimo-pro
+            xiaomi/mimo-v2.6-flash = mimo-flash
+        models = [...]（4 项）
+        default_model = deepseek/deepseek-v4.1-flash
+    [providers.opendesign-go]
+        name = OpenDesign-Go
+        base_url = https://amr-link.open-design.ai/v1
+        api_key = ${OPENDESIGN_GO_API_KEY}
+        protocol = compatible
+        [providers.opendesign-go.pricing]
+            deepseek-v4-pro = deepseek-pro
+            deepseek-v4.1-flash = deepseek-flash-0_5
+            deepseek-v4.1-flash-eco = deepseek-flash-0_25
+            mimo-v2.6-pro = mimo-pro
+            mimo-v2.6-flash = mimo-flash
+        models = [...]（5 项）
+        default_model = deepseek-v4.1-flash
+        [providers.opendesign-go.model_map]
+            mimo-v2.6-pro = opendesign/mimo-v2.6-pro
+            mimo-v2.6-flash = opendesign/mimo-v2.6-flash
+[context]
+    [context.cleanup]
+[compaction]
+[snapshot]
+[cost]
+    [cost.presets]
+        [cost.presets.mimo-pro]
+            input_price = 3.0
+            cache_read_price = 0.025
+            output_price = 6.0
+            reasoning_price = 6.0
+            symbol = ¥
+        [cost.presets.mimo-flash]
+            input_price = 1.0
+            cache_read_price = 0.02
+            output_price = 2.0
+            reasoning_price = 2.0
+            symbol = ¥
+        [cost.presets.mimo-ultraspeed]
+            input_price = 30.0
+            cache_read_price = 0.25
+            output_price = 60.0
+            reasoning_price = 60.0
+            symbol = ¥
+        [cost.presets.mimo-batch-pro]
+            input_price = 1.5
+            cache_read_price = 0.0125
+            output_price = 3.0
+            reasoning_price = 3.0
+            symbol = ¥
+        [cost.presets.mimo-batch-flash]
+            input_price = 0.5
+            cache_read_price = 0.01
+            output_price = 1.0
+            reasoning_price = 1.0
+            symbol = ¥
+        [cost.presets.deepseek-pro]
+            input_price = 4.5
+            cache_read_price = 0.15
+            output_price = 13.5
+            reasoning_price = 13.5
+            symbol = ¥
+            offset = +08:00
+            overrides = [...]（2 项）
+        [cost.presets.deepseek-flash]
+            input_price = 1.0
+            cache_read_price = 0.02
+            output_price = 4.0
+            reasoning_price = 4.0
+            symbol = ¥
+            offset = +08:00
+            overrides = [...]（2 项）
+        [cost.presets.deepseek-flash-0_5]
+            input_price = 1.0
+            cache_read_price = 0.02
+            output_price = 4.0
+            reasoning_price = 4.0
+            symbol = ¥
+            offset = +08:00
+        [cost.presets.deepseek-flash-0_25]
+            input_price = 0.5
+            cache_read_price = 0.01
+            output_price = 2.0
+            reasoning_price = 2.0
+            symbol = ¥
+            offset = +08:00
+        [cost.presets.free]
+            input_price = 0
+            cache_read_price = 0
+            output_price = 0
+            reasoning_price = 0
+            symbol = ¥
+[display]
+    verbose = False
+    event_page_size = 100
+    event_page_cache_pages = 3
+    [display.commands]
+[cache]
+[tools]
+    paths = [...]（0 项）
+    [tools.policy]
+    [tools.file]
+        skip_dirs = [...]（0 项）
+        skip_files = [...]（0 项）
+        readonly_paths = [...]（0 项）
+        ignore_files = [...]（2 项）
+    [tools.media]
+        media_exts = [...]（0 项）
+    [tools.goal]
+    [tools.webfetch]
+    [tools.websearch]
+    [tools.repo_map]
+    [tools.shell]
+    [tools.recall]
+    [tools.model_info]
+    [tools.todo]
+    [tools.persistent]
+    [tools.skill]
+    [tools.subagent]
+    [tools.mcp]
+[prompts]
+[hooks]
+[sandbox]
+    mode = auto
+[model_calls]
+```
+
+#### 环境变量（DACH_*——派生定制）
+
+| 变量 | 说明 | 定义处 |
+|------|------|--------|
+| `DACH_CONFIG_FILE` | 两级 toml 文件名覆盖（默认 deeparche.toml；须为系统环境变量） | product/orch/config.py |
+| `DACH_LOCAL_DIR` | 本地级配置目录名覆盖（默认 .deeparche；须为系统环境变量） | product/orch/config.py |
+| `DACH_STRICT_INVARIANTS` | 不变量双态开关（=1 时 fail-fast 抛错；默认 warn） | core/invariants.py |
+
+#### 公开 API（deeparche/__init__.py 显式导出——87 个符号）
+
+| 符号 | 来源模块 |
+|--------|----------|
+| `Agent` | product.agent |
+| `AgentComponents` | orch.bootstrap |
+| `AgentHook` | core.hooks |
+| `AgentLoop` | core.loop |
+| `AssemblyConfig` | product.orch.assembly |
+| `BuildConfig` | orch.bootstrap |
+| `CapabilitySandboxRunner` | core.sandbox |
+| `CommandContext` | product.api.commands |
+| `CommandDef` | core.tools |
+| `CompactionPolicy` | core.compaction |
+| `ContextManager` | core.context |
+| `CostTracker` | llm.pricing |
+| `DEFAULT_RESULT_TRUNCATE_CHARS` | core.tools |
+| `DisplayEvent` | orch.service |
+| `EnvDetailsFilter` | core.filters |
+| `EnvironmentSnapshot` | orch.session |
+| `FallbackLLM` | llm.fallback |
+| `FileSessionStore` | orch.session |
+| `HookContext` | core.hooks |
+| `LLMClient` | llm.client |
+| `LLMSummarizer` | core.compaction |
+| `MCPManager` | builtin.mcp |
+| `MCPServerConfig` | builtin.mcp |
+| `ModelPricing` | llm.pricing |
+| `OutputHistory` | product.cli.history |
+| `Part` | core.types |
+| `ProductRuntime` | product.api.runtime |
+| `ProtocolAdapter` | llm.adapter |
+| `Resource` | core.permission |
+| `Rule` | core.permission |
+| `RuntimeConfig` | product.orch.config |
+| `SESSIONS_DIR` | product.orch.paths |
+| `SandboxRequest` | core.sandbox |
+| `SandboxResult` | core.sandbox |
+| `SandboxRunner` | core.sandbox |
+| `Session` | orch.session |
+| `SessionConfig` | product.orch.config |
+| `SessionLog` | orch.log |
+| `SessionOverrides` | product.orch.config |
+| `SessionRuntime` | orch.runtime |
+| `SessionStore` | orch.session |
+| `SkillInfo` | builtin.skills |
+| `SkillManager` | builtin.skills |
+| `StreamEvent` | core.types |
+| `StreamSession` | orch.service |
+| `SubprocessSandbox` | core.sandbox |
+| `TRUNCATE_SUFFIX` | core.tools |
+| `TYPE_COMPACTION` | orch.service |
+| `TYPE_CONFIRM_REQUEST` | orch.service |
+| `TYPE_DONE` | orch.service |
+| `TYPE_ERROR` | orch.service |
+| `TYPE_REASONING` | orch.service |
+| `TYPE_REASONING_END` | orch.service |
+| `TYPE_TEXT` | orch.service |
+| `TYPE_TOOL_CALL` | orch.service |
+| `TYPE_TOOL_RESULT` | orch.service |
+| `TYPE_WARN` | orch.service |
+| `ThinkingConfig` | llm.adapter |
+| `ToolDef` | core.tools |
+| `ToolRegistry` | core.tools |
+| `Turn` | core.types |
+| `Usage` | core.types |
+| `apply_preset` | product.orch.agents |
+| `assemble_session` | product.orch.assembly |
+| `build_agent` | orch.bootstrap |
+| `build_media_parts` | orch.service |
+| `build_repo_map_for_project` | builtin.repo_map |
+| `create_sandbox` | core.sandbox |
+| `default_consume` | orch.runtime |
+| `default_safety_checker` | product.orch.approval |
+| `discover_presets` | product.orch.agents |
+| `escape_markup` | orch.service |
+| `finalize_turn` | orch.turn |
+| `get_nested` | llm.stream_parser |
+| `infer_schema` | core.tools |
+| `load_config` | product.orch.config |
+| `media_capabilities` | orch.service |
+| `parse_compatible_usage` | llm.stream_parser |
+| `parse_frontmatter` | builtin.skills |
+| `prepare_turn` | orch.turn |
+| `register_commands` | product.api.commands |
+| `register_product_tools` | product.tools.registry |
+| `register_repo_map_tool` | builtin.repo_map |
+| `resolve_session_config` | product.orch.config |
+| `run_agent_once` | orch.runtime |
+| `truncate` | orch.service |
+| `truncate_result` | core.tools |
+
+#### 测试套件（193 个——run_all_tests.ps1 一键全量）
+
+- test_adapter_protocol.py
+- test_agent_config_merge.py
+- test_agent_facade.py
+- test_agent_loop.py
+- test_agents.py
+- test_api.py
+- test_api_contract.py
+- test_approval.py
+- test_approval_api.py
+- test_approval_audit_gaps.py
+- test_approval_cli_bus.py
+- test_approval_command_confirm.py
+- test_approval_modes.py
+- test_approval_persist.py
+- test_approval_presenter.py
+- test_approval_relay.py
+- test_approval_reviewer.py
+- test_approval_reviewer_inherit.py
+- test_approval_same_source.py
+- test_assembly.py
+- test_assembly_registry_complete.py
+- test_auto_title.py
+- test_background.py
+- test_background_cancel.py
+- test_call_lease.py
+- test_capabilities.py
+- test_capability_surface_manifest.py
+- test_channels.py
+- test_checkpoint_perf.py
+- test_cli_channel.py
+- test_cli_config_workspace.py
+- test_cli_confirm_bus.py
+- test_cli_integration.py
+- test_cli_process.py
+- test_cli_queue_wiring.py
+- test_code_index_pack.py
+- test_command_args.py
+- test_command_contract.py
+- test_command_visibility.py
+- test_commands_side_effects.py
+- test_compaction.py
+- test_compaction_long_session.py
+- test_completer.py
+- test_config_authority.py
+- test_config_command_dispatch.py
+- test_config_info.py
+- test_config_info_hints.py
+- test_config_info_pack.py
+- test_config_layers.py
+- test_config_manager.py
+- test_config_sync.py
+- test_config_write.py
+- test_context_cache_p0.py
+- test_context_cleanup.py
+- test_context_window_contract.py
+- test_custom_tool_registration.py
+- test_cwd_command.py
+- test_discriminator.py
+- test_display_page_contract.py
+- test_dist_manifest_guard.py
+- test_doc_drift_guard.py
+- test_event_journal_recovery.py
+- test_event_page_contract.py
+- test_event_page_index_incremental.py
+- test_example_config_hygiene.py
+- test_examples_smoke.py
+- test_extend_contract_doc.py
+- test_external_access.py
+- test_face_residue_guard.py
+- test_fallback.py
+- test_feature_tree.py
+- test_features_extra.py
+- test_feishu_client.py
+- test_feishu_notify_pack.py
+- test_feishu_pairing.py
+- test_file_atomic.py
+- test_file_fidelity.py
+- test_file_tools.py
+- test_file_tools_enhanced.py
+- test_functionality.py
+- test_goal_pack.py
+- test_goal_state.py
+- test_golden_trace.py
+- test_history_page_api.py
+- test_hooks_loader.py
+- test_hot_reload.py
+- test_ignore_rules.py
+- test_import_isolation.py
+- test_imports.py
+- test_inheritance_live.py
+- test_input_queue.py
+- test_instruction_lifecycle.py
+- test_instructions.py
+- test_invariants.py
+- test_limits_single_source.py
+- test_llm_errors.py
+- test_llm_sampling.py
+- test_loop_unit.py
+- test_manifest.py
+- test_manifest_discover.py
+- test_mcp.py
+- test_media.py
+- test_media_gating.py
+- test_message_assembly.py
+- test_message_roles.py
+- test_minimal_subagent.py
+- test_model_calls.py
+- test_model_calls_follow_switch.py
+- test_model_descriptor.py
+- test_model_presentation.py
+- test_model_state_matrix.py
+- test_model_variants.py
+- test_output_store.py
+- test_ownership_guard.py
+- test_pathutil.py
+- test_perf_smoke.py
+- test_permission.py
+- test_permission_guard.py
+- test_plan_writer.py
+- test_platform_purity.py
+- test_pricing.py
+- test_process_supervisor.py
+- test_process_tools.py
+- test_product_api.py
+- test_product_hardening.py
+- test_product_tools_capability_guard.py
+- test_protocols_decision.py
+- test_protocols_vector.py
+- test_provider_resolve.py
+- test_providers.py
+- test_public_snapshot_check.py
+- test_rebind_wiring.py
+- test_recycle.py
+- test_register_contract.py
+- test_reload_chain_complete.py
+- test_request_cleanup_413.py
+- test_restore_plan.py
+- test_resume_window.py
+- test_revert.py
+- test_revert_from_archive.py
+- test_run_stream_anchor.py
+- test_runtime.py
+- test_runtime_commands.py
+- test_sandbox.py
+- test_scoped_registry_p3.py
+- test_service_face_wiring.py
+- test_session_config.py
+- test_session_events_store.py
+- test_session_lease.py
+- test_session_sidecars.py
+- test_session_state.py
+- test_sessions_copy.py
+- test_shell_dump.py
+- test_shell_manual.py
+- test_skills_resume.py
+- test_startup_report.py
+- test_subagent.py
+- test_subagent_assembly.py
+- test_subagent_cancel_flush.py
+- test_subagent_child_tools.py
+- test_subagent_depends_on.py
+- test_subagent_grant.py
+- test_subagent_inherit_guard.py
+- test_subagent_model_scope.py
+- test_subagent_persistence.py
+- test_subagent_progress.py
+- test_subagent_r3r4_corrections.py
+- test_subagent_result_structured.py
+- test_subagent_steer.py
+- test_summarize.py
+- test_supervisor.py
+- test_task_session_shared_log.py
+- test_template.py
+- test_terminology_guard.py
+- test_thinking_effort.py
+- test_tool_cancel.py
+- test_tool_error_codes.py
+- test_tool_host.py
+- test_tools_loader.py
+- test_tools_registry.py
+- test_transcript_contract.py
+- test_trust_gate.py
+- test_usage_parsing.py
+- test_w02_agent_fields.py
+- test_w03_child_workspace.py
+- test_webfetch_recall.py
+- test_webui_archive.py
+- test_workdir_rebind.py
+- test_workdir_resolve.py
+- test_workdir_source_guard.py
+- test_workspace_command.py
+- test_workspace_scaffold.py
+- test_workspace_use_rename.py
+
+### Mermaid（脚本渲染——手工勿改）
+
+**依赖图（每层一色）**：
+
+```mermaid
+graph LR
+%% 层配色（classDef——每层一色，一眼区分层身份）
+  classDef c_core fill:#3b82f6,stroke:#3b82f6,color:#fff,stroke-width:1px
+  classDef c_llm fill:#06b6d4,stroke:#06b6d4,color:#fff,stroke-width:1px
+  classDef c_orch fill:#22c55e,stroke:#22c55e,color:#fff,stroke-width:1px
+  classDef c_builtin fill:#78716c,stroke:#78716c,color:#fff,stroke-width:1px
+  classDef c_product fill:#e11d48,stroke:#e11d48,color:#fff,stroke-width:1px
+  classDef c_scripts fill:#94a3b8,stroke:#94a3b8,color:#fff,stroke-width:1px
+  n_core["🧠 core 内核"]:::c_core --> n_llm["🔌 llm 协议"]:::c_llm
+  n_llm --> n_orch["🎛️ orch 编排"]:::c_orch
+  n_orch --> n_api["🖥️ api 展示服务"]:::c_api
+  n_api --> n_cli["⌨️ cli 命令行"]:::c_cli
+  n_core -. 回调注入 .-> n_builtin["🧰 builtin 内置工具"]:::c_builtin
+  n_cli -. 同步维护 .-> n_scripts["🛠️ scripts 检查/生成"]:::c_scripts
+```
+
+**模块树 mindmap（层→模块两级辐射布局）**：
+
+```mermaid
+mindmap
+  root((DeepArche 功能实现树))
+    core 内核（引擎——零外部依赖）
+      approval.py
+      atomic.py
+      background.py
+      call_grant.py
+      call_lease.py
+      command_grammar.py
+      command_surface.py
+      compaction.py
+      context.py
+      environment.py
+      errors.py
+      event_window.py
+      filters.py
+      hooks.py
+      inject_texts.py
+      invariants.py
+      loop.py
+      media.py
+      permission.py
+      process.py
+      provider_error.py
+      request_cleanup.py
+      sandbox.py
+      session_state.py
+      state.py
+      subagent_result.py
+      token_estimate.py
+      tool_attempt.py
+      tool_host.py
+      tool_ipc.py
+      tool_worker.py
+      tools.py
+      turn_token.py
+      turn_transaction.py
+      types.py
+    llm 协议（LLM 适配——只依赖 core）
+      adapter.py
+      client.py
+      constants.py
+      fallback.py
+      media.py
+      pricing.py
+      stream_parser.py
+      protocols/claude.py
+      protocols/common.py
+      protocols/compatible.py
+      protocols/responses.py
+    orch 平台·通用编排（装配/会话/子代理/服务契约——依赖 core+llm，零约定）
+      approval.py
+      bootstrap.py
+      event_journal.py
+      log.py
+      messages.py
+      model_config.py
+      model_descriptor.py
+      persist.py
+      providers.py
+      resume.py
+      runtime.py
+      scope.py
+      session.py
+      session_assembler.py
+      session_journal.py
+      session_lock.py
+      stream.py
+      subagent.py
+      subagent_approval.py
+      subagent_background.py
+      subagent_config.py
+      subagent_models.py
+      subagent_sessions.py
+      supervisor.py
+      title.py
+      tool_families.py
+      transcript.py
+      turn.py
+      watcher.py
+      service/contract.py
+      service/events.py
+      service/media.py
+      service/stream.py
+    builtin 平台·通用工具（只依赖 core.tools——约定工具归 product/tools）
+      command_surface.py
+      file_io.py
+      file_tools.py
+      ignore_rules.py
+      limits.py
+      mcp.py
+      minimal_subagent.py
+      model_info_tool.py
+      output_store.py
+      paging.py
+      persistent_tool.py
+      process_tool.py
+      recall_tool.py
+      registry.py
+      repo_map.py
+      shell_manual.py
+      shell_tool.py
+      skills.py
+      subagent_tool.py
+      todo_tool.py
+      webfetch_tool.py
+      websearch_tool.py
+    product 产品层（产品编排/服务契约/展示——第一个产品：harness/CLI）
+      agent.py
+      api/commands.py
+      api/config.py
+      api/display.py
+      api/owner.py
+      api/runtime.py
+      assets/example_assets.py
+      channels/builtin.py
+      channels/contract.py
+      channels/launcher.py
+      channels/registry.py
+      cli/__main__.py
+      cli/approval_ui.py
+      cli/auth.py
+      cli/banner.py
+      cli/colors.py
+      cli/commands.py
+      cli/consume.py
+      cli/display_state.py
+      cli/history.py
+      cli/input_stack.py
+      cli/main.py
+      cli/media.py
+      cli/picker.py
+      cli/queue_wiring.py
+      cli/renderer.py
+      cli/repl.py
+      cli/startup.py
+      cli/supervise.py
+      cli/tasks.py
+      host/lifecycle.py
+      host/options.py
+      host/runtime_host.py
+      manifest/discover.py
+      manifest/loader.py
+      orch/agent_config.py
+      orch/agents.py
+      orch/app.py
+      orch/approval.py
+      orch/approval_api.py
+      orch/approval_command.py
+      orch/approval_modes.py
+      orch/approval_pending.py
+      orch/approval_presenters.py
+      orch/approval_relay.py
+      orch/assembly.py
+      orch/auto_title.py
+      orch/cache_keeper.py
+      orch/capabilities.py
+      orch/channel.py
+      orch/checkpoint.py
+      orch/command_args.py
+      orch/command_audit.py
+      orch/command_completion.py
+      orch/command_visibility.py
+      orch/completion_view.py
+      orch/config.py
+      orch/config_compose.py
+      orch/config_manager.py
+      orch/config_write.py
+      orch/console.py
+      orch/continuation.py
+      orch/cost_view.py
+      orch/env.py
+      orch/goal.py
+      orch/goal_lifecycle.py
+      orch/goal_projection.py
+      orch/hooks_loader.py
+      orch/hot_reload.py
+      orch/input_queue.py
+      orch/instructions.py
+      orch/internal_events.py
+      orch/model_presentation.py
+      orch/model_state.py
+      orch/paths.py
+      orch/reload.py
+      orch/restore.py
+      orch/revert.py
+      orch/reviewer.py
+      orch/roles.py
+      orch/sandbox_policy.py
+      orch/session_store.py
+      orch/system_notice.py
+      orch/template.py
+      orch/tool_risk.py
+      orch/tools_loader.py
+      orch/transcript_view.py
+      orch/turn_boundary.py
+      orch/workspaces.py
+      tools/_state.py
+      tools/capability_set.py
+      tools/hot_reload_tool.py
+      tools/namespace.py
+      tools/policy.py
+      tools/registry.py
+    scripts 工具脚本（检查器/生成器/基准——零运行路径）
+      bench_session_io.py
+      benchmark.py
+      build_dists.py
+      capability_surface.py
+      check_cache_epoch.py
+      check_capability_matrix.py
+      check_command_completion.py
+      check_dependencies.py
+      check_dist_manifest.py
+      check_doc_drift.py
+      check_face_residue.py
+      check_feature_tree.py
+      check_lint.py
+      check_model_state_single_source.py
+      check_python_syntax.py
+      check_retired_symbols.py
+      check_scratch_isolation.py
+      check_single_source.py
+      check_spawn_no_window.py
+      check_temp_dir_source.py
+      check_terminology.py
+      check_test_ownership.py
+      check_tests_hermetic.py
+      check_transcript_paths.py
+      check_workdir_source.py
+      cli_interactive_check.py
+      contracts_snapshot_lib.py
+      eval_basic.py
+      gen_contracts_snapshot.py
+      gen_feature_tree.py
+      manual_session_lock_check.py
+      probe_multimodal.py
+      public_snapshot_check.py
+      run_all_tests.py
+      scratch.py
+      scratch_run.py
+      smoke_api.py
+      stress_session.py
+      tool_conflicts.py
+```
+
+<!-- FEATURE-TREE:END -->
+
+## Dependency Rules
+
+- **Core Layer**: Only depends on Python standard library. Same-layer internal imports allowed.
+- **LLM Layer**: Only depends on Core layer.
+- **Orch Layer**: Only depends on Core + LLM layers（工具注册经回调注入——零依赖 builtin）。
+- **API Layer**: Only depends on Core + LLM + Orch layers（展示服务层——不依赖 cli/tui/builtin；
+  展示注入经 CommandContext 回调——反向依赖禁止）。
+- **CLI Layer**: Can depend on all other layers（含 api——业务命令/事件/收尾共用）。
+- **Builtin Tools**: Only depends on Core layer's ToolRegistry.
+
+> 2026-08-16：TUI 归档（`code/archived/tui/`）——依赖规则中 tui 层移除；
+> 重做时按 cli 同规则加回。
+
+依赖检查：`python scripts/check_dependencies.py`（层规则见脚本 LAYER_RULES）。
+
+## 配置层级与派生定制（2026-10-03——两级来源·来源唯一）
+
+两级来源（全部锚定、无向上扫描——所见即所得）：
+
+| 层 | 位置 | 用途 |
+|----|------|------|
+| 本地级 | `./.deeparche/deeparche.toml` | 个人覆盖（不入库） |
+| 用户级 | `~/.deeparche/deeparche.toml`（旧路径 %APPDATA%/~/.config 仅读取兼容） | 全局兜底 |
+
+- **来源唯一**：两级中**首个“有配置”的层即工作区**（判据 = 该层存在任一配置文件
+  ——`deeparche.toml` / `permissions.toml` / `.env`）；命中后**读与写都只指向它**
+  ——不合并、不覆盖，低层键不渗入（两处都放配置 ⇒ 用户级不生效，启动可见提示）
+- `.env` 只读**来源层**的那一个（与 toml 同层）；其已配置的键优先于系统环境变量
+  （精确 > 模糊），未覆盖的键才回落系统环境。密钥只进 .env
+- 项目仓库级（`./deeparche.toml` + `./.env`）旧设计不存在；不探测、不读取、不提示。
+- 派生定制（二次开发零改代码）：`DACH_CONFIG_FILE`（toml 文件名覆盖）、
+  `DACH_LOCAL_DIR`（本地级目录名覆盖）——必须设为系统环境变量
+- auth 向导：`deeparche config auth [--target local|user]`（默认写入本地级——安全默认）
+
+## 新增能力面（2026-08-14~16 维护期——债务清偿）
+
+| 能力 | 入口 | 归属 |
+|------|------|------|
+| 提示词配置面（A1） | toml [prompts] title_prompt / subagent_system_template 等（键 = prompts_cfg 读取面） | orch/agents.py + api |
+| hook 配置级注册（A2） | toml [hooks] paths；agent.toml [hooks].paths（相对预设目录） | orch/hooks_loader.py |
+| 采样参数面（A3） | toml [models."*"] temperature/top_p/stop/penalty + extra_body/extra_kwargs 透传 | llm/adapter.py SamplingConfig |
+| 有状态单轮 | CLI --exec "/sessions resume all <id>" --task "…" | cli/tasks.py `_run_task(env, ...)`（共享 env/context/loop/journal） |
+| 有状态子代理 | subagent 工具 subagent_id/persistent 参数；预设 [agent].persistent 类型声明 | orch/subagent.py |
+| 结构化工具错误码 | 六码 TOOL_TIMEOUT/PERMISSION_DENIED/SANDBOX_BLOCKED/TOOL_CRASH/TOOL_CANCELLED/TOOL_INVALID_ARGS + ToolError 哨兵 | core/errors.py |
+| 运行时不变量 | 默认 warn / DACH_STRICT_INVARIANTS 抛错 | core/invariants.py |
+| 发现机制明确化 | 锚定+声明（agents/skills/AGENTS.md 无隐含扫描；技能加载含基准目录说明） | orch/agents.py + skills.py + instructions.py |
+
+## Import Rules
+
+**✅ Correct - Absolute imports:**
+```python
+from deeparche.core.types import Part, Turn
+from deeparche.llm.adapter import ProtocolAdapter
+from deeparche.orch.session import Session
+from deeparche.product.api import ProductRuntime
+```
+
+**❌ Incorrect - Relative imports:**
+```python
+from .types import Part
+from ..llm import adapter
+```
+
+## Module Responsibilities
+
+### Core Layer
+
+- **types.py**: Basic data structures used across all layers
+- **context.py**: Conversation history and context budget management
+- **tools.py**: Tool registration and execution management
+- **loop.py**: Agent main loop (think → act → observe)
+- **permission.py**: 权限最小内核（Resource/Rule 契约 + evaluate 纯匹配 + build_resources；规则集与策略在 orch/approval.py）
+- **hooks.py**: Hook system for lifecycle events
+- **compaction.py**: Context compression with LLM summarization
+- **filters.py**: Stream filtering for environment details
+- **display.py 已删除（2026-10-21）**：输出历史迁至 `product/cli/history.py`（显示契约 = AgentLoop 的 StreamEvent 事件流；DisplayBackend 已于 2026-09-10 删除）
+- **media.py**: 媒体基础常量与格式判定（MIME 白名单/扩展名映射/模态判定——通用文件格式知识，零依赖）
+- **environment.py**: 环境信息收集（OS/shell/工作区——环境块数据源）
+- **background.py**: 后台任务容器（BackgroundRunner——wait_all/wait_one/drain_results/tick）
+- **sandbox.py**: 沙箱执行器（Docker/Subprocess 回落；安全隔离）
+- **errors.py**: 结构化工具错误码单源（六码 TOOL_TIMEOUT/PERMISSION_DENIED/SANDBOX_BLOCKED/TOOL_CRASH/TOOL_CANCELLED/TOOL_INVALID_ARGS；ToolError 哨兵经 execute_parallel 异常映射产出结构化字典结果——机器路由旁路不进模型字节）
+- **invariants.py**: 运行时不变量双态 helper（默认 warn / DACH_STRICT_INVARIANTS 抛错）
+
+### LLM Layer
+
+- **adapter.py**: Protocol adapter for different LLM APIs (OpenAI Compatible, Responses, Claude)
+- **client.py**: Unified LLM client with retry logic
+- **media.py**: 协议媒体块构造与能力门控（PROTOCOL_MODALITIES/media_block/placeholder/官方 Token 估算）
+- **pricing.py**: Model pricing and cost tracking
+- **stream_parser.py**: SSE stream parsing for different protocols
+- **fallback.py**: 供应商回落（主供应商失败 → 备选供应商）
+
+### Orch Layer
+
+> **2026-10-21 B4 标注**：本节至 CLI Layer 为 S3 分层迁移前的手写说明。
+> 当前实际位置以顶部生成树为准：通用编排在 `orch/`，产品编排在
+> `product/orch/`，服务契约在 `product/api/`，展示在 `product/cli/`；
+> 飞书通知工具在 `product/tools/packs/feishu_notify/`（入站渠道已归档）。
+> 下方旧路径仅作历史参考，不得作为接入依据。
+
+- **session.py**: Session management with cache-friendly design
+- **config.py**: 配置加载——两级来源（2026-10-03：本地级 ./.deeparche/ + 用户级
+  ~/.deeparche/——首个“有配置”的层即工作区（来源唯一）、无向上扫描）
+  + 模型能力表 + 运行时配置
+- **providers.py**: 供应商管理（load_providers / resolve_api_key / select_model / rebuild_llm）
+- **hooks_loader.py**: 配置级 hook 加载器（2026-08-16 A2——toml [hooks] paths
+  与 agent.toml [agent] hooks 的 importlib 加载；失败显式报错）
+- **assembly.py**: 装配服务——`assemble_session(AssemblyConfig) → AssemblyResult`
+  （CLI/TUI 同一入口；tools_description 装配期一次——缓存安全；subagent 工具
+  注册经 `subagent_tool_register` 回调注入——orch 零依赖 builtin）
+- **actions.py**: 动作服务——业务命令实现（`cmd_*`，CommandContext 权威定义）
+  + `rebuild_context_for_resume`（/sessions resume 核心逻辑——CLI/TUI 共用）
+- **agents.py**: 智能体预设——发现/加载/`AgentCatalog`（命令边界 refresh/resolve）/
+  `apply_preset`；identity 固定 system；workspace context 走 user 通道；
+  内置 `product/agents/builder`（创建 Agent/Tool/Channel）；提示词单源
+  （`FRAMEWORK_PROMPT` / `TOOLS_DESCRIPTION`）
+- **subagent.py**: 子代理调度——配置解析/配额/审批 pending 通道/生命周期工具
+  （`subagent_wait/status/cancel/session/list/cancel_all`——
+   管理工具集 7 件——2026-08-19）/`parse_subagent_policy`（wait_timeout 配置化）
+- **revert.py**: 回滚——文件快照逐轮恢复/`revert_stack` 软回退/`record_turn_snapshot`
+- **checkpoint.py**: git 快照仓库（`SnapshotRepo`——基线/检查点/变更文件提取）
+- ~~mcp.py / skills.py~~：**2026-08-24 已迁 builtin/**（builtin 独立工具域——方案 C 定稿）——本节不再包含；见 Builtin Tools 节
+- **instructions.py**: 指令加载与文件监视（Kilo SystemContext 同构）——AGENTS.md
+  新会话注入 system（baseline）；变更检测 → 轻量提醒追加对话流（内容不注入、
+  不修改 system）；记忆文件（md）同样监视。模型用现有文件工具读写记忆文件
+  （人类可读、跨会话持久，对齐 MiMo-Code data/memory）
+- **bootstrap.py**: Agent composition root — `build_agent()` assembles LLM/tools/session/
+  context/loop/MCP/skills/cost into a runnable `AgentComponents`. CLI 及其他入口
+  复用此装配，不重复组装。内置工具注册通过 `register_tools` 回调注入
+  （orch 不依赖 builtin 层，保持分层规则）。默认审批决策见 `default_safety_checker()`
+  （策略闭包在 orch/approval.py）。
+
+### API Layer（展示服务——2026-08-05 四层架构落地）
+
+- **events.py**: 展示事件协议——`DisplayEvent`（reasoning/text/tool_call/tool_result/
+  confirm_request/done/error + reasoning_end 标记）——展示层唯一消费契约
+- **stream.py**: 统一流式消费器——`StreamSession(loop, input)` 迭代产出 DisplayEvent
+  （EnvDetailsFilter 过滤/工具计时/消息收集/结束提醒——CLI/TUI 共用（子代理成本独立记账——2026-08-19），
+  消除双展示各自实现的事件消费逻辑）
+- **orch/log.py**（2026-10-21 由 core 迁入）: 会话消息日志——`SessionLog`（统一 reasoning_content 字段——
+  /revert /sessions resume /save /checkpoint 数据源）
+- **commands.py**: 业务命令注册表——`CommandRegistry`/`CommandContext`（业务
+  命令动作集中：/agent /revert /sessions（list|resume|show|rename|copy|delete） /save /provider /model
+  /thinking /checkpoint /fork 等；**命令数权威口径 = register_commands 注册数**
+  ——`check_doc_drift.py` 机械校验，此处不写死数字）；`emit(text, level)` 语义级反馈——展示层着色；
+  confirm/select/render_history 经回调注入（api 零依赖展示层）
+- **approval.py → 已迁 orch/approval.py**（2026-08-26 权限最终精简——规则集
+  构建 + make_checker 策略闭包 + 审计编排归编排层；api 层不再含审批业务）
+- **media.py**: 媒体附件（media_capabilities / build_media_parts——CLI --image/--audio/--video）
+- **turn.py**: 回合收尾服务——`prepare_turn`（软回退永久化）/`finalize_turn`
+  （消息入库/轮次快照/自动标题/会话保存；取消轮次仅入 user）
+- **contract.py**: 渲染安全契约——事件内容一律视为不可信：CLI ANSI 原样安全；
+  TUI markup 拼接前 `escape_markup()`（MarkupError 防护）；`truncate` 资源防护
+
+### CLI Layer
+
+- **main.py**: CLI entry and REPL loop（命令分发经 api 注册表——业务命令；
+  本地命令 /clear /display /exit /q /quit /t（/N 为 /t N 快捷）保留；
+  /help /verbose /cost-display 已收编到注册表；
+  detach 等待策略——主回合结束、后台子代理继续）
+- **renderer.py**: Display rendering for real-time and history（直接消费 StreamEvent
+  事件流——2026-09-10 起不再继承已删除的 DisplayBackend；reasoning 全文 dim + thought (N chars) 摘要）
+- **commands.py**: 本地命令（print_help——由 LOCAL_COMMANDS 表 + 注册表派生 / handle_transcript）
+- **colors.py**: ANSI 颜色常量单源（2026-08-14 P3 边角——DIM/BOLD/CYAN/GREEN/
+  YELLOW/RED/RESET 此前在 commands/renderer/main/picker 四文件重复；其余
+  文件 re-export 保持既有导入路径兼容）
+- **picker.py**: 交互选择器（interactive_select——/provider /model /agent 无参弹出；`/sessions resume <view>` 无 id 时在视图内选择）
+- **auth.py**: API 密钥快速配置向导（2026-08-15——`config auth [--target local|user]`
+  两级写入；密钥零回显、幂等；非 tty 降级 input 不阻塞）
+- **prompts.py**: 命令清单单源说明（注册表 command_names() + cli/commands.LOCAL_COMMANDS
+  ——补全/帮助派生自同一来源）
+
+### TUI Layer（2026-08-16 归档 code/archived/tui/——冻结重设计，发行包不含）
+
+重做时取回：与 CLI 共用装配/命令/回合收尾（api 层），textual 依赖随重做加回。
+
+### Builtin Tools
+
+- **file_tools.py**: File operations (read, write, edit, grep, glob——媒体编码单源 core.media)
+- **shell_tool.py**: Shell command execution with safety checks（沙箱可插拔——
+  沙箱版/直连版单一注册语义）
+- **subagent_tool.py**: subagent 工具族（7 件——2026-08-19 管理工具集；结果格式化
+  单源委托 orch.SubAgentManager.format_result）
+- **minimal_subagent.py**: 极简子代理执行器（通道一——仅依赖内核；嵌套能力恒存在
+  （无 allow_nested）+ max_total 每节点一份；2026-09-10 / S2 2026-11-30）
+- **mcp.py / skills.py**: MCP 客户端管理 / Skill 发现与工具（2026-08-24 自 orch 迁入）
+- **model_info_tool.py**: 模型目录查询（供应商/模型/档位/成本/能力——[subagent] allow_model_change 相关）
+- **persistent_tool.py**: 持久化注入管理（persistent_list/add/set/show/remove）
+- **repo_map.py**: 项目代码符号地图（AST + PageRank——2026-09-10 自 core 迁入）；
+  工作区目录遍历复用 `file_tools.WorkspaceScanPolicy`（与 code_index 同源）
+- **shell_manual.py / recall_tool.py / todo_tool.py / webfetch_tool.py**: 操作手册/记忆检索/任务清单/URL 抓取
+- **registry.py**: 内置工具全集注册（CLI/TUI 单一事实源）
+
+## 术语约束（Terminology Contract）
+
+统一推理内容相关术语，防止"双名称"导致的维护性崩塌（历史教训：
+`reasoning`/`thinking` 混用曾造成流式推理事件在链路中静默丢失）。
+
+### 依据（参考项目官方表述）
+
+| 参考项目 | 协议层（供应商字段） | 内部数据模型 |
+|---|---|---|
+| DeepSeek-Reasonix | `reasoning_content`（API 字段） | `ReasoningContent`（Go 结构体字段） |
+| kilocode | `reasoning_content` / `reasoning_text`（协议） | `type: "reasoning"`（内部消息模型） |
+| MiMo-Code | `reasoning_content`（round-trip 必需字段） | — |
+| Anthropic（协议特有） | `thinking`（blocks / thinking_delta / thinking 参数） | — |
+
+**结论**：`reasoning` 是统一术语；`thinking` 是 Anthropic 协议特有命名。
+
+### 约束规则
+
+| 层 | 规则 | 示例 |
+|---|---|---|
+| **统一事件契约** | 事件类型一律 `"reasoning"` | `StreamEvent(type="reasoning", delta=...)`；`loop` 对外只产 `"reasoning"` |
+| **数据层** | Turn part type 一律 `"reasoning"` | `Part(type="reasoning", text=...)` |
+| **协议层（源字段）** | 供应商字段名原样保留，不出现在统一契约 | `reasoning_content`（兼容协议）、`thinking` / `thinking_delta`（Anthropic） |
+| **协议配置类** | `ThinkingConfig` 保留（对应协议 `thinking` 参数） | 仅 llm 层使用 |
+| **兼容输入** | 第三方 LLM 若产 `"thinking"` 事件，loop 接受并归一为 `"reasoning"` | `event.type in ("reasoning", "thinking")` |
+| **展示层** | 渲染方法命名 `reasoning_*` / `on_reasoning` | `renderer.reasoning_delta()` |
+| **内部变量** | 非契约的局部变量可自由命名（`thinking_buf` 等） | 不参与契约 |
+
+### 检查方式
+
+```bash
+# 契约点不应出现 "thinking"（协议源字段与兼容层除外）：
+#   event.type == "thinking" / type="thinking" / on_thinking / thinking_delta 等
+python scripts/check_terminology.py   # 如启用
+```
+
+## 提示词可配置性（Prompt Configurability）
+
+内置提示词全部可传入/可覆盖，分层职责：
+
+| 层 | 覆盖方式 | 可覆盖项 |
+|---|---|---|
+| 内核（core） | 构造参数 | `CompactionPolicy(summary_prompt=)`（摘要提示词）、`AgentLoop(messages=)`（压缩/doom loop/max_turns 反馈消息，见 `DEFAULT_LOOP_MESSAGES`） |
+| 编排（orch） | `BuildConfig` | `summary_prompt` / `loop_messages` / `env_block`（环境块模板，见 `DEFAULT_ENV_BLOCK`）/ `memory_note_template` / `instructions_template` / `reminder_templates`——build_agent 透传给内核 |
+| 展示（cli/tui） | `deeparche.toml [prompts]` 节 | `framework_prompt` / `tools_description`（覆盖内置默认——`FRAMEWORK_PROMPT` / `TOOLS_DESCRIPTION` 单源在 `orch/agents.py`，CLI/TUI 共用基座）及以上全部项 |
+
+规则：所有提示词为**装配期静态**（会话内 system 字节不变）——不破坏前缀缓存；`None` = 使用各层默认值（默认值与历史行为一致）。
+
+## 后台任务等待语义（wait_policy）
+
+| 策略 | 语义 | 使用方 |
+|---|---|---|
+| `wait_all`（引擎默认） | done 前等待全部后台任务完成并注入结果（主回合不空悬） | API 使用方显式选择 |
+| `detach`（展示默认） | done 直接返回——后台任务继续运行；结果由上层 drain（CLI 输入前 / TUI 每秒刷新）收集——打印 + `context.inject`（一次性——下轮模型可感知） | CLI/TUI（"主等待、子继续"） |
+
+## 审批事件通道（confirm_request——2026-08-26 最终精简）
+
+- 主代理工具审批：`confirm_request` 事件 → 展示层弹窗（CLI prompt_toolkit /
+  TUI 内联面板）→ 决策经 `loop.resolve_confirm` 三值回传（approve / deny /
+  remember——remember = 会话内同类放行——loop 持有缓存）
+- 子代理审批（2026-08-19 恒上浮——用户定稿）：pending 队列阻塞（子代理
+  线程）→ 父线程 tick 弹窗 → 决策经 `resolve_approval` 回传
+- 最小语义（2026-08-26 用户定稿）：**审批开关缺省关**——直接调用内核
+  （evaluate——无 checker）工具全部放行——开发者需要审批时显式开启
+  （permissions.toml `[approval] enabled = true`）并注入 checker
+- 职责分离（最终形态）：
+  - 内核（core/permission.py）：Resource/Rule 数据契约 + evaluate 纯匹配
+    （规则参数化 → allow/deny/None——未命中不落策略）——审批原语在 loop
+    （yield confirm_request → resolve_confirm）
+  - 编排（orch/approval.py）：规则集构建（来源层 permissions.toml + 默认
+    资源 pack）+ make_checker 策略闭包（资源级匹配 + 越界检查 + 未命中策略）
+    + 审计——注入 loop.safety_checker（loop 零权限知识——只有 ask 协议）
+  - 决策来源透明：内核不管同意/拒绝来自配置规则还是用户审批
+- 旧机制（状态机 request/pending/reply、request_permissions 工具、on-request
+  模式、多审批人、运行时写盘）已删除——不复活
+
+### 工作区根与资源规则（当前）
+
+```toml
+[workspace."D:/projects/app"]    # 信任工作区（键控登记；路径按绝对路径解析）
+name = "app"
+[permissions]
+rules_mode = "extend"            # extend（默认 pack + rules）| replace（仅 rules）
+rules = [
+  { action = "file_*", resource = "fs:**", effect = "allow" },
+  { action = "*", resource = "cmd:mkfs*", effect = "deny" },
+]
+```
+
+- **cmd 是前缀语义（非 glob）**：`cmd:foo` ≡ `cmd:foo*`；任意命令写 `cmd:*`；
+  `cmd:**` 永不命中——加载期点名告警。
+- **资源级裁决**：每个 Resource 独立匹配；同资源 deny > allow；跨资源
+  deny > ask > allow；规则顺序不是安全优先级。`Rule.effect` 只有 allow/deny。
+- **默认 pack**：action=`*` 的明确危险设备 fs 规则；安全目标不生成 deny。
+- **工作区 fs 编译**：`fs:**` 在 build_rules 编译期展开为每个信任根的
+  `fs:<root>/**`——根内命中、根外未命中；越界判定走同一 roots 集合。
+- **路径归一化**：生成 fs 资源前做 `//`、`.`、`..` 词法归一；相对路径必须
+  有 work_dir；不解析 symlink、不改变执行文本。
+
+## 工具契约（Tool Contract）
+
+- 工具执行函数必须返回字符串
+- **返回字符串以 `Error:` 开头 = 工具失败**（AgentLoop 据此判定 `tool_status="error"`）
+- 工具参数类型自动转换（字符串 → 整数/浮点数），见 `core/tools.py`
+
+## 能力双通道注册规范（2026-08-25 定稿——分离注册重建）
+
+**核心**：给模型的（工具）与给用户的（命令）是**两个独立数据结构、两条原生
+视图**——注册函数合一产出两者——可见性由注册位置显式决定——无派生无过滤。
+
+```python
+# core/tools.py——ToolDef（模型通道）与 CommandDef（用户通道）并列独立类
+registry.add(ToolDef(name="file_read", ...))            # → 模型视图（list_schemas）
+registry.add_command(CommandDef("/tools", "列表", h))    # → 用户视图（REPL /xxx——免审批）
+```
+
+| 通道 | 数据结构 | 入口 | 调用者 | 权限 |
+|------|---------|------|--------|------|
+| model | `ToolDef` | `list_schemas()` → tools 参数 | 模型 | 工具调用面；`risk_level`/`permission` 是风险/审查元数据（reviewer 参考），**不是**审批执行开关 |
+| command | `CommandDef` | `find_command()` → REPL /xxx | 用户 | **免审批**（用户明确调用） |
+
+**CommandDef 字段**：`name`（含 / 前缀）/ `help`（/help 展示）/ `handler(ctx, arg_str)`
+（ctx duck typing——不 import 上层——builtin 零依赖 api）/ `aliases`（并入查找表）。
+
+**ToolRegistry 命令方法**：`add_command`（**幂等替换**——同名覆盖不抛错——
+防重复装配/热重载）/ `find_command`（split 首词 + 小写 + 别名解析）/
+`list_commands`（按 name 去重排序）/ `command_names`（含别名——Tab 补全单源）。
+
+**ToolRegistry scope 替换**：`replace_scope(scope, register)`（2026-12-01）——
+`snapshot -> unregister_scope(scope) -> register(self) -> 失败 restore`。只替换
+该 scope 的**工具**；命令/别名归包注册（`RegistrationPlan`）管理。用于 MCP
+`mcp__<server>` 整组注册/重绑定：预期刷新不触发同名覆盖 warning，真正跨源
+同名仍由 `_insert` 可见；不得用它绕过包 registrar 的 commands/aliases 替换。
+
+**双视图洁净（硬契约）**：
+- 模型视图 = `_tools`（list_schemas 纯三字段 name/description/parameters——
+  **零命令零 meta**——缓存红线）
+- 用户视图 = `_commands`——命令独立存在（可无对应工具——如 /tools——
+  纯用户入口；工具可无对应命令——如 file_read——纯模型能力）
+- `clone` **零命令**（视图构建原语）；智能体/子代理消费端由
+  `CapabilitySetBuilder` 在该工具视图上注入命令层（always-on + 包命令），
+  不依赖 clone 复制命令
+- 共享函数是**显式选择**（命令 handler 闭包调工具 fn）——不是机制耦合
+
+**注册归属（同一注册表——builtin 10 + api 31 = 41；命令数权威口径 =
+register_commands 注册数，check_doc_drift.py 机械校验）**：
+- builtin 能力命令（10）：/tools（registry——独立实现）/notices（通知投影）/
+  code_index（代码索引）/todo（todo 清单）/skills（skills——薄封装 skill_list）/
+  persistent（persistent_tool——含 set/show/remove——handler 原在 api 迁入）/
+  mcp（mcp——薄封装 _cmd_dispatch）/subagent-cancel（subagent_tool——handler
+  原在 api 迁入）/goal（goal pack）/feishu（feishu_notify pack）——随工具
+  注册函数合一产出；/tools /notices 为 builtin 全局命令；hot_reload 工具由
+  product:hot_reload pack 提供，/reload 为 api 全局 always-on 命令。
+- api 业务命令（31）：`register_commands(scoped)`——always-on 层随每个
+  scoped registry 构建注入（0.50.0 Phase 3；不再装配后补注册 master）；
+  子代理 scoped registry 同样注入（工具级 invocation 不清命令）；子实例
+  全局 + 类型级 MCP 由 `agent_instance_loader` 以独立 manager 启停
+  （builder 不物化 MCP——无双启）
+- 展示本地命令（cli）：/clear /display /exit /q /quit /t（/N 为 /t N 快捷）
+
+**消费路径**：REPL 分发 = 当前 scoped `find_command`（单源——无 scan 兜底）；
+completer 补全 = 当前 scoped `command_names()`；`/tools` 显示当前 scoped
+（handler 经 ctx.tools——切换后反映当前能力集）。
+
+**判定标准（新增能力时的注册位置）**：
+- 模型执行任务需要 → 注册**工具**（参数化 schema；审批由 permissions.toml 规则决定）
+- 用户手动操作需要 → 注册**命令**（字符串参数——免审批）
+- 两者都需要 → 同一注册函数内分别注册（共享底层函数——显式选择）
+- 都不要 → 不注册
+
+**废弃机制（不复活）**：ToolDef.meta 字段、api/command_sources.py
+（scan/merge/make_execute）、"command-only 工具"概念——一律不再使用。
+
+## 智能体能力管理（2026-08-25 定稿——tools 管理器统一）
+
+**核心**：智能体的能力面（哪些工具可见）由**声明式工具过滤 + 智能体级能力**
+表达——`AgentPreset.read_only`（2026-08-24 的"只读视图原语"）**已移除**
+（粗粒度按工具性质一刀切——plan 智能体连计划文件都写不了——设计缺陷）。
+`ToolDef.read_only` 保留（工具性质标注——非权限字段）。
+
+**智能体级能力面（agent.toml）**：
+
+```toml
+[agent]
+name = "plan"
+tools = ["tools/plan_writer/tool.toml"]   # 智能体级专用工具（仅此智能体可见）
+
+[tools.policy]                              # 工具面策略（六字段——工具级过滤）
+only_tools = ["file_read", "file_grep"]      # 缺省=全部；[]=空集
+exclude_tools = ["file_write", "shell_execute"]
+```
+
+- **工具面策略**：global / agent / 子代理同构 `[tools.policy]` 六字段；先合并为
+  单一 effective policy（only 交集 / exclude 并集 / exclude 胜出）。资源/包级
+  在注册前整包跳过（命令随包）；工具级视图构建 = `CapabilitySetBuilder`
+  （`agent_tools_view` 为兼容包装——内部同一构建器；只有 only/exclude，无自动保留）。
+- **智能体级能力（0.50.0 Phase 3）**：`[agent] skills/tools/mcp`（相对
+  agent.toml）先作为**定义**进入定义池；每个 agent 状态由
+  `CapabilitySetBuilder(effective policy)` 构建**一份 scoped registry**——
+  包拒绝 -> 整包工具/命令不注册、MCP 不连接；准入 -> 完整能力。
+  scoped registry 是唯一消费源（REPL/API/动作/`/tools` 均读它）；master
+  只作定义池/诊断，不承载运行期 MCP/技能/子代理注册。
+- **注册/卸载顺序**：切换时先卸载上一预设的智能体级定义/技能目录，再构建
+  当前 scoped registry（旧工具不得进入新能力集）。
+- **热重载事务（2026-12-01）**：源仍只有 `tools` / `mcp`。`tools` 源刷新在
+  work clone 上经 `RegistrationPlan` 按包原子替换 tools+commands+aliases，
+  包删除/改名由 catalog 退役；`mcp` 源把 `MCPManager` rebind 到 work clone 再
+  aggregate（start/stop/restart/sync 全部作用于 work），成功提交后 manager
+  指回原表；失败不提交 work，但清理原表受影响的 `mcp__<server>` scope，
+  保证 registry/session 一致、无 stale 工具。global 与当前 agent 同名 server
+  按 agent 覆盖 global（global 同名项让位、旧 owner 清理）并 warning；
+  agent→agent 同名切换则在当前 agent sync 前先停旧 agent owner/session，
+  由当前 agent 接管，不产生 "already running"。
+
+**plan 智能体范式（2026-08-25 重建）**：计划制定 = 纯构建——`exclude_tools`
+写工具黑名单（不碰工作区）+ 智能体级 `plan_writer` 专用工具（唯一写通道——
+路径硬约束 `.deeparche/plans/`——realpath 前缀校验）——批准后**提醒用户自行
+切换执行智能体**（不自动切换——切换决策权归用户）——计划文件是交接资产。
+
+## 工作区边界与回滚（Workspace & Checkpoint）
+
+### 工作区边界（默认只允许工作区内）
+
+- `file_tools` 路径守卫：resolve + 前缀检查——**工作区外访问默认拒绝**（安全默认）
+- **工作区外访问需申请**：配置 `SafetyPolicy` confirm 规则放行特定路径
+  （`deeparche.toml [safety]` + `PermissionRule(level="confirm")` → 工具调用需用户确认，见 confirm_request 事件）
+
+### 代码回滚（git 快照仓库，对齐 Kilo Snapshot 服务）
+
+- **原理**：独立快照仓库（`--git-dir .deeparche/snapshot/` + `--work-tree {work_dir}`）——
+  用户 `.git`（index/HEAD/stash）**零操作**；用户项目无需是 git 仓库
+- **基线**：会话开始记录工作区状态（`SnapshotRepo.baseline()`）
+- **检查点**：`/checkpoint` 命令记录（`SnapshotRepo.checkpoint()`）
+- **回滚**：`/revert both|context|files [n|检查点]` 恢复代码/上下文
+  （`status` 只读、`undo` 按栈条目 scope 撤销）——**优先用逐轮快照 git diff 恢复
+  该轮改过的文件**（`record_turn_snapshot` 记录每轮变更，含 file_write/file_edit/
+  shell 删除等——`orch/revert.py`）；消息中提取 path 仅是 fallback
+  （2026-08-05 审计：文档修正——代码比文档更先进），用户自己的修改不受影响
+- **非 git 环境**：检查点/回滚不可用（提示），会话持久化不受影响
+- 归属：`orch/revert.py` + `orch/checkpoint.py`（编排层）；内核零改动
+
+### 多模态媒体能力（2026-08-01 定版，真实端点实测）
+
+- **配置**：`[models."<模型名>"] modalities = ["text", "image", "audio", "video"]`（模型级能力；
+  解析链：CLI > 具体模型 > 通配 > 内置 `MODEL_MODALITIES` 能力表 > 保守纯文本）；
+  视频参数 `video_fps` / `video_resolution`（MiMo 官方：fps 默认 2 范围 [0.1,10]）
+- **双层门控**：模型模态 ∩ 协议模态（`llm/media.py` `PROTOCOL_MODALITIES` 实测表）→
+  支持则真媒体块，否则占位文本——非法块永不达 API，上下文永不损坏
+- **实测能力矩阵**（2026-08-01 三轮 30 用例真实 MiMo 端点）：
+  | 模态 | compatible(/v1) | responses | claude(/anthropic) |
+  |------|----------------|-----------|--------------------|
+  | 图片 | ✓ image_url | ✓ 仅标准 input_image | ✓ 仅标准 image 块 |
+  | 音频 | ✓ input_audio（data 承载 URL/dataURL） | ✗ 400 拒绝 | ✗ 静默忽略（必须门控） |
+  | 视频 | ✓ video_url（fps/media_resolution） | ✗ 400 拒绝 | ✗ 静默忽略（必须门控） |
+  **等协议/模型厂商扩展支持后**：更新 `PROTOCOL_MODALITIES` 表与对应 wire 构造即可启用
+- **媒体传入**：CLI `--image/--audio/--video <路径|URL>`（本地文件自动 base64 编码，
+  官方限制 base64 ≤50MB；公网 URL 直传）；输入框路径粘贴检测仅提示不自动注入
+- **持久化与切换**：Part 存完整媒体（media_url/media_base64/media_path/mime_type）→
+  模型切换后序列化时按新模型重新门控（自动恢复/再次占位）；回滚/快照无损
+- **压缩安全**：媒体 base64 不进入摘要请求（`[Attached <mime>: <name>]` 留痕）；
+  媒体 token 计入压缩预算（base64 长度保守估算，core 零依赖）
+- **缓存安全**：媒体在 user 消息（不在 system 前缀）；同模型同会话序列化确定性；
+  模态声明绝不注入 system（防止切换模型破坏前缀缓存）；实测媒体请求缓存命中正常
+- **职责**：`core/media.py`（MIME/格式知识，零依赖）→ `llm/media.py`（协议块/门控/估算）
+  → `adapter.py`（三协议接入）→ `context.py`（组装）→ `cli/main.py`（入口）
+
+## Verification
+
+Run dependency checks:
+```bash
+python code/deeparche/scripts/check_dependencies.py   # 层依赖规则（含 api/tui）
+python code/deeparche/scripts/check_terminology.py    # 术语一致性（reasoning 统一）
+python code/deeparche/scripts/check_feature_tree.py   # 功能实现树漂移检测（生成区与代码一致）
+```
+
+Test suites（tests/ 目录——**193 个测试套件 + 21 个检查脚本 = 214 项**全量回归，`run_all_tests.py` / `run_all_tests.ps1` 一键；数字以 `run_all_tests.py` 实测为准——2026-12-02 校准）：
+```bash
+python code/deeparche/tests/test_api.py               # api 层（展示服务）
+python code/deeparche/tests/test_subagent.py          # 子代理
+python code/deeparche/tests/test_subagent_persistence.py  # 有状态子代理（9 项）
+python code/deeparche/tests/test_loop_unit.py         # 内核循环
+# ... 其余套件（imports/functionality/approval/background/agents 等）
+```
+
+Import tests:
+```python
+import deeparche.core.types
+import deeparche.llm.adapter
+import deeparche.orch.session
+import deeparche.product.api
+import deeparche.product.cli.main
+```

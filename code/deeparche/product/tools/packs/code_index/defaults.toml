@@ -1,0 +1,25 @@
+# code_index 默认值单源（entry.py 读取；勿在别处硬编码默认值）
+#
+# base_url / model / api_key 必须由用户在 deeparche.toml [tools.code_index] 显式配置
+# （无默认端点——不猜测用户的服务）；以下为可调工程参数默认值。
+
+index_dir = ".deeparche/code_index"   # 索引目录（相对 work_dir；产品约定位置）
+chunk_lines = 60                      # 每块行数
+chunk_overlap = 10                    # 相邻块重叠行数
+dimension = 0                         # 向量维度（**0/缺省 = 从模型自动检测**；
+                                      # 填正数则强制校验——与模型实际维度不一致即报错）
+batch = 16                            # embedding 单请求条数
+top_k = 5                             # query 默认返回条数
+min_score = 0.0                       # 相似度下限（0..1）
+max_file_bytes = 200000               # 单文件大小上限（超出跳过——计数可见）
+max_chunks = 8000                     # 块数上限（超出即报错——不静默截断；2026-10-15
+                                      # 由 5000 上调：本仓库含 .tasks/archive 为 5777 块，
+                                      # 8000 使其开箱可用且仍在 1 万块安全查询区）
+timeout_s = 60                        # 单次 embedding 请求超时（秒）
+lock_timeout_s = 30.0                 # index/reset 跨进程锁等待上限（秒）
+include = [                           # 扫描范围（glob——默认代码/文档类）
+  "*.py", "*.pyi", "*.md", "*.toml", "*.cfg", "*.ini",
+  "*.ts", "*.tsx", "*.js", "*.jsx", "*.go", "*.rs", "*.java",
+  "*.c", "*.h", "*.cpp", "*.hpp", "*.sh", "*.ps1", "*.sql", "*.yaml", "*.yml",
+]
+exclude = []                          # 追加排除（glob；默认空——skip 目录另见产品约定）

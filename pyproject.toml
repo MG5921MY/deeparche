@@ -1,0 +1,172 @@
+# DeepArche 项目配置（uv 管理器——与 requirements.txt 同源）
+#
+# 使用（uv 用户）：
+#   uv sync                  # 创建 .venv 并安装依赖（按本文件 + uv.lock）
+#   uv run python -m deeparche.product.cli.main   # 启动 CLI（开发目录）
+#
+# 展示层（2026-10-01）：`webui` / `desktop` 已**封存归档**（`code/archived/`，
+# 发行包不含）；主线展示层 = `product/cli`（唯一官方层）
+# （DSH 宿主内桥接）+ `product/feishu`（异步渠道）。恢复步骤见各归档目录
+# 的 `RESTORE.md`。归档同时摘除：`deeparche web` 子命令 + 前端接线守卫 + 相关测试。
+#
+# 使用（pip + python 用户）：
+#   pip install -r requirements.txt
+#   python -m deeparche.product.cli.main
+#
+# 打包分发：
+#   uv build                    # 产出 dist/*.whl + sdist
+#   安装后入口：deeparche 命令 / python -m deeparche.product.cli.main
+# 版本由 Git tag / GitHub Release 表示；当前尚未发布到公网 PyPI；详见 RELEASE_POLICY.md。
+#
+# 版本策略：依赖与 requirements.txt 保持完全一致（== 精确锁定）。
+# 升级：改两处版本号 → uv lock 重新生成 → 两环境（python311/根）验证。
+# TUI（2026-08-16 归档 code/archived/tui）——textual 依赖随重做加回。
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "code/deeparche/__init__.py"
+
+[project]
+name = "deeparche"
+# 版本单一来源（2026-08-17——hatchling 动态：从 code/deeparche/__init__.py
+# 的 __version__ 读取——构建 METADATA 与包内同源；升级只改 __init__.py）
+dynamic = ["version"]
+description = "教学级 AI Agent Harness（平台/产品分层：core/llm/orch/builtin + product；官方 SDK 协议委托）"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Yang Mingguang" }]
+requires-python = ">=3.10"
+dependencies = [
+    # 官方 SDK（协议层委托官方）
+    "openai==2.52.0",
+    "anthropic==0.120.2",
+    "mcp==2.0.0",
+    # 判别型模型（TypeSafe Jev / Laya 的 /v1/systemone 契约）
+    "typesafe-sdk==0.7.4",
+    # 基础库
+    "pydantic==2.13.4",
+    "httpx==0.28.1",
+    "jsonschema==4.26.0",
+    # Python <3.11 的 tomllib 回退（requires-python >=3.10；3.11+ 用内置）
+    "tomli==2.4.1; python_version < \"3.11\"",
+    # 交互
+    "prompt-toolkit==3.0.53",
+    "rich==15.0.0",
+    # 命令选择框显示宽度（cli/picker.py 直接使用）
+    "wcwidth==0.8.2",
+    # 启动台 wordmark（纯展示；懒加载——非 TTY/quiet 不 import）
+    "pyfiglet==1.0.4",
+    # 媒体（剪贴板图片粘贴——Ctrl+V 位图读取，Windows ImageGrab）
+    "pillow==12.3.0",
+    # 音频转 Ogg/Opus（飞书原生 audio 消息；默认能力，非 optional extra）
+    "av==17.1.0",
+    # 命令面 parser（OUT-000316）：tree-sitter + language pack
+    # （bash/powershell grammar；MIT/Apache；cp310+ 三端 wheel 已核）
+    "tree-sitter==0.25.2",
+    "tree-sitter-language-pack==0.13.0",
+    # code_index FAISS FlatIP sidecar（精确 cosine 加速；可删除重建）
+    "faiss-cpu==1.15.1",
+]
+
+# optional-dependencies：2026-10-01 随「webui/desktop 展示层归档」**清空**——
+# 原 `desktop`（桌面 WebView 壳依赖）/ `desktop-build`（PyInstaller）两个 extra
+# 只服务已归档的 `code/archived/desktop/`（恢复时按 RESTORE.md §2.1 加回，
+# 依赖钉死版本号见该文件）。
+
+# 开发依赖（PEP 735 dependency-groups——uv 原生；**不进 wheel/sdist**）。
+# 2026-10-11（用户裁定"按最小集纳管 ruff"）：ruff 此前**既非依赖也非环境内工具**，
+# 只在历史闸门口径里靠 `uvx ruff` 临时跑 ⇒ 事实上停用。现在正式纳管：
+# 锁版本（规则集随版本漂移——同代码在 0.16.9 与更早口径下命中数差异极大）。
+[dependency-groups]
+dev = ["ruff==0.17.0"]
+
+[tool.ruff]
+# 与 requires-python >=3.10 一致
+target-version = "py310"
+# 只查**生产面**：测试（含故意导入以验证可解析的 test_imports.py）、已归档层、
+# 示例/临时/构建产物不纳入（噪声源；`__init__.py` 的 re-export 也在此列之外——
+# 本配置未启用 F401，故无需 per-file-ignores）。
+exclude = [
+    "code/archived",
+    "code/deeparche/tests",
+    "code/deeparche/examples",
+    ".tmp",
+    ".kilo",
+    "dist",
+    ".venv",
+]
+
+[tool.ruff.lint]
+# **最小集**（2026-10-11 用户裁定）：只启用"语言/机械层"的三类真问题——
+# F811 重复定义（单源纪律的机械兜底；本项目历史上抓到过 runtime.py 并行批重复定义，
+#   本次又抓到 approval_ui.py 两处局部 import 遮蔽模块级符号）
+# F821 未定义名（运行时 NameError 的静态防线）
+# F841 未使用变量（"算了却没用上"——漏接线/半成品的线索）
+# **不启用**：默认全量在净树上实测 1991 项，其中大量是本项目未采纳的风格建议
+# （UP/B/PERF/PL/RUF）与"故意为之"的导入 ⇒ 噪声淹没信号（这正是它当年被停用的原因）。
+select = ["F811", "F821", "F841"]
+
+[project.scripts]
+# CLI 统一入口（2026-08-16——ROADMAP A7 落地）：pip 安装后 deeparche 直接启动
+# 2026-09-12（平台/产品分层）：入口随产品层归位（product/cli）
+deeparche = "deeparche.product.cli.main:main"
+
+[project.urls]
+# 官方公开仓库地址为已确认值；
+# 不得因 Private/公网未授权/发布准备阶段改为无效占位域名或其它占位地址。
+Homepage = "https://github.com/MG5921MY/deeparche"
+Repository = "https://github.com/MG5921MY/deeparche"
+Issues = "https://github.com/MG5921MY/deeparche/issues"
+
+[tool.hatch.build]
+# 打包排除：测试套件（完整见仓库）/ 运行时数据目录（会话/记忆/快照）/
+# 开发脚本（回归/漂移检查——仓库内运行；2026-09-10 用户评测：此前随包
+# 分发但依赖 tests 目录，文档与实际不符）
+exclude = [
+    "code/deeparche/tests",
+    "code/deeparche/.deeparche",
+    "code/deeparche/examples/.deeparche",
+    "code/deeparche/scripts",
+    # 2026-09-29（0.29.1 发行准备）：**开发产物不入发行包**——
+    # 截图抓图（根级 `*.png`、`wui7de-shots/`）无发行价值；且 sdist 会把
+    # **未跟踪**文件一并打包（实测：并行会话的临时图片 `pelican-*.png`
+    # 混进了 0.29.1 的 sdist，+482KB）→ 显式排除，让发行内容可预期。
+    # 包内（code/deeparche）无任何图片资源（实测 0 个）——排除不影响 wheel。
+    "*.png",
+    "wui7de-shots",
+]
+
+[tool.hatch.build.targets.wheel]
+# 2026-10-01（多构建发行）：本文件的 wheel 目标 = **`deeparche`（产品档）**，
+# 与 `code/deeparche/dist.toml` 的声明**逐条对齐**（`scripts/check_dist_manifest.py`
+# 机械核对——A7 判据）。它只服务**开发期**的 `uv build` / 可编辑安装；
+# **发行**请用 `python scripts/build_dists.py`（按 dist.toml 产出全部 wheel，
+# 含 `deeparche-platform`）。
+#
+# 为什么不是整装：发行档 = 两档（platform / product），文件所有权不重叠
+# （原则①）⇒ 顶层 `deeparche/__init__.py` 与包根数据归 `deeparche-platform`
+# （归属裁定见文件顶部的内部维护者映射），产品档不得含它们。
+# 数据落位（模板 / 协议规范）**已移入 `code/deeparche/dist.toml` 的 `[sources]`**
+# ——避免"两份清单"漂移。
+only-include = ["code/deeparche/product"]
+sources = ["code"]
+
+[tool.hatch.build.targets.sdist]
+# 2026-09-29（用户口径）：**发行包 = 代码 + 必需配置**，项目级文件（项目记忆、
+# 历史归档（v1 `archive/` 已移出，见备份分支）、开发文档、截图抓图…）留在仓库、不进包。
+# 2026-10-01：sdist = **仓库源码快照**（不是某个 dist 的产物）——`only-include`
+# 覆盖两个 dist 的全部源与构建描述，使其可自洽重建（`build_dists.py` 随包）。
+only-include = [
+    "code/deeparche",          # 唯一代码树（含 dist.toml 发行声明 + examples/ 示例资产源）
+    "docs/协议规范",            # `[sources]` 映射的源（协议文档随平台档）
+    "pyproject.toml",          # 构建描述（必需）
+    "README.md",               # 包首页
+    "LICENSE",                 # 许可证全文（PEP 639 License-File）
+]
+
+[tool.uv]
+package = true  # 打包开启——uv build 可用；发布策略见 RELEASE_POLICY.md

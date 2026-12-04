@@ -1,0 +1,20 @@
+# goal —— 产品包 manifest（P3；扫描约定见 product/tools/registry.py::_load_product_packs）
+#
+# 约定（与其余 pack 同源）：
+# - name 必须等于目录名（goal）——不一致即失败（fail-visible）；
+# - enabled=false → 本包不注册（总闸 [tools] product_packs=false → 全部不注册）；
+# - description = 工具 schema 的稳定描述（无版本号/无动态数量——缓存红线）。
+# - name = namespace/owner_key（必须与目录名一致）
+# - prefix = false|true（默认 false；内部 pack 必须 false）
+# - tools = prefix=false 最终名 / prefix=true local name（不得为空）
+# - commands = 本包命令（/name；参与全局冲突检测）
+# - config_requires = scoped 视图额外需要的 [tools] 子表（可空）
+[tool]
+name = "goal"
+prefix = false
+tools = ["goal_set", "goal_status", "goal_update", "goal_pause", "goal_resume", "goal_done", "tools_audit"]
+commands = ["/goal"]
+config_requires = []
+description = "会话级目标状态机：建立/查看/暂停/唤醒/结项/修改目标，并**自动执行治理闸门**（轮次上限、成本上限、连续无进展 ⇒ 越界即暂停）。预算是用户经 /goal 命令给的上限，模型不能自行放宽；唤醒同样由用户驱动；用户可 `/goal lock` 锁定目标——此后模型不得修改/变更/关闭（暂停与推进不受限）。状态属本会话（/sessions resume 恢复、/fork 复制、/new 无目标）。"
+entry = "entry.py:register"
+enabled = true

@@ -1,0 +1,1272 @@
+"""
+上下文压缩模块，支持基于 LLM 的摘要
+
+本模块提供上下文压缩功能，通过 LLM 摘要减少 Token 使用量；摘要失败时 fail-closed。
+
+设计原理：
+- 智能压缩策略：保留系统消息、小用户消息、最近尾部
+- LLM 摘要：使用 LLM 生成结构化摘要
+- fail-closed：LLM 摘要失败/输出不可用时本次不压缩、不改上下文
+- 缓存诊断：分析缓存命中/未命中原因
+
+核心组件：
+- （缓存诊断工具未实现——2026-08-19 标注：历史设计残留，勿引用）
+- Summarizer：摘要协议，支持自定义摘要策略
+- LLMSummarizer：基于 LLM 的摘要实现
+- CompactionPolicy：上下文压缩策略
+
+压缩触发级别：
+- 50% 软压缩：置软压缩标志（防重复）——不执行压缩（无对外报告事件——
+    2026-08-19 注释修正）
+- 80% 硬压缩：执行 LLM 摘要，失败时本次不压缩（fail-closed）
+- 90% 强制压缩：跳过经济性检查
+
+保留策略（参考 Reasonix pinnedPrefixLen）：
+- 系统消息：始终保留
+- 小用户消息（≤1500 tokens）：逐字保留（用户事实不会因摘要丢失）
+- 之前的摘要：保留（不重新压缩）
+- 最近尾部：逐字保留
+
+使用场景：
+- 长对话的上下文压缩
+- Token 使用量控制
+- 缓存命中率分析
+- 自定义摘要策略
+
+注意事项：
+- 压缩策略会修改上下文，可能影响 Agent 行为
+- LLM 摘要可能失败，需要回退方案
+- 摘要失败由用户手动重试，不静默降级
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import os
+import warnings
+from typing import Any, Iterable
+
+from deeparche.core.inject_texts import inject_text
+from deeparche.core.token_estimate import estimate_turn_tokens
+from deeparche.core.types import Part, StreamEvent, Turn
+
+
+# ============================================================
+# 侧调用流式收集 + 无响应/连接挂起失败语义（0.44.4 CMP-2B）
+# ============================================================
+
+#: 供应商无响应/连接挂起阈值（秒）——单源。semantics = inactivity：
+#: 每收到任意 token/数据块重置，不累计总时长。摘要（LLMSummarizer /
+#: SystemModelSummarizer）、标题、审批 reviewer 共用。
+DEFAULT_NO_RESPONSE_TIMEOUT_S = 180.0
+
+
+class NoResponseTimeout(TimeoutError):
+    """供应商在 `no_response_timeout_s` 内没有返回任何数据块。"""
+
+
+class LLMStreamError(RuntimeError):
+    """LLM 流以 error 事件结束，或缺少 done 终态。"""
+
+
+def collect_stream(
+    events: Iterable[StreamEvent],
+) -> tuple[str, list[dict], Any, str, str]:
+    """同步收集事件 → `(content, tool_calls, usage, reasoning, finish_reason)`。
+
+    与 `LLMClient.complete()` 返回形状一致（侧调用可直接替换）。
+
+    inactivity 计时的**执行点**在传输层：`llm` 层把
+    `no_response_timeout_s` 作为**本次请求**的 SDK/httpx `timeout` 下发；
+    httpx 的 read timeout 是**每次 socket read** 的超时（收到任意 token/
+    数据块即重置），不是总 wall-clock ⇒ 持续返回 token 的长响应不会被
+    截断，连续无任何数据超过阈值才中止。本函数不自建事件级计时器（SSE
+    解析/缓冲会把“原始数据已到达”与“完整事件可见”分开；以事件时间判
+    无响应会产生假阳性），只负责失败映射与同步关闭。
+
+    Raises:
+        NoResponseTimeout: LLM 层把传输超时归类为 `no_response` error。
+        LLMStreamError: 其它 error 事件，或流结束但无 done 终态。
+    """
+    text: list[str] = []
+    reasoning: list[str] = []
+    tool_calls: list[dict] = []
+    usage: Any = None
+    finish_reason = ""
+    done = False
+    try:
+        for ev in events:
+            etype = getattr(ev, "type", "")
+            if etype == "text":
+                text.append(ev.delta or "")
+            elif etype in ("reasoning", "thinking"):
+                reasoning.append(ev.delta or "")
+            elif etype == "tool_call" and ev.tool_call:
+                tool_calls.append(ev.tool_call)
+            elif etype == "done":
+                usage = ev.usage
+                finish_reason = ev.finish_reason or ""
+                done = True
+                break
+            elif etype == "error":
+                extra = ev.extra or {}
+                if extra.get("no_response"):
+                    raise NoResponseTimeout(
+                        "供应商无响应/连接挂起——已中止请求"
+                        f"（{ev.delta or 'timeout'}）")
+                raise LLMStreamError(ev.delta or "LLM 流错误")
+        if not done:
+            raise LLMStreamError("LLM 流结束但缺少 done 终态")
+    finally:
+        # 同步中止：关闭事件源（LLMClient.stream → adapter stream →
+        # SDK stream.close()）——不留下后台继续读取/写事件的路径。
+        close = getattr(events, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001 —— close 失败不掩盖原始异常
+                pass
+    return "".join(text), tool_calls, usage, "".join(reasoning), finish_reason
+
+
+# ============================================================
+# 缓存诊断（2026-08-19：历史设计残留——未实现——删除预留节）
+# ============================================================
+
+# ============================================================
+# 摘要配置
+# ============================================================
+
+#: 压缩摘要轮的 **typed 标记**（CMP-2A）：存于 `Turn.kind` / 存储消息
+#: `kind`。识别不依赖任何文本标签；`build_messages` 只序列化 role/parts，
+#: 标记不进模型字节。
+COMPACTION_KIND = "compaction"
+
+#: 压缩摘要的结构化字段名（存储/展示共用——单源）。
+COMPACTION_FIELD = "compaction"
+
+#: 压缩来源枚举：新生成只允许 `model`；缺失/历史值统一显示 `unknown`。
+#: 不再生成或伪造 `auto` / `mechanical`。
+COMPACTION_SOURCES = frozenset({"model", "unknown"})
+
+
+def normalize_compaction_source(value: Any) -> str:
+    """来源归一（`model` / `unknown`）——生成、事件、展示共用单源。"""
+    return "model" if str(value or "") == "model" else "unknown"
+
+#: 压缩**结构性阻塞**的原因集（`_compact` 返回的第二元素——成功为空串）。
+#: **单源**：命令层文案表（`_COMPACT_SKIP_TEXT`）与它对齐（测试断言完整性），
+#: 避免"新增原因 ⇒ 静默落进兜底文案"。
+COMPACT_SKIP_REASONS = (
+    "no_turns",          # 轮次不足（< 2 条）
+    "nothing_older",     # 没有更早的内容可折叠（尾部覆盖全部）
+    "nothing_foldable",  # 可折叠内容为空（余下都是固定保留）
+    "below_economy",     # 可折叠内容过少（仅自动路径的经济性判断）
+    "summary_failed",    # 摘要器失败/输出不可用（fail-closed，不改上下文）
+)
+
+#: 原因 → **事实陈述**文案（**单源**——2026-10-18 自产品下沉 core）。
+#: 为什么在 core：原因是**本模块的枚举**（`COMPACT_SKIP_REASONS`），其标签
+#: 属本模块的契约；两处消费方（`/compact` 命令面 + 自动路径的越阈告警）
+#: 各写一份即漂移起点。措辞**中性、无前缀**（"未压缩："等前缀由消费方按
+#: 自己的语境加——命令面说"未压缩"、自动路径说"无法压缩"）。
+#: 判据（2026-10-16 用户裁定）：这是**事实陈述**，不是"你不需要压"的判断。
+COMPACT_SKIP_TEXT = {
+    "no_turns": "会话轮次不足 2 条（无内容可压）",
+    "nothing_older": "没有更早的内容可折叠（最后两条始终逐字保留）",
+    "nothing_foldable": "可折叠内容为空（余下的都是固定保留——小用户消息/既有摘要）",
+    "below_economy": "可折叠内容过少（仅自动路径的经济性判断；本命令不适用）",
+    "summary_failed": "摘要生成失败（模型未启用/异常/输出不可用）——本次未压缩，上下文未改动；可手动重试",
+}
+
+#: 摘要请求里**工具结果**的字符截断（`LLMSummarizer.summarize` 用）。
+#: 机制依据（为什么是 500）：工具结果动辄整文件/整日志（数十万字符），全量
+#: 进摘要请求会让"为了省上下文而发的摘要调用"自己先触顶；而摘要只需要结论
+#: ——500 字符 ≈ 十余行，足够容纳命令输出摘要、错误信息与关键片段。
+#: 2026-10-19（用户裁定）：500 → 4000——摘要质量直接依赖它看到多少原文；
+#: 500 字符过短会把"关键片段"也切掉（摘要在后续所有回合复用，损失被放大）。
+SUMMARY_TOOL_RESULT_MAX_CHARS = 4000
+
+#: 摘要请求里**文本消息**（assistant 推理+正文、user 正文）的字符截断。
+#: 机制依据（为什么是 1000）：与工具结果保持 1:2——工具原文冗余度高（重复
+#: 内容、进度行、日志），助手推理与用户原话信息密度更高；1000 字符 ≈ 一段
+#: 完整推理或一个较长的问题描述，超出部分多为粘贴的代码/日志（摘要的价值
+#: 在于要点而非原文）。
+#: 2026-10-19（用户裁定）：1000 → 8000（与工具结果保持 1:2）。
+SUMMARY_TEXT_MAX_CHARS = 8000
+
+
+@dataclasses.dataclass(frozen=True)
+class CompactionMark:
+    """压缩卡片的**结构化视图**（来自 typed `compaction` 字段——不解析文本）。"""
+
+    index: int          # 第 N 次压缩（缺失 → 0）
+    source: str         # "model" | "unknown"
+    body: str           # 纯摘要正文
+
+
+def compaction_mark(field: dict | None) -> CompactionMark | None:
+    """typed `compaction` 字段 → 卡片结构；无字段 → None（普通消息）。
+
+    展示层只认结构化字段：摘要正文来自 `field["summary"]`，不依赖任何
+    XML 标签或文本前缀。
+    """
+    if not isinstance(field, dict) or not field:
+        return None
+    try:
+        idx = int(field.get("index") or 0)
+    except (TypeError, ValueError):
+        idx = 0
+    return CompactionMark(
+        index=idx,
+        source=normalize_compaction_source(field.get("source")),
+        body=str(field.get("summary") or ""))
+
+
+def max_compaction_index(messages: list[dict]) -> int:
+    """存储中已有压缩标记的**最大 index**（0 = 无标记）——**序号单源**。
+
+    为什么必须从**存储**推导（D1 2026-10-18）：`CompactionPolicy._compaction_count`
+    是**内存计数**（`:580 = 0`），进程重建（`/sessions resume` / 重启）后归零 ⇒ 再次压缩
+    会**重复编号**（卡片出现两个 `#1`；按 index 定位/回滚错乱）。超长上下文会压
+    很多次 ⇒ 必须持久化口径。
+    """
+    best = 0
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        mk = compaction_mark(m.get(COMPACTION_FIELD))
+        if mk is not None and mk.index > best:
+            best = mk.index
+    return best
+
+
+def _is_compaction_turn(turn: Turn) -> bool:
+    """该 Turn 是否为**压缩摘要轮**（判定单源：typed `Turn.kind`）。
+
+    摘要轮存 `role="user"`——因为它**必须**进模型上下文（模型要看到摘要）；
+    但它**不是用户发言**，是系统生成的摘要。任何"数 user 消息"或"按消息流
+    下标定位"的逻辑都必须排除它（见 `_rounds_start` 与 `_compact` 的分区）。
+    """
+    return turn.role == "user" and turn.kind == COMPACTION_KIND
+
+
+def _rounds_start(turns: list[Turn], rounds: int) -> int:
+    """从末尾向前数 `rounds` 个**回合**边界，返回 tail 起点索引（下界用）。
+
+    "回合"以 **user 消息**为界（1 回合 = 一条 user 及其后的 assistant/tool
+    ——对齐 kilo/MiMo 的 tail_start_id 口径）。
+
+    不足 `rounds` 个回合 ⇒ 返回 `len(turns)`（**不设下界**，交给 region
+    判定）：此处若返回 0，会把整个会话都划进 tail ⇒ 压缩永久失效。
+
+    **压缩标记不计回合边界**（2026-10-18 根因修复）：标记存 `role="user"`
+    （它**必须**进模型上下文），但它**不是用户发言**。计入的后果（真实 CLI
+    实测 + 离线复现）：第 1 次压缩后 user 消息由 1 条变 2 条 ⇒
+    `_rounds_start(turns, 2)` **直接返回 0** ⇒ `region = []` ⇒
+    `nothing_older` ⇒ **第二次压缩结构性不可能**（实测 40 轮长跑只压到 #1，
+    ctx 仍涨到 97.0K/262.1K）。`tail_turns=1` 时同理使**第 1 次**就不可能
+    （单 user 回合 ⇒ 返回 0）。
+    ⇒ 修前**任何 `tail_turns` 取值都无法多次压缩**：`tail_turns=N` 恰好在第
+    N 次压缩后失效。修后 `tail_turns=2` 全程可用。
+
+    `_compact` 已在分区前剔除标记 ⇒ 本函数正常不会见到标记；此处保留跳过
+    分支作为**该判据自身的守卫**（防将来新增调用方绕过剔除）。
+    """
+    if rounds <= 0:
+        return len(turns)
+    seen = 0
+    for i in range(len(turns) - 1, -1, -1):
+        turn = turns[i]
+        if turn.role != "user":
+            continue
+        if _is_compaction_turn(turn):
+            continue                      # 标记不是用户发言——不占回合边界
+        seen += 1
+        if seen >= rounds:
+            return i
+    return len(turns)
+
+
+# 摘要系统提示词（0.43.0 PLAN-000004：标签化摘要模板）
+# `[GOAL]` / `[TODO]` 是**摘要标签**，不是 goal/todo 工具状态；本提示词只从
+# 待压缩对话内容提取，不读取、不注入任何工具状态。
+SUMMARY_SYSTEM_PROMPT = """你在压缩一个编程 Agent 的早期对话，以便节省上下文。
+摘要会与按策略逐字保留的用户发言、最近尾部一起继续使用；你只需覆盖被折叠的早期内容。
+
+输出规则：
+- 只输出有内容的标签；空标签必须省略；
+- 标签放在行首，格式严格为 [TAG]；
+- 用短句和条目，不要写散文；保留原始路径、ID、数字、错误码和命令原文；
+- 事实、推测、建议、未验证不得混写；已执行、执行失败、未执行不得混写；
+- 不确定的内容标为 [推测] 或 [未验证]，不得伪装成 [事实]；
+- 不得虚构对话中没有出现的动作、文件、命令、测试或结果。
+
+可用标签（按优先级排列；不要求全部出现）：
+[GOAL] 当前目标/意图（只从对话内容提取；不是 goal 工具状态）
+[TODO] 任务/子任务/状态；已完成可简写（只从对话内容提取；不是 todo 工具状态）
+[用户要求] 用户明确要求、禁止或边界
+[约束] 架构、缓存、能力、环境等约束
+[事实] 有证据支撑：文件、命令、测试、日志、代码位置
+[决策] 已做选择、理由、被否决方案
+[变更] 文件/接口/行为变化
+[文件] 关键路径、函数、行位置
+[命令] 运行过的命令、关键输出、退出码
+[错误] 错误、根因、修复、是否验证
+[已执行] 已真实完成并有结果
+[执行失败] 尝试过但失败；写失败点/原因
+[未执行] 已确认但尚未实施
+[推测] 未确认判断；不得写成事实
+[建议] 方案/建议；不自动等于已执行
+[未验证] 尚未验证的结论或范围
+[风险] 剩余风险、回归风险、环境风险
+[下一步] 最具体、可执行的下一步
+[等待决定] 明确等待用户决定的事项
+[需要信息] 缺少且阻塞继续的信息
+[偏离] 偏离目标/规则的发现
+[经验] 可复用的教训/规律
+
+重要：
+- [GOAL] / [TODO] 只是摘要标签，不是 goal/todo 工具的状态；不要读取、推测或注入任何工具状态。
+- 空标签省略；不要为了凑标签而编造内容。
+- 没有证据的信息写 [推测] 或 [未验证]，不要写 [事实]。
+- 保留原始路径、ID、数字、错误码和命令，不要改写。
+"""
+
+
+def _fold_weight(turn: Turn) -> int:
+    """折叠权重（**逐轮自身内容量**——排序专用，非预算判定）。
+
+    **口径单源 = `core/token_estimate.estimate_turn_tokens`**（2026-10-18 口径
+    修复）。三个消费方要的都是"**该轮自身占多少 token**"：
+
+    - tail 走向：保留该轮**要多花多少预算**（= 它自身的内容）；
+    - 折叠经济性：折掉该轮**能省多少**（= 它自身的内容）；
+    - pinned 判定：该用户消息**自身**是否够小。
+
+    ⇒ 权重必须是**逐轮内容量**，且同一列表内**量纲一致**（可比才可排序）。
+
+    此前"实计优先"读 Turn 上的调用级聚合——那只是该回合所有 LLM 调用
+    之和且只挂在回合末 assistant 上：某会话末轮权重实测 **2043260**
+    （≈ 该会话累计 2.0M），而它自身内容仅 ~40 token ⇒ 与其余轮估算值
+    **量纲不一致**，排序失去意义。UsageLedger 只保留真实计费，不再挂
+    Turn；逐轮权重只能 = 该轮自身内容量。
+
+    **不参与压缩触发**（触发只信 `CompactionPolicy.api_input`——真实实计）。
+    """
+    return estimate_turn_tokens(turn)
+
+
+class Summarizer:
+    """摘要协议——侧加载接口。
+
+    设计原理：
+    - 使用协议定义接口，支持自定义摘要策略
+    - 用户可以子类化实现自定义摘要逻辑
+    - 失败时返回 None，调用方 fail-closed
+
+    使用示例：
+        >>> class MySummarizer(Summarizer):
+        ...     def summarize(self, messages, instructions="") -> str | None:
+        ...         return "custom summary"
+
+    Capability flags（0.43.1）：
+    - `supports_session_prefix`：实现是否**实际消费** `session` 前缀。
+      默认 True 保留旧子类行为；明确忽略 `session` 的实现必须覆盖为 False
+      （否则 `last_compaction["injected"]` 会误报）。
+    - `supports_event_context`：实现是否接受 `event_context=` side-call
+      审计上下文。默认 False；core `LLMSummarizer` 为 True。
+    """
+
+    supports_session_prefix: bool = True
+    supports_event_context: bool = False
+
+    def summarize(self, messages: list[dict], instructions: str = "",
+                  *, session: dict | None = None,
+                  event_context: Any = None) -> str | None:
+        """生成摘要。
+
+        Args:
+            messages: 待摘要的消息列表
+            instructions: 额外指令
+            session: **会话真前缀**（注入式压缩）——`{"messages": [...],
+                "tools": [...]}`。提供时，摘要请求应**复用该前缀**（字节
+                不变 ⇒ 供应商缓存命中）；None ⇒ 隔离请求（旧行为）。
+                依据：deepseek-harness `summarizer.ts:25-31`（真前缀论证）
+                + codex `compact.rs`（"preserve cache"）。自定义实现可忽略。
+
+        Returns:
+            摘要文本；返回 None/空/非字符串即视为失败，_compact fail-closed，
+            不修改上下文。
+        """
+        return None
+
+
+#: 压缩域配置面 `[compaction] no_response_timeout_s` 使用模块顶部单源
+#: `DEFAULT_NO_RESPONSE_TIMEOUT_S`（0 非法，不是"不限"）。
+
+
+class LLMSummarizer(Summarizer):
+    """LLM 摘要器——默认实现。
+
+    设计原理：
+    - 调用 LLM 生成结构化摘要（参考 Reasonix summarySystemPrompt）
+    - 失败时返回 None，调用方 fail-closed
+    - 简化工具结果和助手消息以减少 Token 使用
+    - **inactivity 保护**：供应商连续 no_response_timeout_s 无任何数据
+      ⇒ 中止请求（SDK/httpx read timeout——每次数据块到达即重置）；
+      持续 token 不做 wall-clock 截断；不使用线程/future（无 detached 后台请求）
+
+    使用场景：
+    - 默认的摘要实现
+    - 需要高质量摘要的场景
+    """
+
+    # 0.43.1：本实现**不消费** session（自建独立摘要请求）；不得被
+    # 计为实际复用前缀。event_context 由 _compact 按调用传入。
+    supports_session_prefix = False
+    supports_event_context = True
+
+    def __init__(self, llm_client: Any, summary_prompt: str | None = None,
+                 no_response_timeout_s: float | None = None) -> None:
+        """使用 LLM 客户端初始化。
+
+        Args:
+            llm_client: 具有 stream() 方法的客户端
+            summary_prompt: 自定义摘要系统提示词（None = 默认 SUMMARY_SYSTEM_PROMPT；
+                可定制摘要风格，如中文版/教学版/生产详尽版）
+            no_response_timeout_s: 供应商无响应/连接挂起 inactivity 秒
+                （None = `DEFAULT_NO_RESPONSE_TIMEOUT_S`；由装配方经
+                `[compaction] no_response_timeout_s` 传入——内核不读配置）
+        """
+        self._llm = llm_client
+        self._summary_prompt = summary_prompt or SUMMARY_SYSTEM_PROMPT
+        self.no_response_timeout_s = (
+            DEFAULT_NO_RESPONSE_TIMEOUT_S
+            if no_response_timeout_s is None else float(no_response_timeout_s))
+        if self.no_response_timeout_s <= 0:
+            raise ValueError(
+                "no_response_timeout_s 必须 > 0（秒）——"
+                f"实际 {self.no_response_timeout_s!r}")
+
+    def update_summary_prompt(self, summary_prompt: str | None) -> None:
+        """运行期更新摘要系统提示词（2026-08-19——6.3 待办落地——预设切换用）。
+
+        摘要调用 = 独立 LLM 请求（与主会话请求分离——system 独立）——
+        摘要结果经 user 通道注入主会话（typed `kind="compaction"` 标记）——
+        运行期更新零缓存影响（理论链：独立请求无前缀连续性 + user 注入）。
+
+        Args:
+            summary_prompt: 新摘要提示词（None/空 = 无操作——保持现状）
+        """
+        if summary_prompt:
+            self._summary_prompt = summary_prompt
+
+    def summarize(self, messages: list[dict], instructions: str = "",
+                  *, session: dict | None = None,
+                  event_context: Any = None) -> str | None:
+        """调用 LLM 生成摘要。
+
+        设计原理：
+        - 构建摘要请求，包含系统提示词（可自定义，见 __init__）
+        - 简化工具结果和助手消息
+        - 截断长消息以减少 Token 使用
+        - **同一 inactivity 语义**：流式消费任意数据块即重置计时；
+          连续无数据超过阈值 ⇒ 中止请求（无后台线程继续）
+
+        Args:
+            messages: 待摘要的消息列表
+            instructions: 额外指令
+            session: 会话真前缀（**本实现忽略**——内核默认摘要器自建
+                system 提示词与请求；注入式复用由产品通道 C 适配器实现）
+            event_context: 可选 side-call 审计上下文（由 _compact 传入；
+                产品通道 C 使用自己的 service 接线，不传本参数）
+
+        Returns:
+            摘要文本，失败时返回 None
+        """
+        try:
+            # 构建摘要请求
+            summary_messages = [
+                {"role": "system", "content": self._summary_prompt},
+            ]
+            # 添加待压缩的消息
+            for msg in messages:
+                role = msg.get("role", "user")
+                content = msg.get("content", "")
+                if role == "tool":
+                    # 简化工具结果
+                    name = msg.get("name", "tool")
+                    summary_messages.append({"role": "user", "content": f"[Tool: {name}] {content[:SUMMARY_TOOL_RESULT_MAX_CHARS]}"})
+                elif role == "assistant":
+                    # 助手消息包含推理 + 内容
+                    reasoning = msg.get("reasoning_content", "")
+                    text = content or ""
+                    combined = f"{reasoning}\n{text}".strip()
+                    if combined:
+                        summary_messages.append({"role": "assistant", "content": combined[:SUMMARY_TEXT_MAX_CHARS]})
+                else:
+                    summary_messages.append({"role": role, "content": content[:SUMMARY_TEXT_MAX_CHARS]})
+
+            if instructions:
+                summary_messages.append({"role": "user", "content": f"Additional instructions: {instructions}"})
+
+            # 0.43.1：event_context 由 _compact 按调用传入（不存实例状态，
+            # 避免 clone/并发共享旧 context）；缺省 None 不写审计事件。
+            _ctx = event_context
+            _req = None
+            if _ctx is not None:
+                _adapter = getattr(self._llm, "adapter", None)
+                _req = _ctx.append_request_intent(
+                    summary_messages, None,
+                    model=str(getattr(_adapter, "model", "") or ""),
+                    generation={"spec": "compaction"})
+            # 流式消费；inactivity 由传输层 read timeout 执行（原始数据块
+            # 到达即重置），LLMClient 按本次请求下发同值 timeout。
+            content, _tool_calls, usage, _reasoning, _finish = collect_stream(
+                self._llm.stream(
+                    summary_messages,
+                    no_response_timeout_s=self.no_response_timeout_s))
+            if _ctx is not None and _req is not None:
+                _ctx.append_model_result(
+                    request_id=str(_req.get("call_id") or ""),
+                    name="compaction",
+                    model=str(getattr(getattr(self._llm, "adapter", None),
+                                      "model", "") or ""),
+                    usage=usage)
+            return content or None
+        except NoResponseTimeout as exc:
+            # 无响应/挂起：请求已中止；不写 result、不更新 ledger、不改上下文
+            warnings.warn(
+                f"[压缩] 摘要供应商无响应（{exc}）"
+                "——本次压缩 fail-closed", RuntimeWarning)
+            return None
+        except Exception as exc:
+            # C5 2026-09-16：失败可见（不静默降级，
+            # 策略不变；warnings 默认按调用点去重——不刷屏）
+            warnings.warn(
+                f"[压缩] LLM 摘要失败（{type(exc).__name__}: {exc}）"
+                "——本次压缩 fail-closed", RuntimeWarning)
+            return None
+
+
+# ============================================================
+# 压缩策略默认值（**唯一声明点**——2026-10-16 单源收口）
+# ============================================================
+# 为什么在这里：同一批数字此前声明在 5 处（本模块 `CompactionPolicy.__init__`
+# 默认值 / `orch/bootstrap.BuildConfig` / `product/orch/config.SessionConfig` /
+# 同文件 `resolve_session_config` 解析器 / `RuntimeConfig`），改一处不改其余
+# ⇒ 静默漂移（`product/orch/config.py` 自述"数值默认唯一来源是域代码"却未遵守）。
+# 平台层与产品层都依赖 core ⇒ 本模块的**模块级**常量是唯一合法单源。
+# 为什么是模块级而不是类属性：三层都要在**导入期**（dataclass 字段默认值）
+# 求值，类属性引用需等类定义完成才可用。
+#: 三档触发比例：soft 只置标记（不压缩）/ hard 执行摘要 / force 跳过经济性检查。
+#: 出处：Reasonix `agent/compact.go` 的 50/80/90 三档（模块 docstring 同源）。
+DEFAULT_SOFT_RATIO = 0.5
+DEFAULT_HARD_RATIO = 0.8
+DEFAULT_FORCE_RATIO = 0.9
+#: 自动/手动路径逐字保留的额外尾部 token 预算。
+#: **0 = 不追加额外 tail**（不是“无限 tail”）：只保留 `tail_turns` 指定的
+#: 完整回合。>0 时在 `tail_turns` 基础上向前吸收完整回合，直到预算用完；
+#: 永远不会削减 `tail_turns` 的基础回合。
+DEFAULT_TAIL_TOKENS = 0
+#: 逐字保留的**回合数**（1 回合 = 一条 user 及其后的 assistant/tool）。
+#: 出处：对齐 kilo/MiMo 的 `tail_start_id`；2 = 一个完整往返 + 一条新 user。
+#: **0 = 不保留额外历史完整回合**，只保留当前在途回合 `S`（见 `_compact`）。
+DEFAULT_TAIL_TURNS = 2
+#: 折叠区 user 消息的保留策略：all / recent / none。
+DEFAULT_PINNED_USER_POLICY = "recent"
+#: `recent` 策略保留的最近 user 消息条数（不是回合数）。
+DEFAULT_PINNED_USER_RECENT = 10
+# —— 以下四项此前无出处/不可配（2026-10-16 审计），现提为配置面（默认值不变）——
+#: 折叠**经济性下限**（tokens）：可折叠量低于此值 ⇒ 自动路径不压缩。
+#: 默认 **0**（任何可折叠量都值得压）——2026-10-19 用户裁定：**压不压由用户的
+#: 意愿决定，harness 不做额外决定**。此前为 400（"收益抵不上一次摘要调用与
+#: 缓存重建的代价"），但小步增量会话会因此长期不压缩、上下文持续上涨。
+#: 想恢复旧行为的用户显式配 `[compaction] economy_min_tokens = 400`。
+DEFAULT_ECONOMY_MIN_TOKENS = 0
+#: pinned 用户消息的单条 token 上限（超过 ⇒ 交给摘要）。
+#: **0 = 不限**（2026-10-19 用户裁定——对齐平台「0 = 不限制」惯例）。
+#: 此前语义是「0 = 不 pin」（= 任何用户消息都可被摘要）——已**反转**：想恢复
+#: 旧行为不再有配置表达（"减少保护"不是本项目要服务的场景）。
+#: 出处：Reasonix `pinnedPrefixLen`（原值 1500 ≈ 用户一段话的长度上限）。
+DEFAULT_PINNED_USER_TOKENS = 0
+#: pinned 预算的**窗口占比上限**。
+#: **0 = 不限**（2026-10-19 用户裁定——与上一项配套放宽）。
+#: 出处：Reasonix `pinnedFirstUserWindowFrac`——小窗口下固定上限可能占窗口过大
+#: ⇒ 压缩无意义，故取 min(固定上限, window * 本比例)。⚠ 置 0 后 pinned 不再受
+#: 窗口约束：若会话以用户消息为主，压缩可能收效有限（需收紧时显式配 >0）。
+DEFAULT_PINNED_WINDOW_FRAC = 0.0
+#: tail 预算的**窗口占比上限**。
+#: 出处：Reasonix `planCompaction`——tail 预算 = min(tail_tokens, window *
+#: 本比例)；否则小窗口下 tail 预算可能超过整个窗口 ⇒ 压缩永不触发。
+DEFAULT_TAIL_WINDOW_FRAC = 0.5
+
+#: **压缩防抖上限**：连续 N 次压缩后真实值仍 ≥ hard ⇒ 暂停压缩，直到回落。
+#: 默认 **0 = 不限**（2026-10-19 用户裁定）——此前硬编码 2，一旦触发即**闩锁**
+#: （`_stuck` 只在实计回落到 hard 以下才解除，而压缩正是让实计回落的手段 ⇒
+#: 停止压缩后实计再也回不去，形成**永久停压**：源码注释自述实测上下文涨到
+#: 194.3K/262.1K、0 次压缩）。想恢复旧行为的用户显式配
+#: `[compaction] max_consecutive_compactions = 2`。
+DEFAULT_MAX_CONSECUTIVE_COMPACTIONS = 0
+
+
+def inflight_start(turns: list[Turn]) -> int:
+    """当前在途回合起点（最后一个已完成 assistant 之后的后缀）。
+
+    “已完成”= assistant 且没有 tool_calls。当前 user、未闭合的
+    assistant.tool_calls/tool 批次、以及其后的通知都留在 S；
+    普通 assistant 最终文本之后没有 S（空闲压缩 = summary-only 候选）。
+    单源：压缩策略与模型窗口活动回合保护共用。
+    """
+    for i in range(len(turns) - 1, -1, -1):
+        turn = turns[i]
+        if turn.role == "assistant" and not turn.has_tool_calls:
+            return i + 1
+    return 0
+
+
+class CompactionPolicy:
+    """上下文压缩策略——保留最近 N 轮 + 将旧轮次压缩为摘要。
+
+    设计来源：Reasonix agent/compact.go
+
+    触发级别：
+    - 50% 软压缩：置软压缩标志（防重复）——不执行压缩（无对外报告事件——
+    2026-08-19 注释修正）
+    - 80% 硬压缩：执行 LLM 摘要，失败时本次不压缩（fail-closed）
+    - 90% 强制压缩：跳过经济性检查
+
+    保留策略（参考 Reasonix pinnedPrefixLen）：
+    - 系统消息：始终保留
+    - 小用户消息（`[compaction] pinned_user_tokens` 限额内；**默认 0 = 不限**）：
+      逐字保留（用户事实不会因摘要丢失）
+    - 之前的摘要：保留（不重新压缩）
+    - 最近尾部：逐字保留
+
+    侧加载：用户可以传递自定义 Summarizer 替换默认 LLM 摘要。
+
+    防卡死机制：
+    - 连续 2 次压缩后仍超过阈值则暂停压缩
+    - 避免无限循环压缩
+    """
+
+    #: 兼容别名（默认值**单源** = 模块级 `DEFAULT_*` 常量；生效值 = `__init__`
+    #: 参数——2026-10-16 单源收口，此处不再写字面量）
+    SOFT_RATIO = DEFAULT_SOFT_RATIO
+    HARD_RATIO = DEFAULT_HARD_RATIO
+    FORCE_RATIO = DEFAULT_FORCE_RATIO
+    MAX_PINNED_USER_TOKENS = DEFAULT_PINNED_USER_TOKENS
+    # 参考 Reasonix pinnedFirstUserWindowFrac：保留的"小用户消息"同时受
+    # 窗口比例上限约束（小窗口下 1500 tokens 可能占窗口过大，导致压缩无意义）
+    PINNED_USER_WINDOW_FRAC = DEFAULT_PINNED_WINDOW_FRAC
+
+    def __init__(
+        self,
+        max_tokens: int = 128000,
+        tail_tokens: int = DEFAULT_TAIL_TOKENS,
+        tail_turns: int = DEFAULT_TAIL_TURNS,
+        summarizer: Summarizer | None = None,
+        llm_client: Any = None,
+        soft_ratio: float = DEFAULT_SOFT_RATIO,
+        hard_ratio: float = DEFAULT_HARD_RATIO,
+        force_ratio: float = DEFAULT_FORCE_RATIO,
+        summary_prompt: str | None = None,
+        prefix_provider: Any = None,
+        economy_min_tokens: int = DEFAULT_ECONOMY_MIN_TOKENS,
+        pinned_user_policy: str = DEFAULT_PINNED_USER_POLICY,
+        pinned_user_recent: int = DEFAULT_PINNED_USER_RECENT,
+        pinned_user_tokens: int = DEFAULT_PINNED_USER_TOKENS,
+        pinned_window_frac: float = DEFAULT_PINNED_WINDOW_FRAC,
+        tail_window_frac: float = DEFAULT_TAIL_WINDOW_FRAC,
+        max_consecutive_compactions: int = DEFAULT_MAX_CONSECUTIVE_COMPACTIONS,
+        no_response_timeout_s: float = DEFAULT_NO_RESPONSE_TIMEOUT_S,
+        usage_provider: Any = None,
+        event_context: Any = None,
+    ) -> None:
+        """初始化压缩策略。
+
+        Args:
+            max_tokens: 最大上下文 Token 数
+            tail_tokens: 在 `tail_turns` 基础上额外逐字保留的 Token 预算；
+                **0 = 不追加额外 tail**（不是无限 tail）
+            tail_turns: 逐字保留最近 N 个**回合**；**0 = 只保留当前在途回合 S**
+                （自动/手动同一语义）
+            summarizer: 自定义摘要器（如果提供 llm_client 则默认为 LLMSummarizer）
+            llm_client: 默认摘要器的 LLM 客户端
+            soft_ratio: 软警告阈值（0.0-1.0）
+            hard_ratio: 硬压缩阈值（0.0-1.0）
+            force_ratio: 强制压缩阈值（0.0-1.0）
+            summary_prompt: 自定义摘要系统提示词（None = 默认；仅默认摘要器生效）
+            prefix_provider: **会话真前缀提供者**（注入式压缩，D1）——无参
+                回调，返回 `{"messages": [...], "tools": [...]}`（会话当前
+                请求的 system+消息与工具面）。提供时压缩摘要请求**复用**该
+                前缀（缓存命中——修 B1）；None ⇒ 隔离请求（旧行为）。
+                由 AgentLoop 在压缩前注入（见 `core/loop.py`）。
+            economy_min_tokens: 折叠**经济性下限**（`[compaction]
+                economy_min_tokens`；0 = 任何可折叠量都值得压）——自动路径
+                下可折叠量低于此值则不压缩（显式 `/compact` 不受约束）
+            pinned_user_policy: 折叠区 user 消息保留策略（all / recent / none）
+            pinned_user_recent: `recent` 策略保留的最近 user 消息条数
+            pinned_user_tokens: 逐字保留的**单条用户消息** token 上限
+                （`[compaction] pinned_user_tokens`；**0 = 不限**——
+                2026-10-19 用户裁定反转语义，原"0 = 不 pin"已取消）
+            pinned_window_frac: pinned 预算的**窗口占比上限**
+                （`[compaction] pinned_window_frac`；**0 = 不限**）
+            tail_window_frac: tail 预算的**窗口占比上限**
+                （`[compaction] tail_window_frac`）
+            max_consecutive_compactions: 压缩**防抖上限**（`[compaction]
+                max_consecutive_compactions`；**0 = 不限**）——连续这么多次
+                压缩后实计仍 ≥ hard 才暂停压缩。0 ⇒ 从不防抖（只要越过 hard
+                就继续尝试压缩）
+            no_response_timeout_s: 供应商无响应/连接挂起 inactivity 秒
+                （`[compaction] no_response_timeout_s`；默认
+                `DEFAULT_NO_RESPONSE_TIMEOUT_S`=180）。每收到任意 token/
+                数据块重置，不累计总时长；连续无数据超过阈值才中止。
+                ⚠ 必须 > 0（0 非法，不是"不限"）
+        """
+        self.max_tokens = max_tokens
+        self.tail_tokens = tail_tokens
+        self.tail_turns = tail_turns
+        # M1.1：内核 fallback 摘要调用的 request/result 事件上下文
+        # （产品路径通常注入 SystemModelSummarizer；此路径保证自定义/内核调用
+        # 也不留盲窗）。
+        self.event_context = event_context
+        self.summarizer = summarizer or (
+            LLMSummarizer(
+                llm_client, summary_prompt=summary_prompt,
+                no_response_timeout_s=no_response_timeout_s) if llm_client
+            else Summarizer()
+        )
+        self.soft_ratio = soft_ratio
+        self.hard_ratio = hard_ratio
+        self.force_ratio = force_ratio
+        # 2026-10-16：四项此前硬编码的决策参数（现可配；默认值单源 = 模块常量）
+        self.economy_min_tokens = int(economy_min_tokens)
+        self.pinned_user_policy = str(pinned_user_policy)
+        self.pinned_user_recent = int(pinned_user_recent)
+        self.pinned_user_tokens = int(pinned_user_tokens)
+        self.pinned_window_frac = float(pinned_window_frac)
+        self.tail_window_frac = float(tail_window_frac)
+        #: 防抖上限（0 = 不限）——2026-10-19 用户裁定默认 0；见模块常量注释
+        self.max_consecutive_compactions = int(max_consecutive_compactions)
+        #: 摘要供应商无响应/连接挂起阈值（秒）——inactivity；见模块常量注释
+        self.no_response_timeout_s = float(no_response_timeout_s)
+        self._soft_noticed = False
+        self._consecutive = 0
+        self._stuck = False
+        #: 结构性放弃原因（`COMPACT_SKIP_REASONS` 之一；空 = 无）——实计已越
+        #: hard 却压不动时置位，供调用方**一次性可见上报**（2026-10-18）。
+        self.stuck_reason = ""
+        # 2026-08-24（压缩视图回滚）：压缩点序号——每次压缩 +1——
+        # typed `index` 字段（视图确定性：同压缩点 → 同字节——回滚到压缩点后
+        # 保留最近摘要——缓存复用——见 revert 逻辑）
+        self._compaction_count = 0
+        # 0.7.2（单轨化——用户定稿）：最近一次主调用的**单次实计 input**
+        # （loop 每轮 done 回写 UsageLedger；resume 经 _seed_input 从持久化 UsageLedger
+        # 回填）——**压缩判定的唯一决策源**（真实占比；无实计不决策——
+        # 不猜测）。依据：供应商文档（图片等媒体 token 计入 usage 且有
+        # 硬限——DeepSeek ≤1024/图；不存在"媒体悄悄撑爆"）。
+        self.api_input: int | None = None
+        #: api_input 来源（live=最近主调用 usage；seed=resume/策略重建回填；
+        #: none=尚未获得实计）——只进审计/事件，不参与阈值。
+        self.input_source: str = "none"
+        #: 会话真前缀提供者（注入式压缩——由 AgentLoop 绑定；见 `_compact`）
+        self.prefix_provider = prefix_provider
+        #: 最近一次压缩的**摘要正文**（模型响应；失败时为 None）
+        #: ——仅供展示（`/compact` 打印）；**不参与任何决策**。
+        self.last_summary: str | None = None
+        # P1-4 2026-10-21：UsageLedger 唯一种子源（loop 注入——返回 Usage|None）
+        self.usage_provider: Any = usage_provider
+        self.last_compaction: dict[str, Any] = {}
+
+    def update_summary_prompt(self, summary_prompt: str | None) -> None:
+        """运行期更新摘要系统提示词（2026-08-19——6.3 待办落地——预设切换用）。
+
+        委托给默认摘要器（LLMSummarizer——持有提示词）；自定义 Summarizer
+        无此能力（摘要提示词由自定义实现决定——诚实跳过）。
+
+        缓存影响（代码级确认——内核设计综合评估 6.3）：摘要调用 = 独立
+        LLM 请求（system 独立于主会话——无前缀连续性）；摘要结果经 user
+        通道注入主会话（typed `kind="compaction"` 标记）——零影响。
+
+        Args:
+            summary_prompt: 新摘要提示词（None/空 = 无操作——保持现状）
+        """
+        if not summary_prompt:
+            return
+        updater = getattr(self.summarizer, "update_summary_prompt", None)
+        if updater is not None:
+            updater(summary_prompt)
+
+    def clone(self) -> "CompactionPolicy":
+        """独立实例（子代理/新 loop——状态零共享，配置同源）。
+
+        0.7.2（单轨化）：每 loop 必须独立状态（api_input/_stuck/
+        _consecutive/_soft_noticed/_compaction_count）——父子共享同一实例
+        会被子代理调用污染（api_input 互相覆盖、防抖误判）。摘要器共享
+        引用（无状态；运行期提示词更新对已建实例零影响，新 clone 继承
+        最新提示词）。
+        """
+        return CompactionPolicy(
+            max_tokens=self.max_tokens,
+            tail_tokens=self.tail_tokens,
+            tail_turns=self.tail_turns,
+            # prefix_provider **不继承**（它绑定到具体 loop 的 context/tools；
+            # 新 loop 由 core/loop.py 自行注入——避免跨 loop 引用）
+            summarizer=self.summarizer,
+            soft_ratio=self.soft_ratio,
+            hard_ratio=self.hard_ratio,
+            force_ratio=self.force_ratio,
+            # 2026-10-16：可配决策参数随配置复制——否则子代理/新 loop 的 clone
+            # 静默退回默认（用户配了 `[compaction]` 却对子代理无效）
+            economy_min_tokens=self.economy_min_tokens,
+            pinned_user_policy=self.pinned_user_policy,
+            pinned_user_recent=self.pinned_user_recent,
+            pinned_user_tokens=self.pinned_user_tokens,
+            pinned_window_frac=self.pinned_window_frac,
+            tail_window_frac=self.tail_window_frac,
+            max_consecutive_compactions=self.max_consecutive_compactions,
+            no_response_timeout_s=self.no_response_timeout_s,
+        )
+
+    def maybe_compact(self, turns: list[Turn]) -> list[Turn] | None:
+        """检查并执行压缩。返回压缩后的轮次列表或 None（无需压缩）。
+
+        0.7.2 单轨化（用户定稿）：**真实 usage 是唯一决策源**。
+        - 决策输入 = 上一次主调用回写的实计 input（api_input；loop 每轮
+          done 回写；resume 经 _seed_input 从持久化 UsageLedger 回填）；
+        - **无实计不决策**（首轮/等待首次响应——不猜测）；
+        - 阈值全部按实计占比（soft 仅置标记；hard 执行；force 跳过经济性）；
+        - 防抖（实计口径）：连续 `max_consecutive_compactions` 次压缩后真实值仍
+          ≥ hard → 暂停本轮，直到真实值回落（**默认 0 = 不防抖**——2026-10-19
+          用户裁定；不再用估算重估——口径单一）。
+
+        Args:
+            turns: 对话轮次列表
+
+        Returns:
+            压缩后的轮次列表，如果无需压缩返回 None
+        """
+        if self.max_tokens <= 0 or not turns:
+            return None
+
+        input_tokens = self.api_input
+        if input_tokens is None:
+            input_tokens = self._seed_input(turns)
+        if input_tokens is None:
+            return None
+
+        soft = int(self.max_tokens * self.soft_ratio)
+        hard = int(self.max_tokens * self.hard_ratio)
+        force = int(self.max_tokens * self.force_ratio)
+
+        # 低于 hard：回到安全区——状态重置（软标记按区间维护）
+        if input_tokens < hard:
+            self._consecutive = 0
+            self._stuck = False
+            self.stuck_reason = ""
+            if input_tokens < soft:
+                self._soft_noticed = False
+            elif not self._soft_noticed:
+                self._soft_noticed = True
+            return None
+
+        # 防抖：连续 N 次压缩后仍越 hard → 暂停（等待实计回落）。
+        # N = 0（默认）⇒ **不防抖**：只要越过 hard 就继续尝试压缩
+        # （2026-10-19 用户裁定——此前硬编码 2 会闩锁成永久停压，见常量注释）
+        _debounce = self.max_consecutive_compactions
+        if self._stuck or (_debounce > 0 and self._consecutive >= _debounce):
+            self._stuck = True
+            return None
+
+        result, _reason = self._compact(turns, input_tokens >= force)
+        if result is None:
+            # 结构性放弃**可见**（2026-10-18）：实计已越 hard 却压不动
+            # （`nothing_older` / `nothing_foldable` / `below_economy`）此前
+            # **完全静默** ⇒ "压缩永久失效"无人察觉（实测 40 轮长跑 ctx 涨到
+            # 194.3K/262.1K、**0 次压缩**）。此处只**记录原因**；是否上报与
+            # 去重由调用方决定（本模块不持有展示通道——内核零展示约定）。
+            self.stuck_reason = _reason
+            return None
+        self._consecutive += 1
+        self.stuck_reason = ""
+        return result
+
+    def _seed_input(self, turns: list[Turn]) -> int | None:
+        """实计种子（resume/策略重建后的首次判定——不猜测）。
+
+        P1-4 2026-10-21：唯一来源 = UsageLedger（loop 注入
+        `usage_provider`）；**不再读 Turn.last_usage**。无则返回 None
+        （等待首次响应）。
+        """
+        provider = self.usage_provider
+        usage = provider() if callable(provider) else None
+        if (usage is not None and getattr(usage, "input_tokens", 0)
+                and not getattr(usage, "estimated", False)):
+            self.api_input = int(usage.input_tokens)
+            self.input_source = "seed"
+            return self.api_input
+        return None
+
+    def _compact(self, turns: list[Turn],
+                 force: bool) -> tuple[list[Turn] | None, str]:
+        """执行压缩：system + summary + PinnedUser + R + S。
+
+        设计来源：Reasonix compact() 函数
+
+        设计原理：
+        - T>0：R=最近 T 回合（T 为硬下界；不足 T 回合 ⇒ nothing_older）；
+          tail_tokens 只向前扩完整回合；S=[]
+        - T=0：R=[]；S=当前在途回合（末个完成 assistant 之后的后缀）
+        - PinnedUser 只从 F（R/S 之前）按 policy 选择，不参与摘要输入
+        - 尝试 LLM 摘要，失败时 fail-closed（不机械折叠）
+
+        Args:
+            turns: 对话轮次列表
+            force: 是否强制压缩（跳过经济性检查）
+
+        Returns:
+            `(压缩后的轮次, 原因)`——轮次为 `None` 时原因说明**结构性**阻塞点
+            （`COMPACT_SKIP_REASONS` 之一——`no_turns` / `nothing_older` /
+            `nothing_foldable` / `below_economy`；成功为空串）。命令层据此**如实陈述**，不替用户下
+            "无需压缩"的判断（2026-10-16）。
+        """
+        # 分离系统消息和其他消息
+        system_turns = [t for t in turns if t.role == "system"]
+        # 分区输入（**标记不参与**——2026-10-19）：`tail_count` 是视图锚点的
+        # 一半（另一半 = 标记自身在消息流里的位置），由消费方
+        # typed CompactionEvent 按"摘要 + pinned + tail"投影
+        # 全部"装配。标记在视图里恒由该函数**显式前置最近一个**（其余标记一律
+        # 不进视图）⇒ 剔除后两侧同基准。
+        other_turns = [t for t in turns
+                       if t.role != "system" and not _is_compaction_turn(t)]
+
+        if len(other_turns) < 2:
+            return None, "no_turns"
+
+        # 分区（自动/手动统一）：
+        # - T>0：R = 最近 T 个完整回合；tail_tokens>0 时只向前追加完整回合，
+        #   不削减 R_base；S=[]。
+        # - T=0：R=[]；S = 最后一个已完成 assistant 回复之后的后缀（当前 user /
+        #   在途 tool 批次）；tail_tokens 不生效；空闲时 S=[]。
+        # - F = R/S 之前的历史；PinnedUser 只从 F 选，摘要输入 = F - PinnedUser。
+        if self.tail_turns > 0:
+            tail_start = self._tail_start(other_turns)
+            region = other_turns[:tail_start]
+            retained = other_turns[tail_start:]
+        else:
+            s_start = self._inflight_start(other_turns)
+            region = other_turns[:s_start]
+            retained = other_turns[s_start:]
+
+        if len(region) < 2:
+            return None, "nothing_older"
+
+        pinned, foldable = self._partition_fold(
+            region, self._pinnable_user_tokens(),
+            self.pinned_user_policy, self.pinned_user_recent)
+
+        if not foldable:
+            return None, "nothing_foldable"
+
+        # 经济性检查：可折叠部分太小不值得压缩
+        # （下限可配：`[compaction] economy_min_tokens`，默认见模块常量）
+        fold_tokens = sum(_fold_weight(t) for t in foldable)
+        if not force and fold_tokens < self.economy_min_tokens:
+            return None, "below_economy"
+
+        # 尝试 LLM 摘要（**摘要本身就是模型响应**——2026-10-16 用户裁定）
+        summary = None
+        source = "model"
+        fold_dicts = [self._turn_to_dict(t) for t in foldable]
+        # D1 注入式压缩（2026-10-16）：把**会话真前缀**交给摘要器 ⇒ 请求复用
+        # 已缓存前缀（修 B1 的"隔离请求 ⇒ 缓存零命中"）。取不到（未绑定 /
+        # 回调异常）⇒ None ⇒ 摘要器退回隔离请求（**不阻断压缩**）。
+        _session = None
+        if self.prefix_provider is not None:
+            try:
+                _session = self.prefix_provider()
+            except Exception:                                     # noqa: BLE001
+                _session = None
+        # 协议演进兼容：旧自定义摘要器未声明 `session` 关键字 ⇒ 退回旧签名
+        # （其自身实现决定请求形态）。**不吞**其它异常（摘要器内部错误由
+        # 上层 fail-closed）。`_injected` 只按摘要器声明/实际调用记录——
+        # 接受 session 但忽略（如 LLMSummarizer）不得报 true。
+        _supports_prefix = bool(
+            getattr(self.summarizer, "supports_session_prefix", True))
+        _supports_event = bool(
+            getattr(self.summarizer, "supports_event_context", False))
+        _summary_kwargs: dict[str, Any] = {}
+        if _supports_event:
+            _summary_kwargs["event_context"] = self.event_context
+        _injected = False
+        try:
+            if _session is not None and _supports_prefix:
+                try:
+                    summary = self.summarizer.summarize(
+                        fold_dicts, session=_session, **_summary_kwargs)
+                    _injected = True
+                except TypeError:
+                    try:
+                        summary = self.summarizer.summarize(
+                            fold_dicts, **_summary_kwargs)
+                    except Exception:                             # noqa: BLE001
+                        return None, "summary_failed"
+            else:
+                summary = self.summarizer.summarize(
+                    fold_dicts, **_summary_kwargs)
+        except Exception:                                             # noqa: BLE001
+            # 摘要异常 = 本次压缩失败；不机械降级、不改上下文。
+            return None, "summary_failed"
+
+        if not isinstance(summary, str) or not summary.strip():
+            # None/空/非字符串都属于不可用输出；fail-closed。
+            return None, "summary_failed"
+        # CMP-2A：摘要正文 = 纯文本（不包 XML、不加英文引导句）。
+        summary = summary.strip()
+
+        # D7 摘要可见（2026-10-16）：把**模型返回的摘要正文**记在实例上，
+        # 命令层（/compact）据此展示。
+        self.last_summary = summary
+        # 压缩元信息（**存储布局**用）：`tail_count` = 逐字保留的 R+S 条数。
+        # 摘要标记须插在 R/S **之前**（压缩点）——视图重建
+        # `messages[标记:]` 才能得到 `[摘要] + R+S`；若一律追加末尾，
+        # 压缩后重启视图只剩摘要、最近内容全丢（2026-10-16 端到端实测）。
+        self.last_compaction = {
+            "index": self._compaction_count + 1,
+            # CMP-2A：typed 事件正文 = 纯摘要；source 只表达来源（不伪造 auto）。
+            "summary": summary,
+            #: **视图锚点 = 标记自身在消息流里的位置 + 本回数**（2026-10-19）。
+            #: 不再有 `tail_start` / `view_len` 字段：它们是**视图坐标**，而消费方
+            #: （展示层 marker）在**消息流坐标**里切片，两者只在
+            #: "1 Turn ↔ 1 message 且两流同步"时重合 ⇒ 恒有偏差（偏差量 = 标记数；
+            #: 轮次进行中更完全不可比——守卫曾因此误伤中止运行）。
+            #: 现由「存储流产生即写」（`StreamSession` 写穿 `messages_log`）保证
+            #: 标记 append 到**真实压缩点** ⇒ 位置即锚点，回数即 `tail_count`。
+            "tail_count": len(retained),
+            "folded": len(foldable),
+            "pinned": len(pinned),
+            #: pinned 的消息形态（落盘用——与内存视图同序写入标记之后）
+            "pinned_msgs": [self._turn_to_dict(t) for t in pinned],
+            # R2 2026-10-21：typed CompactionEvent 的稳定 event_id 锚点
+            # T=0 时指向 S[0]；T>0 时指向 R[0]；空闲摘要-only 为 None。
+            "tail_start_id": (retained[0].event_id if retained else None),
+            "pinned_ids": [t.event_id for t in pinned if t.event_id],
+            "prefix_ids": [t.event_id for t in system_turns if t.event_id],
+            "source": source,
+            #: 压缩判定工况（审计/事件；不参与阈值）——用于区分 live 单次
+            #: 请求与 resume/seed，以及记录当时窗口。
+            "max_tokens": int(self.max_tokens),
+            "api_input": self.api_input,
+            "input_source": self.input_source,
+            #: 本次摘要是否**实际**复用会话前缀（成本归因/守卫用）
+            "injected": _injected,
+        }
+
+        # 构建压缩后的消息列表：摘要轮只含纯摘要正文；身份由 typed
+        # `Turn.kind` 标记（CMP-2A——不生成 XML 标签/英文引导句）。
+        self._compaction_count += 1
+        summary_turn = Turn(
+            role="user", kind=COMPACTION_KIND,
+            parts=[Part(type="text", text=summary)],
+        )
+
+        # D2（2026-10-16）：**pinned 放在摘要之后**——与落盘形态同序
+        # （`标记 → pinned → R/S`），使"压缩时的内存视图"与"重启后由
+        # 存储重建的视图"**完全一致**。此前 pinned 在摘要**之前**，而存储
+        # 的 `messages[标记:]` 表达不了它 ⇒ 重启后 pinned 消失。
+        result = system_turns + [summary_turn] + pinned + retained
+        return result, ""
+
+    def sync_index_from(self, messages: list[dict]) -> int:
+        """把压缩序号与**存储**对齐（只升不降——防回退视图把序号拉回）。
+
+        D1（2026-10-18）：进程重建（`/sessions resume` / 重启）后内存计数归零 ⇒
+        再次压缩会**重复编号**。调用点：`orch.resume.rebuild_core`（视图重建处，
+        与 typed CompactionEvent 同点——单源）。
+        """
+        n = max_compaction_index(messages)
+        if n > self._compaction_count:
+            self._compaction_count = n
+        return self._compaction_count
+
+    def _tail_start(self, turns: list[Turn]) -> int:
+        """R 的起点（T>0）：最近 T 回合；不足 T 回合时 R=全部、不压缩。
+
+        `T` 是硬下界。可用完整回合数 < T ⇒ 返回 0，使 `region=[]`，
+        `_compact` 如实返回 `nothing_older`；不能把现有完整回合静默折成摘要。
+        `tail_tokens>0` 只向前扩完整回合，不改变这个下界。
+        """
+        if self.tail_turns <= 0:
+            return len(turns)
+        base = _rounds_start(turns, self.tail_turns)
+        if base >= len(turns):
+            return 0
+        if self.tail_tokens <= 0:
+            return base
+        budget = int(self.tail_tokens)
+        if self.max_tokens > 0:
+            budget = min(budget, int(self.max_tokens * self.tail_window_frac))
+        if budget <= 0:
+            return base
+        used = sum(_fold_weight(t) for t in turns[base:])
+        start = base
+        # 只向前吸收**完整回合**：候选起点必须是 user 边界；不切 tool 批次。
+        while start > 0:
+            j = start - 1
+            while j >= 0 and turns[j].role != "user":
+                j -= 1
+            if j < 0:
+                break
+            weight = sum(_fold_weight(t) for t in turns[j:start])
+            if used + weight > budget:
+                break
+            used += weight
+            start = j
+        return start
+
+    @staticmethod
+    def _inflight_start(turns: list[Turn]) -> int:
+        """S 的起点（T=0）：最后一个已完成 assistant 回复之后的后缀。
+
+        “已完成”= assistant 且没有 tool_calls。当前 user、未闭合的
+        assistant.tool_calls/tool 批次、以及其后的通知都留在 S；
+        普通 assistant 最终文本之后没有 S（空闲压缩 = summary-only 候选）。
+        """
+        return inflight_start(turns)
+
+    def _pinnable_user_tokens(self) -> int:
+        """计算小用户消息的保留上限（参考 Reasonix pinnableUserTurn）。
+
+        **0 = 不限**（2026-10-19 用户裁定）：两项都为 0 时不施加任何上限。
+        否则取 min(固定上限, window * 窗口比例)——任一项为 0 视为"该项不限"。
+
+        Returns:
+            可逐字保留的用户消息 Token 上限（**<=0 = 不限**）
+        """
+        budget = self.pinned_user_tokens
+        if self.max_tokens > 0 and self.pinned_window_frac > 0:
+            by_window = int(self.max_tokens * self.pinned_window_frac)
+            if budget <= 0 or by_window < budget:
+                budget = by_window
+        return budget
+
+    @staticmethod
+    def _partition_fold(
+            region: list[Turn],
+            pinned_user_tokens: int = DEFAULT_PINNED_USER_TOKENS,
+            pinned_user_policy: str = "all",
+            pinned_user_recent: int = 0) -> tuple[list[Turn], list[Turn]]:
+        """分区：按策略保留 F 中的 user 消息，其余可折叠。
+
+        `pinned_user_tokens <= 0 = 不限`；超过 cap 的 user 不 pin，`recent`
+        继续向更早补足 P 条。compaction 标记始终 pinned（F 正常已剔除）。
+        """
+        candidates: list[int] = []
+        for i, turn in enumerate(region):
+            if turn.role != "user" or _is_compaction_turn(turn):
+                continue
+            if (pinned_user_tokens <= 0
+                    or _fold_weight(turn) <= pinned_user_tokens):
+                candidates.append(i)
+        if pinned_user_policy == "all":
+            selected = set(candidates)
+        elif pinned_user_policy == "recent":
+            selected = set(candidates[-pinned_user_recent:]
+                           if pinned_user_recent > 0 else [])
+        elif pinned_user_policy == "none":
+            selected = set()
+        else:
+            raise ValueError(
+                f"pinned_user_policy 必须是 all/recent/none: "
+                f"{pinned_user_policy!r}")
+        pinned: list[Turn] = []
+        foldable: list[Turn] = []
+        for i, turn in enumerate(region):
+            if _is_compaction_turn(turn) or i in selected:
+                pinned.append(turn)
+            else:
+                foldable.append(turn)
+        return pinned, foldable
+
+    @staticmethod
+    def _turn_to_dict(turn: Turn) -> dict:
+        """将 Turn 转换为字典（用于传递给 Summarizer）。
+
+        Args:
+            turn: 对话轮次
+
+        Returns:
+            字典格式的轮次数据
+        """
+        result = {"role": turn.role}
+        text = turn.text
+        if text:
+            result["content"] = text
+        if turn.reasoning_text:
+            result["reasoning_content"] = turn.reasoning_text
+        if turn.has_tool_calls:
+            result["tool_calls"] = turn.tool_calls
+        # 媒体留痕：媒体内容不进入摘要请求（base64 巨大），只记 [Attached] 标记
+        # （对齐 Kilo compaction 媒体剥离语义：media → [Attached <mime>: <name>]）
+        for p in turn.parts:
+            if p.media_base64 or p.media_url:
+                mark = f"[Attached {p.mime_type or 'media'}: {os.path.basename(p.media_path) if p.media_path else 'inline'}]"
+                result["content"] = (result.get("content") or "") + f"\n{mark}"
+        # 工具结果
+        for p in turn.parts:
+            if p.type == "tool_result":
+                result["content"] = p.tool_result or ""
+                result["name"] = p.tool_name or ""
+                result["tool_call_id"] = p.tool_call_id or ""
+                break
+        return result
+
+    @property
+    def soft_exceeded(self) -> bool:
+        """是否已越过**软阈值**（只读——展示层据此给可见提示）。
+
+        P0-4（2026-10-16）：`soft_ratio` 此前只有内部标志 `_soft_noticed`、
+        **无任何消费者** ⇒ 配置面齐全（`/config` / banner / 校验 / 示例 toml）
+        却**行为零效果**。本属性是它的**唯一消费者入口**（`core/loop.py` 用它
+        在首次跨阈值时产出 `warn` 事件）。
+        """
+        return self._soft_noticed
+
+    def compact_now(self, turns: list[Turn]) -> tuple[list[Turn] | None, str]:
+        """**立即执行压缩**（用户显式要求——跳过所有自动策略判断）。
+
+        与 `maybe_compact`（自动）的**语义分层**（2026-10-16 用户裁定）：
+
+        - `maybe_compact`：按**真实 usage 阈值**（soft/hard/force + 防抖）决策
+          ——那是"系统替用户判断要不要压"；
+        - `compact_now`：**用户说压就压**——只受**结构性**约束（有没有可折叠的
+          历史），不受任何阈值/经济性判断（`force=True`）。
+
+        历史（2026-10-16 修复）：此前只返回 `None`，命令层一律报"无需压缩（消息
+        太少）"⇒ ① 替用户下了"无需"的判断；② **归因不准**——真实原因常是"最近
+        尾部预算已覆盖全部内容"或"上下文窗口未配置 ⇒ 尾部未按窗口收紧"，与
+        "消息太少"无关。
+
+        自动与手动统一使用 `tail_turns` / `tail_tokens` / `pinned_user_policy`；
+        `force=True` 仍表示“用户说压就压”（跳过经济性）。需要更激进压缩时由
+        用户显式配置 `tail_turns=0`，不再让 `/compact` 隐式绕过配置。
+
+        Args:
+            turns: 对话轮次列表
+
+        Returns:
+            `(压缩后的轮次, 原因)`——轮次为 `None` 时原因说明**结构性**阻塞点
+        """
+        if not turns or len(turns) < 2:
+            return None, "no_turns"
+        return self._compact(turns, force=True)
+
+    def reset(self) -> None:
+        """重置压缩状态。"""
+        self._soft_noticed = False
+        self._consecutive = 0
+        self._stuck = False
+        self.stuck_reason = ""

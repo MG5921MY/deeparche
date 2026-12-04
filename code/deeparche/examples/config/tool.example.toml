@@ -1,0 +1,55 @@
+# 历史/迁移/旧键说明：见同目录 HISTORY.md
+# 自定义工具清单示例（tool.toml）——与 agent.example.toml 同目录、同命名规范
+# 放置：<work_dir>/tools/example_tool/tool.toml（同目录放 entry.py）
+# 接入：项目 deeparche.toml 的 [tools] paths 增加
+# paths = ["tools/example_tool/tool.toml"]
+# 清单契约（唯一权威：product/manifest/loader.py::load_manifest）：
+# [tool].name 可选；namespace/owner_key（缺省 = 目录名）
+# [tool].prefix 可选；默认 false（flat final names）；true 生成 ns__local
+# [tool].tools 必填；prefix=false 为最终名，true 为 local name（不得为空）
+# [tool].commands 必填；本包命令（/name；参与冲突检测；可空）
+# [tool].config_requires 可选；scoped 额外共享 [tools] 子表（可空）
+# [tool].description 可选；缺省 ""（稳定描述——缓存红线：不写版本/动态数量）
+# [tool].entry 必填；"路径.py:函数名"（相对本清单目录）
+# [tool].enabled 可选；false = 跳过该包（缺省 true）
+# 注意：[tool].enabled 是包作者/包提供方的 manifest 语义；
+# 项目配置 [tools.policy] 是用户侧资源/包/工具策略。
+# 两者不同层，不互相覆盖：策略拒绝只影响注册与视图，不改 manifest。
+# PackageRef 示例（写在项目 deeparche.toml 的 [tools.policy]）：
+# exclude_packages = [
+#   "builtin:process",
+#   "product:goal",
+#   "user:example_tool",
+#   "agent:my_agent/tools",
+#   "channel:webui/echo",
+# ]
+# 注册契约（与内置工具**同一注册表、同一写法**）：
+# def register(registry, *, work_dir, tools_config=None) -> None
+# - registry 是内核 ToolRegistry（builtin / product packs / 用户包共用）；
+# - 函数内用 `@registry.register(...)` 装饰器或 `registry.add(...)` 均可；
+# - 静态装配期注册（工具字节会话内稳定——缓存红线）；
+# - 文件零 import：本清单只声明入口，加载器注入 registry/work_dir。
+# ToolDef 元数据（Schema / Async / Risk / 权限）**写在注册代码里**，
+# 不是 tool.toml 字段（清单 loader 只解释上面列出的字段，其余不生效）：
+# parameters JSON Schema（模型可见的参数契约）
+# read_only / writes_local / network_access / executes_code
+# risk_level "low" | "medium" | "high"
+# scope "global" | "session" | "mcp"（用户包由 loader 统一盖 "user"）
+# resource_args {"path": "fs", "command": "cmd"}（权限内核 v3 资源声明）
+# permission 内核无状态字段（产品正在阅读其语义；当前不承担审批覆盖）
+# background True / False / None（异步三态；None = 全局默认）
+# path_args 外部路径补充判定（resource_args 的补充面）
+# schema_hints JSON Schema 扩展（anyOf/pattern/...）
+# Timeout 说明：ToolDef **没有** timeout 字段；超时由工具函数参数
+# （如 shell_execute(command, timeout=...) / webfetch(timeout=...)）或
+# [tools.<tool>] 子表（如 [tools.shell] default_timeout_s）控制——需逐工具显式声明。
+
+[tool]
+name = "example_tool"  # namespace / owner_key（缺省 = 目录名）
+tools = ["example_tool"]  # prefix=false → 最终名 example_tool
+description = "示例工具（请按用途修改）"
+entry = "entry.py:register"  # 相对本清单目录的入口
+commands = []
+# prefix = false  # 默认 false：tools 是最终 public name；true 生成 ns__local
+# config_requires = []  # 可选；scoped 额外共享 [tools] 子表
+# enabled = true  # false = 跳过该包（可见，不静默）

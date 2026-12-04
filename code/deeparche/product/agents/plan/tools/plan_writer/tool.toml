@@ -1,0 +1,14 @@
+# - name = namespace/owner_key（必须与目录名一致）
+# - prefix = false|true（默认 false；内部 pack 必须 false）
+# - tools = prefix=false 最终名 / prefix=true local name（不得为空）
+# - commands = 本包命令（/name；参与全局冲突检测）
+# - config_requires = scoped 视图额外需要的 [tools] 子表（可空）
+[tool]
+name = "plan_writer"
+prefix = false
+tools = ["plan_write", "plan_read", "plan_list"]
+commands = []
+config_requires = []
+# description = "计划文件唯一写通道（仅 .deeparche/plans/）"
+# enabled = true
+entry = "tools.py:register"

@@ -1,0 +1,685 @@
+"""历史页读取 / API / CLI 契约（OUT-000342 / OUT-000347）。
+
+锁定：
+- 页读取只走 EventJournal.page_before/page_after/get_event，不调用 load_events；
+- 尾页/旧页按序拼接与全量投影逐条一致；页缓存有界；
+- snapshot.transcript 是尾页（before_cursor/has_more）；拼接旧页 == 全量；
+- events_since 只读 (after_seq, after_seq+limit]，cursor/has_more/truncated；
+- history_page DTO（cursor/before/after/records/view_epoch）；
+- CLI `_render_history` 接受页流，输出与扁平 messages 一致。
+
+运行：python tests/test_history_page_api.py
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import sys
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+
+code_dir = Path(__file__).parent.parent.parent
+sys.path.insert(0, str(code_dir))
+from deeparche.tests._test_bootstrap import setup_stdout  # noqa: E402,F401
+
+from deeparche.core.context import ContextManager  # noqa: E402
+from deeparche.core.types import Part, Turn  # noqa: E402
+from deeparche.orch.event_journal import EventJournal, load_events  # noqa: E402
+from deeparche.orch.transcript import DisplayProjector  # noqa: E402
+from deeparche.product.api import (  # noqa: E402
+    Attachment, HistoryPage, SessionRef)
+from deeparche.product.api.runtime import (  # noqa: E402
+    EVENTS_SINCE_DEFAULT_LIMIT, EVENTS_SINCE_MAX_LIMIT, WorkspaceAssembler)
+from deeparche.product.orch.transcript_view import (  # noqa: E402
+    TranscriptWindow, to_messages)
+
+
+def _sig(records) -> list[str]:
+    return [json.dumps(r.to_dict() if hasattr(r, "to_dict") else r,
+                       ensure_ascii=False, sort_keys=True)
+            for r in records]
+
+
+def _pair(ctx: ContextManager, user: str, assistant: str) -> None:
+    ctx.add_user(user)
+    ctx.add_assistant(Turn(role="assistant", parts=[
+        Part(type="text", text=assistant)]))
+
+
+def _make_session(root: Path, sid: str = "s1", *,
+                  complex_state: bool = False) -> None:
+    ctx = ContextManager("SYS")
+    journal = EventJournal(root, sid)
+    ctx.attach_event_journal(journal)
+    ctx.ensure_epoch("SYS", [])
+    for i in range(1, 9):
+        _pair(ctx, f"u{i}", f"a{i}")
+    if complex_state:
+        ctx.apply_revert(ctx.turns[0].event_id)
+        _pair(ctx, "u9", "a9")
+        ctx.apply_revert(ctx.turns[-1].event_id)
+        _pair(ctx, "u10", "a10")
+        ctx.reset_with_turns([])
+        _pair(ctx, "u11", "a11")
+        ctx.set_assistant_text("a11-revised")
+        uid = ctx.events[-2].event_id
+        for i in range(12, 18):
+            _pair(ctx, f"u{i}", f"a{i}")
+        # overlay 目标在旧页、事件在尾页：跨页仍生效。
+        ctx.append_control("sys_reclaim", {
+            "target_event_ids": [uid], "note": " [reclaimed]",
+        }, critical=True)
+        ctx.append_control("sys_turn_meta", {
+            "target_event_id": uid, "duration_ms": 7,
+        }, critical=True)
+    ctx.flush_event_journal()
+    journal.close()
+
+
+def _root() -> Path:
+    return Path(tempfile.mkdtemp(prefix="hist_page_")) / "sessions"
+
+
+def _write_events(root: Path, sid: str, seqs,
+                  name: str = "events.jsonl") -> None:
+    """直接写事件段（合成起始 seq > 1 的会话，测 truncated/跨段边界）。"""
+    session = root / sid
+    session.mkdir(parents=True, exist_ok=True)
+    lines = []
+    for seq in seqs:
+        lines.append(json.dumps({
+            "event_id": f"e{seq}", "seq": int(seq), "kind": "turn",
+            "payload": {"turn": {"role": "user", "parts": [
+                {"type": "text", "text": f"u{seq}"}]}},
+            "ts": "t",
+        }, ensure_ascii=False) + "\n")
+    (session / name).write_text("".join(lines), encoding="utf-8")
+    if name == "events.jsonl":
+        # 合成会话也必须具备 session open/recover 维护的稀疏索引；
+        # 展示读路径不再隐式 rebuild/write。
+        j = EventJournal(root, sid)
+        j.ensure_index()
+        j.close()
+
+
+class _ServiceHost:
+    """`WorkspaceAssembler` 展示读方法的最小宿主（真方法、假 transport）。"""
+
+    def __init__(self, sessions_dir: Path, sid: str,
+                 attachment: Attachment,
+                 page_events: int | None = None) -> None:
+        self.session_mgr = SimpleNamespace(sessions_dir=sessions_dir)
+        self.session_id = sid
+        self._attachment = attachment
+        self._page_events = page_events
+
+    def _require_attachment(self, attachment_id: str, *,
+                            write: bool = False) -> Attachment:
+        if attachment_id != self._attachment.attachment_id:
+            raise AssertionError(f"未知 attachment: {attachment_id}")
+        return self._attachment
+
+    def _display_journal(self):
+        return WorkspaceAssembler._display_journal(self)
+
+    def _display_window(self):
+        if self._page_events is None:
+            return WorkspaceAssembler._display_window(self)
+        return TranscriptWindow(self._display_journal(),
+                                page_events=self._page_events,
+                                max_cached_pages=2)
+
+    def history_page(self, attachment_id: str, **kwargs):
+        return WorkspaceAssembler.history_page(self, attachment_id, **kwargs)
+
+    def session_snapshot(self, attachment_id: str):
+        return WorkspaceAssembler.session_snapshot(self, attachment_id)
+
+    def events_since(self, attachment_id: str, after_seq: int,
+                     limit: int = EVENTS_SINCE_DEFAULT_LIMIT):
+        return WorkspaceAssembler.events_since(
+            self, attachment_id, after_seq, limit)
+
+
+def _service(root: Path, sid: str, *,
+             page_events: int | None = None) -> tuple[_ServiceHost, str]:
+    ref = SessionRef(str(root.parent), sid, 1)
+    att = Attachment(attachment_id="att-1", session_ref=ref,
+                     role="controller")
+    return _ServiceHost(root, sid, att, page_events), att.attachment_id
+
+
+def test_window_tail_and_older_pages_no_load_events():
+    """尾页 + 旧页按序拼接 == 全量；page 路径不调用 load_events。"""
+    import deeparche.orch.event_journal as journal_mod
+    root = _root()
+    _make_session(root, complex_state=True)
+    events, _half = load_events(root, "s1")
+    full = _sig(DisplayProjector.project(events))
+
+    original = journal_mod.load_events
+    def _boom(*args, **kwargs):
+        raise AssertionError("page 路径调用了 load_events")
+    journal_mod.load_events = _boom
+    try:
+        window = TranscriptWindow(EventJournal(root, "s1"),
+                                  page_events=6, max_cached_pages=2)
+        tail = window.tail()
+        pages = [tail]
+        cursor = tail.before_cursor
+        while cursor is not None:
+            page = window.before(cursor)
+            assert page is not None
+            pages.append(page)
+            cursor = page.before_cursor
+        pages.reverse()
+        out = [s for page in pages for s in _sig(page.records)]
+        assert out == full, "分页拼接与全量不一致"
+        assert window.cached_pages <= 2, window.cached_pages
+        assert tail.after_cursor is None
+        assert tail.view_epoch >= 1
+
+        streamed = [s for page in window.iter_pages(4)
+                    for s in _sig(page.records)]
+        assert streamed == full, "iter_pages 与全量不一致"
+    finally:
+        journal_mod.load_events = original
+    print("✅ 尾页/旧页无重漏；page 路径不调用 load_events；缓存有界")
+
+
+def test_history_page_dto_and_after():
+    """history_page DTO：尾页/before/after/非法参数；不改变 snapshot 语义。"""
+    import deeparche.orch.event_journal as journal_mod
+    root = _root()
+    _make_session(root, complex_state=True)
+    svc, aid = _service(root, "s1")
+
+    original = journal_mod.load_events
+    def _boom(*args, **kwargs):
+        raise AssertionError("history_page 调用了 load_events")
+    journal_mod.load_events = _boom
+    try:
+        tail = svc.history_page(aid, limit=4)
+        assert isinstance(tail, HistoryPage)
+        assert tail.session_ref.session_id == "s1"
+        assert tail.records
+        assert int(tail.cursor) > 0
+        assert tail.before_cursor is not None
+        assert tail.after_cursor is None
+        assert isinstance(tail.view_epoch, int)
+
+        older = svc.history_page(aid, cursor=tail.before_cursor, limit=4)
+        assert older is not None and older.after_cursor is not None
+        newer = svc.history_page(aid, cursor=older.cursor,
+                                 direction="after", limit=4)
+        assert newer is not None
+        assert newer.records, "after 页为空"
+
+        for call in (
+            lambda: svc.history_page(aid, direction="sideways"),
+            lambda: svc.history_page(aid, limit=0),
+            lambda: svc.history_page(aid, limit=5000),
+        ):
+            try:
+                call()
+                raise AssertionError("非法 history_page 参数未拒绝")
+            except ValueError:
+                pass
+    finally:
+        journal_mod.load_events = original
+    print("✅ history_page DTO：尾页/before/after/参数校验；未用 load_events")
+
+
+def test_snapshot_tail_then_history_equals_full():
+    """Phase 5a：snapshot.state.transcript 是尾页；拼接旧页 == 全量。"""
+    import deeparche.orch.event_journal as journal_mod
+    root = _root()
+    _make_session(root, complex_state=True)
+    events, _half = load_events(root, "s1")
+    full = _sig(DisplayProjector.project(events))
+    svc, aid = _service(root, "s1", page_events=6)
+
+    original = journal_mod.load_events
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("session_snapshot/history_page 调用了 load_events")
+
+    journal_mod.load_events = _boom
+    try:
+        snap = svc.session_snapshot(aid)
+        assert not hasattr(snap, "version")
+        assert snap.cursor == int(events[-1]["seq"]), snap.cursor
+        assert snap.has_more is True
+        assert snap.before_cursor is not None
+        tail = list(snap.state["transcript"])
+        assert tail, "尾页不应为空"
+        collected = list(tail)
+        cursor = snap.before_cursor
+        while cursor is not None:
+            page = svc.history_page(aid, cursor=cursor, limit=6)
+            collected = page.records + collected
+            cursor = page.before_cursor
+        assert _sig(collected) == full, "snapshot 尾页+history 拼接 != 全量"
+        assert _sig(tail) != full, "尾页不应退化为全量"
+    finally:
+        journal_mod.load_events = original
+    print("✅ snapshot 尾页 + history_page 拼接 == 全量；未用 load_events")
+
+
+def _make_approval_overlay_session(root: Path, sid: str = "s8") -> dict:
+    """approval 在 tool 批次中间 + 尾页 overlay（turn_meta/reclaim/revision）。"""
+    ctx = ContextManager("SYS")
+    journal = EventJournal(root, sid)
+    ctx.attach_event_journal(journal)
+    ctx.ensure_epoch("SYS", [])
+    _pair(ctx, "u1", "a1")
+    ctx.add_user("u2")
+    u2 = ctx.turns[-1].event_id
+    call = ctx.add_assistant(Turn(role="assistant", parts=[Part(
+        type="tool_call", tool_call_id="tc1", tool_name="echo",
+        tool_arguments={"x": 1})]))
+    requested = ctx.append_control("sys_approval", {
+        "request_id": "apr-page", "tool_name": "echo",
+        "status": "requested", "args_hash": "c" * 64,
+        "requester": "main", "reason": "x",
+    }, critical=True)
+    approved = ctx.append_control("sys_approval", {
+        "request_id": "apr-page", "tool_name": "echo",
+        "status": "approved", "decision": "approve", "decider": "user",
+        "args_hash": "c" * 64, "requester": "main", "reason": "x",
+    }, critical=True)
+    ctx.add_tool_result("tc1", "echo", "r1")
+    tail_assistant = ctx.add_assistant(Turn(role="assistant", parts=[
+        Part(type="text", text="a2")]))
+    ctx.append_control("sys_turn_meta", {
+        "target_event_id": tail_assistant.event_id, "duration_ms": 9,
+    }, critical=True)
+    ctx.append_control("sys_reclaim", {
+        "target_event_ids": [u2], "note": " [reclaimed]",
+    }, critical=True)
+    ctx.set_assistant_text("a2-revised")
+    ctx.flush_event_journal()
+    journal.close()
+    events, _half = load_events(root, sid)
+    tool_ids = [e["event_id"] for e in events
+                if e["kind"] == "turn"
+                and (e.get("payload") or {}).get("turn", {}).get(
+                    "role") == "tool"]
+    return {"events": events, "u2": u2, "call": call.event_id,
+            "tool_ids": tool_ids, "requested": requested.event_id,
+            "approved": approved.event_id,
+            "tail_assistant": tail_assistant.event_id}
+
+
+def test_page_size_one_two_complete_boundaries_and_equivalence():
+    """page=1/2：尾页不空、approval 不拆 tool 批次、全量==分页、无重漏。"""
+    root = _root()
+    info = _make_approval_overlay_session(root)
+    full = _sig(DisplayProjector.project(info["events"]))
+    for size in (1, 2):
+        window = TranscriptWindow(EventJournal(root, "s8"),
+                                  page_events=size, max_cached_pages=2)
+        tail = window.tail()
+        assert tail.records, f"page={size} 尾页为空"
+        tail_ids = {r.event_id for r in tail.records}
+        assert info["u2"] in tail_ids, f"page={size} 尾页未吸收到完整回合"
+        assert info["call"] in tail_ids, f"page={size} tool_call 不在尾页"
+        assert set(info["tool_ids"]) <= tail_ids, (
+            f"page={size} tool result 与 tool_call 拆页")
+        assert info["requested"] in tail_ids and info["approved"] in tail_ids, (
+            f"page={size} approval 拆页")
+        assert info["tail_assistant"] in tail_ids
+        assert tail.records[0].event_id == info["u2"], (
+            f"page={size} 页起点不是完整回合")
+
+        pages = [tail]
+        cursor = tail.before_cursor
+        while cursor is not None:
+            page = window.before(cursor)
+            assert page is not None, f"page={size} cursor={cursor} 无页"
+            assert page.records, f"page={size} 出现空页 cursor={cursor}"
+            pages.append(page)
+            cursor = page.before_cursor
+        pages.reverse()
+        paged = [s for page in pages for s in _sig(page.records)]
+        assert paged == full, f"page={size} 分页拼接与全量不一致（重/漏）"
+
+        streamed = [s for page in window.iter_pages(size)
+                    for s in _sig(page.records)]
+        assert streamed == full, f"page={size} iter_pages 与全量不一致"
+    print("✅ page=1/2：尾页完整、approval 不拆批次、全量==分页、无空页")
+
+
+def test_display_window_uses_seq_map_not_get_event():
+    """TranscriptWindow 目标解析用增量坐标映射；不逐 overlay 调 get_event。"""
+    root = _root()
+    _make_session(root, "s1", complex_state=True)
+
+    class _CountingJournal:
+        def __init__(self, inner):
+            self._inner = inner
+            self.get_event_calls = 0
+
+        def get_event(self, event_id):
+            self.get_event_calls += 1
+            return self._inner.get_event(event_id)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    journal = _CountingJournal(EventJournal(root, "s1"))
+    window = TranscriptWindow(journal, page_events=2, max_cached_pages=2)
+    tail = window.tail()
+    assert tail.records
+    cursor = tail.before_cursor
+    while cursor is not None:
+        page = window.before(cursor)
+        assert page is not None
+        cursor = page.before_cursor
+    assert journal.get_event_calls == 0, (
+        f"展示页逐目标 get_event: {journal.get_event_calls}")
+    print("✅ TranscriptWindow 目标解析不调用 get_event（坐标映射）")
+
+
+def test_events_since_cursor_truncated_window():
+    """Phase 5a：events_since 只读 (after_seq, after_seq+limit]，无 load_events。"""
+    import deeparche.orch.event_journal as journal_mod
+    root = _root()
+    _write_events(root, "s3", range(5, 13))
+    svc, aid = _service(root, "s3")
+
+    original = journal_mod.load_events
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("events_since 调用了 load_events")
+
+    journal_mod.load_events = _boom
+    try:
+        first = svc.events_since(aid, 0, limit=3)
+        assert [e.seq for e in first.events] == [5, 6, 7], first.events
+        assert first.next_cursor == 7
+        assert first.has_more is True
+        assert first.truncated is True and first.snapshot_required is True
+        assert all(e.session_ref.session_id == "s3" for e in first.events)
+        assert all(e.payload.get("turn") for e in first.events)
+
+        no_trunc = svc.events_since(aid, 4, limit=3)
+        assert no_trunc.truncated is False, "after_seq == earliest-1 不截断"
+        assert [e.seq for e in no_trunc.events] == [5, 6, 7]
+
+        middle = svc.events_since(aid, first.next_cursor, limit=3)
+        assert [e.seq for e in middle.events] == [8, 9, 10]
+        assert middle.has_more is True and middle.truncated is False
+
+        last = svc.events_since(aid, 10, limit=5)
+        assert [e.seq for e in last.events] == [11, 12]
+        assert last.has_more is False
+        assert last.next_cursor == 12 and last.truncated is False
+
+        empty = svc.events_since(aid, 12, limit=5)
+        assert empty.events == []
+        assert empty.next_cursor == 12 and empty.has_more is False
+
+        for call in (
+            lambda: svc.events_since(aid, -1, limit=1),
+            lambda: svc.events_since(aid, 0, limit=0),
+            lambda: svc.events_since(aid, 0, limit=2001),
+        ):
+            try:
+                call()
+                raise AssertionError("非法 events_since 参数未拒绝")
+            except ValueError:
+                pass
+    finally:
+        journal_mod.load_events = original
+
+    _write_events(root, "s4", range(1, 1206))
+    svc4, aid4 = _service(root, "s4")
+    big = svc4.events_since(aid4, 0, limit=2000)
+    assert len(big.events) == 1205 and big.has_more is False
+    assert big.truncated is False
+
+    _write_events(root, "s6", range(1, 4), name="events.jsonl.1")
+    _write_events(root, "s6", range(4, 7))
+    svc6, aid6 = _service(root, "s6")
+    seg = svc6.events_since(aid6, 0, limit=2)
+    assert [e.seq for e in seg.events] == [1, 2] and seg.has_more is True
+    rest = svc6.events_since(aid6, seg.next_cursor, limit=10)
+    assert [e.seq for e in rest.events] == [3, 4, 5, 6]
+    assert rest.has_more is False and rest.truncated is False
+    print("✅ events_since 游标/has_more/truncated/limit=2000/跨段；"
+          "未用 load_events")
+
+
+def test_snapshot_empty_session():
+    """Phase 5a：空会话 snapshot/events_since 明确空页（cursor=0）。"""
+    root = _root()
+    (root / "s5").mkdir(parents=True, exist_ok=True)
+    svc, aid = _service(root, "s5")
+    snap = svc.session_snapshot(aid)
+    assert snap.cursor == 0 and snap.before_cursor is None
+    assert snap.has_more is False and snap.state["transcript"] == []
+    batch = svc.events_since(aid, 0)
+    assert batch.events == [] and batch.next_cursor == 0
+    assert batch.has_more is False and batch.truncated is False
+    print("✅ 空会话 snapshot/events_since 空页且 cursor=0")
+
+
+def test_cli_page_render_matches_flat():
+    """CLI `_render_history` 页流渲染 == 扁平 messages 渲染。"""
+    from deeparche.product.cli.banner import _render_history
+    from deeparche.product.cli.renderer import DisplayRenderer
+
+    root = _root()
+    _make_session(root, complex_state=True)
+    events, _half = load_events(root, "s1")
+    flat = to_messages(DisplayProjector.project(events))
+    window = TranscriptWindow(EventJournal(root, "s1"),
+                              page_events=5, max_cached_pages=2)
+
+    flat_buf = io.StringIO()
+    with contextlib.redirect_stdout(flat_buf):
+        _render_history(flat, DisplayRenderer())
+    page_buf = io.StringIO()
+    with contextlib.redirect_stdout(page_buf):
+        _render_history(window.iter_pages(5), DisplayRenderer())
+    assert page_buf.getvalue() == flat_buf.getvalue(), (
+        page_buf.getvalue()[:500], flat_buf.getvalue()[:500])
+    assert "u1" in page_buf.getvalue() or "a1" in page_buf.getvalue()
+    print("✅ CLI 页流渲染与扁平 messages 输出一致")
+
+
+def test_display_paths_do_not_use_full_projection():
+    """产品展示路径（snapshot/history_page）不得调用全量 DisplayProjector.project。"""
+    root = _root()
+    _make_session(root, complex_state=True)
+    svc, aid = _service(root, "s1", page_events=6)
+    original = DisplayProjector.project
+
+    def _no_full(*_args, **_kwargs):
+        raise AssertionError("产品展示路径调用了全量 DisplayProjector.project")
+
+    DisplayProjector.project = _no_full
+    try:
+        snap = svc.session_snapshot(aid)
+        assert snap.state["transcript"], "snapshot 尾页不应为空"
+        assert snap.before_cursor is not None
+        tail = svc.history_page(aid, limit=4)
+        assert tail.records, "history_page 尾页不应为空"
+        older = svc.history_page(aid, cursor=tail.before_cursor, limit=4)
+        assert older is not None and older.records, "旧页读取失败"
+    finally:
+        DisplayProjector.project = original
+    print("✅ snapshot/history_page 不调用全量 project（当前页协议）")
+
+
+def test_history_page_streams_without_full_messages():
+    """A3：history_page/iter_pages 读路径不构造全量 messages。"""
+    root = _root()
+    _make_session(root, complex_state=True)
+    original = EventJournal.ensure_index
+
+    def _no_write(self, *args, **kwargs):
+        raise AssertionError("history_page 展示读不得写 index")
+
+    EventJournal.ensure_index = _no_write
+    try:
+        journal = EventJournal(root, "s1", read_only=True)
+        pages = list(TranscriptWindow(journal).iter_pages())
+    finally:
+        EventJournal.ensure_index = original
+    assert pages, "history_page 页流不应为空"
+    assert sum(len(page.records) for page in pages) > 0
+    assert all(hasattr(page, "records") for page in pages)
+    print("✅ history_page：页流读取，不构造全量 messages")
+
+
+def test_display_reads_are_read_only_and_index_fail_visible():
+    """A2：展示读不调用 ensure_index/写盘；索引缺失 fail-visible。"""
+    from deeparche.core.event_window import EventIndexCorrupt
+    from deeparche.orch import event_journal as ej
+
+    root = _root()
+    _make_session(root)
+    svc, aid = _service(root, "s1")
+
+    original = ej.EventJournal.ensure_index
+
+    def _no_index_write(self, *args, **kwargs):
+        raise AssertionError("展示读路径不得调用 ensure_index/写 index")
+
+    ej.EventJournal.ensure_index = _no_index_write
+    try:
+        snap = svc.session_snapshot(aid)
+        assert not hasattr(snap, "version")
+        assert snap.state["transcript"]
+        page = svc.history_page(aid, limit=4)
+        assert page.records
+        svc.events_since(aid, 0, limit=4)
+    finally:
+        ej.EventJournal.ensure_index = original
+
+    # index 缺失：不自动 rebuild，读失败可见；失败后仍不得创建 index。
+    idx = root / "s1" / "events.jsonl.index"
+    assert idx.is_file()
+    idx.unlink()
+    svc2, aid2 = _service(root, "s1")
+    try:
+        svc2.session_snapshot(aid2)
+    except EventIndexCorrupt:
+        pass
+    else:
+        raise AssertionError("缺失 index 的展示读必须 fail-visible")
+    assert not idx.exists(), "展示读失败不得写回 index"
+
+    # 缺失会话目录：展示读也不得 mkdir/写盘；空快照不是错误，但目录不能出现。
+    svc3, aid3 = _service(root, "missing")
+    empty = svc3.session_snapshot(aid3)
+    assert empty.state["transcript"] == []
+    assert not (root / "missing").exists(), "展示读不得创建空会话目录"
+    print("✅ 展示读只读；缺失 index fail-visible；缺失会话不写盘")
+
+
+def test_history_page_missing_attachment():
+    """history_page 必须经过 attachment 门禁（未知 id 拒绝）。"""
+    root = _root()
+    _make_session(root)
+    svc, _aid = _service(root, "s1")
+    try:
+        svc.history_page("missing")
+    except AssertionError:
+        pass
+    except Exception as exc:  # noqa: BLE001 —— 真实 API 抛 AttachmentError
+        assert "attachment" in str(exc).lower(), exc
+    else:
+        raise AssertionError("未知 attachment 未被拒绝")
+    print("✅ history_page attachment 门禁")
+
+
+def test_transcript_window_rejects_invalid_page_or_cache():
+    """TranscriptWindow：非法页大小/缓存页数 fail-visible；无静默夹取。"""
+    from deeparche.product.orch.transcript_view import (
+        DEFAULT_EVENT_PAGE_CACHE_PAGES, MAX_EVENT_PAGE_CACHE_PAGES)
+
+    root = _root()
+    _make_session(root, "s1")
+    journal = EventJournal(root, "s1")
+
+    window = TranscriptWindow(journal)
+    assert window._page_events == 100, window._page_events
+    assert window._max_cached_pages == DEFAULT_EVENT_PAGE_CACHE_PAGES
+    assert MAX_EVENT_PAGE_CACHE_PAGES == 16
+
+    for bad in (0, -1, 1001):
+        try:
+            TranscriptWindow(journal, page_events=bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"非法 page_events 未拒绝: {bad!r}")
+    for bad in (0, -1, 17, "3", 2.5, True):
+        try:
+            TranscriptWindow(journal, max_cached_pages=bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"非法 max_cached_pages 未拒绝: {bad!r}")
+    print("✅ TranscriptWindow 非法页大小/缓存页数 fail-visible（无夹取）")
+
+
+def test_events_since_defaults_are_api_constants_not_display():
+    """events_since 默认 500 / 上限 2000 是 API 常量，不读 [display]。"""
+    assert EVENTS_SINCE_DEFAULT_LIMIT == 500
+    assert EVENTS_SINCE_MAX_LIMIT == 2000
+
+    root = _root()
+    _write_events(root, "s7", range(1, 506))
+    svc, aid = _service(root, "s7", page_events=7)
+    batch = svc.events_since(aid, 0)
+    assert len(batch.events) == EVENTS_SINCE_DEFAULT_LIMIT, len(batch.events)
+    assert batch.has_more is True
+    assert batch.next_cursor == EVENTS_SINCE_DEFAULT_LIMIT
+    try:
+        svc.events_since(aid, 0, limit=EVENTS_SINCE_MAX_LIMIT + 1)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("events_since 超上限未拒绝")
+    print("✅ events_since 默认 500 / 上限 2000（API 常量，不读 display）")
+
+
+if __name__ == "__main__":
+    setup_stdout()
+    tests = [
+        test_window_tail_and_older_pages_no_load_events,
+        test_history_page_dto_and_after,
+        test_snapshot_tail_then_history_equals_full,
+        test_page_size_one_two_complete_boundaries_and_equivalence,
+        test_display_window_uses_seq_map_not_get_event,
+        test_events_since_cursor_truncated_window,
+        test_snapshot_empty_session,
+        test_cli_page_render_matches_flat,
+        test_history_page_streams_without_full_messages,
+        test_display_reads_are_read_only_and_index_fail_visible,
+        test_display_paths_do_not_use_full_projection,
+        test_history_page_missing_attachment,
+        test_transcript_window_rejects_invalid_page_or_cache,
+        test_events_since_defaults_are_api_constants_not_display,
+    ]
+    failed = 0
+    for fn in tests:
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001
+            failed += 1
+            import traceback
+            print(f"❌ {fn.__name__}: {exc}")
+            traceback.print_exc()
+    if failed:
+        print(f"\n历史页 API: {len(tests) - failed}/{len(tests)} 通过，"
+              f"{failed} 失败")
+        sys.exit(1)
+    print(f"\n历史页 API 全部通过 ✅（{len(tests)} 项）")

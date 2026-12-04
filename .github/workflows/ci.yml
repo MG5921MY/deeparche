@@ -1,0 +1,31 @@
+# DeepArche 公开 CI（public-safe 模板——由 build_public_tree.py 写入 staging）
+#
+# 只依赖公开路径（code/docs/pyproject 等）；公开树不含内部任务/审阅/工具链目录，
+# run_all_tests.py --public 会显式处理公开/私有差异。
+
+name: DeepArche Public CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+
+jobs:
+  test:
+    # 固定 24.04：ubuntu-latest 已解析到 26.04，actions/setup-python
+    # 在该镜像上找不到 .python-version 要求的 3.12.9；官方 python-versions
+    # 提供 linux 24.04 x64 的 3.12.9。
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: ".python-version"
+      - run: uv sync
+      - name: 公开入口/身份检查
+        run: uv run python code/deeparche/scripts/public_snapshot_check.py --root .
+      - run: uv run python code/deeparche/scripts/run_all_tests.py --public --concurrency 5
+        env:
+          PYTHONIOENCODING: utf-8

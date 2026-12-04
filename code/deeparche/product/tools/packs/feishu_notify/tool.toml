@@ -1,0 +1,9 @@
+[tool]
+name = "feishu_notify"
+prefix = false
+tools = ["feishu_send", "feishu_send_media", "feishu_targets"]
+commands = ["/feishu"]
+config_requires = []
+description = "经飞书应用机器人或自定义机器人发送出站通知：文本/Markdown/post/卡片、命名 target、reply/thread/mentions。"
+entry = "entry.py:register"
+enabled = true

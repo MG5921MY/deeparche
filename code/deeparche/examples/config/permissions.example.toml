@@ -1,0 +1,83 @@
+# 历史/迁移/旧键说明：见同目录 HISTORY.md
+# permissions.toml 实例模板（单一规则模型）
+# ══════════ 来源（与 deeparche.toml 同目录——来源唯一）══════════
+# 本地级：./.deeparche/permissions.toml
+# 用户级：~/.deeparche/permissions.toml
+# 只读来源层那一个文件，不跨层合并。
+# ══════════ 最小可用（零配置）══════════
+# 不创建本文件（或空文件）时：
+# - 审批开关缺省关闭（全部工具调用直接放行）
+# - rules_mode=extend（默认）注入最小内置 Rule pack：
+# 危险设备 fs 资源（sd/nvme/vd/hd/xvd/mmcblk/disk/mapper/dm/md/loop/mem...）
+# 安全目标（/dev/null、/dev/shm、/dev/fd 等）不生成 deny、不需要 allow 例外
+# - rm -rf / dd / chmod / shutdown / reboot / format 等**不默认拒绝**；
+# 需要时把下方推荐规则加入 [permissions].rules。
+# ══════════ 唯一规则模型══════════
+# [permissions]
+# rules_mode = "extend" # 默认：内置 pack + 用户 rules（默认 pack 在前）
+# # rules_mode = "replace" # 仅用户 rules；replace + 无 rules = 空规则集
+# rules = [ { action, resource, effect }, ... ]
+# 决策：每个资源独立匹配；同资源 deny > allow；跨资源 deny > ask > allow；
+# 未命中 → approval ? ask : allow。规则顺序不是安全优先级。
+# "全局拒绝"= action="*" + 宽 resource 的普通 deny 规则（仍按资源级裁决）。
+# ══════════ 资源语法 ══════════
+# fs/net/tool/mcp → fnmatch（* ? [seq]）；cmd → 前缀语义（cmd:foo* == cmd:foo）。
+# "任意命令"写 cmd:*；cmd:** 永不命中。
+# effect 仅 allow/deny；非法 effect 该条丢弃并告警。
+# 永不命中的规则（未知前缀 / cmd 前缀含通配）加载期点名告警。
+# 命令 parser 是观察者：展开 sudo/env/bash -c/cmd /c/pwsh -Command 等 wrapper；
+# 普通 native flag 保持 complete；encoded/file/dynamic/grammar error 等
+# 不可完整观察项由 [permissions].unobservable 统一裁决（工具不持第二策略）。
+
+[approval]
+enabled = false  # 缺省 false；显式开启后才对未命中规则 ask
+
+# 唯一规则表（active）——本文件当前生效值。
+[permissions]
+rules_mode = "extend"  # extend（默认）| replace
+# 不可完整观察策略（opaque/dynamic/failed/partial/mixed/unavailable）：
+# continue = 默认；不特例放行，visible 片段 + raw 走正常规则/未命中/审批链
+# approval = 必须走审批链（审批关闭 → deny）
+# deny     = 直接拒绝
+unobservable = "continue"
+rules = [
+ # 工作区内文件族免审批（fs:** 按信任根展开）
+  { action = "file_*", resource = "fs:**", effect = "allow" },
+
+ # 命令 allow 是用户显式信任决策，不默认授予：
+ # { action = "shell_execute", resource = "cmd:git status*", effect = "allow" },
+ # 细粒度只读示例（替代 file_* 时取消注释）：
+ # { action = "file_read", resource = "fs:**", effect = "allow" },
+ # { action = "file_glob", resource = "fs:**", effect = "allow" },
+ # { action = "file_grep", resource = "fs:**", effect = "allow" },
+
+ # { action = "*", resource = "cmd:rm -rf *", effect = "deny" },
+ # { action = "*", resource = "tool:todo", effect = "deny" },
+
+ # 推荐高风险配方（默认不启用；用户主动加入）：
+ # { action = "*", resource = "cmd:rm -rf *", effect = "deny" },
+ # { action = "*", resource = "cmd:rm -fr *", effect = "deny" },
+ # { action = "*", resource = "cmd:rm --recursive --force *", effect = "deny" },
+ # { action = "*", resource = "cmd:dd if=*", effect = "deny" },
+ # { action = "*", resource = "cmd:chmod 777 *", effect = "deny" },
+ # { action = "*", resource = "cmd:mkfs*", effect = "deny" },
+ # { action = "*", resource = "cmd:shutdown*", effect = "deny" },
+ # { action = "*", resource = "cmd:reboot*", effect = "deny" },
+ # { action = "*", resource = "cmd:format *", effect = "deny" },
+ # { action = "*", resource = "cmd:fdisk *", effect = "deny" },
+ # { action = "*", resource = "cmd:parted *", effect = "deny" },
+ # { action = "*", resource = "cmd:diskpart*", effect = "deny" },
+ # { action = "*", resource = "cmd:bcdedit*", effect = "deny" },
+ # { action = "*", resource = "cmd:vssadmin*", effect = "deny" },
+]
+
+# ⚠ rules_mode = "replace" 且 rules=[] 是高风险管理动作：内置最小 pack
+# 同时失效；用户必须自行承担全部默认安全项。
+# ══════════ 常用场景 ══════════
+# 只开审批（全部未命中弹窗） → [approval] enabled=true；rules 可空
+# 区内文件族免审批（推荐） → 上方 file_* + fs:** allow 规则
+# 指定命令免审批 → shell_execute + cmd:... allow（用户显式信任）
+# 完全禁用工具 → action="*" + tool:<name> deny
+# 拒绝一切命令 → action="*" + cmd:* deny（不是 cmd:**）
+# 只读姿态（区内只读、写面全封） → 只放 file_read/file_glob/file_grep
+# + action="*" + tool:file_write 等 deny

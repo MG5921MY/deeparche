@@ -1,0 +1,5 @@
+# workspace_scaffold 默认值单源（entry.py 读取——勿在别处硬编码默认值）
+name = "deeparche_workspace"
+mode = "library"
+scaffold = "minimal"
+overwrite = false

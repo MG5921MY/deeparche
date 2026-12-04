@@ -1,0 +1,21 @@
+# workspace_scaffold —— 产品包 manifest（P2 扫描：product/tools/packs/*/tool.toml）
+#
+# 约定（product/tools/registry.py::_load_product_packs）：
+# - name 必须等于目录名（workspace_scaffold）——不一致即失败（fail-visible）
+# - enabled=false → 本包不注册（总闸 [tools] product_packs=false → 全部不注册）
+# - description = 工具 schema 的稳定描述（无版本号/无动态数量——缓存红线；
+#   描述字节只在"发行说明的缓存纪元"中变更）
+# - name = namespace/owner_key（必须与目录名一致）
+# - prefix = false|true（默认 false；内部 pack 必须 false）
+# - tools = prefix=false 最终名 / prefix=true local name（不得为空）
+# - commands = 本包命令（/name；参与全局冲突检测）
+# - config_requires = scoped 视图额外需要的 [tools] 子表（可空）
+[tool]
+name = "workspace_scaffold"
+prefix = false
+tools = ["workspace_scaffold"]
+commands = []
+config_requires = []
+description = "创建新的 DeepArche 项目/Agent 工作区骨架。仅在用户明确要求新建工作区，或已批准创建计划后调用。模式：library（可运行的最小项目）、vendor（复制运行时代码，深度定制）、docs_only（只生成说明）。不要用于：配置问答、修改已有项目、添加单个工具/Skill、只是讨论架构或方案。副作用：写入 path/name 目录（path 缺省=装配期 work_dir；相对 path 相对 work_dir）；默认不覆盖已存在目录；不安装依赖、不运行测试、不修改全局配置。用户说“怎么做”时先解释；用户明确说“帮我建”时才调用。"
+entry = "entry.py:register"
+enabled = true

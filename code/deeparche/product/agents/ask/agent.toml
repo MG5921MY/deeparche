@@ -1,0 +1,25 @@
+# 只读问答智能体（R-1 2026-10-06——内置三基础智能体之一：ask / code / plan）
+#
+# 定位：**只读问答** —— 调研与解释，**不写工作区、不产出计划文件**
+# （计划产出是 `plan` 的职责；执行是 `code` 的职责——三者边界见各 system.md）。
+
+[agent]
+name = "ask"
+description = "只读问答（调研与解释——不写工作区、不产出计划）"
+mode = "primary"
+
+# 工具策略（[tools.policy] 六字段——工具级 exclude 从模型视图剔除）：
+# 写/执行工具黑名单（精确表达"只读问答"——与 plan 同款边界）。
+# 注意：工具名必须与实际注册名一致（todo 工具的注册名是 "todo"）。
+[tools.policy]
+exclude_tools = ["file_write", "file_edit", "shell_execute", "shell_manual", "todo"]
+# 0.50.0 Phase 3：只读智能体不物化 MCP 运行时包（不连接外部服务器）；
+# 拒绝整包 => 无 mcp_list/mcp_find/mcp__* 与 /mcp 命令。
+exclude_packages = ["builtin:mcp"]
+
+# [prompts] 智能体级覆盖（0.45.8——整表覆盖全局，不做深合并）
+# system = { order = [                                  # system section 顺序（可子集）
+#     "instructions", "memory", "identity", "environment",
+#     "shell_notes", "recommended_tools", "tool_guidance",
+# ] }
+#   ↑ 去掉 key = 省略该 section；identity 必须包含（固定 system）。

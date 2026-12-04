@@ -1,0 +1,25 @@
+# 计划制定智能体（2026-08-25 重建——能力管理走 tools 管理器）
+
+[agent]
+name = "plan"
+description = "计划制定（纯构建——产出计划文件→提醒用户切换执行智能体）"
+mode = "primary"
+# 智能体级专用计划工具（唯一写通道——路径受限 .deeparche/plans/——
+# scope=agent:plan——仅本智能体可见——切出自动卸载）
+[tools]
+paths = ["tools/plan_writer/tool.toml"]
+
+# 工具策略（[tools.policy] 六字段——工具级 exclude 从模型视图剔除）：
+# 写/执行工具黑名单（精确表达"计划阶段不碰工作区"）。
+# 注意：工具名必须与实际注册名一致（todo 工具的注册名是 "todo"）。
+[tools.policy]
+exclude_tools = ["file_write", "file_edit", "shell_execute", "shell_manual", "todo"]
+# 0.50.0 Phase 3：计划阶段不物化 MCP 运行时包（不连接外部服务器）。
+exclude_packages = ["builtin:mcp"]
+
+# [prompts] 智能体级覆盖（0.45.8——整表覆盖全局，不做深合并）
+# system = { order = [                                  # system section 顺序（可子集）
+#     "instructions", "memory", "identity", "environment",
+#     "shell_notes", "recommended_tools", "tool_guidance",
+# ] }
+#   ↑ 去掉 key = 省略该 section；identity 必须包含（固定 system）。

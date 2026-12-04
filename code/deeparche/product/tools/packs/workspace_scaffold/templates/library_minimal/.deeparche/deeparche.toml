@@ -1,0 +1,16 @@
+# DeepArche 工作区配置（最小可跑——provider/model 按需替换）
+#
+# 说明：
+# - **本文件必须放在工作区的 `.deeparche/` 下**（配置来源层）——放项目根不会被读取；
+# - 密钥只放环境变量（同目录 .env 仅供本地开发——勿提交真实密钥）
+# - 更多配置键与扩展示例见安装包内 deeparche.example.toml
+
+[agent]
+provider = "deepseek"
+
+[providers.deepseek]
+base_url = "https://api.deepseek.com"
+api_key = "${DEEPSEEK_API_KEY}"
+protocol = "compatible"
+models = ["deepseek-v4.1-flash"]
+default_model = "deepseek-v4.1-flash"

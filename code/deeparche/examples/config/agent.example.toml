@@ -1,0 +1,160 @@
+# 历史/迁移/旧键说明：见同目录 HISTORY.md
+# 智能体预设示例（最小可运行字段 + 可选字段注释）
+# 用法：复制到 <work_dir>/.deeparche/agents/<name>/agent.toml
+# （同目录可选放 system.md 作为智能体身份提示词）
+# 发现顺序（近者优先覆盖）：<work_dir>/.deeparche/agents → [agents] directories
+# → ~/.deeparche/agents → 内置 product/agents。
+# 切换：CLI `/agent <name>`；子代理：mode = "all" 的预设可经 subagent 工具使用。
+# 目录发现：/agent 有参/无参在命令边界刷新 Agent Catalog。
+# 热重载：当前 active preset 的 tools/mcp 源变更由 [tools] hot_reload* 刷新
+# （tools 聚合 agent 工具根；mcp 聚合 active agent MCP）；skills 独立懒刷新
+# （skill_* / /skills / 回合边界）；system.md/identity/hooks 必须经显式
+# /agent、/sessions resume、/new 或 /cd 重装配。
+# 校验：本文件 owned sections 的未知键 fail-visible（发现时 stderr 告警并跳过）。
+
+[agent]
+name = "example_agent"  # 预设名（缺省 = 目录名；/agent 与 subagent_type 用）
+description = "示例智能体（请按用途修改）"  # 选择器显示 + 子代理匹配依据
+mode = "all"  # primary = 仅主代理；all = 主代理 + 子代理（默认）
+
+# execution_mode = "auto"  # auto | sync | async（作为子代理时的执行方式）
+# max_turns = 0  # 轮次上限（0 = 不限；缺省继承全局 [agent] max_turns）
+# persistent = true  # 作子代理时持久化（默认 true；false = 无状态）
+
+# —— 采样覆盖（七字段；非 None 覆盖模型级；缺省 = 继承）——
+# temperature = 0.2
+# top_p = 0.9
+# stop = ["</done>"]
+# frequency_penalty = 0.0
+# presence_penalty = 0.0
+# extra_body = {}
+# extra_kwargs = {}
+
+# —— 配置级 hook（相对预设目录；切换时实例化——分享目录即分享 hook）——
+# [hooks]
+# paths = ["hooks.py:MyHook"]
+# paths_mode = "extend"  # extend（默认：叠加全局 [hooks].paths）| replace
+
+# —— 智能体级能力（相对预设目录；仅此智能体可见；切出自动卸载/断开）——
+# [skills]
+# directories = ["skills/my-skill"]
+# directories_mode = "extend"  # extend（默认：叠加全局）| replace
+#
+# [tools]
+# paths = ["tools/my_tool/tool.toml"]
+# paths_mode = "extend"  # extend（默认：叠加全局）| replace
+
+# —— 智能体级 MCP 服务器（切换时连接、切出断开）——
+# [[mcp.servers]]
+# name = "playwright"
+# command = ["npx", "-y", "@playwright/mcp@0.0.86"]
+# cwd = ""  # 可选
+# environment = {}  # 可选
+# timeout = 30  # 握手超时（秒）
+# tool_timeout = 300  # 工具调用超时（秒；0 = 不限）
+#
+# [mcp]
+# servers_mode = "extend"  # extend（默认：按 name 叠加全局）| replace
+
+# —— 智能体级工具包策略（缺省 = 继承全局；agent 只能收紧，不能放宽）——
+# [tools.policy]
+# 六字段均可选；缺省 = 不收紧；only=[] = 空集；exclude 胜出；未知项 warning。
+# 资源/包字段在注册/物化时整包跳过（工具 + 命令都不出现）；
+# tool 字段只收缩模型视图（命令不因 tool 过滤消失）。
+# global + agent 先合并为单一 effective policy（only 交集 / exclude 并集）。
+# /tools /notices 与业务命令是 always-on，不在本策略范围。
+#
+# only_resources = ["builtin"]          # builtin/product/user/agent/channel
+# exclude_resources = []
+# only_packages = ["builtin:file"]      # 精确 PackageRef
+# exclude_packages = ["builtin:mcp"]
+# only_tools = ["file_read", "file_grep", "file_glob", "repo_map", "todo"]
+# exclude_tools = ["file_write", "file_edit", "shell_execute"]
+
+# ---------------------------------------------------------------------------
+# 提示词（system.md）——与本文件同目录的可选文件：
+# 存在 = 作为身份提示词；固定写入 system identity
+# 缺失 = 使用产品默认基座（FRAMEWORK_PROMPT）
+# 参考实现：examples/dev/product/agents/（可复制即用的最小示例）
+# ---------------------------------------------------------------------------
+
+# ===========================================================================
+# 覆盖层级总览
+# ===========================================================================
+# [prompts]    主代理的提示词/模板内容（system、工具描述、环境、规则、
+#              loop 反馈、提醒、注入文案、子代理模板等）。
+# [model_calls] 系统侧辅助模型调用（summarize/title 等）的 Spec：
+#              provider/model/prompt/fallback/超时/思考等。
+#
+# 两者独立，覆盖规则**不同**：
+#   [prompts]：整表 replace。
+#     未提供该表 -> 使用全局；
+#     提供该表（哪怕只写一个键）-> 整表替换全局；不做 key merge；
+#     未写出的键不继承全局，使用内置默认。
+#   [model_calls]：section 级精准覆盖。
+#     未提供该表、或提供空表 -> 使用全局；
+#     提供时只替换写出的 [model_calls.<name>] section；
+#     未写出的 section 继承全局；section 内不做 key merge，
+#     未写字段使用该 Spec 默认/会话继承。
+#
+# 特别区分：
+#   [prompts].title_prompt          = 平台/子代理命名路径
+#                                     （orch/title.py generate_session_title）
+#   [model_calls.title].prompt      = 主代理自动命名通道 C（auto_title.py）
+#   二者不是同一个配置；主代理自动命名看 [model_calls.title]。
+
+# ===========================================================================
+# [prompts] 智能体级覆盖（整表 replace）
+# ===========================================================================
+# 键集与全局 [prompts] **完全一致**（同一个 PROMPT_KEYS / validate_prompts_table；
+# 当前 14 键）。完整键名、值示例与 loop/reminder/inject 全表见：
+#   deeparche.example.toml → [prompts]
+# 本节只说明 agent 级覆盖层级，避免复制两份示例造成分叉。
+#
+# 覆盖层级：
+#   未提供 [prompts]                -> 使用全局 [prompts]。
+#   提供 [prompts]（包括只写
+#   [prompts.system]）              -> 整表替换全局；不做 key merge。
+#   未写出的键不继承全局，使用内置默认。
+#
+# [prompts.system] 不是“只覆盖 system”；它只是 [prompts] 表内的 system 键；
+# 只写 [prompts.system] 也会触发整表替换。
+# system.order 必须包含 identity；loop_messages / reminder_templates /
+# inject_messages 随整表替换，不单独 key merge。
+#
+# 与 [model_calls] 的差异：本节是整表 replace（写一个键也会触发全表）；
+# [model_calls] 是 section 级覆盖（写哪个 section 只替换哪个 section）。
+#
+# 完整示例请直接参考主配置的 [prompts]（键集完全相同）。
+
+# ===========================================================================
+# [model_calls] 智能体级覆盖（section 级）
+# ===========================================================================
+# 完整字段说明（provider/model/prompt/fallback/超时/思考/判别型等）见主配置：
+#   deeparche.example.toml → [model_calls]
+# 本节只说明 agent 级覆盖层级与最小可复制示例，不再复制完整表。
+#
+# 覆盖层级：
+#   未提供 [model_calls]             -> 使用全局 [model_calls]。
+#   提供空表 [model_calls]           -> 使用全局（不是清空）。
+#   提供 [model_calls]（含任一
+#   [model_calls.<name>]）          -> 只替换写出的 section；
+#                                      未写出的 section 继承全局。
+#   section 内未写字段               -> 该 Spec 默认/会话继承；
+#                                      不继承全局同名 section 的字段
+#                                      （不做 section 内 key merge）。
+#
+# section 是独立单位：各辅助调用 section 互不影响。
+# 本示例不选择任何模型调用 section；按需取消注释并填写。
+# 当前 handler 使用的 section 见主配置 [model_calls]。
+#
+# agent 级 section 键集与全局完全一致（15 键；未知键 fail-visible）：
+#   enabled / provider / model / api_key / prompt / prompt_file / fallback /
+#   no_response_timeout_s / max_tokens / max_retries / thinking / thinking_effort /
+#   backend / uncertain_band / instructions
+# backend / uncertain_band / instructions 是判别型字段；
+# 其余 section 按主配置 [model_calls] 的对应说明使用。
+#
+# 最小可复制示例（只覆盖 summarize，不影响其他 section）：
+# [model_calls.summarize]
+# enabled = false

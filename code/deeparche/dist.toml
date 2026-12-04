@@ -1,0 +1,136 @@
+# DeepArche 多构建发行声明 —— **单一来源**（2026-10-01）
+# ============================================================================
+# 性质：本文件是「哪些文件进哪个 wheel / 依赖谁 / 版本从哪来 / 公开 API 归谁」
+# 的**唯一权威**。打包实现（`scripts/build_dists.py`）与机械守卫
+# （`scripts/check_dist_manifest.py`）**都读本文件**——禁止在别处再维护一份清单。
+#
+# 决策依据（**不得擅自改**）：`.tasks/PLAN/发行包形态决策-单包预留多构建-20260923.md`
+#   §二 六条预留原则：① 文件所有权不重叠 ② 依赖方向=代码分层（禁倒置）
+#   ③ 所有 deeparche-* 同版本同日发、依赖钉同版本 ④ 粒度先定两档（细拆为后续选项）
+#   ⑤ 闸门 = core-only 冒烟 + 全家桶冒烟 + 既有全量 ⑥ 顶层 __init__/公开 API 归属显式裁定
+# 实证：`.tasks/DOING/多构建发行-执行记录-20261001.md`
+# ============================================================================
+
+schema = 1
+
+# ── 版本与元数据来源（原则③：版本单一来源，禁第二处）──────────────────────
+[release]
+# 版本唯一来源（构建期读取并**钉死**进两个 wheel；hatchling 动态版本同源）
+version_source = "code/deeparche/__init__.py::__version__"
+# 其余项目元数据来源（description / requires-python / 三方依赖等）
+metadata_source = "pyproject.toml::[project]"
+# 同车策略：所有 deeparche-* 同版本同日发；dist 间依赖一律 `==` 钉同版本
+train_policy = "same-version-same-day"
+# 内部测试 pack：可被 ChannelRegistry 发现，但不进入正式 wheel。
+# 值为 wheel 内安装路径；`/` 结尾 = 目录前缀，否则精确文件。
+# 2026-11-12：webui-test 已归档到 code/archived/webui_test（active 包树无该源），
+# 故当前无 release 排除项；新增内部测试 pack 时在此登记。
+
+# ── 数据文件落位（安装路径 → 仓库源路径；相对仓库根）──────────────────────
+# 未命中本表的 `deeparche/<rest>` 按默认规则解析：`code/deeparche/<rest>`
+# （即包内文件原样落位——包根数据与子包同规则）。
+# T8b 2026-10-06：示例资产收进包内 `code/deeparche/examples/` ⇒ 两份示例 toml
+# 不再需要本表（它们已满足默认规则）——**删表项，不删规则**。
+[sources]
+"deeparche/docs/协议规范/" = "docs/协议规范/"
+
+# ── 发行粒度（原则④：**先定两档**；细拆为后续选项，同车约束不变）────────────
+# 档 1 `deeparche-platform` = 通用 harness 底座（core + llm + orch + builtin）
+# 档 2 `deeparche`          = 第一个产品 harness（product/*）
+# 若将来细拆（如 core 单独一档），只需在本文件加 [[dist]] 并保持 requires 同版本钉死；
+# 打包实现与守卫**无需改动**。
+
+# ════════════════════════════════════════════════════════════════════════════
+# 档 1：deeparche-platform —— 底座（零约定，可生长出无限产品 harness）
+# ════════════════════════════════════════════════════════════════════════════
+[[dist]]
+id = "deeparche-platform"
+summary = "通用 harness 底座（零约定）：core 内核 + llm 协议 + orch 通用编排 + builtin 通用工具"
+# 归属的 import 包（文档/校验用——机械所有权看 owns）
+import_packages = ["deeparche.core", "deeparche.llm", "deeparche.orch",
+                   "deeparche.builtin", "deeparche.protocols"]
+# **文件所有权**（安装路径前缀；文件=精确匹配，`/` 结尾=目录前缀）
+# 顶层 `deeparche/__init__.py` 归本档 —— 归属裁定与理由见
+# `docs/private/发行矩阵-多构建-20261001.md` §三（要点：包根必须随底座存在，
+# 否则 `import deeparche.core` 无从谈起；且禁双份 ⇒ 产品档不得含它）。
+owns = [
+    "deeparche/__init__.py",
+    "deeparche/core/",
+    "deeparche/llm/",
+    "deeparche/orch/",
+    "deeparche/builtin/",
+    # 接入入口协议包（2026-10-14）：非 LLM 模型协议的统一入口，
+    # 内核不依赖、供工具/产品使用（见 protocols/__init__.py 收纳规则）
+    "deeparche/protocols/",
+    # 包根数据（文档/示例/模板）——同样是"底座级"资产
+    "deeparche/ARCHITECTURE.md",
+    "deeparche/README.md",
+    "deeparche/CONTRACT.md",
+    "deeparche/CHANGELOG.md",
+    "deeparche/CONSISTENCY_CHECK.md",
+    "deeparche/examples/",
+    "deeparche/docs/",
+    # 协议规范（源在仓库根 `docs/协议规范/`——经 [sources] 映射落位）
+    "deeparche/docs/协议规范/",
+    # 示例资产（T8b 2026-10-06：`examples/config/` 两份示例 toml 已随本目录
+    # 归位——不再单列 owns 项，默认规则已覆盖）
+]
+# 依赖：底座**不吃任何** deeparche-*（原则②——发行层不得倒置）
+requires = []
+# 第三方依赖（= 现状 `[project] dependencies` 的**实测归属**；不新增/不升级）
+third_party = [
+    "openai==2.52.0",
+    "anthropic==0.120.2",
+    "mcp==2.0.0",
+    "pydantic==2.13.4",
+    "httpx==0.28.1",
+    "jsonschema==4.26.0",
+    "tomli==2.4.1; python_version < \"3.11\"",
+    "rich==15.0.0",
+    "tree-sitter==0.25.2",
+    "tree-sitter-language-pack==0.13.0",
+]
+# 归属的公开 API（原则⑥；**条目互斥**——同一符号面不得在两档同时登记）
+# 顶层 `__init__.py` 的 **文件** 归 platform；其惰性表按**符号段**分归两档
+# （文件不做双份，符号面按来源模块归属——见 docs/private/发行矩阵-多构建-20261001.md §三）。
+public_api = [
+    "deeparche.__init__::_LAZY[core|llm|orch|builtin]（惰性导出的平台段）",
+    "deeparche.core::__all__",
+    "deeparche.llm（模块面）",
+    "deeparche.orch（模块面）",
+    "deeparche.builtin（模块面）",
+    "deeparche.protocols（模块面）",
+]
+scripts = {}
+
+# ════════════════════════════════════════════════════════════════════════════
+# 档 2：deeparche —— 第一个产品 harness（product/*）+ 官方 CLI
+# ════════════════════════════════════════════════════════════════════════════
+[[dist]]
+id = "deeparche"
+summary = "第一个产品 harness：配置三层 / 装配 / agents / actions / 展示 CLI / 服务面 / 工具接线"
+import_packages = ["deeparche.product"]
+owns = ["deeparche/product/"]
+# 依赖底座（**同版本硬钉** —— 构建期展开为 `deeparche-platform==<version>`）
+requires = ["deeparche-platform"]
+third_party = [
+    "prompt-toolkit==3.0.53",
+    "wcwidth==0.8.2",
+    "pillow==12.3.0",
+    # 飞书通知音频转 Ogg/Opus（PyAV；默认依赖，非 optional）
+    "av==17.1.0",
+    # 启动台 wordmark（纯展示；懒加载——非 TTY/quiet 不 import）
+    "pyfiglet==1.0.4",
+    # 判别型审阅后端（D 2026-10-14）——TypeSafe 官方 SDK
+    # （`/v1/systemone` 契约：Jev 云 / 自托管 Laya 同一协议）
+    "typesafe-sdk==0.7.4",
+    # code_index FAISS FlatIP sidecar（派生索引；工具包依赖）
+    "faiss-cpu==1.15.1",
+]
+# 归属的公开 API（原则⑥；**条目互斥**）
+public_api = [
+    "deeparche.product::__all__（产品公共面）",
+    "deeparche.__init__::_LAZY[product]（惰性导出的产品段——`Agent` / `ProductRuntime` / `load_config` 等；底座单装时**访问才**报 ImportError，不破坏 `import deeparche`）",
+]
+# 控制台入口（随产品档发行）
+scripts = { deeparche = "deeparche.product.cli.main:main" }

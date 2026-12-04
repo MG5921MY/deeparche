@@ -1,0 +1,593 @@
+#!/usr/bin/env python3
+"""
+DeepArche 模块化架构的依赖检查器。
+
+验证以下规则：
+- Core 层不依赖其他层
+- LLM 层只依赖 Core
+- Orch 层只依赖 Core + LLM
+- CLI 层可依赖所有层
+- 不存在循环依赖
+
+平台纯度守卫（S1 2026-09-12——ratchet 白名单，配合"平台/产品分层重构"）：
+- 平台层（core/llm/orch/builtin）零 `.deeparche` 字面量（约定只属于产品层）；
+- 平台层不得 import `deeparche.product`；
+- 产品子域方向：product/orch ↛ product.api/product.cli/product.host；
+  product/api ↛ product.cli/product.host；product/channels ↛ product.host。
+现状违规以 `purity_whitelist.json` 冻结（每条必须与实测一致）；随重构搬迁
+逐条缩小，清空即边界达成。
+"""
+
+import json
+import re
+import sys
+from pathlib import Path
+from collections import defaultdict
+
+# Windows 控制台默认 GBK，无法输出 emoji（UnicodeEncodeError）。
+# 统一将 stdout 切换为 UTF-8，保证跨平台可用。
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+# 层依赖规则（2026-08-05 四层架构：core → llm → orch → api → cli/tui）
+# 2026-08-16：TUI 归档（code/archived/tui——冻结重设计；发行包不含）
+# 2026-09-12：平台/产品分层重构——平台=core/llm/orch/builtin（零约定）；
+#   产品=product（可用全平台）；api/cli 已收编进 product（S2）——
+#   保留规则条目仅为历史兼容（对应目录不存在时自动跳过）
+LAYER_RULES = {
+    "core": set(),  # 无依赖
+    "llm": {"core"},  # 仅 Core
+    # orch（平台·通用编排）：依赖 core+llm——**不得**依赖 product/builtin
+    "orch": {"core", "llm"},
+    # api（展示服务层）：消费 core 事件/过滤 + llm 适配 + orch 动作——
+    # 不依赖 cli/tui/builtin（展示注入经 CommandContext 回调——反向依赖禁止）
+    "api": {"core", "llm", "orch"},
+    "cli": {"core", "llm", "orch", "builtin", "api"},  # 所有层 + api
+    "builtin": {"core"},  # 平台通用工具——仅 Core（约定工具归 product/tools）
+    # protocols（**接入入口**协议包，2026-10-14）：只依赖 core。
+    # **非 harness 内核**——内核链不得依赖它（它不在任何内核层的 allowed
+    # 集合里 ⇒ 本表判定自动拦截）；供 builtin / product 使用。
+    "protocols": {"core"},
+    # product（产品层，S2/S3 落地）：可用全平台 + **接入入口协议包**
+    # （`protocols`：非 LLM 模型协议入口——2026-10-14 批2）
+    "product": {"core", "llm", "orch", "builtin", "protocols"},
+}
+
+# 平台层（纯度守卫范围）
+PLATFORM_LAYERS = ("core", "llm", "orch", "builtin")
+WHITELIST_FILE = Path(__file__).parent / "purity_whitelist.json"
+
+# 产品 → 平台契约面白名单（B4 2026-09-12——纪律 2 机械保障：ratchet）：
+# product 只允许 import 下列平台模块（前缀匹配——子模块同源）；需要新的
+# 平台依赖时：先扩契约（CONTRACT.md + 本清单）再使用——不得绕过内部。
+# 清单=当前真实导入面（实测收集）；新增即失败（比"事后审计"可靠）。
+PRODUCT_PLATFORM_ALLOWED = (
+    # 2026-10-19：原子替换**有界重试**单源（`replace_with_retry`）。产品面
+    # 三处原子写（审批总线 / 配置写入 / 工具状态）此前各写裸 `os.replace`
+    # ⇒ Windows 瞬时占用让整次写入失败（审批总线实测 3 次 flake）。
+    # 重试逻辑只能在 core（orch/builtin 共同可见的唯一层）⇒ 扩契约。
+    "deeparche.core.approval",   # M1.2c：审批端口协议（产品 service 实现）
+    "deeparche.core.atomic",
+    "deeparche.core.background",
+    # S3 2026-09-24：产品摘要适配器实现 Summarizer 协议（SystemModelSummarizer
+    # ——压缩摘要单源；CONTRACT.md 已列 Summarizer 为稳定面）
+    "deeparche.core.call_grant",   # M1.3a：运行期工具调用授权（scope 拥有）
+    "deeparche.core.call_lease",   # M1.3b：资源/生命周期租约（scope 拥有）
+    "deeparche.core.tool_host",    # P6.1：独立进程工具宿主（scope 拥有）
+    "deeparche.orch.supervisor",   # P6.2：本地 supervisor（产品 CLI 托管）
+    "deeparche.core.compaction",
+    "deeparche.core.context",
+    "deeparche.core.command_grammar",  # OUT-420：slash 语法纯数据/lexer/parser
+    "deeparche.core.environment",   # OUT-000316：命令面审批取当前 shell 名
+    # OUT-000342 Phase 2：展示页读取复用有界事件窗口纯契约（EventPage/
+    # EventCursor/EventArchive/validate_page_limit——core 零 IO）。
+    "deeparche.core.event_window",
+    "deeparche.core.request_cleanup",
+    "deeparche.core.hooks",
+    # D2 2026-10-16：用户通道**注入文案**单源（`inject_text` + 键集）——产品
+    # 侧（assembly 的子代理指引段 / capabilities / goal / turn_boundary）要读
+    # 生效文案就必须能引用它（键集单源在平台，产品只传值，不读配置）。
+    "deeparche.core.inject_texts",
+    "deeparche.core.invariants",
+    "deeparche.core.loop",
+    "deeparche.core.media",
+    "deeparche.core.permission",
+    # 2026-10-21（Phase 2）：常驻进程表收口——CLI / ProductRuntime 退出时
+    # 调 `stop_all_processes(work_dir)`；进程生命周期单源在 core.process。
+    "deeparche.core.process",
+    "deeparche.core.sandbox",
+    "deeparche.core.state",   # 工具状态存储协议（product/tools/_state 实现它）
+    "deeparche.core.tools",
+    "deeparche.core.types",
+    "deeparche.llm.adapter",
+    "deeparche.llm.fallback",  # 批 A 2026-09-18：产品装配注入 FallbackLLM 链
+    "deeparche.llm.pricing",
+    # 2026-10-16：**连接层默认值单源**（`DEFAULT_TIMEOUT_S` 等）——通道 C 单次
+    # 调用要"超时取单源"就必须能读到它（此前 product 侧各写一份 30/90，
+    # 与连接层 120s 三处不一致；见 .tasks 对"无背书常量"的审计纪律）。
+    "deeparche.llm.constants",
+    "deeparche.builtin.command_surface",  # OUT-000316：命令面 parser（产品审批注入）
+    "deeparche.builtin.file_tools",
+    # PLAN-000371 P1：`[tools.file] text_encodings` 的校验/归一单源在
+    # builtin.file_io（产品解析配置后调用纯能力，builtin 不读 TOML）。
+    "deeparche.builtin.file_io",
+    # 2026-10-14：ignore 语义单源（code_index 扫描与文件工具**同源**——此前
+    # code_index 自持一套目录名跳过 ⇒ 第二套扫描语义）
+    "deeparche.builtin.ignore_rules",
+    "deeparche.builtin.limits",
+    "deeparche.builtin.output_store",  # 批3：packs 接入统一落盘（CONTRACT 已承诺）
+    "deeparche.builtin.mcp",
+    "deeparche.builtin.model_info_tool",
+    "deeparche.builtin.persistent_tool",
+    "deeparche.builtin.recall_tool",
+    "deeparche.builtin.registry",
+    "deeparche.builtin.shell_manual",
+    "deeparche.builtin.shell_tool",
+    "deeparche.builtin.skills",
+    "deeparche.builtin.subagent_tool",
+    # 0.44.0：产品从 [tools.websearch] 构造 provider，builtin 只接收对象
+    "deeparche.builtin.websearch_tool",
+    # W-UI10 2026-09-29：计划面板投影（todo 状态单源——CONTRACT.md 已承诺）
+    "deeparche.builtin.todo_tool",
+    "deeparche.orch.approval",
+    "deeparche.orch.bootstrap",
+    "deeparche.orch.messages",
+    "deeparche.orch.model_config",
+    "deeparche.orch.model_descriptor",   # PROP-000038：展示面模型语义单源
+    "deeparche.orch.providers",
+    "deeparche.orch.resume",
+    "deeparche.orch.runtime",
+    "deeparche.orch.service",
+    "deeparche.orch.session",
+    # RES-089：跨进程 writable 会话租约（产品 CLI/API/SessionStore 消费）。
+    "deeparche.orch.session_lock",
+    "deeparche.orch.event_journal",
+    # P1 Wave 0.5：装配/首轮/resume/new 共用会话 journal attach 单入口。
+    "deeparche.orch.session_journal",
+    "deeparche.orch.session_assembler",
+    "deeparche.orch.subagent",
+    # 0.50.0 P1：`[model_calls]` section 级合并单源（`merge_model_call_sections`
+    # ——产品 agent_config 与平台 subagent 共用，避免第二套合并实现）。
+    "deeparche.orch.subagent_config",
+    "deeparche.orch.tool_families",
+    "deeparche.orch.turn",
+    # 2026-10-23（Phase B）：transcript 中性记录 + 缓存——产品展示映射
+    # （transcript_view）与 resume/revert 计数共用同一事件派生投影。
+    "deeparche.orch.transcript",
+    # M1.1：会话级所有权边界（product 装配持有 scope 引用）
+    "deeparche.orch.scope",
+    # P3 2026-10-22：子代理机械装配迁 product assembler——FileWatcher 是
+    # CONTRACT.md 已承诺的稳定面（平台·orch）；产品装配层需直接构造它。
+    "deeparche.orch.watcher",
+    # 2026-10-14 批2：判别型协议接入（product 消费——产品专属映射留 product）
+    "deeparche.protocols.decision",
+)
+
+# 层间环白名单（ratchet——S3 阶段三 2026-09-12 清空）：
+# 平台已零产品依赖（bootstrap/turn/persist/subagent 全部回调注入，
+# .deeparche 字面量清零）——orch→product 边消失，层间环自然消解。
+# 此后新增层间环直接失败。
+CYCLE_WHITELIST = []
+
+# 示例契约面守卫（0.7 2026-09-13——product.orch 收敛的机械保障）：
+# examples/**/*.py 不得 import 产品内部子系统（第三方经公共面使用产品）：
+# 公共面 = `deeparche.product`（包公共面）与 `deeparche.product.api`。
+EXAMPLES_FORBIDDEN_PRODUCT = (
+    "deeparche.product.orch",
+    "deeparche.product.cli",
+    "deeparche.product.tools",
+    "deeparche.product.agent",
+)
+
+
+def extract_imports(file_path: Path) -> list[str]:
+    """从 Python 文件中提取所有 `deeparche.X` 导入（**from / import 两种形态**）。
+
+    2026-10-12（B2 修复）：此前只匹配 `from deeparche.X import ...` ⇒ **漏
+    `import deeparche.X`**；而同文件的纯度检查（`_count_imports_product`）两种形态
+    都认 ⇒ 同文件两套口径。实测（`.tmp/scratch/probe_b_group_impact.py`）：补上
+    import 形态后**新增捕获 0**（当前代码无裸 import 形式的跨层写法）。
+    """
+    imports = []
+    try:
+        content = file_path.read_text(encoding="utf-8")
+        # 匹配: from deeparche.layer import ... / import deeparche.layer
+        pattern = r"(?:from|import)\s+deeparche\.([a-z_]+)"
+        matches = re.findall(pattern, content)
+        imports.extend(matches)
+    except Exception as e:
+        print(f"Warning: Failed to read {file_path}: {e}")
+    return imports
+
+
+def check_layer_dependencies(root_dir: Path) -> tuple[bool, list[str]]:
+    """检查该层内所有文件是否遵守依赖规则。"""
+    violations = []
+    
+    for layer, allowed_deps in LAYER_RULES.items():
+        layer_dir = root_dir / layer
+        if not layer_dir.exists():
+            continue
+        
+        # 检查该层内所有 Python 文件
+        for py_file in layer_dir.rglob("*.py"):
+            if py_file.name == "__init__.py":
+                continue
+            
+            imports = extract_imports(py_file)
+            for imported_layer in imports:
+                # 允许同层内部导入
+                if imported_layer == layer:
+                    continue
+                # 平台→product：由纯度守卫统一判定（含 ratchet 白名单）——
+                # 层规则不重复报告（否则白名单需两处维护）
+                if imported_layer == "product" and layer in PLATFORM_LAYERS:
+                    continue
+                if imported_layer not in allowed_deps:
+                    rel_path = py_file.relative_to(root_dir)
+                    violations.append(
+                        f"  ❌ {rel_path}: imports '{imported_layer}' "
+                        f"(allowed: {allowed_deps or 'none'})"
+                    )
+    
+    return len(violations) == 0, violations
+
+
+def load_purity_whitelist() -> dict:
+    """加载平台纯度 ratchet 白名单（缺失/解析失败 = 空白名单——守卫全开）。"""
+    empty = {"deeparche_literals": {}, "platform_imports_product": {}}
+    if not WHITELIST_FILE.exists():
+        return empty
+    try:
+        data = json.loads(WHITELIST_FILE.read_text(encoding="utf-8"))
+        return {
+            "deeparche_literals": dict(data.get("deeparche_literals") or {}),
+            "platform_imports_product": dict(
+                data.get("platform_imports_product") or {}),
+        }
+    except Exception as exc:
+        print(f"Warning: 白名单解析失败（按空白名单处理）: {exc}")
+        return empty
+
+
+def _count_imports_product(text: str) -> int:
+    """平台文件中 `import deeparche.product` 的次数（from/import 两种形态）。"""
+    return len(re.findall(r"(?:from|import)\s+deeparche\.product\b", text))
+
+
+def check_platform_purity(root_dir: Path,
+                          whitelist: dict | None = None
+                          ) -> tuple[bool, list[str]]:
+    """平台纯度守卫：零 `.deeparche` 字面量 + 零 product 导入（ratchet）。
+
+    规则：
+    - 平台层（core/llm/orch/builtin）内 `.py` 的 `.deeparche` 出现次数必须
+      **等于**白名单值——不在白名单=违规；少于白名单=过期条目（同样失败）。
+    - 平台层不得 import `deeparche.product`（同白名单计数机制）。
+    - 产品子域方向（product 存在时生效）：product/orch ↛ product.api /
+      product.cli / product.host；product/api ↛ product.cli / product.host；
+      product/channels ↛ product.host。
+    """
+    wl = whitelist if whitelist is not None else load_purity_whitelist()
+    lit_wl: dict = wl.get("deeparche_literals", {})
+    imp_wl: dict = wl.get("platform_imports_product", {})
+    problems: list[str] = []
+
+    actual_lit: dict[str, int] = {}
+    actual_imp: dict[str, int] = {}
+    for layer in PLATFORM_LAYERS:
+        layer_dir = root_dir / layer
+        if not layer_dir.exists():
+            continue
+        for py_file in sorted(layer_dir.rglob("*.py")):
+            if "__pycache__" in str(py_file):
+                continue
+            rel = py_file.relative_to(root_dir).as_posix()
+            try:
+                text = py_file.read_text(encoding="utf-8")
+            except Exception:
+                continue
+            n_lit = text.count(".deeparche")
+            if n_lit:
+                actual_lit[rel] = n_lit
+            n_imp = _count_imports_product(text)
+            if n_imp:
+                actual_imp[rel] = n_imp
+
+    for rel, n in sorted(actual_lit.items()):
+        allowed = int(lit_wl.get(rel, 0))
+        if n > allowed:
+            problems.append(
+                f"  ❌ [平台零约定] {rel}: {n} 处 '.deeparche'（白名单 {allowed}）")
+        elif n < allowed:
+            problems.append(
+                f"  ❌ [白名单过期] {rel}: 实测 {n} 处 '.deeparche' < 白名单 "
+                f"{allowed}——请缩小白名单条目")
+    for rel in sorted(lit_wl):
+        if rel not in actual_lit:
+            problems.append(
+                f"  ❌ [白名单过期] {rel}: 已无 '.deeparche'——请移除白名单条目")
+
+    for rel, n in sorted(actual_imp.items()):
+        allowed = int(imp_wl.get(rel, 0))
+        if n > allowed:
+            problems.append(
+                f"  ❌ [平台→产品] {rel}: {n} 处 'deeparche.product' 导入"
+                f"（白名单 {allowed}）")
+        elif n < allowed:
+            problems.append(
+                f"  ❌ [白名单过期] {rel}: 实测 {n} 处 product 导入 < 白名单 "
+                f"{allowed}——请缩小白名单条目")
+    for rel in sorted(imp_wl):
+        if rel not in actual_imp:
+            problems.append(
+                f"  ❌ [白名单过期] {rel}: 已无 product 导入——请移除白名单条目")
+
+    # 产品子域方向（product 尚不存在时跳过）
+    product_dir = root_dir / "product"
+    if product_dir.exists():
+        for sub, forbidden in (
+                ("orch", ("api", "cli", "host")),
+                ("api", ("cli", "host")),
+                ("channels", ("host",))):
+            sub_dir = product_dir / sub
+            if not sub_dir.exists():
+                continue
+            for py_file in sorted(sub_dir.rglob("*.py")):
+                if "__pycache__" in str(py_file):
+                    continue
+                try:
+                    text = py_file.read_text(encoding="utf-8")
+                except Exception:
+                    continue
+                for target in forbidden:
+                    if re.search(
+                            rf"(?:from|import)\s+deeparche\.product\.{target}\b",
+                            text):
+                        rel = py_file.relative_to(root_dir).as_posix()
+                        problems.append(
+                            f"  ❌ [产品子域方向] {rel}: 不得 import "
+                            f"product.{target}")
+
+    return len(problems) == 0, problems
+
+
+def check_product_contract(root_dir: Path,
+                           allowed: tuple[str, ...] | None = None
+                           ) -> tuple[bool, list[str]]:
+    """产品 → 平台契约面守卫（B4——清单外 import 即失败）。
+
+    规则：product/**/*.py 中所有 `from deeparche.<platform>... import` 的
+    目标模块必须命中 PRODUCT_PLATFORM_ALLOWED（前缀匹配——子模块同源）。
+    需要新的平台依赖时**先扩本清单**（`PRODUCT_PLATFORM_ALLOWED`——唯一权威；
+    同步登记 `CONTRACT.md` 的公共契约面）。
+    """
+    allow = allowed if allowed is not None else PRODUCT_PLATFORM_ALLOWED
+    product_dir = root_dir / "product"
+    problems: list[str] = []
+    if not product_dir.exists():
+        return True, problems
+    pattern = re.compile(
+        r"^\s*(?:from|import)\s+(deeparche\.(?:core|llm|orch|builtin)"
+        r"[a-zA-Z0-9_.]*)", re.M)
+    for py_file in sorted(product_dir.rglob("*.py")):
+        if "__pycache__" in str(py_file):
+            continue
+        try:
+            text = py_file.read_text(encoding="utf-8")
+        except Exception:
+            continue
+        for target in set(pattern.findall(text)):
+            if not any(target == a or target.startswith(a + ".") for a in allow):
+                rel = py_file.relative_to(root_dir).as_posix()
+                problems.append(
+                    f"  ❌ [产品契约面] {rel}: `{target}` 不在契约清单——"
+                    f"先扩契约（本文件 PRODUCT_PLATFORM_ALLOWED = 唯一清单；"
+                    f"并同步 CONTRACT.md）")
+    return len(problems) == 0, problems
+
+
+def check_examples_contract(root_dir: Path) -> tuple[bool, list[str]]:
+    """示例契约面守卫（0.7——examples 只走公共面）。
+
+    规则：examples/**/*.py 中 `deeparche.product...` 导入不得命中内部子系统
+    （EXAMPLES_FORBIDDEN_PRODUCT——前缀匹配）；允许 `deeparche.product`
+    包公共面与 `deeparche.product.api` 服务面，平台面不受限。
+    """
+    examples_dir = root_dir / "examples"
+    problems: list[str] = []
+    if not examples_dir.exists():
+        return True, problems
+    pattern = re.compile(
+        r"^\s*(?:from|import)\s+(deeparche\.product(?:\.[a-zA-Z0-9_]+)*)",
+        re.M)
+    for py_file in sorted(examples_dir.rglob("*.py")):
+        if "__pycache__" in str(py_file):
+            continue
+        try:
+            text = py_file.read_text(encoding="utf-8")
+        except Exception:
+            continue
+        for target in set(pattern.findall(text)):
+            if any(target == f or target.startswith(f + ".")
+                   for f in EXAMPLES_FORBIDDEN_PRODUCT):
+                rel = py_file.relative_to(root_dir).as_posix()
+                problems.append(
+                    f"  ❌ [示例契约面] {rel}: `{target}` 是产品内部——"
+                    f"请经公共面（deeparche.product / deeparche.product.api）")
+    return len(problems) == 0, problems
+
+
+def detect_circular_dependencies(root_dir: Path) -> tuple[bool, list[str]]:
+    """检测模块之间的循环依赖。"""
+    # 构建依赖图
+    graph = defaultdict(set)
+    
+    for py_file in root_dir.rglob("*.py"):
+        if "__pycache__" in str(py_file) or py_file.name == "__init__.py":
+            continue
+        
+        try:
+            module_name = str(py_file.relative_to(root_dir)).replace("\\", ".").replace("/", ".")[:-3]
+            imports = extract_imports(py_file)
+            for imported_layer in imports:
+                # 简单检查：层级别的循环依赖
+                current_layer = module_name.split(".")[0]
+                if imported_layer == current_layer:
+                    continue  # 同层允许
+                graph[current_layer].add(imported_layer)
+        except Exception:
+            continue
+    
+    # 使用 DFS 检测环
+    visited = set()
+    rec_stack = set()
+    cycles = []
+    
+    def has_cycle(node: str, path: list[str]) -> bool:
+        visited.add(node)
+        rec_stack.add(node)
+        path.append(node)
+
+        found = False
+        for neighbor in graph.get(node, []):
+            if neighbor not in visited:
+                if has_cycle(neighbor, path):
+                    found = True
+                    break
+            elif neighbor in rec_stack:
+                cycle_start = path.index(neighbor)
+                cycle = path[cycle_start:] + [neighbor]
+                cycles.append(" → ".join(cycle))
+                found = True
+                break
+
+        # 2026-08-16（检测器修复）：早退路径必须清理栈——此前发现环后
+        # return True 留下脏 rec_stack/path，后续 DFS 在脏状态下
+        # path.index(neighbor) 崩溃（ValueError: 'orch' is not in list——
+        # 掩盖真实环报告）
+        path.pop()
+        rec_stack.remove(node)
+        return found
+    
+    for node in graph:
+        if node not in visited:
+            has_cycle(node, [])
+    
+    return len(cycles) == 0, cycles
+
+
+def main():
+    """运行依赖检查。"""
+    # 定位 deeparche 根目录
+    script_dir = Path(__file__).parent
+    deeparche_root = script_dir.parent
+    
+    print("=" * 60)
+    print("DeepArche Dependency Checker")
+    print("=" * 60)
+    print(f"Checking: {deeparche_root}\n")
+    
+    # 检查层依赖
+    print("Checking layer dependency rules...")
+    layer_ok, layer_violations = check_layer_dependencies(deeparche_root)
+    
+    if layer_ok:
+        print("  ✅ All layer dependencies are correct\n")
+    else:
+        print("  ❌ Layer dependency violations found:\n")
+        for violation in layer_violations:
+            print(violation)
+        print()
+    
+    # 平台纯度守卫（ratchet 白名单——S1 2026-09-12）
+    print("Checking platform purity (ratchet whitelist)...")
+    purity_ok, purity_problems = check_platform_purity(deeparche_root)
+
+    if purity_ok:
+        print("  ✅ Platform purity OK（零未白名单 .deeparche / product 导入）\n")
+    else:
+        print("  ❌ Platform purity violations:\n")
+        for problem in purity_problems:
+            print(problem)
+        print()
+
+    # 产品 → 平台契约面守卫（B4 2026-09-12——清单外 import 即失败）
+    print("Checking product→platform contract surface...")
+    contract_ok, contract_problems = check_product_contract(deeparche_root)
+    if contract_ok:
+        print("  ✅ Product contract OK（产品只吃契约面模块）\n")
+    else:
+        print("  ❌ Product contract violations:\n")
+        for problem in contract_problems:
+            print(problem)
+        print()
+
+    # 示例契约面守卫（0.7 2026-09-13——examples 只走公共面）
+    print("Checking examples contract surface...")
+    examples_ok, examples_problems = check_examples_contract(deeparche_root)
+    if examples_ok:
+        print("  ✅ Examples contract OK（示例只用公共面）\n")
+    else:
+        print("  ❌ Examples contract violations:\n")
+        for problem in examples_problems:
+            print(problem)
+        print()
+
+    # 检查循环依赖（层间环——白名单内为临时冻结，Block 3 拆除）
+    print("Checking for circular dependencies...")
+    circular_ok, cycles = detect_circular_dependencies(deeparche_root)
+
+    def _allowed_cycle(cycle: str) -> bool:
+        nodes = {n.strip() for n in cycle.split("→")}
+        return any(nodes == set(allowed) for allowed in CYCLE_WHITELIST)
+
+    blocked = [c for c in cycles if not _allowed_cycle(c)]
+    frozen = [c for c in cycles if _allowed_cycle(c)]
+    circular_ok = not blocked
+    if frozen:
+        print(f"  ⚠ 白名单环（临时冻结——待 Block 3 去耦）: {', '.join(frozen)}\n")
+    if circular_ok:
+        print("  ✅ No circular dependencies detected（白名单外）\n")
+    else:
+        print("  ❌ Circular dependencies detected:\n")
+        for cycle in blocked:
+            print(f"  ❌ {cycle}")
+        print()
+    
+    # 内部工具 public_name 冲突（0.44.0 D——internal/internal 必须为 0）
+    try:
+        from deeparche.scripts.tool_conflicts import (
+            collect_units, find_conflicts)
+        _units = collect_units()
+        _conflicts = find_conflicts(_units)
+        tool_ok = not _conflicts
+        if tool_ok:
+            print(f"  ✅ 内部工具 public_name 无冲突（{len(_units)} 个单元）\n")
+        else:
+            print("  ❌ 内部工具 public_name 冲突:\n")
+            for _c in _conflicts:
+                print(f"  ❌ {_c}")
+            print()
+    except Exception as _exc:  # noqa: BLE001
+        tool_ok = False
+        print(f"  ❌ 工具冲突守卫失败: {_exc}\n")
+
+    # 最终结果
+    print("=" * 60)
+    if (layer_ok and circular_ok and purity_ok and contract_ok
+            and examples_ok and tool_ok):
+        print("✅ All dependency checks passed!")
+        print("=" * 60)
+        return 0
+    else:
+        print("❌ Dependency checks failed!")
+        print("=" * 60)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,9 @@
+# 内置 Builder Agent（创建/修改 Agent、Tool、Channel）
+# 身份提示词见同目录 system.md；创建能力由 system.md 的工作流约束。
+# mode = "all"：主代理 + 子代理皆可；不声明 agent 级 [tools.policy]，
+# 继承全局 [tools.policy]/权限/审批。
+
+[agent]
+name = "builder"
+description = "创建/修改 Agent、Tool、Channel 的独立 Builder Agent"
+mode = "all"

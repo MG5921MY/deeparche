@@ -1,0 +1,26 @@
+# 历史/迁移/旧键说明：见同目录 HISTORY.md
+# .deeparche/channels/example_channel/channel.toml
+# 渠道 manifest 字段参考（reference-only）
+# 位置：<work_dir>/.deeparche/channels/<name>/channel.toml
+# name 必须等于目录名；启用前补 entry/tools 与实现。
+# 本文件默认 enabled=false —— 不会被发现为可启动渠道。
+
+[channel]
+name = "example_channel"
+description = "外部渠道 manifest 字段参考（不启动）"
+source = "example_channel"  # 缺省 = 包名
+enabled = false  # 参考默认关闭
+# entry = "runtime.py:factory"  # 启用时必填；factory(context) -> Display
+# tools = "tools/packs"  # 可选；必须是相对本文件的包内路径
+# start_hint = "..."  # 可选：启动提示（宿主展示用）
+
+# [channel.capabilities]
+# text = true
+# image = false
+# stream = false
+# approval_modal = false
+# queue_edit = false
+# tool_select = false
+# session_switch = false
+# roles = ["controller"]
+# approval_presenters = ["local", "bus"]

@@ -1,0 +1,14 @@
+# 默认智能体（2026-08-25——内置 code——替代硬编码 build）
+# 系统提示词：TASKS.md（正文位于 system.md；标题/适用范围在本描述）
+
+[agent]
+name = "code"
+description = "编程 Agent 主提示词——适用于代码开发、调试、重构、脚本编写、工程交付场景"
+mode = "all"
+
+# [prompts] 智能体级覆盖（0.45.8——整表覆盖全局，不做深合并）
+# system = { order = [                                  # system section 顺序（可子集）
+#     "instructions", "memory", "identity", "environment",
+#     "shell_notes", "recommended_tools", "tool_guidance",
+# ] }
+#   ↑ 去掉 key = 省略该 section；identity 必须包含（固定 system）。

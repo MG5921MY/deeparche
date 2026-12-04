@@ -1,0 +1,1221 @@
+"""
+产品配置管理——两级来源（2026-10-03 配置来源统一；S3 2026-09-12 自 orch/config.py 迁入产品层）。
+
+本模块承载产品的配置约定（平台零约定）：
+- **两级来源**（全部锚定、无向上扫描——所见即所得）：项目本地级
+  `./.deeparche/` → 用户全局级 `~/.deeparche/`（旧路径 %APPDATA%/~/.config
+  仅读取兼容）；**首个"有配置"的层即工作区**，读与写都只指向它。
+  项目仓库级（`./deeparche.toml` + `./.env`）旧设计不存在；不探测、不提示。
+- **不合并、不覆盖**（用户裁决原话："按优先级首个扫描到的配置，而不是合并、
+  覆盖等"）：只读来源层的那个文件——低层键不渗入。
+- 派生定制（零改代码）：DACH_CONFIG_FILE（toml 文件名）/ DACH_LOCAL_DIR
+  （本地级目录名）环境变量覆盖
+- **会话级配置解析/合并单点（2026-09-13 配置加载语义重设计——用户批准）**：
+  `resolve_session_config`（toml 层）+ `resolve_effective_session`
+  （智能体预设层 + 显式覆盖层）；CLI 与服务面共用。
+
+纯解析函数（deep_merge / load_toml / resolve_model_config 等）在平台
+`deeparche.orch.model_config`——本模块只做"约定层"（默认值/路径发现/合并）。
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+
+from deeparche.core.compaction import (
+    DEFAULT_ECONOMY_MIN_TOKENS,
+    DEFAULT_FORCE_RATIO,
+    DEFAULT_HARD_RATIO,
+    DEFAULT_MAX_CONSECUTIVE_COMPACTIONS,
+    DEFAULT_PINNED_USER_POLICY,
+    DEFAULT_PINNED_USER_RECENT,
+    DEFAULT_PINNED_USER_TOKENS,
+    DEFAULT_PINNED_WINDOW_FRAC,
+    DEFAULT_SOFT_RATIO,
+    DEFAULT_NO_RESPONSE_TIMEOUT_S,
+    DEFAULT_TAIL_TOKENS,
+    DEFAULT_TAIL_TURNS,
+    DEFAULT_TAIL_WINDOW_FRAC,
+)
+# 展示分页契约默认/上限单源（core/event_window.py）
+from deeparche.core.event_window import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT
+# 并行工具线程数默认值单源（2026-10-16 A2⑥——`[agent] max_parallel_tools`
+# 的产品默认 = 内核常量；此前 config.py / BuildConfig / AgentLoop 三处各写 4）
+from deeparche.core.tools import DEFAULT_MAX_PARALLEL_TOOLS
+from deeparche.orch.model_config import deep_merge, load_toml
+from deeparche.product.orch.command_visibility import CommandVisibilityPolicy
+# 展示页缓存契约（默认 3 / 上限 16）单源在 TranscriptWindow 模块
+from deeparche.product.orch.transcript_view import (
+    DEFAULT_EVENT_PAGE_CACHE_PAGES,
+    MAX_EVENT_PAGE_CACHE_PAGES,
+)
+
+# ============================================================
+# 默认配置（脚手架）
+# ============================================================
+#
+# 设计（2026-09-13 配置加载语义重设计——用户批准）：
+# - **数值默认值的唯一来源是域代码**（AgentLoop.max_turns / CompactionPolicy
+#   比例 / 各工具 ToolLimits…）；本字典不再重复声明它们——避免双源漂移；
+# - 本字典只保留"空容器脚手架"（节存在性声明），并为每节提供**注释版
+#   配置清单**（键名 / 类型 / 默认值 / 归属）——不读代码即可查配置面；
+# - 会话级键的读取与校验单点在 `resolve_session_config`（本模块下方）。
+
+DEFAULTS = {
+    # ── 注释版配置清单（默认值来源：域代码）────────────────────────────
+    #
+    # [agent]（会话级；由 resolve_session_config 解析）
+    #   max_turns                      int    0     最大轮次（0 = 不限制；护栏=doom-loop）
+    #   max_parallel_tools             int    4     并行工具执行线程数（>=1；默认值单源
+    #                                               = core.tools.DEFAULT_MAX_PARALLEL_TOOLS）
+    #   doom_loop_warn_threshold       int    3     连续相同工具调用警告阈值（0=禁用该项）
+    #   doom_loop_force_end_threshold  int    10    连续相同工具调用强制结束阈值（0=禁用）
+    #   turn_notice_every              int    100   无上限会话进度提示间隔（0=关闭）
+    #   max_turns_warn_ahead           int    2     接近 max_turns 的提前告警量
+    #   recycle_max_per_turn           int?    None  崩溃回收每回合上限（None=内核默认 2；0=禁用）
+    #   provider                       str    ""    默认供应商 id（缺省=注册表第一个）
+    #   （0.46：prompt_mode 已删除——身份固定 system，workspace context 走 user）
+    #   instructions_files             list   []    追加指令文件（相对 work_dir）
+    #
+    # [compaction]（由 resolve_session_config 解析；**默认值单源 =
+    #   `core/compaction.py` 模块级 `DEFAULT_*` 常量**——2026-10-16 单源收口，
+    #   此前本文件（SessionConfig / 解析器 / RuntimeConfig）各写一遍字面量）
+    #   soft_ratio   float  0.5     软警告阈值（0 < 值 ≤ 1）
+    #   hard_ratio   float  0.8     硬压缩阈值
+    #   force_ratio  float  0.9     强制压缩阈值（需满足 soft < hard < force ≤ 1）
+    #   tail_tokens  int    0       在 tail_turns 基础上追加的 tail token 预算
+    #                               （0 = 不追加额外 tail，不是无限）
+    #   tail_turns   int    2       逐字保留最近 N 个完整回合（>= 0；0 = 仅 S）
+    #   pinned_user_policy   str "recent"  F 中 user 保留策略（all/recent/none）
+    #   pinned_user_recent   int 10  recent 保留的最近 user 消息条数
+    #   economy_min_tokens   int 0      折叠经济性下限（可折叠量低于此值不压缩；
+    #                                   0 = 任何可折叠量都值得压〔默认〕）
+    #   pinned_user_tokens   int 0      逐字保留的单条用户消息 token 上限（**0 = 不限**）
+    #   pinned_window_frac   float 0.0  pinned 预算的窗口占比上限（**0 = 不限**；否则 0 < 值 ≤ 1）
+    #   tail_window_frac     float 0.5  tail 预算的窗口占比上限（0 < 值 ≤ 1）
+    #   max_consecutive_compactions int 0 压缩防抖上限（连续这么多次压缩后实计
+    #                                   仍越 hard 才暂停；0 = 不限〔默认〕）
+    #   no_response_timeout_s float 180.0 供应商无响应/连接挂起 inactivity 秒
+    #                                   （每 token/数据块重置；⚠ 0 非法）
+    #
+    # [display]（展示层读取；由 resolve_session_config 解析）
+    #   verbose      bool   false   展开工具详情
+    #   history_max  int    50      输出历史最大条目数（> 0；不是事件页大小）
+    #   event_page_size int  100    事件历史每页事件数（1..1000；API limit 可覆盖）
+    #   event_page_cache_pages int 3 展示页内存缓存页数（1..16）
+    #   [display.commands]（产品展示投影；EventLog/审计不受影响）
+    #     default    str  "both"  both|input|output|none（未命中 overrides 的基线）
+    #     [display.commands.overrides]
+    #        "<命令全名>" = "both"|"input"|"output"|"none"（精确匹配；
+    #        未注册命令保持 dormant——不生效、不阻塞）
+    #
+    # [context.cleanup]（请求投影历史清理——PLAN-000073；由
+    #   resolve_session_config 解析；只改模型请求投影，不改 EventLog）
+    #   enabled                  bool  true      总开关（false = 不创建规则/不自动清理；
+    #                                             手动命令报 disabled；已持久化 marker
+    #                                             仍可 restore）
+    #   manual_categories        list  ["media","tool_results"]
+    #   auto_mode                str   "on_413"  off | on_413 | older_than_turns
+    #   auto_categories          list  ["media"]
+    #   auto_older_than_turns    int   12        仅 older_than_turns：保留最近 N 个完整回合
+    #
+    # [snapshot]（文件回退能力——每轮自动快照 + /checkpoint 手动；
+    #   读取单源 = checkpoint.resolve_snapshot_settings）
+    #   enabled        bool  true      总开关（false = **整条能力停用**：不建仓库，
+    #                                  /revert 降级为只回退对话、/diff 提示不可用）
+    #   max_file_size  int   0         单文件上限（字节）；**0 = 不限（默认）**
+    #                                  ——被排除的文件 /revert 无从还原（旧实现
+    #                                  会直接删除它）⇒ 限制须用户显式开启
+    #   gitignore      bool  true      是否加载工作区 .gitignore
+    #                                  （关闭会收进 node_modules 级目录——见示例警示）
+    #   exclude        list  []        追加排除（gitignore 语法，相对工作区）
+    #   exclude_mode   str   "extend"  extend 追加 / replace 覆盖
+    #                                  （**replace + 空 = 不排除任何路径**）
+    #   完整语义与内置排除集见 deeparche.example.toml 的 [snapshot] 节
+    #
+    # [cost].presets.<名称>（定价预设；被 [providers.<id>].pricing 按名引用）
+    #   input_price       float  0.8     输入（未命中缓存）价格/百万 tokens
+    #   output_price      float  2.0     输出价格
+    #   reasoning_price   float  2.0     推理输出价格
+    #   cache_read_price  float  0.2     输入（命中缓存）价格
+    #   symbol            str    "$"     货币符号（示例用 "¥"）
+    #   offset            str    "+00:00" 峰谷时段时区偏移（+HH:MM / -HH:MM）
+    #   overrides         list   []      条件覆盖（when: time/days/dates/from/to）
+    #   完整示例见 deeparche.example.toml 的 [cost.presets.mimo-pro]
+    #
+    # [tools]（工具默认值单源在 builtin/limits.py；键=ToolLimits 字段名）
+    #   常用：result_truncate_limit / output_dump_dir / default_async /
+    #         persistent_max_tokens / skip_dirs / skip_files / readonly_paths /
+    #         ignore_files / media_exts* / hot_reload / paths
+    #   完整清单与取值见 deeparche.example.toml [tools] 节
+    #
+    # [mcp].servers（列表；每项字段）
+    #   name / command / cwd / environment / timeout / tool_timeout /
+    #   url / headers（见 deeparche.example.toml [[mcp.servers]]）
+    #
+    # [tools.goal]（全局目标——默认预算/续跑/重启处置；读取单源在 goal.resolve_goal_config）
+    #   max_rounds           int    0       默认轮次上限（**0 = 不限**；2026-10-19 用户
+    #                                       裁定取"较宽"档；模型经工具只能传更小值）
+    #   max_cost             float  200.0   默认成本上限（同上）
+    #   max_no_progress      int    20      默认连续无进展上限
+    #   on_restart           str    "pause" 重启时对 active 目标的处置（pause|keep）
+    #   inject               bool   true    目标段投影开关
+    #   auto_continue        bool   false   回合结束后自动续跑（active 且未越界时；
+    #                                       2026-10-19 用户裁定改手动唤醒）
+    #   continue_interval_s  int    4       自动续跑的回合间隔（秒；0 = 不等待）
+    #   inject_text_max      int    400     注入里目标正文的最大字数（可配）
+    #
+    # [skills].directories（列表；技能目录——目录显式，无向上扫描）
+    # [skills].scan_depth（int；1=只扫第一层〔默认〕；0=不限〔递归〕；N=最多 N 层）
+    #
+    # [prompts]（内置提示词覆盖；可选）
+    #   framework_prompt / tools_description / loop_messages /
+    #   env_block / shell_notes / recommended_tools / inject_messages /
+    #   memory_note_template / instructions_template /
+    #   reminder_templates / subagent_system_template / title_prompt
+    #   （global_rules 0.46 起经 workspace context user 通道注入；不再是 system section）
+    #   （0.45.9：全局 summary_prompt 已删除——摘要模板唯一真源
+    #     [model_calls.summarize].prompt；智能体级用 [model_calls] section 覆盖）
+    #   （D2 2026-10-16：`inject_messages` = 用户通道注入文案表——键集单源
+    #     `core.inject_texts.INJECT_MESSAGE_KEYS`；示例见 deeparche.example.toml）
+    # ────────────────────────────────────────────────────────────────
+    "cost": {
+        "presets": {},
+    },
+    "mcp": {
+        "servers": [],
+    },
+    "skills": {
+        "directories": [],
+    },
+    "goal": {
+        # 2026-10-11（用户裁定 C）：默认值**走声明配置**（此前硬编码在 goal.py）；
+        # 模型经工具可传**只能收紧**的值（≤ 这里的上限），放宽仍需用户命令面。
+        # 2026-10-19（用户裁定）：取"更宽"档——max_rounds 0 = **不限**（与
+        # max_turns=0 同风格）；上限为 0 的键不参与"只能收紧"校验（无上限可言）。
+        "max_rounds": 0,
+        "max_cost": 200.0,
+        "max_no_progress": 20,
+        "on_restart": "pause",
+        # 续跑（会话内回合间自动）——2026-10-19 用户裁定：**改手动唤醒**
+        # （此前 true：宽预算 + 自动续跑会自行推进；现由用户显式唤醒）
+        "inject": True,              # 目标段投影开关（active/paused/done 统一）
+        "auto_continue": False,      # 回合结束后自动续跑（active 且未越界时）
+        "continue_interval_s": 4,    # 自动续跑的回合间隔（秒；0 = 不等待）
+        # 注入里目标正文的最大**字数**（可配——避免固定值限制工具能力；
+        # 注意每轮注入都会进 user 前缀，过大将持续占用 token）
+        # 2026-10-19（用户裁定）：400 → 2000
+        "inject_text_max": 2000,
+    },
+    "prompts": {
+        # 内置提示词覆盖（可选；不配置则用各层默认值）——键清单见上方注释块
+    },
+    # 注意（2026-09-10）：旧 [safety] 节已废弃（权限重构——见 permissions.toml），
+    # 内置默认不再携带该节——否则"废弃告警"会对空配置也误报。
+}
+
+
+# ============================================================
+# 会话级配置：解析（toml 层）与合并（智能体预设 / 显式覆盖）
+# ============================================================
+#
+# 取值优先级（低 → 高；2026-09-13 用户批准）：
+#   域默认（域代码） ← toml 四层（load_config） ← 智能体预设 ← 显式覆盖
+# 规则：
+# - **节内读取**（不使用 flatten_config——跨节同名键会互相覆盖）；
+# - 解析/校验**单点**（唯一入口）；非法值 → ValueError（CLI/服务面同一文案）；
+# - 只解析会话级键；[models.*]/[providers.*]/[tools] 等由各自域解析器负责。
+
+
+@dataclass(frozen=True)
+class SessionConfig:
+    """会话级配置（toml 层解析结果；域默认兜底）。"""
+
+    max_turns: int = 0
+    # 并行工具执行线程数（2026-10-16 A2⑥——默认值单源 = 内核常量；
+    # 校验 >= 1：0/负数会让 ThreadPoolExecutor 直接抛 —— 配置期可见报错）
+    max_parallel_tools: int = DEFAULT_MAX_PARALLEL_TOOLS
+    doom_loop_warn_threshold: int = 3
+    doom_loop_force_end_threshold: int = 10
+    turn_notice_every: int = 100
+    max_turns_warn_ahead: int = 2
+    # 崩溃回收每回合上限（2026-09-14）：None = 内核默认（2）；0 = 禁用
+    recycle_max_per_turn: int | None = None
+    compact_soft: float = DEFAULT_SOFT_RATIO
+    compact_hard: float = DEFAULT_HARD_RATIO
+    compact_force: float = DEFAULT_FORCE_RATIO
+    compact_tail: int = DEFAULT_TAIL_TOKENS
+    compact_tail_turns: int = DEFAULT_TAIL_TURNS
+    # 2026-11-01 压缩后用户历史策略
+    compact_pinned_user_policy: str = DEFAULT_PINNED_USER_POLICY
+    compact_pinned_user_recent: int = DEFAULT_PINNED_USER_RECENT
+    # 2026-10-16（审计）：四项此前硬编码在 CompactionPolicy 内、不可配；
+    # 默认值单源 = `core/compaction.py` 的 `DEFAULT_*` 常量
+    compact_economy_min_tokens: int = DEFAULT_ECONOMY_MIN_TOKENS
+    compact_pinned_user_tokens: int = DEFAULT_PINNED_USER_TOKENS
+    compact_pinned_window_frac: float = DEFAULT_PINNED_WINDOW_FRAC
+    compact_tail_window_frac: float = DEFAULT_TAIL_WINDOW_FRAC
+    # 2026-10-19（用户裁定）：防抖上限提配置面——0 = 不限（默认）
+    compact_max_consecutive_compactions: int = DEFAULT_MAX_CONSECUTIVE_COMPACTIONS
+    # 0.44.4 CMP-2B：摘要供应商无响应/挂起 inactivity（默认 180；⚠ 0 非法）
+    compact_no_response_timeout_s: float = DEFAULT_NO_RESPONSE_TIMEOUT_S
+    display_verbose: bool = False
+    display_history_max: int = 50
+    # 展示页默认大小/缓存页数（2026-11-19 配置透传）——默认值单源：
+    # 页面大小 = core/event_window.DEFAULT_PAGE_LIMIT；
+    # 缓存页数 = product/orch/transcript_view.DEFAULT_EVENT_PAGE_CACHE_PAGES。
+    display_event_page_size: int = DEFAULT_PAGE_LIMIT
+    display_event_page_cache_pages: int = DEFAULT_EVENT_PAGE_CACHE_PAGES
+    # 命令展示可见性（产品展示投影；2026-12-01 OUT-000566）——
+    # 只影响面向用户的展示数据，不影响 EventLog/审计/模型上下文。
+    command_visibility: CommandVisibilityPolicy = field(
+        default_factory=CommandVisibilityPolicy)
+    agent_provider: str = ""
+    # [context.cleanup]（PLAN-000073）——core 侧由 CleanupSettings 承载；
+    # 本处只保存产品层解析结果，装配层显式构造 CleanupSettings。
+    cleanup_enabled: bool = True
+    cleanup_manual_categories: tuple[str, ...] = ("media", "tool_results")
+    cleanup_auto_mode: str = "on_413"
+    cleanup_auto_categories: tuple[str, ...] = ("media",)
+    cleanup_auto_older_than_turns: int = 12
+
+
+@dataclass(frozen=True)
+class SupervisorSettings:
+    """`[supervisor]` 调参（CLI `--supervise` 模式的唯一配置来源）。"""
+
+    timeout_s: float = 60.0
+    startup_grace_s: float = 120.0
+    max_restarts: int = 2
+    backoff_base_s: float = 0.5
+
+
+@dataclass(frozen=True)
+class SessionOverrides:
+    """显式覆盖层（None = 未指定）——CLI 参数 / 服务端参数。
+
+    与 SessionConfig 同名子集；`resolve_effective_session` 中在智能体预设
+    之后应用（优先级最高）。
+    """
+
+    max_turns: int | None = None
+    max_parallel_tools: int | None = None
+    compact_soft: float | None = None
+    compact_hard: float | None = None
+    compact_force: float | None = None
+    compact_tail: int | None = None
+    compact_tail_turns: int | None = None
+
+
+def _section(toml_config: dict | None, name: str) -> dict:
+    """取配置节（缺失/None → {}；非键值表 → 明确报错）。"""
+    cfg = toml_config or {}
+    value = cfg.get(name)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"[{name}] 节必须是键值表，实际 {type(value).__name__}")
+    return value
+
+
+def _int_value(section: dict, key: str, where: str, default: int,
+               *, minimum: int | None = None) -> int:
+    """读取整数配置（缺失 → default；类型/范围错误 → ValueError）。"""
+    raw = section.get(key)
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(f"{where}.{key} 期望整数，实际 {type(raw).__name__}: {raw!r}")
+    if minimum is not None and raw < minimum:
+        raise ValueError(f"{where}.{key} 必须 >= {minimum}，实际 {raw}")
+    return raw
+
+
+def _float_value(section: dict, key: str, where: str, default: float) -> float:
+    """读取浮点配置（缺失 → default；类型错误 → ValueError）。"""
+    raw = section.get(key)
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"{where}.{key} 期望数值，实际 {type(raw).__name__}: {raw!r}")
+    return float(raw)
+
+
+def _bool_value(section: dict, key: str, where: str, default: bool) -> bool:
+    """读取布尔配置（缺失 → default；类型错误 → ValueError）。"""
+    raw = section.get(key)
+    if raw is None:
+        return default
+    if not isinstance(raw, bool):
+        raise ValueError(f"{where}.{key} 期望布尔值（true/false），实际 {type(raw).__name__}: {raw!r}")
+    return raw
+
+
+def _str_value(section: dict, key: str, where: str, default: str) -> str:
+    """读取字符串配置（缺失 → default；类型错误 → ValueError）。"""
+    raw = section.get(key)
+    if raw is None:
+        return default
+    if not isinstance(raw, str):
+        raise ValueError(f"{where}.{key} 期望字符串，实际 {type(raw).__name__}: {raw!r}")
+    return raw
+
+
+def _str_list_value(section: dict, key: str, where: str,
+                    default: tuple[str, ...]) -> tuple[str, ...]:
+    """读取字符串数组配置（缺失 → default；去重、保序）。"""
+    raw = section.get(key)
+    if raw is None:
+        return default
+    if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+        raise ValueError(
+            f"{where}.{key} 期望字符串数组，实际 {type(raw).__name__}: {raw!r}")
+    out: list[str] = []
+    for item in raw:
+        text = str(item).strip()
+        if text and text not in out:
+            out.append(text)
+    return tuple(out)
+
+
+def _validate_session(session: SessionConfig) -> SessionConfig:
+    """会话配置范围校验（解析与覆盖合并后统一校验）。"""
+    if session.max_turns < 0:
+        raise ValueError(f"[agent].max_turns 必须 >= 0（0 = 不限制），实际 {session.max_turns}")
+    if session.max_parallel_tools < 1:
+        # 2026-10-16 A2⑥：新增配置面的校验（非法值**可见报错**——不静默回退；
+        # 0/负数在 ThreadPoolExecutor 处才炸会掩盖"配置写错"这一事实）
+        raise ValueError(
+            "[agent].max_parallel_tools 必须 >= 1（并行工具线程数），"
+            f"实际 {session.max_parallel_tools}")
+    if (session.recycle_max_per_turn is not None
+            and session.recycle_max_per_turn < 0):
+        raise ValueError(
+            "[agent].recycle_max_per_turn 必须 >= 0（0 = 禁用崩溃回收），"
+            f"实际 {session.recycle_max_per_turn}")
+    if not (0.0 < session.compact_soft < session.compact_hard
+            < session.compact_force <= 1.0):
+        raise ValueError(
+            "[compaction] 比例需满足 0 < soft_ratio < hard_ratio < force_ratio ≤ 1"
+            f"（实际 {session.compact_soft}/{session.compact_hard}/{session.compact_force}）")
+    if session.compact_tail < 0:
+        raise ValueError(
+            "[compaction].tail_tokens 必须 >= 0（0 = 不追加额外 tail），"
+            f"实际 {session.compact_tail}")
+    if session.compact_tail_turns < 0:
+        raise ValueError(
+            "[compaction].tail_turns 必须 >= 0（0 = 仅保留在途回合 S），"
+            f"实际 {session.compact_tail_turns}")
+    # 2026-11-01：pinned user 策略校验（非法值可见报错，不静默回退）
+    if session.compact_pinned_user_policy not in ("all", "recent", "none"):
+        raise ValueError(
+            "[compaction].pinned_user_policy 只能是 all/recent/none，"
+            f"实际 {session.compact_pinned_user_policy!r}")
+    if session.compact_pinned_user_policy == "recent":
+        if session.compact_pinned_user_recent < 1:
+            raise ValueError(
+                "[compaction].pinned_user_recent 在 recent 策略下必须 >= 1，"
+                f"实际 {session.compact_pinned_user_recent}")
+    elif session.compact_pinned_user_recent != 0:
+        raise ValueError(
+            "[compaction].pinned_user_recent 在 all/none 策略下必须为 0，"
+            f"实际 {session.compact_pinned_user_recent}")
+    # 2026-10-16（审计提配置面）：新增四项的校验——非法值**可见报错**
+    # （不静默回退默认：静默回退会让"配了但没生效"无从发现）
+    if session.compact_economy_min_tokens < 0:
+        raise ValueError(
+            "[compaction].economy_min_tokens 必须 >= 0（0 = 任何可折叠量都"
+            f"值得压缩），实际 {session.compact_economy_min_tokens}")
+    if session.compact_pinned_user_tokens < 0:
+        raise ValueError(
+            "[compaction].pinned_user_tokens 必须 >= 0（0 = 不限），"
+            f"实际 {session.compact_pinned_user_tokens}")
+    if not (0.0 <= session.compact_pinned_window_frac <= 1.0):
+        raise ValueError(
+            "[compaction].pinned_window_frac 必须满足 0 ≤ 值 ≤ 1（0 = 不限），"
+            f"实际 {session.compact_pinned_window_frac}")
+    if not (0.0 < session.compact_tail_window_frac <= 1.0):
+        raise ValueError(
+            "[compaction].tail_window_frac 必须满足 0 < 值 ≤ 1（窗口占比），"
+            f"实际 {session.compact_tail_window_frac}")
+    if session.compact_max_consecutive_compactions < 0:
+        raise ValueError(
+            "[compaction].max_consecutive_compactions 必须 >= 0（0 = 不限防抖），"
+            f"实际 {session.compact_max_consecutive_compactions}")
+    if session.compact_no_response_timeout_s <= 0:
+        raise ValueError(
+            "[compaction].no_response_timeout_s 必须 > 0（秒；0 非法，非"
+            f"「不限」），实际 {session.compact_no_response_timeout_s}")
+    if session.display_history_max <= 0:
+        raise ValueError(
+            f"[display].history_max 必须 > 0，实际 {session.display_history_max}")
+    # 展示页大小/缓存页数（2026-11-19）：0/负数/超上限 fail-visible，
+    # 不解释为“全量”，也不静默夹取。
+    if not 1 <= session.display_event_page_size <= MAX_PAGE_LIMIT:
+        raise ValueError(
+            "[display].event_page_size 必须在 "
+            f"1..{MAX_PAGE_LIMIT}，实际 {session.display_event_page_size}"
+            "（0 不代表全量）")
+    if not 1 <= session.display_event_page_cache_pages <= MAX_EVENT_PAGE_CACHE_PAGES:
+        raise ValueError(
+            "[display].event_page_cache_pages 必须在 "
+            f"1..{MAX_EVENT_PAGE_CACHE_PAGES}，"
+            f"实际 {session.display_event_page_cache_pages}")
+    # [context.cleanup]（PLAN-000073）：非法值可见报错，不静默回退。
+    _cleanup_cats = {"media", "tool_results"}
+    for key, cats in (
+            ("manual_categories", session.cleanup_manual_categories),
+            ("auto_categories", session.cleanup_auto_categories)):
+        bad = sorted(set(cats) - _cleanup_cats)
+        if bad:
+            raise ValueError(
+                f"[context.cleanup].{key} 只能包含 "
+                f"{sorted(_cleanup_cats)}，实际多出 {bad}")
+    if session.cleanup_auto_mode not in ("off", "on_413", "older_than_turns"):
+        raise ValueError(
+            "[context.cleanup].auto_mode 只能是 off/on_413/older_than_turns，"
+            f"实际 {session.cleanup_auto_mode!r}")
+    if session.cleanup_auto_older_than_turns < 0:
+        raise ValueError(
+            "[context.cleanup].auto_older_than_turns 必须 >= 0，"
+            f"实际 {session.cleanup_auto_older_than_turns}")
+    return session
+
+
+def resolve_supervisor_settings(toml_config: dict | None) -> SupervisorSettings:
+    """解析 `[supervisor]`（supervisor 调参唯一入口；非法值 fail-visible）。"""
+    section = _section(toml_config, "supervisor")
+    base = SupervisorSettings()
+    settings = SupervisorSettings(
+        timeout_s=_float_value(
+            section, "timeout_s", "[supervisor]", base.timeout_s),
+        startup_grace_s=_float_value(
+            section, "startup_grace_s", "[supervisor]", base.startup_grace_s),
+        max_restarts=_int_value(
+            section, "max_restarts", "[supervisor]", base.max_restarts,
+            minimum=0),
+        backoff_base_s=_float_value(
+            section, "backoff_base_s", "[supervisor]", base.backoff_base_s),
+    )
+    if not settings.timeout_s > 0:
+        raise ValueError(
+            f"[supervisor].timeout_s 必须 > 0，实际 {settings.timeout_s}")
+    if not settings.startup_grace_s >= 0:
+        raise ValueError(
+            "[supervisor].startup_grace_s 必须 >= 0，"
+            f"实际 {settings.startup_grace_s}")
+    if not settings.backoff_base_s >= 0:
+        raise ValueError(
+            "[supervisor].backoff_base_s 必须 >= 0，"
+            f"实际 {settings.backoff_base_s}")
+    return settings
+
+
+def resolve_session_config(toml_config: dict | None) -> SessionConfig:
+    """toml 层解析（节内读取 + 域默认兜底 + 校验）——**唯一解析入口**。
+
+    优先级最低两层：域默认 ← toml；智能体预设与显式覆盖见
+    `resolve_effective_session`。
+
+    Args:
+        toml_config: load_config 产物（None/缺失节 → 域默认）
+
+    Returns:
+        SessionConfig
+
+    Raises:
+        ValueError: 类型或范围非法（文案含 节.键 与期望——CLI/服务面同源）
+    """
+    agent = _section(toml_config, "agent")
+    compaction = _section(toml_config, "compaction")
+    display = _section(toml_config, "display")
+    context_cfg = _section(toml_config, "context")
+    raw_cleanup = context_cfg.get("cleanup")
+    if raw_cleanup is None:
+        cleanup = {}
+    elif not isinstance(raw_cleanup, dict):
+        raise ValueError(
+            "[context.cleanup] 必须是键值表，"
+            f"实际 {type(raw_cleanup).__name__}")
+    else:
+        cleanup = raw_cleanup
+    raw_commands = display.get("commands")
+    if raw_commands is None:
+        commands_cfg: dict = {}
+    elif not isinstance(raw_commands, dict):
+        raise ValueError(
+            "[display.commands] 必须是键值表，"
+            f"实际 {type(raw_commands).__name__}")
+    else:
+        commands_cfg = raw_commands
+    raw_overrides = commands_cfg.get("overrides")
+    if raw_overrides is None:
+        overrides_cfg: dict = {}
+    elif not isinstance(raw_overrides, dict):
+        raise ValueError(
+            "[display.commands].overrides 必须是键值表，"
+            f"实际 {type(raw_overrides).__name__}")
+    else:
+        overrides_cfg = raw_overrides
+    command_visibility = CommandVisibilityPolicy(
+        default=commands_cfg.get("default", "both"),
+        overrides=overrides_cfg)
+    base = SessionConfig(
+        max_turns=_int_value(agent, "max_turns", "[agent]", 0, minimum=0),
+        # 并行工具线程数（2026-10-16 A2⑥——默认值单源 = 内核常量；minimum=1）
+        max_parallel_tools=_int_value(
+            agent, "max_parallel_tools", "[agent]",
+            DEFAULT_MAX_PARALLEL_TOOLS, minimum=1),
+        doom_loop_warn_threshold=_int_value(
+            agent, "doom_loop_warn_threshold", "[agent]", 3, minimum=0),
+        turn_notice_every=_int_value(
+            agent, "turn_notice_every", "[agent]", 100, minimum=0),
+        max_turns_warn_ahead=_int_value(
+            agent, "max_turns_warn_ahead", "[agent]", 2, minimum=0),
+        doom_loop_force_end_threshold=_int_value(
+            agent, "doom_loop_force_end_threshold", "[agent]", 10, minimum=0),
+        # 崩溃回收（2026-09-14）：缺省 None = 内核默认（2）；显式配置才覆盖
+        # （0=禁用——错误直接终止本轮，与用户取消语义分离）
+        recycle_max_per_turn=(
+            None if agent.get("recycle_max_per_turn") is None
+            else _int_value(agent, "recycle_max_per_turn", "[agent]", 0,
+                            minimum=0)),
+        compact_soft=_float_value(compaction, "soft_ratio", "[compaction]",
+                                  DEFAULT_SOFT_RATIO),
+        compact_hard=_float_value(compaction, "hard_ratio", "[compaction]",
+                                  DEFAULT_HARD_RATIO),
+        compact_force=_float_value(compaction, "force_ratio", "[compaction]",
+                                   DEFAULT_FORCE_RATIO),
+        compact_tail=_int_value(compaction, "tail_tokens", "[compaction]",
+                                DEFAULT_TAIL_TOKENS, minimum=0),
+        compact_tail_turns=_int_value(compaction, "tail_turns", "[compaction]",
+                                      DEFAULT_TAIL_TURNS, minimum=0),
+        # 2026-11-01：折叠区 user 保留策略
+        compact_pinned_user_policy=_str_value(
+            compaction, "pinned_user_policy", "[compaction]",
+            DEFAULT_PINNED_USER_POLICY),
+        compact_pinned_user_recent=_int_value(
+            compaction, "pinned_user_recent", "[compaction]",
+            DEFAULT_PINNED_USER_RECENT, minimum=0),
+        # 2026-10-16（审计）：四项原硬编码的决策参数——默认值不变，只提配置面
+        compact_economy_min_tokens=_int_value(
+            compaction, "economy_min_tokens", "[compaction]",
+            DEFAULT_ECONOMY_MIN_TOKENS, minimum=0),
+        compact_pinned_user_tokens=_int_value(
+            compaction, "pinned_user_tokens", "[compaction]",
+            DEFAULT_PINNED_USER_TOKENS, minimum=0),
+        compact_pinned_window_frac=_float_value(
+            compaction, "pinned_window_frac", "[compaction]",
+            DEFAULT_PINNED_WINDOW_FRAC),
+        compact_tail_window_frac=_float_value(
+            compaction, "tail_window_frac", "[compaction]",
+            DEFAULT_TAIL_WINDOW_FRAC),
+        # 2026-10-19（用户裁定）：防抖上限提配置面——0 = 不限（默认）
+        compact_max_consecutive_compactions=_int_value(
+            compaction, "max_consecutive_compactions", "[compaction]",
+            DEFAULT_MAX_CONSECUTIVE_COMPACTIONS, minimum=0),
+        # 0.44.4 CMP-2B：摘要供应商无响应/挂起 inactivity（默认 180）
+        compact_no_response_timeout_s=_float_value(
+            compaction, "no_response_timeout_s", "[compaction]",
+            DEFAULT_NO_RESPONSE_TIMEOUT_S),
+        display_verbose=_bool_value(display, "verbose", "[display]", False),
+        display_history_max=_int_value(display, "history_max", "[display]", 50,
+                                       minimum=1),
+        display_event_page_size=_int_value(
+            display, "event_page_size", "[display]", DEFAULT_PAGE_LIMIT,
+            minimum=1),
+        display_event_page_cache_pages=_int_value(
+            display, "event_page_cache_pages", "[display]",
+            DEFAULT_EVENT_PAGE_CACHE_PAGES, minimum=1),
+        command_visibility=command_visibility,
+        agent_provider=_str_value(agent, "provider", "[agent]", ""),
+        cleanup_enabled=_bool_value(
+            cleanup, "enabled", "[context.cleanup]", True),
+        cleanup_manual_categories=_str_list_value(
+            cleanup, "manual_categories", "[context.cleanup]",
+            ("media", "tool_results")),
+        cleanup_auto_mode=_str_value(
+            cleanup, "auto_mode", "[context.cleanup]", "on_413"),
+        cleanup_auto_categories=_str_list_value(
+            cleanup, "auto_categories", "[context.cleanup]", ("media",)),
+        cleanup_auto_older_than_turns=_int_value(
+            cleanup, "auto_older_than_turns", "[context.cleanup]", 12,
+            minimum=0),
+    )
+    return _validate_session(base)
+
+
+def resolve_effective_session(
+    toml_config: dict | None,
+    *,
+    overrides: SessionOverrides | None = None,
+    preset: object | None = None,
+) -> SessionConfig:
+    """有效会话配置 = 域默认 ← toml ← 智能体预设 ← 显式覆盖（用户批准）。
+
+    - 智能体预设：只取 `max_turns`（预设的其它字段由各自通道处理）；
+    - 显式覆盖：`SessionOverrides` 中非 None 字段——最高优先级；
+    - 合并后统一走 `_validate_session`（坏值在装配期即失败，不静默）。
+    """
+    session = resolve_session_config(toml_config)
+    preset_turns = getattr(preset, "max_turns", None) if preset is not None else None
+    if preset_turns is not None:
+        session = _validate_session(replace(session, max_turns=preset_turns))
+    if overrides is not None:
+        changes = {name: value for name, value in vars(overrides).items()
+                   if value is not None}
+        if changes:
+            session = _validate_session(replace(session, **changes))
+    return session
+
+
+# ============================================================
+# 层路径发现（产品约定）
+# ============================================================
+
+def user_config_dir() -> Path:
+    """用户级配置目录（2026-08-15 v3——.deeparche 命名统一）。
+
+    - Windows: %USERPROFILE%\\.deeparche\\
+    - Linux/macOS: ~/.deeparche/
+
+    v3 变更（用户决策）：弃用 XDG 风格 ~/.config/deeparche/（以及
+    Windows %APPDATA%/deeparche/）——与项目本地级 ./.deeparche/ 命名
+    统一（一个名字两种位置：本地 vs 全局——心智负担最低；kilo/claude
+    等工具同风格）。**唯一位置 ~/.deeparche/**——旧路径（%APPDATA%/deeparche、
+    ~/.config/deeparche）的兼容读取已于 0.8.0 审计 B4 删除。
+
+    2026-08-14（生产就绪）：提取为公共函数——此前 find_user_config 与
+    instructions.discover_instruction_files 各自硬编码目录（Windows 下
+    toml 在 %APPDATA% 而 AGENTS.md 在 ~/.config——两个位置不一致，
+    用户级指令静默不发现）。
+    """
+    return Path.home() / ".deeparche"
+
+
+def config_filename() -> str:
+    """toml 配置文件名（2026-08-15 F5——派生产品环境变量覆盖）。
+
+    DACH_CONFIG_FILE 覆盖 toml 文件名（默认 deeparche.toml）——
+    二次开发零改代码（启动脚本设环境变量即可）。
+    """
+    return os.environ.get("DACH_CONFIG_FILE", "deeparche.toml")
+
+
+def local_config_dir_name() -> str:
+    """本地级目录名（2026-08-15 F5——环境变量覆盖；默认 .deeparche）。
+
+    只覆盖**配置发现**的本地层目录——数据目录（sessions/snapshot/
+    memory）固定 .deeparche（与配置共享同一目录空间）。
+    """
+    return os.environ.get("DACH_LOCAL_DIR", ".deeparche")
+
+
+# 同一工作区内的另两个配置文件（**判据、读取、写入共用**——"路径单一"：
+# 不在别处再各拼一次这两个文件名的字面量）
+PERMISSIONS_FILENAME = "permissions.toml"
+ENV_FILENAME = ".env"
+
+
+def local_config_path(work_dir: str = ".") -> Path | None:
+    """本地级配置文件（./.deeparche/<文件名>——个人本地覆盖）——**发现**语义。
+
+    2026-08-15（配置层级 v2）：用途 = 只在本地开发的个人覆盖
+    （团队基线之上加个人密钥/模型偏好）——.deeparche/ 不入库
+    （.gitignore 建议）。
+
+    参数：
+        work_dir: 工作目录
+
+    返回：
+        配置文件路径，未找到返回 None
+
+    注意（2026-09-30 实测教训）：本函数是**发现**（文件不存在 → `None`）。
+    **要写盘请用 `config_write_target()`**——把 `None` 当路径用会把内容写进
+    名为 "None" 的文件（已在审批落盘实现中踩过并加守卫）。
+    """
+    candidate = Path(work_dir) / local_config_dir_name() / config_filename()
+    return candidate if candidate.exists() else None
+
+
+
+def resolve_work_dir(specified: str | os.PathLike[str] | None = None) -> str:
+    """**work_dir 的单一解析入口**（2026-10-01——把"锁死"变成"可指定 + 默认不变"）。
+
+    契约（唯一语义，所有展示面共用）：
+    - `specified` 非空 ⇒ 归一化：`expanduser` + `resolve()`（绝对化、去掉 `..`、
+      解析符号链接/junction）——**用户明确指定时**才做归一化；
+    - `specified` 为空 ⇒ **`os.getcwd()` 原样返回**（与历史行为**逐字节一致** ✗ 不做 resolve）。
+
+    为什么默认分支**故意不归一化**：Windows 上 `Path.resolve()` 会解析 junction
+    （本仓 `.tmp/参考项目/*` 就是 junction）⇒ 默认值一旦被改写，配置发现
+    （`local_config_path()`）与 checkpoint/session 目录
+    就会指向另一个字符串 ⇒ 行为漂移。**归一化只用于"比较"**，用
+    `deeparche.product.orch.workspaces.normalize_path()`（realpath + casefold）。
+
+    为什么要有这个入口：此前 `work_dir` 由各面各自决定（CLI=`os.getcwd()`、
+    DSH 桥接=写死仓库根）⇒ "谁说了算"没有契约、也没有统一落点。
+    此后**构造期**（`ProductRuntime(work_dir=…)`）与**运行期**
+    （`ProductRuntime.reload_workspace()`）都必须经此入口取值。
+
+    参数：
+        specified: 启动参数/宿主给定值（`--work-dir`、宿主会话 cwd）；空 = 默认
+
+    返回：
+        生效的 work_dir 字符串（**未做比较用归一化**，保证默认分支逐字节不变）
+    """
+    if specified is None or str(specified).strip() == "":
+        return os.getcwd()
+    return str(Path(str(specified)).expanduser().resolve())
+
+
+def find_user_config() -> Path | None:
+    """查找用户级配置文件（唯一位置：~/.deeparche/deeparche.toml）。
+
+    历史：%APPDATA%/deeparche、~/.config/deeparche 的兼容读取已于 0.8.0 审计 B4
+    删除（开发期不写旧版本兼容代码）。当前唯一位置 ~/.deeparche/。
+
+    返回：
+        配置文件路径，未找到返回 None
+    """
+    candidate = user_config_dir() / config_filename()
+    return candidate if candidate.exists() else None
+
+
+@dataclass(frozen=True)
+class ConfigSource:
+    """生效的配置来源（**两级 · 来源唯一**——2026-10-03 用户裁决）。
+
+    用户裁决原话：*"从哪里读取 deeparche.toml，那个地方就是其他配置读写的地方；
+    我们不做合并、没有覆盖——按优先级加载，发现高优先级的加载后就不加载后续
+    低优先级，而不是合并这种难以控制的设计。"*
+
+    `dir` 是该层的**配置目录**（`deeparche.toml` / `permissions.toml` / `.env`
+    同址）——读与写的落点都由它派生，不再各自拼路径。
+    """
+
+    layer: str            # "local" | "user" | "none"
+    dir: Path | None      # 该层配置目录（none ⇒ None）
+    label: str            # 展示用（本地级/用户级/内置默认）
+
+    @property
+    def files(self) -> tuple[Path, ...]:
+        """该层的配置文件三元组（判据与读写共用同一份清单）。"""
+        return () if self.dir is None else layer_config_files(Path(self.dir))
+
+    @property
+    def config_path(self) -> Path | None:
+        """该层 `deeparche.toml` 路径（**可能尚不存在**——写目标即用它）。"""
+        return None if self.dir is None else Path(self.dir) / config_filename()
+
+
+def layer_config_files(directory: Path) -> tuple[Path, Path, Path]:
+    """某层配置目录的三个配置文件（`deeparche.toml` / `permissions.toml` / `.env`）。
+
+    **单源**：来源判定、读取、写入三处都不得再各自拼这三个名字。
+    """
+    return (directory / config_filename(),
+            directory / PERMISSIONS_FILENAME,
+            directory / ENV_FILENAME)
+
+
+class BootstrapTargetError(ValueError):
+    """bootstrap 目标不可用（CLI 可见拒绝；不静默回退）。"""
+
+
+@dataclass(frozen=True)
+class BootstrapTarget:
+    """`config init|auth` 共用的写入目标。
+
+    目标层与读写来源必须一致：有现有来源时只能写该层；无来源时才允许
+    显式选择（或交互选择）创建层。
+    """
+
+    layer: str                     # "local" | "user"
+    directory: Path                # 该层配置目录（toml/permissions/.env 同址）
+    toml_path: Path
+    permissions_path: Path
+    env_path: Path
+    notice: str = ""               # 例如"用户级被遮蔽"
+
+    @property
+    def label(self) -> str:
+        return "本地级" if self.layer == "local" else "用户级"
+
+
+def _bootstrap_confirm_shadow(local_dir: Path, user_dir: Path) -> bool:
+    """交互确认 local 层会遮蔽 user；仅 init local 的显式选择路径可达。"""
+    print(f"创建 {local_dir} 会使 local 成为来源并遮蔽 user：{user_dir}")
+    try:
+        answer = input("是否创建？[y/N]: ").strip().lower()
+    except (KeyboardInterrupt, EOFError) as exc:
+        raise BootstrapTargetError("已取消配置层创建") from exc
+    return answer in ("y", "yes")
+
+
+def _bootstrap_ask_target() -> str:
+    """交互询问配置层（仅"两级都不存在"时可达）。"""
+    print("未找到配置，请选择配置层：")
+    print("  [1] local  项目本地级 ./.deeparche/（默认·安全）")
+    print("  [2] user   用户全局级 ~/.deeparche/（本机通用）")
+    try:
+        choice = input("选择 [1/2]（回车 = 1）: ").strip() or "1"
+    except (KeyboardInterrupt, EOFError) as exc:
+        raise BootstrapTargetError("已取消配置层选择") from exc
+    target = {"1": "local", "2": "user"}.get(choice)
+    if target is None:
+        raise BootstrapTargetError(f"无效选择 {choice!r}（可选 local|user）")
+    return target
+
+
+def resolve_bootstrap_target(work_dir: str = ".", target: str | None = None, *,
+                             interactive: bool | None = None,
+                             intent: str = "init",
+                             allow_shadow: bool = False) -> BootstrapTarget:
+    """解析 `config init|auth` 的写入层（**唯一解析点**）。
+
+    语义（2026-11-26 F25A）：
+
+    - 显式 `--target`：有现有来源时必须与来源同层，否则可见拒绝；
+    - 未显式：只有 local/user 存在时自动选该层；两层都有 ⇒ local（来源唯一，
+      提示 user 被遮蔽）；都不存在 ⇒ 交互询问，非交互报错；
+    - `init` 可创建层；`auth` 不创建层，目标层不存在时先 `config init`；
+    - 写入与读取必须同层——不允许"user 是唯一来源却写 local"。
+    """
+    if target not in (None, "local", "user"):
+        raise BootstrapTargetError(
+            f"未知目标 {target!r}（可选 local|user）")
+    if intent not in ("init", "auth"):
+        raise BootstrapTargetError(f"未知 bootstrap 意图 {intent!r}")
+    if allow_shadow and not (intent == "init" and target == "local"):
+        raise BootstrapTargetError(
+            "--allow-shadow 只在 config init --target local 时有效")
+
+    local_dir = Path(work_dir) / local_config_dir_name()
+    user_dir = user_config_dir()
+    local_has = _has_config(local_dir)
+    user_has = _has_config(user_dir)
+    active = "local" if local_has else ("user" if user_has else None)
+    notice = ""
+
+    if intent == "auth" and not local_has and not user_has:
+        layer_hint = target if target in ("local", "user") else "local|user"
+        raise BootstrapTargetError(
+            "当前没有配置；auth 不创建配置层，请先运行："
+            f" deeparche config init --target {layer_hint}")
+
+    if target is not None:
+        if (intent == "auth" and target == "local"
+                and not local_has and active == "user"):
+            raise BootstrapTargetError(
+                "local 配置层不存在；auth 不创建配置层。请使用 --target user，"
+                "或先运行： deeparche config init --target local --allow-shadow")
+        if active is not None and target != active:
+            if (intent == "init" and target == "local"
+                    and active == "user" and not local_has):
+                is_interactive = (sys.stdin.isatty() if interactive is None
+                                  else interactive)
+                if not allow_shadow:
+                    if not is_interactive:
+                        raise BootstrapTargetError(
+                            f"用户级 {user_dir} 是当前唯一来源；创建 "
+                            f"{local_dir} 会遮蔽用户级。非交互环境必须显式加 "
+                            "--allow-shadow。")
+                    if not _bootstrap_confirm_shadow(local_dir, user_dir):
+                        raise BootstrapTargetError(
+                            "已取消：未创建 local 配置层（用户级来源保持不变）")
+                notice = (f"将创建本地级 {local_dir}；用户级 {user_dir} "
+                          "将被遮蔽（来源唯一：local 优先）。")
+            elif active == "local":
+                raise BootstrapTargetError(
+                    f"目标层 {target} 会被现有本地级 {local_dir} 遮蔽；"
+                    f"写入必须与读取同层，请使用 --target local。")
+            else:
+                raise BootstrapTargetError(
+                    f"目标层 {target} 与当前来源不一致：用户级 {user_dir} 是唯一来源；"
+                    f"写入必须与读取同层，请使用 --target user。")
+        chosen = target
+    elif local_has and user_has:
+        chosen = "local"
+        notice = (f"本地级与用户级都有配置：按来源唯一使用本地级，"
+                  f"用户级 {user_dir} 被遮蔽。")
+    elif local_has:
+        chosen = "local"
+    elif user_has:
+        chosen = "user"
+    else:
+        is_interactive = (sys.stdin.isatty() if interactive is None
+                          else interactive)
+        if not is_interactive:
+            raise BootstrapTargetError(
+                "当前没有配置，且是非交互环境：请显式指定 "
+                "--target local|user（先运行 deeparche config init --target …）。")
+        chosen = _bootstrap_ask_target()
+
+    if intent == "auth":
+        chosen_has = local_has if chosen == "local" else user_has
+        if not chosen_has:
+            raise BootstrapTargetError(
+                f"{chosen} 配置层不存在；auth 不创建配置层，请先运行："
+                f" deeparche config init --target {chosen}")
+
+    directory = (Path(work_dir) / local_config_dir_name()
+                 if chosen == "local" else user_config_dir())
+    toml_path, permissions_path, env_path = layer_config_files(directory)
+    if local_has and user_has and chosen == "local" and not notice:
+        notice = (f"本地级与用户级都有配置：按来源唯一使用本地级，"
+                  f"用户级 {user_dir} 被遮蔽。")
+    return BootstrapTarget(chosen, directory, toml_path, permissions_path,
+                           env_path, notice)
+
+
+def describe_bootstrap_target(target: BootstrapTarget) -> tuple[str, ...]:
+    """写入前展示目标层与两份关键路径（**只展示，不写盘**）。"""
+    return (f"配置层：{target.layer}",
+            f"toml：{target.toml_path}",
+            f"env ：{target.env_path}")
+
+
+def layer_candidates(work_dir: str, *,
+                      include_user: bool = True) -> tuple[tuple[str, str, Path], ...]:
+    """两级候选（判定顺序 = 优先级递减）：`(layer, label, 配置目录)`。
+
+    `include_user=False` ⇒ 只认项目本地级（测试/沙箱隔离——不读开发机全局配置）。
+    """
+    rows = [("local", "本地级", Path(work_dir) / local_config_dir_name())]
+    if include_user:
+        rows.append(("user", "用户级", user_config_dir()))
+    return tuple(rows)
+
+
+def _has_config(directory: Path) -> bool:
+    """该层是否"有配置"——存在**任一**配置文件即算。
+
+    为什么不是只认 `deeparche.toml`：只配权限（`permissions.toml`）或只配凭证
+    （`.env`）都是合法用法；只认 toml 会把它们判成"无配置"⇒ 权限判据整片退化为
+    默认放行（2026-10-03 实测：修成"任一文件"后权限相关用例 1/6 → 6/6 全绿）。
+    """
+    return any(p.is_file() for p in layer_config_files(directory))
+
+
+def resolve_config_source(work_dir: str = ".", *,
+                          include_user: bool = True) -> ConfigSource:
+    """**配置来源单源**：项目本地级 → 用户全局级，**首个"有配置"的层即工作区**。
+
+    - 首个命中者即来源：读与写**都只指向它**——禁止"从本地级读、往用户级写"这类
+      跨层行为（那正是"读到的不是写进去的"闭环自破坏的入口）；
+    - `include_user=False`：只认项目本地级（测试/沙箱隔离）；
+    - 都不存在 ⇒ `layer="none"`（配置全来自内置 `DEFAULTS`）。
+    """
+    for layer, label, directory in layer_candidates(work_dir,
+                                                     include_user=include_user):
+        if _has_config(directory):
+            return ConfigSource(layer, directory, label)
+    return ConfigSource("none", None, "内置默认")
+
+
+def source_dir(work_dir: str = ".", *, include_user: bool = True) -> Path:
+    """配置工作区目录（**读写落点基准**）：来源层目录；无来源 ⇒ 创建点。
+
+    无来源（`layer="none"`）时必须选一个创建点——选**用户级**（全局、持久、
+    跨目录），并把"已写用户级"回显给用户。`include_user=False` 时退到项目本地级
+    （否则会写进开发机全局配置——隔离意图被破坏）。
+    """
+    src = resolve_config_source(work_dir, include_user=include_user)
+    if src.dir is not None:
+        return Path(src.dir)
+    if include_user:
+        return user_config_dir()
+    return Path(work_dir) / local_config_dir_name()
+
+
+def config_write_target(work_dir: str = ".", *,
+                        include_user: bool = True) -> Path:
+    """`deeparche.toml` 的**读写同址**目标：来源层文件；无来源 ⇒ 创建点。
+
+    写入必须**读得回来**（否则"设了不生效"）；来源唯一 ⇒ 生效性由构造保证，
+    不再依赖"选中层/按节"的手工对齐。
+    """
+    return source_dir(work_dir, include_user=include_user) / config_filename()
+
+
+def permission_write_target(work_dir: str = ".", *,
+                            include_user: bool = True) -> Path:
+    """`permissions.toml` 的**读写同址**目标（与 `deeparche.toml` **同层**）。
+
+    为什么必须同层：权限开关与模型调用开关要落在**同一个工作区**里；否则会出现
+    "读了用户级的 providers、却把权限写进项目 `.deeparche/`"——那正是本轮要根治的
+    实测缺陷（在项目目录新建 `permissions.toml`，与"加载的是用户全局配置"矛盾）。
+    """
+    return source_dir(work_dir, include_user=include_user) / PERMISSIONS_FILENAME
+
+
+def env_write_target(work_dir: str = ".", *,
+                     include_user: bool = True) -> Path:
+    """`.env` 的读写同址目标（同层——凭证与配置同工作区）。"""
+    return source_dir(work_dir, include_user=include_user) / ENV_FILENAME
+
+
+# 示例模板（**单源在 `product/assets/example_assets.py`**——目录 + 定位器；
+# `/config init`、`config_info` 工具、守卫三处共用同一份资产目录）
+# 本模块不再持有第二份文件名/路径常量（T8 2026-10-06：并入定位器单源）
+from deeparche.product.assets import example_assets as _example_assets
+
+EXAMPLE_MAIN = _example_assets.pkg_rel_of("config")
+EXAMPLE_PERMISSIONS = _example_assets.pkg_rel_of("permissions")
+
+
+def example_template(name: str) -> Path | None:
+    """**包内示例模板**路径（`/config init` 的模板源）。
+
+    为什么要有它：`/config init` 要从**示例**生成配置——但示例不能只躺在仓库根
+    （安装后不可见）。`dist.toml [sources]` 已把仓库根的模板映射到**包根**
+    （`deeparche/deeparche.example.toml`），所以运行时按包定位即可
+    **工具与示例合一**：仓库里只有一份模板文件，不维护第二份。
+
+    两种布局（同一份文件）：
+    1. 已安装：`<包根>/<name>`（`[sources]` 的落位）；
+    2. 源码检出：`<仓库根>/<name>`（包根 = `<仓库根>/code/deeparche`，
+       故仓库根 = 包根的父的父）。
+
+    都不存在 ⇒ `None`——调用方**可见报错**（不静默生成空文件）。
+
+    T8 2026-10-06：定位实现**并入** `product/assets/example_assets.py`（资产目录
+    单源——`/config init`、`config_info`、守卫共用）；本函数保留为兼容入口
+    （签名与语义不变，含任意名字的旧双候选回退）。
+    """
+    return _example_assets.locate_by_name(name)
+
+
+def describe_config_sources(work_dir: str = ".") -> list[str]:
+    """配置来源诊断行（启动打印——**fail-visible，不静默**）。
+
+    三件事，各自成行（**首行 = 结论**，其余是背景——展示层据此分级着色）：
+
+    1. **来源**：已生效的那一层（层名 + 目录 + "已生效"）——"我的配置从哪儿读的"；
+    2. **优先级**：为什么是这一层（本地级 > 用户级；取优先级最高、且存在配置文件者；
+       读与写都只用它）；
+    3. **未生效层**：另一层也有配置文件时的层名 + 目录 + 该层状态。
+
+    **措辞原则**（2026-10-11 用户反馈——陈述句、见文之意）：
+
+    - **不写**「该层不在工作区」：用户级本来就**不在**工作区（它按定义就是全局层），
+      把它说成"不在工作区"等于把「配置来源层」与「被信任的工作区」两个概念混为一谈
+      （同一个词在同一屏里两种含义，正是误读的源头）；
+    - **不写**「请把配置移到工作区／清空该层」：用户级有配置文件是**合法状态**，
+      只是优先级更低——不存在"必须移走"的道理，祈使句会让人以为自己配错了；
+    - 另一层为什么没生效，由**优先级行**回答，不需要在两处各解释一遍。
+
+    `include_user=True` 为默认；隔离场景（测试/沙箱）由调用方传 False。
+    """
+    src = resolve_config_source(work_dir)
+    target = source_dir(work_dir)
+    out: list[str] = []
+    if src.dir is None:
+        out.append("  配置来源：内置默认（两级都没有配置文件）")
+        out.append(f"    落点：写配置时创建 {target / config_filename()}")
+    else:
+        out.append(f"  配置来源：{src.label}（已生效）  {src.dir}")
+        out.append("    优先级：本地级 > 用户级——取优先级最高、"
+                   "且存在配置文件的那一层；读与写都只用它")
+    for layer, label, directory in layer_candidates(work_dir):
+        if layer == src.layer:
+            continue
+        if _has_config(directory):
+            out.append(f"    未生效：{label}  {directory}（该层也有配置文件）")
+    return out
+
+
+def load_config(work_dir: str = ".") -> dict:
+    """加载配置——**只读来源层的那一个 `deeparche.toml`**（不合并、不跨层拼接）。
+
+    语义（2026-10-03 用户裁决，来源唯一）：
+    - 先解析**来源层**（`resolve_config_source`：本地级 → 用户级，首个"有配置"者胜），
+      然后**只读该层**的 `deeparche.toml`；
+    - 不是"键级 deep-merge"（用户明确否决："难以控制"），也不是"按节逐层取"——
+      后者是过渡期的补丁：它让"低层小文件遮住高层全局配置"的**副作用**消失，但
+      读写仍不同源 ⇒ 副作用仍在生成（命令把配置写进另一层）。本设计用**写同源**
+      从根上消除副作用的来源。
+    - 更不是"三层合并"：来源唯一意味着"我读的就是我写的那份文件"。
+
+    `DEFAULTS` 仍作代码基线（空容器脚手架 + 注释清单）——来源文件里没出现的节，
+    取基线值。
+
+    v2 显式原则不变：**无向上扫描**（两级全部锚定，所见即所得）。
+    CLI 参数与运行时命令覆盖由 main.py 处理（优先级高于本函数）。
+
+    参数：
+        work_dir: 工作目录
+
+    返回：
+        生效配置字典（基线 + 来源文件全量）
+    """
+    config = dict(DEFAULTS)
+    src = resolve_config_source(work_dir)
+    path = src.config_path
+    if path is not None and path.is_file():
+        # 同源内部 map_merge：映射键级覆盖、数组整体替换（不递归拼接）。
+        from deeparche.product.orch.config_compose import map_merge
+        config = map_merge(config, load_toml(path))
+    # scoped schema（0.50.0 Phase 2）：`[agents]` 只接受 directories/
+    # directories_mode——内联 `[agents.<name>]` 在**任何**配置读取入口
+    # fail-visible（不静默忽略）。
+    if "agents" in config:
+        from deeparche.product.orch.agent_config import validate_agents_section
+        validate_agents_section(config.get("agents"))
+    # ── `${VAR}` 统一解析（**唯一应用点**——2026-10-15 用户裁定）──────────────
+    # 语义：任何字段写 `${VAR}` 都生效（整串 = 环境加载语句；串内 = 插值），
+    # 消除"某字段忘了解析"的多路实现（此前 `code_index` 只解析 `api_key`，
+    # 其 `base_url`/`model` 被原样发出 ⇒ `APIConnectionError`）。
+    #
+    # **环境就绪由调用方保证**：CLI（`main.py`）与 Agent 门面各自按契约先加载
+    # 来源层 `.env`（门面可用 `load_env=False` 关闭以隔离测试）。本函数**只解析、
+    # 不自行加载** `.env`——否则会绕过 `load_env=False` 契约（实测回归：
+    # `test_agent_facade::test_facade_loads_env_default`）。
+    #
+    # `strict=False`：变量缺失 ⇒ 告警（`RuntimeWarning`，含键路径）+ **保留原样**
+    # ——不置空、不阻塞启动（置空会让必填校验失败而拒绝装配）。`headers` 子树
+    # 自动跳过（模板契约——见 `resolve_env_tree`）。
+    from deeparche.orch.providers import resolve_env_tree
+    resolved = resolve_env_tree(config, where="配置", strict=False)
+    return resolved if isinstance(resolved, dict) else config
+
+
+# ============================================================
+# 运行时配置更新（/xxx 命令）
+# ============================================================
+
+@dataclass
+class RuntimeConfig:
+    """运行时配置——支持 /xxx 命令临时修改。
+
+    设计原理：
+    - 最高优先级，在会话内有效
+    - 支持临时修改配置
+    - 不持久化到磁盘
+
+    使用场景：
+    - /verbose 切换详细模式
+    - /max-turns 设置最大轮次
+    - 其他运行时配置修改
+    """
+
+    verbose: bool = False
+    max_turns: int = 0  # 0 = 不限制（路线 A——运行时覆盖基座同默认）
+    # 压缩阈值（默认值**单源** = `core.compaction.DEFAULT_*`——2026-10-16 收口）
+    compact_soft: float = DEFAULT_SOFT_RATIO
+    compact_hard: float = DEFAULT_HARD_RATIO
+    compact_force: float = DEFAULT_FORCE_RATIO
+
+    def apply_overrides(self, **kwargs) -> None:
+        """应用运行时覆盖。
+
+        参数：
+            **kwargs: 配置键值对
+        """
+        for key, value in kwargs.items():
+            if hasattr(self, key) and value is not None:
+                setattr(self, key, value)

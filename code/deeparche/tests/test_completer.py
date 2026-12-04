@@ -1,0 +1,885 @@
+"""组合补全器测试——/provider /model /sessions resume 补全。"""
+
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+code_dir = Path(__file__).parent.parent.parent
+sys.path.insert(0, str(code_dir))
+from deeparche.tests._test_bootstrap import setup_stdout  # 任务E单源
+from deeparche.tests.support.context_fixture import write_event_session
+
+
+def make_providers():
+    from deeparche.orch.providers import ProviderSpec
+
+    return {
+        "mimo": ProviderSpec(id="mimo", name="MiMo", base_url="https://api.xiaomimimo.com/v1",
+                             api_key="${MIMO_API_KEY}", protocol="compatible", pricing="mimo",
+                             models=("mimo-v2.5-pro", "mimo-v2.5"), default_model="mimo-v2.5-pro"),
+        "deepseek": ProviderSpec(id="deepseek", name="DeepSeek",
+                                 base_url="https://api.deepseek.com/v1", api_key="${D}",
+                                 protocol="compatible", pricing="deepseek",
+                                 models=("deepseek-v4-pro", "deepseek-flash"),
+                                 default_model="deepseek-v4-pro"),
+    }
+
+
+def test_provider_completion():
+    """/provider 空格 → 已注册供应商补全（id/display/端点）。"""
+    from prompt_toolkit.document import Document
+    from deeparche.product.cli.main import DeepArcheCompleter
+
+    c = DeepArcheCompleter(None, make_providers(), lambda: "mimo")
+    items = list(c.get_completions(Document("/provider "), None))
+    ids = [it.text for it in items]
+    assert "mimo" in ids and "deepseek" in ids, ids
+    assert any("MiMo" in str(it.display) for it in items)
+    # 过滤
+    items2 = list(c.get_completions(Document("/provider deep"), None))
+    assert [it.text for it in items2] == ["deepseek"]
+
+
+def test_model_completion_current_provider():
+    """/model 空格 → 只补全当前供应商模型（跨供应商切换用显式语法，不进列表）。"""
+    from prompt_toolkit.document import Document
+    from deeparche.product.cli.main import DeepArcheCompleter
+
+    c = DeepArcheCompleter(None, make_providers(), lambda: "mimo")
+    items = list(c.get_completions(Document("/model "), None))
+    values = [it.text for it in items]
+    # 当前供应商（mimo）→ 模型名；其他供应商模型不进补全列表
+    assert "mimo-v2.5-pro" in values and "mimo-v2.5" in values
+    assert "deepseek/deepseek-v4-pro" not in values
+    assert "deepseek-v4-pro" not in values
+    # 过滤
+    items2 = list(c.get_completions(Document("/model v2.5-"), None))
+    assert sorted(it.text for it in items2) == ["mimo-v2.5-pro"]
+    # 切换当前供应商后（resume 场景）current_id 变化
+    c2 = DeepArcheCompleter(None, make_providers(), lambda: "deepseek")
+    items3 = list(c2.get_completions(Document("/model "), None))
+    assert "deepseek-v4-pro" in [it.text for it in items3]
+    assert "mimo-v2.5-pro" not in [it.text for it in items3]
+
+
+def test_resume_completion_still_works():
+    """/sessions resume 视图 + 会话补全不回归（第一位置只视图词）。"""
+    from pathlib import Path as P
+    from prompt_toolkit.document import Document
+    from deeparche.orch.session import FileSessionStore
+    from deeparche.product.cli.main import DeepArcheCompleter
+    from deeparche.product.orch.workspaces import WorkspaceEntry
+
+    tmp = P(tempfile.mkdtemp(prefix="cmpl_"))
+    mgr = FileSessionStore(sessions_dir=tmp)
+    write_event_session(mgr, "ses_aaa111", "SYS", [{"role": "user", "content": "hi"}])
+    c = DeepArcheCompleter(mgr, make_providers(), lambda: "mimo")
+    views = {it.text for it in c.get_completions(Document("/sessions resume "), None)}
+    assert views == {"main", "subagent", "all"}, views
+    items = list(c.get_completions(
+        Document("/sessions resume main "), None))
+    assert "ses_aaa111" in [it.text for it in items]
+    no_id_first = {it.text for it in c.get_completions(
+        Document("/sessions resume ses_aaa"), None)}
+    assert not no_id_first, no_id_first
+
+
+def test_resume_completion_view_filters():
+    """/sessions resume 第二位置按第一位置视图过滤（main/subagent/all）。"""
+    from prompt_toolkit.document import Document
+    from deeparche.orch.session import FileSessionStore
+    from deeparche.product.cli.main import DeepArcheCompleter
+
+    tmp = Path(tempfile.mkdtemp(prefix="cmpl_view_"))
+    mgr = FileSessionStore(sessions_dir=tmp)
+    write_event_session(mgr, "ses_main111", "SYS",
+                        [{"role": "user", "content": "hi"}], name="main111")
+    write_event_session(
+        mgr, "ses_sub111", "SYS", [{"role": "user", "content": "hi"}],
+        checkpoint={"agent_type": "subagent", "parent": "ses_main111",
+                    "root": "ses_main111", "lineage": ["ses_main111"]})
+    c = DeepArcheCompleter(mgr, make_providers(), lambda: "mimo")
+
+    def values(text):
+        return [it.text for it in c.get_completions(Document(text), None)]
+
+    assert set(values("/sessions resume main ")) == {"ses_main111"}
+    assert set(values("/sessions resume subagent ")) == {"ses_sub111"}
+    assert set(values("/sessions resume all ")) == {"ses_main111", "ses_sub111"}
+    assert values("/sessions resume main sub") == []
+    assert values("/sessions resume subagent ses_sub") == ["ses_sub111"]
+    assert set(values("/sessions show ")) == {"ses_main111", "ses_sub111"}
+    print("✅ /sessions resume 视图过滤（main/subagent/all；show 全量）")
+
+
+def test_resume_completion_sessions_ttl_cache():
+    """/sessions resume 会话列表 TTL 缓存（2026-09-14 P5）：按键级补全不重复扫盘。
+
+    验证：同一 TTL 窗口内连续两次补全只调用一次 list_sessions；
+    时钟越过 1.0s TTL 后再补全触发第二次读取（计数用包裹法观测）。
+    """
+    import types
+    from prompt_toolkit.document import Document
+    from deeparche.orch.session import FileSessionStore
+    import deeparche.product.cli.input_stack as istack
+    from deeparche.product.cli.main import DeepArcheCompleter
+
+    tmp = tempfile.mkdtemp(prefix="cmpl_ttl_")
+    mgr = FileSessionStore(sessions_dir=tmp)
+    write_event_session(mgr, "ses_ttl111", "sys", [{"role": "user", "content": "hi"}],
+             )
+
+    calls = {"n": 0}
+    _real = mgr.list_sessions
+
+    def _counted():
+        calls["n"] += 1
+        return _real()
+
+    mgr.list_sessions = _counted  # 观测点：TTL 命中时不应再次触达
+    clock = {"t": 1000.0}
+    orig_time = istack.time
+    # 假时钟（免 sleep——TTL 语义等价验证）
+    istack.time = types.SimpleNamespace(monotonic=lambda: clock["t"])
+    try:
+        c = DeepArcheCompleter(mgr, make_providers(), lambda: "mimo")
+        items = list(c.get_completions(
+            Document("/sessions resume main "), None))
+        assert "ses_ttl111" in [it.text for it in items]
+        # TTL 内（+0.5s）第二次补全——命中缓存，不再扫盘
+        clock["t"] += 0.5
+        list(c.get_completions(Document("/sessions resume main "), None))
+        assert calls["n"] == 1, f"TTL 内应只读一次: {calls['n']}"
+        # 越过 TTL（累计 +1.6s）——过期重读
+        clock["t"] += 1.1
+        list(c.get_completions(Document("/sessions resume main "), None))
+        assert calls["n"] == 2, f"TTL 过期应重读: {calls['n']}"
+    finally:
+        istack.time = orig_time
+    print("✅ /sessions resume 会话列表 TTL 缓存（1.0s 内复用、过期重读）")
+
+
+def test_command_completion_delegation():
+    """/ 命令补全委托 WordCompleter 不回归。"""
+    from prompt_toolkit.document import Document
+    from deeparche.product.cli.main import DeepArcheCompleter
+
+    c = DeepArcheCompleter(None, make_providers(), lambda: "mimo")
+    items = list(c.get_completions(Document("/rev"), None))
+    assert any(it.text.startswith("/revert") for it in items)
+
+
+def test_command_completion_no_double_slash():
+    """命令名补全带 `/` 前缀且不出现双斜杠（2026-08-25 回归固化）。
+
+    命令清单单源 = **注册表 `command_names()`（已带 / 前缀）+ CLI 本地表**——
+    此前把不带前缀的键包装成 `f"/{n}"` 产生过 `//skills`；现由
+    `_all_command_names(registry)` 直接并入，本测试锁死该形状。
+    """
+    from prompt_toolkit.document import Document
+    from deeparche.product.cli.main import DeepArcheCompleter
+
+    c = DeepArcheCompleter(None, make_providers(), lambda: "mimo")
+    items = list(c.get_completions(Document("/sand"), None))
+    texts = [it.text for it in items]
+    assert "/sandbox" in texts, texts
+    assert not any(t.startswith("//") for t in texts), f"不应双斜杠: {texts}"
+    # CLI 本地命令也在清单内（命令名补全仍覆盖本地表）
+    items2 = list(c.get_completions(Document("/disp"), None))
+    assert "/display" in [it.text for it in items2], [it.text for it in items2]
+    print("✅ 命令名补全（注册表 + 本地表；带 / 前缀、无双斜杠）")
+
+
+def _master_registry():
+    """含内置命令的装配级注册表（/subagent-cancel 等随内置工具族注册）。"""
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.product.api.commands import register_commands
+    from deeparche.product.orch.app import register_subagent_tool
+
+    class _Mgr:
+        def list_active(self):
+            return []
+
+        def list_background_tasks(self):
+            return ["bg-1", "bg-2"]
+
+    reg = ToolRegistry()
+    register_subagent_tool(reg, _Mgr(), providers={}, toml_config={},
+                           cost_presets={})
+    register_commands(reg)
+    # `/mcp` 与 `/persistent` 的命令注册在 builtin 层（注册期只用闭包 ⇒ mock 足够）——
+    # 2026-10-12 纳入本守卫的注册表：此前守卫只含 api/commands + subagent_tool
+    # ⇒ 这两条的 `args_source` 声明**从未被覆盖**（`/goal` 的漏声明同因）。
+    from deeparche.builtin.mcp import register_mcp_tools
+    from deeparche.builtin.persistent_tool import register_persistent_tools
+    # `/skills` 的命令注册在 builtin 层（**随技能工具族**）——2026-10-17 纳入：
+    # 此前本守卫只注册 mcp/persistent ⇒ `/skills` 的 `args_sources` 声明与
+    # help 字面**从未被覆盖**（与当年 `/goal` 漏声明同一种缺口——只是更隐蔽：
+    # 命令在注册表里"看着有"，但守卫的注册表里根本没有它）。
+    from deeparche.builtin.skills import SkillManager, register_skill_tools
+    register_mcp_tools(reg, _Mgr())
+    register_persistent_tools(reg, lambda: None)
+    register_skill_tools(reg, SkillManager(directories=[], work_dir="."))
+    return reg
+
+
+def test_declared_args_source_all_have_candidates():
+    """**声明即生效**：注册表为某位声明了候选源 ⇒ 该位必须有候选。
+
+    锁定本轮根治的缺陷（用户实测）：`/approval` 输空格**没有候选**——因为
+    `feat(cli)` 批次只在注册表里声明了候选源，而 CLI 补全器另有一串
+    硬编码 `elif text.startswith("/xxx ")` 分支、**从不读注册表** ⇒ 声明的候选
+    是死的（同一种病：同一概念两套定义）。
+
+    2026-10-12 泛化：契约从单值 `args_source` 变为**位次元组** `args_sources`
+    ⇒ 本守卫改为**逐位**检查（每一位都要有候选；中间位可用 `"none"` 显式占位）。
+    """
+    from prompt_toolkit.document import Document
+
+    from deeparche.orch.session import FileSessionStore
+    from deeparche.product.cli.main import DeepArcheCompleter
+    from deeparche.product.orch.workspaces import WorkspaceEntry
+
+    reg = _master_registry()
+    # PackageRef 动态源来自 registry 的 catalog；给一条真实记录，避免把
+    # “当前无包”误报为死声明（与 check_command_completion 同款 mock 原则）。
+    from deeparche.product.tools.namespace import (
+        PRIORITY_INTERNAL, RegistrationUnit, package_catalog,
+    )
+    package_catalog(reg).record(RegistrationUnit(
+        namespace="check", owner_key="check", source="builtin/check",
+        package_ref="builtin:check", priority=PRIORITY_INTERNAL,
+        tools=["check_tool"], commands=[], config_requires=[],
+        registrar=None), "enabled")
+    tmp = tempfile.mkdtemp(prefix="cmpl_src_")
+    mgr = FileSessionStore(sessions_dir=tmp)
+    write_event_session(mgr, "ses_src111", "sys", [{"role": "user", "content": "hi"}],
+             )
+    c = DeepArcheCompleter(
+        mgr, make_providers(), lambda: "mimo",
+        checkpoint_getter=lambda: {"points": [{"label": "v1"}],
+                                   "revert_stack": [1, 2]},
+        agents_getter=lambda: [("build", "内置")],
+        subagent_getter=lambda: ["bg-1"],
+        # `/mcp restart <名称>` 与 `/workspace <子命令> <路径>` 第二位的数据源
+        mcp_servers_getter=lambda: [{"name": "mock-server", "tools": 3}],
+        workspaces_getter=lambda: [WorkspaceEntry(path="/tmp/ws-demo", alias="demo")],
+        # 2026-10-17（子菜单补齐）：三个新动态源的 mock——**不给数据会被本守卫
+        # 误报「死声明」**（环境无待批/无技能/无转录 ≠ 声明是死的）。
+        approval_ids_getter=lambda: [
+            {"id": "ap-0001", "tool": "shell_execute", "requester": "main"}],
+        skill_names_getter=lambda: [("demo-skill", "演示技能")],
+        transcript_getter=lambda: [(1, "tool_result")],
+        todo_getter=lambda: [{"id": "todo-1", "status": "pending",
+                              "description": "guard"}],
+        feishu_targets_getter=lambda: ["team"],
+        persistent_ids_getter=lambda: [
+            {"id": "p-1", "level": "user", "text": "x"}],
+        config_getter=lambda kind="deeparche": {
+            "config_keys": ["display.verbose"],
+            "config_sections": ["display"],
+            "config_backups": ["deeparche.toml.bak.2026-01-01-00-00-00"],
+        },
+        cleanup_ops_getter=lambda: ["op-1"],
+        registry_getter=lambda: reg)
+
+    declared: list[tuple[str, tuple[str, ...], str]] = []
+    for name in reg.command_names():
+        spec = reg.find_command(name)
+        grammar = getattr(spec, "grammar", None)
+        assert grammar is not None, f"{name} 未声明 grammar"
+        stack = [(grammar, ())]
+        while stack:
+            node, path = stack.pop()
+            for arg in node.positionals:
+                src = str(arg.source or "none")
+                if src not in ("", "none") and not arg.free_text:
+                    declared.append((name, path, src))
+            for flag in node.flags.values():
+                if flag.takes_value and flag.value_source:
+                    declared.append((name, path, str(flag.value_source)))
+            stack.extend((child, path + (sub,))
+                         for sub, child in node.subcommands.items())
+    assert len(declared) >= 10, declared          # 声明面本身要有规模（别静默变空）
+    # 源名必须在值域内（静态拼写错误会静默空候选）
+    from deeparche.product.orch.command_args import SOURCES
+    bad = [row for row in declared if row[2] not in SOURCES]
+    assert not bad, f"声明了值域外的源名（会静默无候选）：{bad}"
+    # **声明即生效**（不是只看源名）：每个 grammar source 都必须有候选。
+    # 这是旧 args_sources 逐位守卫的 grammar 等价物（路径级由
+    # check_command_completion 的用户场景继续覆盖）。
+    from deeparche.product.orch.completion_view import CompletionView
+    _view = CompletionView(data_for=c._arg_data)
+    missing = [row for row in declared if not _view.source_rows(row[2])]
+    assert not missing, f"grammar 声明了候选源却没有候选（死声明）：{missing}"
+    # 用户实测的那几条，逐条点名（含过滤）。`presenter` 也含 "re"
+    # （OUT-000240 新增第二位子命令），过滤结果按词表顺序。
+    assert [it.text for it in c.get_completions(Document("/approval "), None)] \
+        == ["status", "mode", "presenter"]
+    assert [it.text for it in
+            c.get_completions(Document("/approval mode re"), None)] \
+        == ["reviewer", "reset"]
+    for name in ("/approval", "/sandbox", "/workspace", "/config",
+                 "/mcp", "/persistent", "/sessions"):
+        assert list(c.get_completions(Document(name + " "), None)), name
+    # OUT-000240：三级命令树 / 审批展示方的**第二位**逐值点名（不只"有候选"）
+    from deeparche.core.sandbox import SANDBOX_MODES
+    assert [it.text for it in c.get_completions(Document("/sandbox "), None)] \
+        == ["status", "mode"]
+    assert [it.text for it in
+            c.get_completions(Document("/sandbox mode "), None)] \
+        == list(SANDBOX_MODES)
+    assert "presenter" in [it.text for it in
+                           c.get_completions(Document("/approval "), None)]
+    assert [it.text for it in
+            c.get_completions(Document("/approval presenter "), None)] \
+        == ["auto", "local", "bus", "status", "reset"]
+    assert [it.text for it in
+            c.get_completions(Document("/approval presenter "), None)] \
+        == ["auto", "local", "bus", "status", "reset"]
+    print(f"✅ grammar 声明完整（{len(declared)} 个位置/flag 数据源，全部在 SOURCES）")
+
+
+def test_path_completion_both_separators():
+    """E5：`/cd`/`/workspace add` 的路径位同时支持 `/` 与 `\\`。"""
+    import tempfile
+    from pathlib import Path as P
+    from prompt_toolkit.document import Document
+    from deeparche.product.cli.main import DeepArcheCompleter
+
+    tmp = P(tempfile.mkdtemp(prefix="cmpl_path_"))
+    (tmp / "alpha").mkdir()
+    (tmp / "beta").mkdir()
+    c = DeepArcheCompleter(None, {}, lambda: "", work_dir=str(tmp))
+
+    slash = str(tmp).replace("\\", "/") + "/"
+    items = [it.text for it in c.get_completions(
+        Document(f"/cd {slash}"), None)]
+    assert any("alpha" in item for item in items), items
+    assert all(("\\" not in item) for item in items), items
+
+    # 反斜杠仅在 Windows 是路径分隔符；POSIX 上 `\` 不是分隔符，
+    # 强制断言会把合法文件名（含反斜杠）误判为目录（GitHub Ubuntu CI）。
+    if os.name == "nt":
+        back = str(tmp) + "\\"
+        items2 = [it.text for it in c.get_completions(
+            Document(f"/cd {back}"), None)]
+        assert any("alpha" in item for item in items2), items2
+        assert any("\\" in item for item in items2), items2
+
+    items3 = [it.text for it in c.get_completions(
+        Document(f"/workspace add {slash}"), None)]
+    assert any("beta" in item for item in items3), items3
+    print("✅ E5：路径补全支持 / 与 \\（/cd、/workspace add）")
+
+
+def test_help_and_config_packages_candidates():
+    """F17A-07：/help 含 CLI 本地命令；/config list 含 packages。"""
+    from prompt_toolkit.document import Document
+    from deeparche.product.cli.main import DeepArcheCompleter
+
+    c = DeepArcheCompleter(None, {}, lambda: "")
+    helps = [it.text for it in c.get_completions(
+        Document("/help /"), None)]
+    for name in ("/clear", "/quit", "/display"):
+        assert name in helps, (name, helps)
+    configs = [it.text for it in c.get_completions(
+        Document("/config list "), None)]
+    assert "packages" in configs, configs
+    print("✅ F17A-07：/help 本地命令 + /config list packages 候选")
+
+
+def test_multilevel_arg_position_resolution():
+    """**通用位次解析**（2026-10-12 泛化——**不设位数上限**）。
+
+    用户裁定：不做"只支持第 2/3 位"的单开实现，而是通用的「位次 → 候选源」映射；
+    位数由声明者决定（长度即声明），深序列的性能是展示层"按需只解析光标所在位"
+    的事，不在契约层砍表达力。
+
+    覆盖：
+    - core tokenizer 的引号/深序列语义；
+    - 第 0/1/2 位各自独立声明候选源；
+    - 中间位用 `"none"` 占位（该位无候选、**后面的位仍有**）；
+    - 超出声明长度的位 ⇒ 无候选。
+    """
+    from prompt_toolkit.document import Document
+
+    from deeparche.core.tools import CommandDef, ToolRegistry
+    from deeparche.core.command_grammar import A, G, parse, tokenize
+    from deeparche.product.cli.display_state import DISPLAY_MODES
+    from deeparche.product.cli.main import DeepArcheCompleter
+
+    # ---- core lexer/parser（引号内多词不切、空尾 token、深序列）----
+    _toks = tokenize('/t3 "a b" --flag', cursor=len('/t3 "a b" --flag'))
+    assert [t.value for t in _toks] == ["/t3", "a b", "--flag"], _toks
+    _toks2 = tokenize("/t3 research x ", cursor=len("/t3 research x "))
+    assert _toks2[-1].value == "" and _toks2[-1].start == len("/t3 research x ")
+    _parsed = parse(G(positionals=(A("none"), A("none"))), "/t3 research x")
+    assert _parsed.positionals == ("research", "x"), _parsed
+
+    # ---- 三位演示：第 0 位 agents · 第 1 位显式 none · 第 2 位 display_modes ----
+    reg = ToolRegistry()
+    reg.add_command(CommandDef(
+        "/t3", "三位演示", lambda ctx, arg: None,
+        grammar=G(positionals=(A("agents"), A("none"),
+                               A("display_modes")))))
+    c = DeepArcheCompleter(None, {}, lambda: "", registry_getter=lambda: reg,
+                           agents_getter=lambda: [("research", "检索")])
+
+    v0 = {it.text for it in c.get_completions(Document("/t3 "), None)}
+    assert v0 == {"research"}, v0
+    v1 = list(c.get_completions(Document("/t3 research "), None))
+    assert v1 == [], f"中间位显式 none ⇒ 无候选（实得 {v1}）"
+    v2 = {it.text for it in c.get_completions(Document("/t3 research x "), None)}
+    assert v2 == set(DISPLAY_MODES), f"第三位仍应有候选（不设上限）：{v2}"
+    v3 = list(c.get_completions(Document("/t3 research x y "), None))
+    assert v3 == [], f"超出声明长度 ⇒ 无候选（实得 {v3}）"
+    print("✅ 通用位次解析（0/1/2 位 + 中间位占位 + 深序列 + 越界无候选）")
+
+
+def test_goal_subcommand_completion():
+    """`/goal` 子命令补全（2026-10-12 修复）。
+
+    锁定缺陷（用户实测）：`/goal` 注册时**未声明** `args_source`（默认 `none`）
+    ⇒ 输 `/goal ` 按空格**没有任何候选**（`get_completions` 落到命令名补全分支，
+    子命令只能靠记忆输入）。候选词表现在由 `command_args.py` 的 `goal_args` 提供，
+    `entry.py` 侧只声明源名（**注册表是 args_source 的唯一声明处**）。
+    """
+    from prompt_toolkit.document import Document
+
+    from deeparche.core.tools import CommandDef, ToolRegistry
+    from deeparche.core.command_grammar import A, G
+    from deeparche.product.cli.main import DeepArcheCompleter
+    from deeparche.product.orch.command_args import resolve_args
+
+    # 词表与声明的**单源**检查：源名在值域内、且是固定词表源
+    _values = [v for v, _label, _footer in resolve_args("goal_args")]
+    assert len(_values) == 8, _values
+    assert set(_values) == {"status", "set", "update", "resume",
+                            "pause", "complete", "lock", "unlock"}, _values
+
+    reg = ToolRegistry()
+    reg.add_command(CommandDef(
+        "/goal",
+        "本会话目标：status|set|update|resume|pause|complete|lock|unlock",
+        lambda ctx, arg: None,
+        grammar=G(subs={
+            "status": G(), "set": G(), "update": G(), "resume": G(),
+            "pause": G(), "complete": G(), "lock": G(), "unlock": G(),
+        }, label_source="goal_args")))
+    c = DeepArcheCompleter(None, {}, lambda: "", registry_getter=lambda: reg)
+
+    items = list(c.get_completions(Document("/goal "), None))
+    values = [it.text for it in items]
+    assert set(values) == set(_values), f"/goal 空格应给全部子命令: {values}"
+    # 前缀过滤（value 与 label 都参与匹配——既有语义：`res` 同时命中 `resume`
+    # 与 `set` 的用法说明 "…--no-progress…" ⇒ 断言用集合，不假设唯一）
+    got_res = {it.text for it in c.get_completions(Document("/goal res"), None)}
+    assert "resume" in got_res, got_res
+    got_complete = [it.text for it in c.get_completions(Document("/goal comp"), None)]
+    assert got_complete == ["complete"], got_complete
+    # label 带用法说明（展示层单源——不另写一份文案）
+    metas = {it.text: str(it.display_meta) for it in items}
+    assert "预算" in metas["set"], metas["set"]
+    print("✅ /goal 子命令补全（8 个子命令 + 前缀过滤 + 用法说明）")
+
+
+def test_multilevel_declared_sources_have_candidates():
+    """**多位声明的真实命令**（2026-10-12 位次泛化）：第二位候选确实生效。
+
+    覆盖三种形态：
+    - **静态词表第二位**：`/decide <id> allow|deny|remember`；
+    - **动态源复用**：`/sessions copy <会话id>`（第 1 位复用 `sessions` 源）；
+    - **显式占位**：`/workspace add `、`/mcp restart `（第 1 位声明 `none` ⇒ 无候选，
+      不制造噪音——自由输入位就该安静）。
+    """
+    from prompt_toolkit.document import Document
+
+    from deeparche.orch.session import FileSessionStore
+    from deeparche.product.cli.main import DeepArcheCompleter
+    from deeparche.product.orch.workspaces import WorkspaceEntry
+
+    reg = _master_registry()
+    mgr = FileSessionStore(sessions_dir=tempfile.mkdtemp(prefix="cmpl_multi_"))
+    write_event_session(mgr, "ses_multi1", "sys", [{"role": "user", "content": "hi"}],
+             )
+    c = DeepArcheCompleter(mgr, make_providers(), lambda: "mimo",
+                           mcp_servers_getter=lambda: [{"name": "mock-server", "tools": 3}],
+                           workspaces_getter=lambda: [
+                               WorkspaceEntry(path="/tmp/ws-demo", alias="demo")],
+                           registry_getter=lambda: reg)
+
+    # 静态词表第二位
+    dec_all = {it.text for it in c.get_completions(Document("/decide abc123 "), None)}
+    assert dec_all == {"allow", "deny", "remember"}, dec_all
+    dec_f = {it.text for it in c.get_completions(Document("/decide abc123 allow"), None)}
+    assert dec_f == {"allow"}, dec_f
+    # 动态源复用（第二位 = 会话 id）
+    ses = {it.text for it in c.get_completions(Document("/sessions copy "), None)}
+    assert "ses_multi1" in ses, ses
+    # **动态第二位**（2026-10-12 接入）：`/mcp restart <名称>` 给服务器名；
+    # `/workspace <子命令> <路径>` 给已登记工作区（测试环境无登记 ⇒ 允许空列表）
+    mcp = {it.text for it in c.get_completions(Document("/mcp restart "), None)}
+    assert "mock-server" in mcp, f"/mcp 第二位应给服务器名候选：{mcp}"
+    assert isinstance(list(c.get_completions(Document("/workspace add "), None)), list)
+    # 显式占位 ⇒ 无候选（不制造噪音）：用仍声明 `none` 的位验证（`/decide` 首位）
+    assert list(c.get_completions(Document("/decide "), None)) == [], "占位位应无候选"
+    print("✅ 多位声明（静态第二位 / 动态源复用 / 动态第二位 / 占位无噪音）")
+
+
+def test_f2_completion_contract_edges():
+    """F2：中间光标/重复 flag/后置 --file/完整 id 候选/只读 approvals。"""
+    import tempfile
+    from prompt_toolkit.document import Document
+    from deeparche.product.cli.main import DeepArcheCompleter
+    from deeparche.product.orch.approval_api import FileApprovalBus
+
+    reg = _master_registry()
+    from deeparche.product.orch.workspaces import WorkspaceEntry
+    c = DeepArcheCompleter(
+        None, make_providers(), lambda: "mimo",
+        registry_getter=lambda: reg,
+        workspaces_getter=lambda: [
+            WorkspaceEntry(path=r"C:\A B", alias="AB"),
+            WorkspaceEntry(path=r"C:\A", alias="A")],
+        config_getter=lambda kind="deeparche": {
+            "config_keys": [f"{kind}.approval.enabled"],
+            "config_sections": [kind], "config_backups": []})
+
+    text = '/workspace use "C:\\A B"'
+    cursor = len('/workspace use "C:\\A')
+    got = [it for it in c.get_completions(
+        Document(text, cursor_position=cursor), None)
+        if it.text == r'"C:\A B"']
+    assert got, [(it.text, it.start_position) for it in c.get_completions(
+        Document(text, cursor_position=cursor), None)]
+    assert got[0].start_position == -len(r'"C:\A B"'), (
+        got[0].start_position, "光标在 token 中间必须替换整个 raw token")
+
+    # 已用且 repeatable=False 的 flag 不再候选。
+    used = [it.text for it in c.get_completions(
+        Document("/config --file permissions "), None)]
+    assert "--file" not in used, used
+
+    # --file 在子命令后仍生效，且 keys 读 permissions 目标。
+    for text in ("/config --file permissions show ",
+                 "/config show --file permissions "):
+        vals = [it.text for it in c.get_completions(Document(text), None)]
+        assert "permissions.approval.enabled" in vals, (text, vals)
+
+    # recent:N 批量选择已移除；会话候选只给完整 id。
+    sessions = [it.text for it in c.get_completions(
+        Document("/sessions copy "), None)]
+    assert not any(x.startswith("recent:") for x in sessions), sessions
+
+    # /pending /decide 补全只读：无总线目录也不创建。
+    tmp = Path(tempfile.mkdtemp(prefix="cmpl_approval_"))
+    assert FileApprovalBus(tmp).list_pending(ensure=False) == []
+    assert not (tmp / ".deeparche").exists(), "补全读取不得创建 approvals 目录"
+    print("✅ F2 completion：中间光标/flag 复用/后置 --file/完整 id/只读 approvals")
+
+
+def test_path_completion_quote_and_rebind():
+    """OUT-424：含空格路径插入自动引号；/cd 重装配后 resume 候选跟随新 mgr。"""
+    import tempfile
+
+    from prompt_toolkit.document import Document
+    from deeparche.orch.session import FileSessionStore
+    from deeparche.product.cli.main import DeepArcheCompleter
+    from deeparche.product.orch.workspaces import WorkspaceEntry
+
+    reg = _master_registry()
+    old = FileSessionStore(sessions_dir=tempfile.mkdtemp(prefix="cmpl_old_"))
+    new = FileSessionStore(sessions_dir=tempfile.mkdtemp(prefix="cmpl_new_"))
+    write_event_session(old, "ses_old", "sys",
+                        [{"role": "user", "content": "old"}])
+    write_event_session(new, "ses_new", "sys",
+                        [{"role": "user", "content": "new"}])
+    c = DeepArcheCompleter(
+        old, make_providers(), lambda: "mimo",
+        workspaces_getter=lambda: [
+            WorkspaceEntry(path=r"C:\A B", alias="AB"),
+            WorkspaceEntry(path=r"C:\A", alias="A")],
+        config_getter=lambda kind="deeparche": {
+            "config_backups": [("perm.bak" if kind == "permissions"
+                               else "main.bak")]},
+        registry_getter=lambda: reg)
+    items = list(c.get_completions(Document("/workspace use "), None))
+    path_items = [it for it in items if "A B" in it.text]
+    assert path_items, [it.text for it in items]
+    assert path_items[0].text == r'"C:\A B"', path_items[0].text
+    assert "C:\\A B" in str(path_items[0].display_text), path_items[0].display_text
+    cases = [
+        ("/workspace use C:", -2),
+        ('/workspace use "C:', -3),
+        ('/workspace use "C:\\A B', -len('"C:\\A B')),
+        ('/workspace use "C:\\A B"', -len('"C:\\A B"')),
+    ]
+    for text, pos in cases:
+        got = [it for it in c.get_completions(Document(text), None)
+               if it.text == r'"C:\A B"']
+        assert got and got[0].start_position == pos, (
+            text, pos, [(it.text, it.start_position) for it in got])
+    # 完成引用后再打空格：该命令已无下一位候选，不得再插入一份。
+    assert not [it for it in c.get_completions(
+        Document('/workspace use "C:\\A B" '), None)
+        if it.text == r'"C:\A B"']
+    no_space = [it for it in c.get_completions(Document("/workspace use "), None)
+                if it.text == r"C:\A"]
+    assert no_space and no_space[0].start_position == 0, no_space
+    perm = {it.text for it in c.get_completions(
+        Document("/config --file permissions restore "), None)}
+    main = {it.text for it in c.get_completions(Document("/config restore "), None)}
+    assert perm == {"perm.bak"} and main == {"main.bak"}, (perm, main)
+    old_items = {it.text for it in c.get_completions(
+        Document("/sessions resume main "), None)}
+    assert "ses_old" in old_items, old_items
+    c.rebind(session_mgr=new)
+    new_items = {it.text for it in c.get_completions(
+        Document("/sessions resume main "), None)}
+    assert "ses_new" in new_items and "ses_old" not in new_items, new_items
+    print("✅ 路径补全引号插入 + rebind 后 /sessions resume 候选来自新 session_mgr")
+
+
+def test_revert_completion():
+    """/revert <TAB>：模式精确顺序 + 中文 label；target 1..5 在 labels 前。"""
+    from prompt_toolkit.document import Document
+    from deeparche.product.cli.main import DeepArcheCompleter
+
+    c = DeepArcheCompleter(None, make_providers(), lambda: "mimo",
+                           checkpoint_getter=lambda: {
+                               "points": [{"label": "v1", "hash": "x"}, {"label": "v2", "hash": "y"}],
+                               "revert_stack": [{"point": 5}, {"point": 3}],
+                           })
+    items = list(c.get_completions(Document("/revert "), None))
+    assert [it.text for it in items] == [
+        "both", "context", "files", "undo", "status"], [it.text for it in items]
+    assert all(str(it.display) != it.text for it in items), \
+        "模式候选必须带中文 label（不是裸英文）"
+    assert all("（" in str(it.display) for it in items), \
+        [str(it.display) for it in items]
+    modes_text = {it.text: str(it.display_meta) for it in items}
+    assert "文件" in modes_text["both"] and "上下文" in modes_text["both"]
+    assert "只" in modes_text["files"] and "旧记忆" in modes_text["files"]
+    assert "--context-only" not in [it.text for it in items]
+    assert "--files-only" not in [it.text for it in items]
+    # target：轮数 1..5 在前，检查点 labels 在后
+    for mode in ("both", "context", "files"):
+        targets = list(c.get_completions(Document(f"/revert {mode} "), None))
+        assert [it.text for it in targets] == ["1", "2", "3", "4", "5", "v1", "v2"], \
+            (mode, [it.text for it in targets])
+        metas = [str(it.display_meta) for it in targets]
+        assert all("轮数" in m for m in metas[:5]), metas
+        assert all("检查点" in m for m in metas[5:]), metas
+    # undo：1..min(栈深,10)；status：无后续候选
+    undos = list(c.get_completions(Document("/revert undo "), None))
+    assert [it.text for it in undos] == ["1", "2"], [it.text for it in undos]
+    assert all("撤销最近" in str(it.display_meta) for it in undos)
+    assert list(c.get_completions(Document("/revert status "), None)) == []
+    # 过滤：模式位不再混入检查点；检查点过滤发生在 target 位
+    assert list(c.get_completions(Document("/revert v"), None)) == []
+    items2 = list(c.get_completions(Document("/revert both v"), None))
+    assert sorted(it.text for it in items2) == ["v1", "v2"]
+
+
+def test_thinking_display_completion():
+    """/thinking 空格 → 档位；/display 空格 → 模式。"""
+    from prompt_toolkit.document import Document
+    from deeparche.product.cli.main import DeepArcheCompleter
+
+    c = DeepArcheCompleter(None, make_providers(), lambda: "mimo", efforts=("low", "high"))
+    items = list(c.get_completions(Document("/thinking "), None))
+    assert [it.text for it in items] == ["low", "high"]
+    items2 = list(c.get_completions(Document("/display "), None))
+    from deeparche.product.cli.display_state import DISPLAY_MODES
+    assert [it.text for it in items2] == list(DISPLAY_MODES), \
+        "补全候选应与 /display 的校验词表**同一常量**（单源）"
+
+
+def test_feishu_target_projection_refreshes_without_reassembly():
+    """#6：补全投影读取同一来源 TOML；stamp 缓存；enabled=false 排除。"""
+    from unittest import mock
+    from deeparche.product.cli import repl
+    from deeparche.product.cli.repl import feishu_target_name_projection
+
+    work = Path(tempfile.mkdtemp(prefix="fs_cmpl_"))
+    cfg_dir = work / ".deeparche"
+    cfg_dir.mkdir()
+    toml = cfg_dir / "deeparche.toml"
+
+    def write(extra: str = "") -> None:
+        toml.write_text(
+            "[tools.feishu_notify.targets.team]\n"
+            "kind = \"chat\"\n"
+            "id = \"${FEISHU_TEAM_CHAT_ID}\"\n"
+            "label = \"团队\"\n"
+            "[tools.feishu_notify.targets.off]\n"
+            "kind = \"chat\"\n"
+            "id = \"${FEISHU_OFF_CHAT_ID}\"\n"
+            "label = \"禁用\"\n"
+            "enabled = false\n" + extra, encoding="utf-8")
+
+    write()
+    fallback_calls: list[int] = []
+    proj = feishu_target_name_projection(
+        work, lambda: fallback_calls.append(1) or ["fallback"])
+    with mock.patch.object(repl, "load_toml", wraps=repl.load_toml) as load:
+        assert proj() == ["team"]
+        assert proj() == ["team"]
+        assert load.call_count == 1, "stamp 未变应使用缓存"
+        write("\n[tools.feishu_notify.targets.new]\n"
+              "kind = \"user\"\nid = \"${FEISHU_NEW_USER_ID}\"\n"
+              "label = \"新用户\"\n")
+        assert proj() == ["team", "new"], "配对写 TOML 后投影应立即可见"
+        assert load.call_count == 2, "stamp 变化应重读"
+    assert fallback_calls == [], "文件可读时不应回退"
+    assert "off" not in proj()
+    # 文件不可读 → fallback（不得抛异常阻断输入）
+    with mock.patch.object(repl, "config_write_target",
+                           return_value=str(work / "missing.toml")):
+        assert proj() == ["fallback"]
+    print("✅ 飞书 target 补全投影（同源 TOML / stamp 缓存 / disabled 排除 / 回退）")
+
+
+def test_feishu_projection_parse_failure_falls_back_and_recovers():
+    """非法 TOML 回退旧快照；合法空配置返回 []；修复后可重新读取。"""
+    from deeparche.product.cli.repl import feishu_target_name_projection
+
+    work = Path(tempfile.mkdtemp(prefix="fs_cmpl_bad_"))
+    cfg_dir = work / ".deeparche"
+    cfg_dir.mkdir()
+    toml = cfg_dir / "deeparche.toml"
+    fallback_calls: list[int] = []
+
+    def fallback() -> list[str]:
+        fallback_calls.append(1)
+        return ["fallback"]
+
+    proj = feishu_target_name_projection(work, fallback)
+    toml.write_text(
+        "[tools.feishu_notify.targets.team]\n"
+        "kind = \"chat\"\nid = \"${FEISHU_TEAM_CHAT_ID}\"\nlabel = \"团队\"\n",
+        encoding="utf-8")
+    assert proj() == ["team"]
+
+    toml.write_text("[tools.feishu_notify\nbroken", encoding="utf-8")
+    assert proj() == ["fallback"], "非法 TOML 应回退旧快照"
+    assert fallback_calls == [1]
+
+    # 解析失败不得缓存成空列表；修复后下一次应重读
+    toml.write_text("[tools.feishu_notify]\n", encoding="utf-8")
+    assert proj() == [], "合法空配置应返回 []，不是 fallback"
+    assert fallback_calls == [1]
+
+    toml.write_text(
+        "[tools.feishu_notify.targets.recovered]\n"
+        "kind = \"user\"\nid = \"${FEISHU_RECOVERED_USER_ID}\"\nlabel = \"恢复\"\n",
+        encoding="utf-8")
+    assert proj() == ["recovered"], "修复后应重新读取"
+    print("✅ 投影非法 TOML 回退 / 空配置 [] / 修复重读")
+
+
+def test_help_covers_all_commands():
+    """P2（R4 2026-09-25）：/help **入注册表**——三端同源 + 补全清单一致。
+
+    此前 /help 是 CLI 展示本地命令（print_help）——WebUI/`--exec` 未知命令。
+    现由 `actions.base.cmd_help` 单源渲染（注册表 + CLI 本地段），本测试锁定：
+    /help 在注册表内、输出覆盖注册表全部命令与 CLI 本地命令、补全清单同源。
+    """
+    from types import SimpleNamespace
+
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.product.api.commands import register_commands
+    from deeparche.product.cli.commands import LOCAL_COMMANDS
+    from deeparche.product.orch.actions.base import cmd_help
+
+    reg = ToolRegistry()
+    register_commands(reg)
+    assert "/help" in reg.command_names(), "/help 应入命令注册表（三端同源）"
+    out_lines: list[str] = []
+    ctx = SimpleNamespace(master_tools=reg, local_commands=dict(LOCAL_COMMANDS),
+                          emit=lambda text, level="info": out_lines.append(text))
+    cmd_help(ctx, "")                      # CLI 形态（含本地段）
+    out = "\n".join(out_lines)
+    for name in list(reg.command_names()):
+        assert name in out, f"帮助缺注册表命令: {name}"
+    for name in list(LOCAL_COMMANDS):
+        assert name in out, f"帮助缺本地命令: {name}"
+    import deeparche.product.cli.main as cli_main
+    for name in cli_main._all_command_names():
+        assert name in out, f"补全清单命令未在帮助中: {name}"
+    # WebUI/--exec 形态（无本地段）——注册表命令仍在
+    out2: list[str] = []
+    ctx2 = SimpleNamespace(master_tools=reg, local_commands={},
+                           emit=lambda text, level="info": out2.append(text))
+    cmd_help(ctx2, "")
+    out2_text = "\n".join(out2)
+    assert "/help" in out2_text and "/cost" in out2_text, out2_text
+    assert "本地命令" not in out2_text, "无本地表时不应出现本地段"
+    print("✅ /help 三端同源（注册表 + CLI 本地段 + 补全清单一致）")
+
+
+def test_help_single_command_detail_and_unknown():
+    """`/help <命令>` 单命令详情 + 未知命令可见提示（子菜单补齐 2026-10-17）。
+
+    判据（每条都是"用户会踩"的路）：
+    - `/help /max-turns` ⇒ **只**该命令的 help 行 + 参数候选清单（固定词表源列出
+      其候选——用户不必先记住 `0/10/20/50/100` 再敲）；
+    - 命令名**不带 `/` 也接受**（手打习惯；Tab 补全才带 `/`）；
+    - 未知命令 ⇒ **可见提示**（不静默，且指向 `/help`）；
+    - 详情模式**不**顺带打全量清单（否则与无参路径无法区分）。
+    """
+    from types import SimpleNamespace
+
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.product.api.commands import register_commands
+    from deeparche.product.orch.actions.base import cmd_help
+    # 候选域模块装载（`/help` 用 `sys.modules` 取固定词表——本模块不 import 它，
+    # 避免环；真实 CLI 补全器早已装载 ⇒ 本行只是把该前提钉在测试里）
+    from deeparche.product.orch.command_args import STATIC_ARGS
+
+    reg = ToolRegistry()
+    register_commands(reg)
+    out: list[str] = []
+    ctx = SimpleNamespace(master_tools=reg, local_commands={},
+                          emit=lambda text, level="info": out.append(text))
+
+    cmd_help(ctx, "/max-turns")
+    text = "\n".join(out)
+    assert "/max-turns" in text, text
+    for value, label, _footer in STATIC_ARGS["max_turns_args"]:
+        assert value in text, f"详情应列出候选值 {value!r}：{text}"
+        assert label in text, f"详情应列出候选 label {label!r}：{text}"
+    assert "/cost" not in text, f"详情模式不应带全量清单：{text}"
+
+    out.clear()
+    cmd_help(ctx, "max-turns")                   # 不带 / 前缀同样接受
+    assert "/max-turns" in "\n".join(out), out
+
+    out.clear()
+    cmd_help(ctx, "/nope")
+    text = "\n".join(out)
+    assert "未知命令: /nope" in text and "/help 查看全部" in text, text
+    print("✅ /help <命令>（单命令详情 + 候选清单 + 无 / 前缀 + 未知命令可见）")
+
+
+if __name__ == "__main__":
+    setup_stdout()
+    fns = [v for k, v in sorted(globals().items())
+           if k.startswith("test_") and callable(v)]
+    failed = 0
+    for fn in fns:
+        try:
+            fn()
+        except Exception as exc:
+            failed += 1
+            import traceback
+            print(f"❌ {fn.__name__} 失败: {exc}")
+            traceback.print_exc()
+    if failed:
+        print(f"补全测试: {len(fns) - failed}/{len(fns)} 通过，{failed} 失败")
+        sys.exit(1)
+    print(f"补全测试全部通过 ✅（{len(fns)} 项）")
+
+

@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""F23：examples 隔离 smoke + 静态守卫（tests/ 外部 harness）。
+
+原则：
+- `examples/**/*.py` 是公开/产品 API 的教学演示，**不**为测试改造；
+- 本文件在 tests/ 内用独立 scratch 运行室启动示例；
+- 真实配置/网络由用户手动启动，本测试只跑无配置 Mock / 纯本地路径；
+- 真实配置专用示例（agent/subagent）在隔离目录必须**显式失败**，不得成功。
+
+运行：python code/deeparche/tests/test_examples_smoke.py
+"""
+
+from __future__ import annotations
+
+import os
+import py_compile
+import subprocess
+import sys
+from pathlib import Path
+
+code_dir = Path(__file__).parent.parent.parent
+sys.path.insert(0, str(code_dir))
+sys.path.insert(0, str(Path(__file__).parent))
+
+from deeparche.scripts import scratch as _scratch  # noqa: E402
+from deeparche.tests._test_bootstrap import (  # noqa: E402
+    isolate_user_config,
+    scratch_path,
+    setup_stdout,
+)
+
+_EXAMPLES = code_dir / "deeparche" / "examples" / "dev"
+_SAFE = (
+    "product/quickstart_headless.py",
+    "product/quickstart_resume.py",
+    "platform/quickstart_kernel.py",
+    "platform/quickstart_core_kb.py",
+    "platform/quickstart_orchestrator.py",
+    "platform/quickstart_tool_simple.py",
+    "product/quickstart_tool_product.py",
+    "product/quickstart_api.py",
+)
+_GATED = (
+    "product/quickstart_agent.py",
+    "product/quickstart_subagent.py",
+)
+_OLD_TOKENS = (
+    "@playwright/mcp@0.0.38",
+    "parse_failure",
+    "recent:N",
+    "_run_task_stateful",
+    "permissions.local",
+)
+_NO_WINDOW_FLAGS = 0x08000000 if os.name == "nt" else 0
+_TIMEOUT = 120
+
+
+def _tail(text: str, n: int = 1200) -> str:
+    return text if len(text) <= n else "…" + text[-n:]
+
+
+def _room(name: str):
+    """独立 cwd/home/tmp；返回 (cwd, env)；cwd 中没有真实 .deeparche/.env。"""
+    room = Path(scratch_path(f"examples_f23_{name}_"))
+    cwd = room / "cwd"
+    home = room / "home"
+    tmp = room / "tmp"
+    for path in (cwd, home, tmp, home / "AppData", home / "LocalAppData"):
+        path.mkdir(parents=True, exist_ok=True)
+    assert not (cwd / ".deeparche" / "deeparche.toml").exists()
+    assert not (cwd / ".env").exists()
+    assert not (home / ".deeparche" / "deeparche.toml").exists()
+
+    env = _scratch.child_env(room, code_dir=code_dir / "deeparche",
+                             repo=code_dir.parent)
+    env.update({
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "APPDATA": str(home / "AppData"),
+        "LOCALAPPDATA": str(home / "LocalAppData"),
+        "TEMP": str(tmp), "TMP": str(tmp), "TMPDIR": str(tmp),
+        "DACH_TEST_HOME": str(home),
+        "DACH_TEST_TMP": str(tmp),
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "DACH_ALLOW_NEWER_PY": "1",
+    })
+    # 无真实 key：清空 API_KEY 与所有 *_API_KEY；示例自己的 Mock 由示例内部
+    # 显式设置，不依赖 ambient 环境。
+    for key in list(env):
+        if key == "API_KEY" or key.upper().endswith("_API_KEY"):
+            env.pop(key, None)
+    assert not any(k == "API_KEY" or k.upper().endswith("_API_KEY")
+                   for k in env), sorted(env)
+    return cwd, env
+
+
+def _run(rel: str, *, arg: str | None = None):
+    name = Path(rel).stem
+    cwd, env = _room(name)
+    cmd = [sys.executable, str(_EXAMPLES / rel)]
+    if arg is not None:
+        cmd.append(arg)
+    proc = subprocess.run(
+        cmd, cwd=cwd, env=env, capture_output=True, text=True,
+        timeout=_TIMEOUT, check=False, creationflags=_NO_WINDOW_FLAGS)
+    return proc, cwd
+
+
+def test_py_compile_and_static_guard():
+    """全部当前示例可编译；当前 py/toml 示例无退役 token。"""
+    room = Path(scratch_path("examples_f23_compile_"))
+    cache = room / "pycache"
+    cache.mkdir(parents=True, exist_ok=True)
+    n = 0
+    for src in sorted((code_dir / "deeparche" / "examples").rglob("*.py")):
+        out = cache / f"{n}.pyc"
+        py_compile.compile(str(src), cfile=str(out), doraise=True)
+        n += 1
+    assert n >= 10, f"示例 py 数量异常：{n}"
+
+    for path in sorted((code_dir / "deeparche" / "examples").rglob("*")):
+        if not path.is_file():
+            continue
+        if path.name == "HISTORY.md":
+            continue
+        if path.suffix == ".pyc" or "__pycache__" in path.parts:
+            continue
+        if path.suffix not in (".py", ".toml", ".md"):
+            continue
+        text = path.read_text(encoding="utf-8")
+        for token in _OLD_TOKENS:
+            assert token not in text, f"{path} 残留退役 token：{token!r}"
+    print(f"✅ F23：py_compile {n} 个示例；当前 examples 无退役 token")
+
+
+def test_mock_safe_examples():
+    """无配置/无 key 的示例必须 Mock/纯本地完成，不读真实配置。"""
+    for rel in _SAFE:
+        proc, cwd = _run(
+            rel, arg="示例问题" if rel.endswith("quickstart_core_kb.py") else None)
+        assert proc.returncode == 0, (
+            f"{rel} 隔离目录失败 rc={proc.returncode}\n"
+            f"stdout={_tail(proc.stdout)}\nstderr={_tail(proc.stderr)}")
+        assert not (cwd / ".deeparche" / "deeparche.toml").exists(), rel
+        if rel.endswith("quickstart_api.py"):
+            blob = (proc.stdout + proc.stderr).lower()
+            assert "mock" in blob, (
+                f"quickstart_api 未走 Mock 路径：{_tail(proc.stdout)}"
+                f"{_tail(proc.stderr)}")
+    print(f"✅ F23：{len(_SAFE)} 个 Mock-safe 示例 rc=0（隔离 cwd/home/tmp）")
+
+
+def test_real_config_examples_fail_without_config():
+    """真实配置专用示例在隔离目录必须显式失败；不得意外成功/真实联网。"""
+    hints = ("未配置任何供应商", "无实际 api key", "无 api key",
+             "请设置", "provider", "无配置")
+    for rel in _GATED:
+        proc, cwd = _run(rel)
+        blob = (proc.stdout + proc.stderr).lower()
+        assert proc.returncode != 0, (
+            f"{rel} 无配置却成功 rc=0：{_tail(proc.stdout)}")
+        assert any(h in blob for h in hints), (
+            f"{rel} 失败但无明确配置/key 提示：\n{_tail(proc.stdout)}\n"
+            f"{_tail(proc.stderr)}")
+        assert not (cwd / ".deeparche" / "deeparche.toml").exists(), rel
+    print(f"✅ F23：{len(_GATED)} 个真实配置示例无配置时显式失败（无网络）")
+
+
+if __name__ == "__main__":
+    setup_stdout()
+    isolate_user_config()
+    test_py_compile_and_static_guard()
+    test_mock_safe_examples()
+    test_real_config_examples_fail_without_config()
+    print("examples 隔离 smoke 全部通过 ✅")

@@ -1,0 +1,5 @@
+{
+  "_note": "平台纯度 ratchet 白名单（S3 阶段三·二 2026-09-12 清空：平台层 core/llm/orch/builtin 已达成零 .deeparche 字面量、零 deeparche.product 导入）。此后任何新增违规直接失败——白名单机制保留（空表）。",
+  "deeparche_literals": {},
+  "platform_imports_product": {}
+}

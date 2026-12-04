@@ -1,0 +1,15 @@
+# 智能体预设示例：代码审查（只读分析）
+#
+# 用法：把本目录整体复制到 <work_dir>/.deeparche/agents/reviewer/
+#       然后在 CLI 中 `/agent reviewer` 切换。
+# 全字段说明：examples/config/agent.example.toml
+
+[agent]
+name = "reviewer"
+description = "代码审查（只读分析——问题清单 + 改进建议，不改文件）"
+mode = "all"
+max_turns = 40
+
+# 只读约束：禁写/禁执行（工具级 exclude——须与实际注册名一致）
+[tools.policy]
+exclude_tools = ["file_write", "file_edit", "shell_execute"]

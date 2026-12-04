@@ -1,0 +1,20 @@
+# code_index —— 产品包 manifest（P2 扫描：product/tools/packs/*/tool.toml）
+#
+# 约定（product/tools/registry.py::_load_product_packs）：
+# - name 必须等于目录名（code_index）——不一致即失败（fail-visible）
+# - enabled=false → 本包不注册（总闸 [tools] product_packs=false → 全部不注册）
+# - description = 工具 schema 的稳定描述（无版本号/无动态数量——缓存红线）
+# - name = namespace/owner_key（必须与目录名一致）
+# - prefix = false|true（默认 false；内部 pack 必须 false）
+# - tools = prefix=false 最终名 / prefix=true local name（不得为空）
+# - commands = 本包命令（/name；参与全局冲突检测）
+# - config_requires = scoped 视图额外需要的 [tools] 子表（可空）
+[tool]
+name = "code_index"
+prefix = false
+tools = ["code_index"]
+commands = ["/code_index"]
+config_requires = ["file"]
+description = "语义检索工作区代码：index 建立/更新向量索引，query 按语义相似度返回相关代码位置（path:行区间 + score），status 查看索引状态，reset 删除本工具索引。需在 deeparche.toml 配置 [tools.code_index]（embedding 接口与模型）。"
+entry = "entry.py:register"
+enabled = true

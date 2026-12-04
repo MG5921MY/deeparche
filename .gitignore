@@ -1,0 +1,80 @@
+# === 环境与密钥 ===
+.env
+.env.*
+!.env.example
+secrets/
+config/local/
+config/**/*.local.json
+
+# === Python ===
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+*.egg
+
+# === uv（依赖管理器）===
+# uv sync 虚拟环境
+.venv/
+# uv 解析的 Python 版本
+.python-version
+# public CI 的 setup-python 需要 version file；公开导出必须可 add
+!.python-version
+# uv.lock                # 默认提交（锁文件）；如需忽略请删除本行
+
+# === IDE ===
+.idea/
+.vscode/
+.kilo/
+.kiro/
+.mimocode/
+*.swp
+*.swo
+*~
+
+# === 本地 git worktree ===
+# 本地 worktree 容器（public_main/审计 worktree），非测试 scratch，不进入 public tree
+.worktrees/
+
+# === 临时文件 ===
+.tmp/
+.tmp-simple/
+*.tmp
+*.log
+
+# === 会话与历史（运行时数据）===
+.deeparche_history
+.deeparche/
+sessions/
+
+# === 项目状态（.tasks 为项目记忆，提交保留；如不需版本管理请取消注释）===
+# .tasks/
+
+# === 测试 ===
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.cover
+
+# === Docker ===
+deeparche-sandbox*.tar
+
+# === OS ===
+.DS_Store
+Thumbs.db
+
+# === 本地配置 ===
+# 用户本地配置（模板见 deeparche.example.toml）
+deeparche.toml
+.playwright-mcp/
+
+# === 外部工具产物 ===
+# pip 的构建/解包临时目录：本机系统 TEMP 对 `.venv` 解释器**不可写**（系统 python
+# 与 pwsh 均可写——仅该解释器被拒），tempfile 因此回退 `os.getcwd()`（= 仓库根）
+pip-*/
+.workbuddy-ai/
+
+.VSCodeCounter/

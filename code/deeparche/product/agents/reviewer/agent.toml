@@ -1,0 +1,14 @@
+# 内置审阅智能体（从 code 复制；系统提示词：REVIEWERS.md）
+# 系统提示词正文位于 system.md；标题/适用范围在本描述
+
+[agent]
+name = "reviewer"
+description = "编程审阅者主提示词——适用于代码审阅、交付验收、改进建议、架构/任务/提示词方案构建、多 Agent 下发与回传场景"
+mode = "primary"
+
+# [prompts] 智能体级覆盖（0.45.8——整表覆盖全局，不做深合并）
+# system = { order = [                                  # system section 顺序（可子集）
+#     "instructions", "memory", "identity", "environment",
+#     "shell_notes", "recommended_tools", "tool_guidance",
+# ] }
+#   ↑ 去掉 key = 省略该 section；identity 必须包含（固定 system）。
