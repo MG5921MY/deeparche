@@ -21,6 +21,14 @@
 - 版本与发行说明：GitHub Releases（对应 Git tag）。
 - 公网 PyPI：通过上述项目页发布；版本以 PyPI 与 Git tag / GitHub Release 为准。
 
+## 公网发布守卫
+
+- 内部版本默认只进入内网渠道；内部版本不创建 GitHub Release。
+- 公网 GitHub Release 的说明必须包含精确标记 `[public-release]`。
+- 公网发布仍必须经过 `pypi` GitHub Environment 人工审批。
+- 手动公网发布必须选择 `target=pypi` 并显式确认 `confirm_public_release=true`。
+- 无标记的 Release 或未确认的手动请求不会进入 production 发布 job。
+
 ## 官方仓库
 
 https://github.com/MG5921MY/deeparche

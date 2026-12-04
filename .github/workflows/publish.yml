@@ -19,6 +19,10 @@ on:
         description: "Build and approve without uploading"
         type: boolean
         default: true
+      confirm_public_release:
+        description: "Explicitly authorize public PyPI release"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -86,7 +90,12 @@ jobs:
           packages-dir: dist
 
   publish-pypi:
-    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi')
+    if: >
+      (github.event_name == 'release' &&
+       contains(github.event.release.body, '[public-release]')) ||
+      (github.event_name == 'workflow_dispatch' &&
+       inputs.target == 'pypi' &&
+       inputs.confirm_public_release == true)
     needs: build
     runs-on: ubuntu-24.04
     environment:
