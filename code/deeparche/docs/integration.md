@@ -7,10 +7,12 @@
 ## 1. 安装与最小配置
 
 ```bash
-# 源码安装（当前尚未发布到公网 PyPI）
-# 从公开仓库获取源码，或使用当前检出目录：
-uv sync                 # 创建 .venv 并按 uv.lock 安装依赖
-uv run deeparche        # 从源码启动 CLI
+# 从 PyPI 安装：
+pip install deeparche
+
+# 或从公开仓库源码安装：
+# uv sync               # 创建 .venv 并按 uv.lock 安装依赖
+# uv run deeparche      # 从源码启动 CLI
 ```
 
 在工作目录准备配置（**两级来源·来源唯一**：本地级 `./.deeparche/` → 用户级

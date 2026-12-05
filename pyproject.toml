@@ -117,7 +117,7 @@ deeparche = "deeparche.product.cli.main:main"
 
 [project.urls]
 # 官方公开仓库地址为已确认值；
-# 不得因 Private/公网未授权/发布准备阶段改为无效占位域名或其它占位地址。
+# 不得改为无效占位域名或其它占位地址。
 Homepage = "https://github.com/MG5921MY/deeparche"
 Repository = "https://github.com/MG5921MY/deeparche"
 Issues = "https://github.com/MG5921MY/deeparche/issues"

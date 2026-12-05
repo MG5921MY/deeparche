@@ -47,7 +47,8 @@ uv run ruff check code
 ## 发布
 
 - 版本通过 Git tag / GitHub Release 表示。
-- 当前尚未发布到公网 PyPI；详见 [`RELEASE_POLICY.md`](RELEASE_POLICY.md)。
+- PyPI 发布状态以 [PyPI 项目页](https://pypi.org/project/deeparche/) 为准；
+  详见 [`RELEASE_POLICY.md`](RELEASE_POLICY.md)。
 
 ## 安全问题与行为规范
 

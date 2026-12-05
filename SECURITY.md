@@ -29,5 +29,6 @@
 ## 安全边界
 
 - 仓库不会主动索要真实 token、API key、私钥或用户数据；请勿在 issue、PR、日志或示例中提交真实凭证。
-- 当前尚未发布到公网 PyPI；公开仓库存在、CI 通过或安全问题修复完成，均不构成 PyPI 已发布。
+- PyPI/Release 发布状态以 PyPI 项目页与 GitHub Release 为准；
+  源码公开或 CI 通过不等于某个版本已发布。
 - 版本与安全修复通过 Git tag / GitHub Release 表示；详见 [`RELEASE_POLICY.md`](RELEASE_POLICY.md)。
