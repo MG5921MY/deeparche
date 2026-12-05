@@ -35,6 +35,7 @@ from deeparche.product.orch.actions.base import (
     L_WARN,
     CommandContext,
     cmd_help,
+    materialize_pending_session,
     rebuild_context_for_resume,
     save_session,
 )
@@ -109,6 +110,7 @@ __all__ = [
     "cmd_thinking",
     "cmd_workspace",
     "fmt_session_time",
+    "materialize_pending_session",
     "rebuild_context_for_resume",
     "save_session",
     # 2026-10-01（命令面补全·第 2 步）：目录域命令 /pwd /cd

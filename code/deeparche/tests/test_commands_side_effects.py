@@ -656,9 +656,11 @@ def test_new_command():
         assert ctx.cost_tracker is not None
         # loop 行为配置保留（copy_from：doom/截断阈值）
         assert ctx.loop.doom_loop_warn_threshold == 3
-        # 空会话落盘（P4：事件会话——events.jsonl 存在即 /sessions 可见）
+        # 2026-12-05：/new 只切到 pending——无输入不得落盘 events/index/lock。
+        assert ctx.pending_session is True
         _files = list(_sdir.glob("*/events.jsonl"))
-        assert _files, f"空会话应立即落盘（/sessions 可见）: {_sdir}"
+        assert not _files, f"/new 无输入不得落盘: {_files}"
+        assert not (Path(_sdir) / ctx.current_session_id).exists()
         assert any("已开始新对话" in f for f in feedback), feedback
         del old_loop, old_context, old_policy
         gc.collect()
@@ -668,7 +670,56 @@ def test_new_command():
         assert old_context_ref() is None, "旧 context 不应被新 session 持有"
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    print("✅ /new（新会话 id + turns/messages_log/checkpoint 重置 + baseline 继承 + 落盘）")
+    print("✅ /new（新会话 id + 状态重置 + baseline 继承 + 无输入 pending 不落盘）")
+
+
+def test_new_empty_session_resume_with_spec():
+    """OUT-000603：/new 空会话（仅命令输入）带 spec，可 /sessions resume。"""
+    from deeparche.core.context import SystemPromptSpec
+    from deeparche.llm.pricing import CostTracker
+    from deeparche.orch.session import FileSessionStore
+    from deeparche.product.orch.actions.base import save_session
+    from deeparche.product.orch.command_audit import run_command
+
+    work = tempfile.mkdtemp(prefix="new_spec_resume_")
+    try:
+        ctx = make_ctx(work)
+        ctx.work_dir = work
+        ctx.cost_tracker = CostTracker(pricing=None)
+        spec = SystemPromptSpec.from_sections({"identity": "sys-msg"})
+        ctx.context.apply_system_spec(spec)
+        ctx.session.system_message = spec.render()
+        ctx.session_mgr = FileSessionStore(Path(work) / "sessions")
+        ctx.confirm = lambda prompt: True
+        ctx.messages_log = [{"role": "user", "content": "hi"}]
+        ctx.hot_reload_ref = {
+            "loop": ctx.loop, "components": ctx.components,
+            "master_tools": ctx.master_tools}
+        feedback = []
+        ctx.emit = lambda t, l="info": feedback.append(str(t))
+        reg = ToolRegistry()
+        register_commands(reg)
+        reg.find_command("/new").handler(ctx, "")
+        sid = ctx.current_session_id
+        # 仅命令输入：/help 走命令审计落 sys_command，再显式保存（空会话）。
+        ctx.tools = reg
+        run_command(ctx, reg.find_command("/help"), "")
+        ctx.context.flush_event_journal()
+        save_session(ctx)
+        loaded = ctx.session_mgr.load_window(sid)
+        saved_spec = SystemPromptSpec.from_dict(
+            (loaded or {}).get("system_spec"))
+        assert saved_spec is not None, (loaded or {}).get("system_spec")
+        # 真实 /sessions resume 入口（含 spec gate + rebuild）。
+        reg.find_command("/sessions").handler(ctx, f"resume main {sid}")
+        assert ctx.current_session_id == sid, ctx.current_session_id
+        assert ctx.context.spec is not None, "resume 后 Context 应保留 spec"
+        assert ctx.context.spec.order == spec.order, ctx.context.spec.order
+        assert ctx.context.spec.section("identity") != ""
+        assert any("恢复会话" in f for f in feedback), feedback
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    print("✅ /new 空会话真值 spec + /sessions resume")
 
 
 def test_new_full_agent_tool_assembly_without_hot_reload():
@@ -2415,6 +2466,7 @@ if __name__ == "__main__":
         test_prompt_coverage_level_reversed,
         test_agent_hooks_config_switch,
         test_new_command,
+        test_new_empty_session_resume_with_spec,
         test_new_full_agent_tool_assembly_without_hot_reload,
         test_fork_keeps_compaction_policy,
         test_resume_current_session_last,

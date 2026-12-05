@@ -79,8 +79,9 @@ def switch_and_report(ctx: CommandContext, target: str) -> CommandResult:
     ctx.emit(f"已切换到工作区：{resolved}", L_OK)
     sid = result.get("session_id")
     if sid:
-        # 语义可见：切工作区 = 重装配 + **新会话**（原会话按 work_dir 保留）
-        ctx.emit(f"  新会话：{sid}（原会话已保存——`/sessions resume` 可返回）", L_DIM)
+        # 语义可见：切工作区 = 重装配 + **新会话**（原会话如有内容已随轮次
+        # 保存；无输入的空 pending 会话不落盘）
+        ctx.emit(f"  新会话：{sid}（原会话已收口——`/sessions resume` 可返回）", L_DIM)
     rebuilt = ", ".join(str(x) for x in (result.get("rebuilt") or []))
     if rebuilt:
         ctx.emit(f"  已重建：{rebuilt}", L_DIM)

@@ -367,7 +367,7 @@ def test_no_arg_and_explicit_cli_stay_legacy():
 
     seen: list[str] = []
 
-    def _assemble(target, *, args, emit=None):
+    def _assemble(target, *, args, emit=None, startup=True):
         seen.append(args.channel)
         raise _LegacyReached()
 

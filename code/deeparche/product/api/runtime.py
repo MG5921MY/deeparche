@@ -252,7 +252,7 @@ class WorkspaceAssembler:
             setattr(object.__getattribute__(self, "_manager"), name, value)
 
     def _assemble_workspace(self, target: str, *,
-                            bind_new_session_journal: bool = True) -> dict:
+                            bind_new_session_journal: bool = False) -> dict:
         """工作区装配（**单源**——构造期与工作区重载期同一段代码）。
 
         把 `target` 作为工作区：加载配置 / 权限 / 指令 / 技能 / MCP / 预设 / 沙箱
@@ -2188,6 +2188,19 @@ class SessionRuntime:
         # 否则下一次 command_context_from 会拿到旧 scope/service。
         if getattr(ctx, "scope", None) is not None:
             self.assembly.scope = ctx.scope
+        # 2026-12-05：assembly 是 command_context_from 的桥接源——命令切换
+        # 会话/loop/context/tools 后必须与活引用同源，否则下一次 command
+        # 会从旧 context 派生 pending/journal 状态（/new 后尤其错误）。
+        if getattr(ctx, "current_session_id", None):
+            self.assembly.current_session_id = ctx.current_session_id
+        if getattr(ctx, "loop", None) is not None:
+            self.assembly.loop = ctx.loop
+        if getattr(ctx, "context", None) is not None:
+            self.assembly.context = ctx.context
+        if getattr(ctx, "session", None) is not None:
+            self.assembly.session = ctx.session
+        if getattr(ctx, "tools", None) is not None:
+            self.assembly.tools = ctx.tools
         rt = self._runtime
         if rt is not None:
             rt.messages_log = self._messages
@@ -2675,6 +2688,14 @@ class SessionLifecycle:
                        if self._restore_product_state else None))
         self._runtime = rt
         self._messages = rt.messages_log
+        # 2026-12-05：resume 重建 loop/context/journal 后同步 assembly 桥接源
+        # ——后续 command_context() 从 durable Context 派生 pending=False。
+        self.assembly.current_session_id = session_id
+        self.assembly.loop = rt.components.loop
+        self.assembly.context = rt.components.context
+        self.assembly.session = rt.session
+        if getattr(rt.components, "tools", None) is not None:
+            self.assembly.tools = rt.components.tools
         # RES-089：目标租约由 SessionRuntime.open acquire；旧会话 journal
         # 已在其 rebuild 中收口 ⇒ 释放旧 writable 租约。
         if old_sid and old_sid != session_id:
@@ -2976,11 +2997,10 @@ class ProductRuntime:
         self._stale_attachments: dict[str, SessionRef] = {}
         # 工作区装配（**单源**——构造期与运行期重载同一段代码）。业务命令
         # 注册在 `_assemble_workspace` 末尾完成（每次装配成功后重放一次）。
-        # 构造后立即 resume 既有会话时，新装配只是恢复用的临时骨架；不要
-        # 为它创建未被使用的空 journal/会话目录。resume 自己会 attach 目标
-        # 会话的可写 journal（rebuild_core）。
+        # 2026-12-05（统一延迟会话物化）：初始装配只创建内存 pending 会话，
+        # 不落盘；resume 自己 attach 目标会话的可写 journal（rebuild_core）。
         self._assemble_workspace(
-            self.work_dir, bind_new_session_journal=not bool(session_id))
+            self.work_dir, bind_new_session_journal=False)
 
         if session_id:
             self.resume(session_id)

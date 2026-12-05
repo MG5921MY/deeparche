@@ -552,6 +552,8 @@ def cmd_resume(ctx: CommandContext, arg: str) -> CommandResult:
     ctx.loop = loop
     ctx.context = context
     ctx.scope = _new_scope
+    # resume 重建的 Context 已挂目标会话可写 journal ⇒ 不是 pending 新会话。
+    ctx.pending_session = False
     # RES-089：旧会话 journal 已在 rebuild 内收口 ⇒ 释放其 writable 租约
     # （目标租约保持到会话关闭）。
     if old_sid and old_sid != sid:

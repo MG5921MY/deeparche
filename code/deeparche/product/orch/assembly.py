@@ -169,10 +169,11 @@ class AssemblyConfig:
     # 会话管理器（2026-08-16 有状态子代理——展示层传入；None = 子代理
     # 持久化不可用（persistent=true 请求被显式拒绝））
     session_mgr: Any = None
-    #: P1 Wave 0.5：装配返回前绑定新会话 journal。仅服务面“构造后立即
-    #: resume 既有会话”的路径传 False，避免产生未被使用的空会话目录；
-    #: CLI/新会话/工作区重装配保持 True。
-    bind_new_session_journal: bool = True
+    #: 2026-12-05（统一延迟会话物化）：装配返回前是否绑定新会话 journal。
+    #: 默认 False——启动 /new /cd 的新会话都只是内存 pending；
+    #: 首次对话由 run_turn 通用 ensure、首次非生命周期命令由产品命令分发层
+    #: materialize。resume 路径由恢复原语自行 attach 目标会话 journal。
+    bind_new_session_journal: bool = False
     # 凭证（展示层 resolve_api_key 解析传入——密钥不跨层；有默认值组）
     api_key: str = ""
     # 供应商注册表（2026-08-19 P3'——模型选择能力：双段 "provider/model"
@@ -1840,8 +1841,9 @@ def _assemble_session_impl(cfg: AssemblyConfig,
     # S3 TreeScope：root scope 关闭时递归收口整棵子代理树（幂等）。
     scope.own("subagent_mgr", subagent_mgr,
               closer=lambda m: getattr(m, "close_all", lambda: 0)())
-    # P1 Wave 0.5：装配返回前建立事件真源不变量。此后命令面（/provider /
-    # /model 等）可在首轮前 save；首轮/ resume / new 只做幂等确认。
+    # 2026-12-05：默认不绑定新会话 journal（新会话 pending，命令/首轮才
+    # materialize）；只有显式要求（旧装配调用方/测试）才在装配返回前建立
+    # 事件真源。resume 由恢复原语 attach 目标会话 journal。
     # 纯内存/无 sessions_dir 的测试 Context 由 helper 返回 None，不伪造。
     try:
         if cfg.bind_new_session_journal:

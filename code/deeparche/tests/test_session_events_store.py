@@ -108,21 +108,122 @@ def test_repair_dangling_idempotent():
 
 
 def test_new_creates_event_session():
-    """P4 复核：/new 走真实 FileSessionStore 必须创建 events.jsonl + 索引。"""
+    """2026-12-05：/new pending 不落盘；首个内容命令/对话才建事件真源。"""
+    from types import SimpleNamespace
+    from deeparche.core.context import ContextManager, SystemPromptSpec
+    from deeparche.core.loop import AgentLoop
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.llm.pricing import CostTracker
+    from deeparche.orch.event_journal import load_events
+    from deeparche.product.orch.actions.base import (
+        CommandContext, save_session)
+    from deeparche.product.orch.actions.session import cmd_new
+    st = _store()
+    write_event_session(st, "old1", "sys", [{"role": "user", "content": "hi"}])
+    spec = SystemPromptSpec.from_sections({"identity": "sys"})
+    ctx = CommandContext(work_dir=str(st.sessions_dir.parent))
+    ctx.session_mgr = st
+    ctx.current_session_id = "old1"
+    ctx.messages_log = [{"role": "user", "content": "hi"}]
+    ctx.session = SimpleNamespace(system_message=spec.render(),
+                                  system_spec=spec,
+                                  checkpoint={"baseline": "b"})
+    ctx.context = ContextManager(spec.render(), spec=spec)
+    ctx.loop = AgentLoop(llm=None, context=ctx.context,
+                         tools=ToolRegistry())
+    ctx.tools = ctx.loop.tools
+    ctx.cost_tracker = CostTracker(pricing=None)
+    ctx.emit = lambda *a, **k: None
+    ctx.confirm = lambda *a, **k: True
+    cmd_new(ctx, "")
+    sid = ctx.current_session_id
+    assert sid and sid != "old1", sid
+    # /new 无输入 = pending：不建 events/index/lock。
+    assert ctx.pending_session is True
+    assert not (st.sessions_dir / sid).exists(), "/new 无输入不得落盘"
+    # 首条内容命令（此处用统一 save_session 代表）→ materialize。
+    save_session(ctx)
+    assert ctx.pending_session is False
+    assert (st.sessions_dir / sid / "events.jsonl").is_file(), "新会话缺 events.jsonl"
+    evs, _h = load_events(st.sessions_dir, sid)
+    assert any(e.get("kind") == "epoch" for e in evs), evs
+    loaded = st.load_window(sid)
+    assert loaded is not None, "新会话应可 load"
+    saved_spec = SystemPromptSpec.from_dict(loaded.get("system_spec"))
+    assert saved_spec is not None, loaded.get("system_spec")
+    assert saved_spec.render() == spec.render(), saved_spec.render()
+    assert ctx.context.spec is not None, "/new 新 Context 应携带 spec"
+    assert st.load_window("old1") is not None, "原会话保留"
+    print("✅ /new 真实 FileSessionStore（pending 不落盘 → 首命令 events/epoch/索引/spec）")
+
+
+def test_new_empty_session_spec_resume():
+    """/new 空会话（含仅命令输入）持久化 spec，可 load_window + resume。"""
+    from types import SimpleNamespace
+    from deeparche.core.context import ContextManager, SystemPromptSpec
+    from deeparche.core.loop import AgentLoop
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.llm.pricing import CostTracker
+    from deeparche.orch.resume import rebuild_core
+    from deeparche.product.orch.actions.base import (
+        CommandContext, save_session)
+    from deeparche.product.orch.actions.session import cmd_new
+    st = _store()
+    spec = SystemPromptSpec.from_sections(
+        {"identity": "sys", "environment": "env"},
+        order=("environment", "identity"))
+    system = spec.render()
+    ctx = CommandContext(work_dir=str(st.sessions_dir.parent))
+    ctx.session_mgr = st
+    ctx.current_session_id = ""
+    ctx.messages_log = []
+    ctx.session = SimpleNamespace(system_message=system, system_spec=spec,
+                                  checkpoint={"baseline": "b"})
+    # 裸 Context（无 spec）——真实产品启动装配可由 Session 只读投影兜底。
+    ctx.context = ContextManager(system)
+    ctx.loop = AgentLoop(llm=None, context=ctx.context,
+                         tools=ToolRegistry())
+    ctx.tools = ctx.loop.tools
+    ctx.cost_tracker = CostTracker(pricing=None)
+    ctx.emit = lambda *a, **k: None
+    ctx.confirm = lambda *a, **k: True
+    cmd_new(ctx, "")
+    sid = ctx.current_session_id
+    assert ctx.context.spec is not None, \
+        "Session.system_spec 应成为新 Context 的 spec"
+    assert ctx.context.spec.order == spec.order, ctx.context.spec.order
+    # 空会话后续保存（如仅命令输入后的 /save）：索引必须仍带 spec。
+    save_session(ctx)
+    loaded = st.load_window(sid)
+    assert loaded is not None, "空会话应可 load_window"
+    saved_spec = SystemPromptSpec.from_dict(loaded.get("system_spec"))
+    assert saved_spec is not None, loaded.get("system_spec")
+    assert saved_spec.order == spec.order, saved_spec.order
+    assert saved_spec.render() == system, saved_spec.render()
+    # 恢复入口等价：rebuild_core(require_spec=True) 必须接受该会话。
+    resumed, _loop = rebuild_core(
+        loaded, list(loaded.get("transcript") or []), 0,
+        loop=ctx.loop, tools=ctx.tools, require_spec=True)
+    assert resumed.spec is not None, "resume 后 Context 应保留 spec"
+    assert resumed.spec.render() == system, resumed.spec.render()
+    assert resumed.turns == [], resumed.turns
+    print("✅ /new 空会话 spec 持久化 + 仅命令保存 + resume")
+
+
+def test_new_bare_context_keeps_no_spec():
+    """/new 裸 Context（无 spec 来源）pending 不落盘；物化 fail-visible。"""
     from types import SimpleNamespace
     from deeparche.core.context import ContextManager
     from deeparche.core.loop import AgentLoop
     from deeparche.core.tools import ToolRegistry
     from deeparche.llm.pricing import CostTracker
-    from deeparche.orch.event_journal import load_events
     from deeparche.product.orch.actions.base import CommandContext
     from deeparche.product.orch.actions.session import cmd_new
     st = _store()
-    write_event_session(st, "old1", "sys", [{"role": "user", "content": "hi"}])
     ctx = CommandContext(work_dir=str(st.sessions_dir.parent))
     ctx.session_mgr = st
-    ctx.current_session_id = "old1"
-    ctx.messages_log = [{"role": "user", "content": "hi"}]
+    ctx.current_session_id = ""
+    ctx.messages_log = []
     ctx.session = SimpleNamespace(system_message="sys",
                                   checkpoint={"baseline": "b"})
     ctx.context = ContextManager("sys")
@@ -134,13 +235,22 @@ def test_new_creates_event_session():
     ctx.confirm = lambda *a, **k: True
     cmd_new(ctx, "")
     sid = ctx.current_session_id
-    assert sid and sid != "old1", sid
-    assert (st.sessions_dir / sid / "events.jsonl").is_file(), "新会话缺 events.jsonl"
-    evs, _h = load_events(st.sessions_dir, sid)
-    assert any(e.get("kind") == "epoch" for e in evs), evs
-    assert st.load_window(sid) is not None, "新会话应可 load"
-    assert st.load_window("old1") is not None, "原会话保留"
-    print("✅ /new 真实 FileSessionStore 回归（events + epoch + 索引）")
+    # 2026-12-05：/new 裸 Context 是 pending（无 journal）——不落盘。
+    assert ctx.pending_session is True
+    assert st.load_window(sid) is None, "裸 Context pending 不得可 load"
+    assert ctx.context.spec is None, "无来源时不得伪造 spec"
+    # pending 裸 Context 的物化拒绝必须 fail-visible，且不得留下
+    # event-only 半边会话（先验 spec，再建 journal）。
+    from deeparche.product.orch.actions.base import save_session
+    try:
+        save_session(ctx)
+        raise AssertionError("缺 spec 的 pending 会话必须拒绝保存")
+    except RuntimeError as exc:
+        assert "SystemPromptSpec" in str(exc), exc
+    assert st.load_window(sid) is None
+    assert not (st.sessions_dir / sid).exists(), \
+        "拒绝保存不得创建 event-only 会话目录"
+    print("✅ /new 裸 Context pending 不落盘；缺 spec 物化 fail-visible")
 
 
 def test_cancelled_turn_persists_index_and_stopped():
@@ -764,6 +874,8 @@ def main() -> None:
                test_save_index_checkpoint_preserved_and_path_safe,
                test_repair_dangling_idempotent,
                test_new_creates_event_session,
+               test_new_empty_session_spec_resume,
+               test_new_bare_context_keeps_no_spec,
                test_cancelled_turn_persists_index_and_stopped,
                test_sys_request_without_assistant_no_auto_resend,
                test_corrupt_session_cli_message,
@@ -789,9 +901,9 @@ def main() -> None:
             traceback.print_exc()
             print(f"❌ {fn.__name__} 失败: {exc}")
     if failed:
-        print(f"\n事件存储测试: {21 - failed}/21 通过")
+        print(f"\n事件存储测试: {23 - failed}/23 通过")
         sys.exit(1)
-    print("\n事件存储测试全部通过 ✅（21 项）")
+    print("\n事件存储测试全部通过 ✅（23 项）")
 
 
 if __name__ == "__main__":

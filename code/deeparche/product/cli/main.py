@@ -1021,7 +1021,8 @@ def _startup_mcp_factory(tools_cfg: dict, work_dir: str,
     return _factory
 
 
-def _do_assemble(target: str, *, args, emit: Any = None) -> dict:
+def _do_assemble(target: str, *, args, emit: Any = None,
+                 startup: bool) -> dict:
     """完整装配（**单源**——启动期与工作区重载期同一段代码）。
 
     把 `target` 作为工作区：加载配置 / 权限 / 指令 / 技能 / MCP / 预设 / 沙箱
@@ -1031,6 +1032,12 @@ def _do_assemble(target: str, *, args, emit: Any = None) -> dict:
     预设全部在装配期固化 ⇒ 只重建执行面（sandbox / 工具闭包 / 渲染 / 会话目录 /
     checkpoint）会让"切到新项目后那里的 `AGENTS.md` / 权限 / 技能不生效"。
 
+    Args:
+        startup: True = 进程启动装配（唯一允许沿用 `--session` 恢复语义的
+            入口）；False = `/cd` / `/workspace use` 的工作区重装配（总是
+            新 pending 会话，不得携带启动恢复状态）。新会话无论哪种都只
+            创建内存 pending，不落盘。
+
     返回：装配产物字典（`main()` 首次解构到局部变量；工作区重载期解构到 `env`）。
     失败（配置/预设解析错误）**raise ValueError**——调用方决定退出还是可见失败
     （重载期不得 `sys.exit`）。
@@ -1039,6 +1046,10 @@ def _do_assemble(target: str, *, args, emit: Any = None) -> dict:
     # 重载期沿用 `_cli_emit`（保留 `/cd` 后的可见反馈）。
     em = emit or _cli_emit
     _STARTUP_CLEANUPS.clear()
+    if not startup and getattr(args, "session", None):
+        raise ValueError(
+            "工作区重装配不得携带 --session 恢复状态（启动与会话恢复"
+            "互斥）")
     work_dir = target
     # ⚠ `args.work_dir` 必须同步：工具注册工厂 `orch/app.py::_make_register_builtin_tools`
     # 内的 `_wd = resolve_work_dir(args.work_dir)`）与沙箱锚都取它——不同步会让
@@ -1236,8 +1247,10 @@ def _do_assemble(target: str, *, args, emit: Any = None) -> dict:
             session_mgr=session_mgr,
             # 后台等待语义——CLI 用 detach（主回合结束、子代理继续）
             wait_policy="detach",
-            # --session 由启动期 /sessions resume 接管；装配不得先落空新 journal。
-            bind_new_session_journal=not bool(getattr(args, "session", None)),
+            # 2026-12-05（统一延迟会话物化）：启动（含 --session 由随后的
+            # /sessions resume 接管）与 /cd 重装配都只建内存 pending——
+            # 装配不得先落空 journal；命令/首轮才 materialize。
+            bind_new_session_journal=False,
             subagent_tool_register=(
                 lambda reg, mgr: register_subagent_tool(
                     reg, mgr, providers, toml_config, cost_presets)),
@@ -1668,7 +1681,7 @@ def _main_impl() -> None:
     try:
         with _warnings.catch_warnings(record=True) as _caught:
             _a = _do_assemble(
-                work_dir, args=args,
+                work_dir, args=args, startup=True,
                 emit=lambda text, level="info": startup_emit.append((text, level)))
     except _SnapshotUnavailable as exc:
         # 2026-11-13（OUT-000236）：on_failure="fail" 的领域化错误——
@@ -1885,7 +1898,8 @@ def _main_impl() -> None:
         def _rebuild(resolved: str) -> dict:
             _old_components = env.components      # 旧装配产物（审计 F2：停旧热重载）
             _old_store = env.session_mgr           # RES-089：旧工作区租约收口
-            _a2 = _do_assemble(resolved, args=args)     # 重装配（**单源**）
+            _a2 = _do_assemble(                        # 重装配（**单源**）
+                resolved, args=args, startup=False)     # /cd 新会话 = pending
             # 重装配的可见反馈（item 2：启动台统一渲染后，装配期不再直接打印）
             _cli_emit(f"  定价: {_a2['start_model']} → {_a2['pricing_source']}",
                       "dim")

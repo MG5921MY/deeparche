@@ -1274,6 +1274,8 @@ def cmd_fork(ctx: CommandContext, arg: str) -> CommandResult:
         session_id=new_sid, work_dir=ctx.work_dir)
     ctx.scope = _new_scope
     ctx.current_session_id = new_sid
+    # /fork 已把完整事件复制到新 journal ⇒ 新会话不是 pending。
+    ctx.pending_session = False
     # 0.43.1 P1-1：/fork 复用同一 loop/context；compaction 同一对象即可，
     # 不得创建新策略（防止误换）。
     rebind_loop_components(ctx.components, ctx.loop, ctx.context)
@@ -1330,6 +1332,21 @@ def cmd_new(ctx: CommandContext, arg: str) -> CommandResult:
         ctx.emit("  已取消（当前对话保持）", L_DIM)
         return CommandResult.ok_result()
 
+    # 2026-12-05（OUT-000603）：/new 新建空会话必须携带当前 SystemPromptSpec——
+    # 从当前 Context 取（Session 只读投影为后备），新 Context 与索引同源；
+    # 否则空会话索引缺 system_spec，/sessions resume 会误判为 0.45.7 旧格式。
+    old_spec = getattr(ctx.context, "spec", None)
+    if old_spec is None:
+        old_spec = getattr(ctx.session, "system_spec", None)
+    system = getattr(ctx.session, "system_message", "") or ""
+    if old_spec is not None and old_spec.render() != system:
+        ctx.emit(
+            "  /new 已停止：SystemPromptSpec.render() 与 session.system_message "
+            "不一致（拒绝改写 system 字节或写入不一致索引）", L_ERR)
+        return CommandResult.internal_error(
+            "system_spec_mismatch",
+            "SystemPromptSpec.render() != session.system_message")
+
     # 完整工具装配（DEC-000085 R5）：/new 不是热重载；always-on 热重载
     # 也不替代此处——按当前 active preset 的最新 agent.toml 完整重载 agent 工具。
     # 只重建工具面；system/identity 保持当前 session 快照（不在此处迁移）。
@@ -1361,21 +1378,17 @@ def cmd_new(ctx: CommandContext, arg: str) -> CommandResult:
         except Exception as exc:                                  # noqa: BLE001
             ctx.emit(f"  新会话工具装配失败（保留当前工具面）: {exc}", L_WARN)
             _active_tools = ctx.tools
-    # 新上下文：system 保留（session 记录的当前 system——含智能体人设）
-    system = getattr(ctx.session, "system_message", "") or ""
+    # 新上下文：system 保留（session 记录的当前 system——含智能体人设）；
+    # spec 与 system 同源（上面已取得并校验，system 字节不在此重写）。
     new_context = ContextManager(
         system_message=system,
+        spec=old_spec,
         cleanup=getattr(ctx.context, "cleanup_settings", None))
-    # P4 复核修复（2026-10-22）：/new 必须创建**事件会话**——attach
-    # EventJournal + 写 epoch（空会话 /sessions 可见）；无事件能力的存储
-    # 不静默调用已退役的 save（下方显式 fail-visible）。
+    # 2026-12-05（统一延迟会话物化）：/new 只切换到内存 pending 会话——
+    # 不创建 events.jsonl / session.json / lock；首次非生命周期命令由产品
+    # 命令分发层 materialize，首次对话由 run_turn 的通用 ensure 落盘。
     _old_journal = (getattr(ctx.context, "event_journal", None)
                     if ctx.context is not None else None)
-    from deeparche.orch.session_journal import ensure_session_journal
-    _new_journal = ensure_session_journal(
-        new_context, ctx.session_mgr, new_sid, sync=True)
-    if _new_journal is not None:
-        new_context.ensure_epoch(system, [])
     # 2026-08-24（工具化——注入移除）：Skill 目录不再重放注入——技能
     # 可见性 = skill 工具族（tools 参数常驻——重建 context 自动可用）
     # loop 行为配置保留（max_turns/doom/截断/wait_policy 等——copy_from 与
@@ -1414,6 +1427,7 @@ def cmd_new(ctx: CommandContext, arg: str) -> CommandResult:
                       master_tools=_rebind_tools)
     ctx.messages_log = []
     ctx.current_session_id = new_sid
+    ctx.pending_session = True
     ctx.session.checkpoint = {"baseline": old_checkpoint.get("baseline", "")}
     # 0.46：新会话注入当前工作区上下文快照（user 通道；不进 system）
     _ws = getattr(ctx.components, "workspace_context", None)
@@ -1425,18 +1439,9 @@ def cmd_new(ctx: CommandContext, arg: str) -> CommandResult:
         ctx.cost_tracker.restore_from({})
     else:
         ctx.cost_tracker = CostTracker(pricing=None)
-    # 立即落盘空会话（/sessions 可见；与 fork 同语义）
-    # P4 复核：只写事件日志 + UI 索引；不再调用已退役的 manifest save。
-    if ctx.session_mgr is not None:
-        if _new_journal is not None:
-            new_context.flush_event_journal()
-            ctx.session_mgr.save_index(
-                new_sid, system_prompt=system, cost_data={},
-                checkpoint=ctx.session.checkpoint, message_count=0,
-                count_is_estimate=False)
-        else:
-            ctx.emit("  （当前存储不支持事件日志——新会话未落盘）", L_DIM)
-    # 旧会话日志收口（其内容已随上一轮 finalize 落盘）
+    # 旧会话日志收口（其内容已随上一轮 finalize 落盘；旧 pending 空会话
+    # 无 journal、也不会因 /new 被落盘）
+
     if _old_journal is not None:
         try:
             _old_journal.close()
@@ -1448,8 +1453,8 @@ def cmd_new(ctx: CommandContext, arg: str) -> CommandResult:
         release_old = getattr(ctx.session_mgr, "release_writer", None)
         if callable(release_old):
             release_old(old_sid)
-    ctx.emit(f"  已开始新对话: {new_sid}（原会话 {old_sid} 保留——"
-             f"/sessions resume main {old_sid} 可回）", L_OK)
+    ctx.emit(f"  已开始新对话: {new_sid}（原会话 {old_sid} 已收口——"
+             f"如有内容已保存，/sessions resume main {old_sid} 可回）", L_OK)
     return CommandResult.ok_result()
 
 

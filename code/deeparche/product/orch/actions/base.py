@@ -134,6 +134,11 @@ class CommandContext:
     persistent_max_tokens: int = ToolLimits().persistent_max_tokens
     messages_log: list[dict] = field(default_factory=list)
     current_session_id: str = ""
+    #: 延迟物化（产品层单源）：True = 新会话（启动 /new /cd）只有内存 Context，
+    #: 尚未创建 events.jsonl / session.json / lock；第一次非生命周期命令成功后
+    #: 由产品命令分发层 materialize，首次对话由 run_turn 的通用 ensure 落盘。
+    #: 不进入平台层——core/orch 不认识该字段。
+    pending_session: bool = False
     cost_display: bool = False
     thinking_effort: str | None = None
     # 命令请求驱动一轮运行（2026-08-15）：命令处理后 REPL 读取本字段——
@@ -581,6 +586,68 @@ def current_events(ctx: CommandContext) -> tuple:
     return tuple(getattr(context, "events", ()) or ())
 
 
+def materialize_pending_session(
+    ctx: CommandContext, *, name: str = "",
+    messages: list[dict] | None = None,
+    system_prompt: str | None = None,
+    cost_data: dict | None = None,
+    checkpoint: dict | None = None,
+    system_spec: dict | None = None,
+) -> bool:
+    """产品层唯一延迟物化入口：pending 新会话 → 事件真源 + UI 索引。
+
+    语义（2026-12-05 统一延迟会话物化）：
+
+    - 仅 ``ctx.pending_session`` 为真时动作；非 pending 返回 False（不制造
+      第二条 writer）；
+    - 建立事件真源只经平台通用 `ensure_session_journal`（不复制存储逻辑）；
+    - 空命令会话也要可 /sessions resume：写 epoch + `save_index`（spec 必须
+      存在，否则 fail-visible）；
+    - 成功后才清 pending；失败恢复 pending 并原样抛出（下一次可重试）。
+
+    Returns:
+        True = 本次完成物化；False = 非 pending（无动作）。
+    """
+    if not getattr(ctx, "pending_session", False):
+        return False
+    context = getattr(ctx, "context", None)
+    sid = str(getattr(ctx, "current_session_id", "") or "")
+    session_mgr = getattr(ctx, "session_mgr", None)
+    session = getattr(ctx, "session", None)
+    # 先验 spec，再建事件真源：缺 spec 的 pending 不得留下无索引 event-only
+    # 半边会话（旧格式也不迁移/不补 spec——继续 fail-visible）。
+    if system_spec is None:
+        _spec = getattr(session, "system_spec", None)
+        if _spec is None:
+            _spec = getattr(context, "spec", None)
+        if _spec is None:
+            raise RuntimeError(
+                "保存失败：会话缺少 SystemPromptSpec——拒绝写入不可恢复的"
+                "会话索引")
+    system = (system_prompt if system_prompt is not None
+              else (getattr(session, "system_message", "") or
+                    getattr(context, "system_message", "")))
+    from deeparche.orch.session_journal import ensure_session_journal
+    journal = ensure_session_journal(
+        context, session_mgr, sid, sync=True)
+    if journal is None:
+        raise RuntimeError(
+            "保存失败：当前 Context 未挂载 EventJournal（事件真源）——"
+            "拒绝无事件保存；请重新 /sessions resume 重建可写 journal")
+    if context is not None and callable(getattr(context, "ensure_epoch", None)):
+        context.ensure_epoch(system, [])
+    ctx.pending_session = False
+    try:
+        save_session(
+            ctx, name=name, messages=messages, system_prompt=system_prompt,
+            cost_data=cost_data, checkpoint=checkpoint,
+            system_spec=system_spec)
+    except BaseException:
+        ctx.pending_session = True
+        raise
+    return True
+
+
 def save_session(ctx: CommandContext, *, session_id: str | None = None,
                  name: str = "", messages: list[dict] | None = None,
                  system_prompt: str | None = None,
@@ -593,7 +660,16 @@ def save_session(ctx: CommandContext, *, session_id: str | None = None,
     cost_data 被覆盖为默认空值——重命名后 resume 丢 system 的隐患）。
     本函数保证每次落盘字段一致：None = 取当前 ctx 状态；显式值 = 覆盖
     （/fork 新 id、/new 空会话、/name 改名等场景）。
+
+    2026-12-05：pending 新会话先经 `materialize_pending_session` 建立事件
+    真源与索引；非 pending 缺 journal 仍 fail-visible（不新增 writer/兜底）。
     """
+    if getattr(ctx, "pending_session", False):
+        materialize_pending_session(
+            ctx, name=name, messages=messages, system_prompt=system_prompt,
+            cost_data=cost_data, checkpoint=checkpoint,
+            system_spec=system_spec)
+        return
     sid = session_id or ctx.current_session_id
     _checkpoint = ctx.session.checkpoint if checkpoint is None else checkpoint
     # P0-1/P1-1 2026-10-21：命令级 typed 事件（/compact、/revert）后

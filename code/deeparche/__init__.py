@@ -24,7 +24,7 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING
 
-__version__ = "0.50.5"  # 版本单一来源（2026-08-17）：hatchling 动态版本
+__version__ = "0.50.6"  # 版本单一来源（2026-08-17）：hatchling 动态版本
 # 读取本字段（pyproject [tool.hatch.version]）——构建/运行时同源；
 # 升级只改本字段 + CHANGELOG 追加一节（此前双维护曾漏改漂移）
 # 版本历史（0.3.0 起全量）迁移至 CHANGELOG.md（D2 2026-09-18——本文件只留

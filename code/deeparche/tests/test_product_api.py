@@ -241,11 +241,13 @@ def test_resume_attaches_journal_save_and_full_fork():
     print("✅ resume attach journal；/name /checkpoint 落盘；/fork 全量 journal")
 
 
-def test_startup_journal_before_first_turn():
-    """P1 Wave 0.5：装配返回即 journal；首轮前命令可持久化并重启恢复。"""
+def test_startup_pending_materializes_on_first_command():
+    """2026-12-05：启动 pending 不落盘；首命令 materialize；/new pending；resume 保持。"""
+    from deeparche.orch.session_lock import lock_path
     from deeparche.product.api import ProductRuntime
+    from deeparche.product.orch.paths import sessions_dir
 
-    work = Path(tempfile.mkdtemp(prefix="startup_journal_"))
+    work = Path(tempfile.mkdtemp(prefix="startup_pending_"))
     write_config(
         work, "deeparche.toml",
         _TOML.replace('models = ["fake-model"]',
@@ -260,13 +262,24 @@ def test_startup_journal_before_first_turn():
                                 work_dir=str(work),
                                 sandbox_mode="passthrough", load_env=False)
             try:
-                journal = rt.context.event_journal
-                assert journal is not None, "装配返回的 Context 必须有 journal"
-                assert journal.session_id == rt.session_id
                 sid = rt.session_id
+                sdir = sessions_dir(work)
+                assert rt.context.event_journal is None, \
+                    "启动 pending 不得创建 journal"
+                assert rt.command_context().pending_session is True
+                assert not (sdir / sid).exists(), "启动无输入不得落盘会话目录"
+                assert not lock_path(sdir, sid).exists(), \
+                    "启动无输入不得创建写租约"
+                assert rt.session_mgr.list_sessions() == []
 
-                # 只读命令不改写 journal / 不替换 session
+                # 第一次非生命周期命令（/config）→ 产品层 materialize。
                 assert rt._execute_command_internal("/config") is True
+                journal = rt.context.event_journal
+                assert journal is not None and journal.session_id == sid
+                assert (sdir / sid / "session.json").is_file()
+                assert rt.command_context().pending_session is False
+
+                # 只读命令（/help）按“任何命令输入”语义同样已物化。
                 assert rt._execute_command_internal("/help") is True
                 assert rt.context.event_journal is journal
                 assert rt.session_id == sid
@@ -283,19 +296,28 @@ def test_startup_journal_before_first_turn():
                 assert cp.get("provider") == "fake", cp
                 assert cp.get("model") == "other-model", cp
 
-                # /new：新 session/journal + epoch；旧 journal 关闭。
+                # /new：新 pending——不建 journal/目录/lock，旧 journal 关闭。
                 assert rt._execute_command_internal("/new") is True
                 new_sid = rt.session_id
                 assert new_sid != sid
                 assert getattr(journal, "_closed", False) is True
+                assert rt.context.event_journal is None
+                assert rt.command_context().pending_session is True
+                assert not (sdir / new_sid).exists(), \
+                    "/new 无输入不得落盘"
+                assert not lock_path(sdir, new_sid).exists()
+                assert {s.session_id
+                        for s in rt.session_mgr.list_sessions()} == {sid}
+
+                # /new 后第一条命令物化新会话（命令输入语义）。
+                assert rt._execute_command_internal("/help") is True
                 assert rt.context.event_journal is not None
                 assert rt.context.event_journal.session_id == new_sid
-                assert any(e.kind == "epoch" for e in rt.context.events), \
-                    "新会话应有 epoch"
+                assert (sdir / new_sid / "session.json").is_file()
             finally:
                 rt.close()
 
-            # 重启恢复：provider/model 从索引 checkpoint 回到运行时。
+            # 重启恢复：有 journal、非 pending；临时装配不产生空会话。
             rt2 = ProductRuntime(
                 provider="fake", api_key="k", work_dir=str(work),
                 session_id=sid, sandbox_mode="passthrough",
@@ -306,11 +328,103 @@ def test_startup_journal_before_first_turn():
                 assert rt2._model == "other-model", rt2._model
                 assert rt2.context.event_journal is not None
                 assert rt2.context.event_journal.session_id == sid
-                assert {s.session_id for s in rt2.session_mgr.list_sessions()} \
+                assert rt2.command_context().pending_session is False
+                assert {s.session_id
+                        for s in rt2.session_mgr.list_sessions()} \
                     == {sid, new_sid}, "resume 不得为临时装配留下空会话"
             finally:
                 rt2.close()
-        print("✅ 启动 journal：首轮前 /provider /model 落盘 + 重启恢复")
+        print("✅ 启动 pending：无输入不落盘；首命令 materialize；resume 保持")
+    finally:
+        _providers_mod.build_adapter = orig
+        os.environ.pop("FAKE_KEY", None)
+
+
+def test_pending_first_turn_materializes_through_run_turn():
+    """2026-12-05：启动 pending 的第一次对话由 run_turn 通用 ensure 落盘。"""
+    from deeparche.product.api import ProductRuntime
+    from deeparche.product.orch.paths import sessions_dir
+
+    work = _make_workdir()
+    orig = _providers_mod.build_adapter
+    _providers_mod.build_adapter = lambda **k: FakeAdapter()
+    try:
+        with _isolated_user_config():
+            os.environ["FAKE_KEY"] = "k"
+            rt = ProductRuntime(provider="fake", api_key="k",
+                                work_dir=str(work),
+                                sandbox_mode="passthrough", load_env=False)
+            try:
+                sid = rt.session_id
+                sdir = sessions_dir(work)
+                assert rt.context.event_journal is None
+                result = rt.run("执行一个命令",
+                                on_confirm=lambda *a: "approve")
+                assert result.final_content
+                assert rt.context.event_journal is not None
+                assert rt.context.event_journal.session_id == sid
+                loaded = rt.session_mgr.load_window(sid)
+                assert loaded is not None, "首轮对话必须落盘索引"
+                assert (sdir / sid / "session.json").is_file()
+                assert (sdir / sid / "events.jsonl").is_file()
+            finally:
+                rt.close()
+        print("✅ pending 首轮对话：run_turn 通用 ensure 落盘")
+    finally:
+        _providers_mod.build_adapter = orig
+        os.environ.pop("FAKE_KEY", None)
+
+
+def test_pending_cd_drops_empty_session_without_disk():
+    """2026-12-05：/cd 切工作区 = 新 pending；旧 pending 与目标空会话都不落盘。"""
+    from deeparche.orch.session_lock import lock_path
+    from deeparche.product.api import ProductRuntime
+    from deeparche.product.orch.paths import sessions_dir
+    from deeparche.product.orch.workspaces import add_workspace
+
+    work = _make_workdir()
+    target = Path(tempfile.mkdtemp(prefix="prodapi_target_"))
+    write_config(target, "deeparche.toml", _TOML, encoding="utf-8")
+    orig = _providers_mod.build_adapter
+    _providers_mod.build_adapter = lambda **k: FakeAdapter()
+    try:
+        with _isolated_user_config():
+            os.environ["FAKE_KEY"] = "k"
+            add_workspace(str(target))
+            rt = ProductRuntime(provider="fake", api_key="k",
+                                work_dir=str(work),
+                                sandbox_mode="passthrough", load_env=False)
+            try:
+                old_sid = rt.session_id
+                old_dir = sessions_dir(work)
+                assert rt.context.event_journal is None
+                assert not (old_dir / old_sid).exists()
+
+                assert rt._execute_command_internal(
+                    f"/cd {target}") is True
+                new_sid = rt.session_id
+                assert new_sid != old_sid
+                assert os.path.realpath(rt.work_dir) == \
+                    os.path.realpath(str(target))
+                assert rt.context.event_journal is None, \
+                    "/cd 新会话必须是 pending"
+                assert rt.command_context().pending_session is True
+                target_dir = sessions_dir(rt.work_dir)
+                assert not (target_dir / new_sid).exists(), \
+                    "/cd 无输入不得落盘目标会话"
+                assert not lock_path(target_dir, new_sid).exists()
+                assert rt.session_mgr.list_sessions() == []
+                assert not (old_dir / old_sid).exists(), \
+                    "/cd 不得把旧 pending 空会话落盘"
+
+                # 切到目标后的第一条命令物化目标会话。
+                assert rt._execute_command_internal("/help") is True
+                assert rt.context.event_journal is not None
+                assert rt.context.event_journal.session_id == new_sid
+                assert (target_dir / new_sid / "session.json").is_file()
+            finally:
+                rt.close()
+        print("✅ /cd pending：旧空会话与目标空会话均不落盘；首命令物化")
     finally:
         _providers_mod.build_adapter = orig
         os.environ.pop("FAKE_KEY", None)
@@ -969,6 +1083,9 @@ def test_resume_goal_guard_without_product_restore():
                                 work_dir=str(work),
                                 sandbox_mode="passthrough", load_env=False)
             sid = rt.session_id
+            # 2026-12-05：启动 pending 不落盘；本测试要 resume 既有会话，
+            # 先用一条命令物化它（命令输入语义）。
+            assert rt._execute_command_internal("/help") is True
             rt.close()
             store = GoalLifecycle.for_session(
                 work_dir=str(work), session_id=sid,
@@ -2860,7 +2977,9 @@ def test_display_page_config_wiring():
 
 if __name__ == "__main__":
     setup_stdout()
-    test_startup_journal_before_first_turn()
+    test_startup_pending_materializes_on_first_command()
+    test_pending_first_turn_materializes_through_run_turn()
+    test_pending_cd_drops_empty_session_without_disk()
     test_session_journal_helper_contract()
     test_product_runtime_roundtrip()
     test_resume_recovers_interleaved_tool_batch()

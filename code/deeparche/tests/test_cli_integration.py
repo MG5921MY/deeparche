@@ -1283,7 +1283,13 @@ def test_main_startup_construction():
     assert _cfg["tools_description_base"] == "", _cfg
     assert _cfg["agent_prompt_text"] == "", _cfg
     assert _cfg["framework_prompt"] == "", _cfg
-    print("✅ main() 真实启动构造冒烟（装配→命令上下文→banner→EOF 干净退出）")
+    # 2026-12-05：启动无输入（EOF 退出）不得留下会话目录/索引/lock。
+    _sdir = tmp / ".deeparche" / "sessions"
+    _dirs = ([p for p in _sdir.iterdir()
+              if p.is_dir() and not p.name.startswith(".")]
+             if _sdir.is_dir() else [])
+    assert _dirs == [], f"启动无输入不得落盘: {_dirs}"
+    print("✅ main() 真实启动构造冒烟（装配→命令上下文→banner→EOF 干净退出；无落盘）")
 
 
 # ============================================================
@@ -1902,6 +1908,76 @@ def test_media_missing_files_exit2():
     print("✅ F3：缺失媒体 exit 2（图像/音频/视频）；有效媒体正常启动")
 
 
+def test_cli_exec_delayed_materialization():
+    """2026-12-05：真实 CLI `--exec`——命令输入物化，`/new` 不落盘。
+
+    REPL / `--exec` 共用 `product.api.commands.dispatch_command`（产品层唯一
+    物化入口）；本测试锁真实启动/`--exec` 行为，API 侧由 test_product_api
+    覆盖，两面不各写 pending 规则。
+    """
+    import shutil
+    import subprocess
+
+    from deeparche.core.environment import NO_WINDOW_FLAGS
+
+    toml = (
+        '[approval]\n'
+        'enabled = true\n'
+        '[snapshot]\n'
+        'enabled = false\n'
+        '[providers.fake]\n'
+        'name = "Fake"\n'
+        'base_url = "https://fake.local"\n'
+        'api_key = "${FAKE_KEY}"\n'
+        'protocol = "compatible"\n'
+        'models = ["m"]\n'
+        'default_model = "m"\n'
+    )
+    env = {**os.environ, "PYTHONPATH": code_dir,
+           "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1",
+           "FAKE_KEY": "k"}
+
+    def _run_in(work: str, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-m", "deeparche.product.cli",
+             "--allow-workdir", work, *args],
+            cwd=work, env=env, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=180,
+            creationflags=NO_WINDOW_FLAGS)
+
+    def _sessions(work: str) -> list[Path]:
+        root = Path(work) / ".deeparche" / "sessions"
+        if not root.is_dir():
+            return []
+        return sorted(p for p in root.iterdir()
+                      if p.is_dir() and not p.name.startswith("."))
+
+    work_cmd = tempfile.mkdtemp(prefix="cli_pending_cmd_")
+    work_new = tempfile.mkdtemp(prefix="cli_pending_new_")
+    try:
+        for work in (work_cmd, work_new):
+            write_config(work, "deeparche.toml", toml, encoding="utf-8")
+
+        # 启动后第一条非生命周期命令（/help）→ materialize。
+        r = _run_in(work_cmd, "--exec", "/help")
+        out = r.stdout + r.stderr
+        assert r.returncode == 0, (r.returncode, out[-500:])
+        dirs = _sessions(work_cmd)
+        assert len(dirs) == 1, (dirs, out[-300:])
+        assert (dirs[0] / "session.json").is_file()
+        assert (dirs[0] / "events.jsonl").is_file()
+
+        # 启动后第一条命令是生命周期命令（/new）→ 不落盘。
+        r2 = _run_in(work_new, "--exec", "/new")
+        out2 = r2.stdout + r2.stderr
+        assert r2.returncode == 0, (r2.returncode, out2[-500:])
+        assert _sessions(work_new) == [], (out2[-300:], _sessions(work_new))
+    finally:
+        shutil.rmtree(work_cmd, ignore_errors=True)
+        shutil.rmtree(work_new, ignore_errors=True)
+    print("✅ CLI --exec：/help 物化；/new 无输入不落盘")
+
+
 if __name__ == "__main__":
     # cwd 隔离（**CLI 测试纪律**——见 MEMORY 与
     # `.tasks/EXPERIENCE/CLI交互测试的cwd陷阱-包目录污染-20261011.md`）：
@@ -1951,6 +2027,7 @@ if __name__ == "__main__":
         test_consume_stream_closes_iterator_on_keyboard_interrupt,
         test_cli_prompt_mode_flag_removed,
         test_media_missing_files_exit2,
+        test_cli_exec_delayed_materialization,
     ]
     failed = 0
     for fn in tests:

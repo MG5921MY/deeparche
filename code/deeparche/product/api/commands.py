@@ -269,6 +269,10 @@ def command_context_from(
     _scoped = getattr(getattr(assembly, "components", None), "tools", None)
     if _scoped is None:
         _scoped = assembly.tools
+    # 延迟物化状态：Central 派生（新装配无 journal ⇒ pending；resume/对话后
+    # 有 journal ⇒ 非 pending）。CLI/--exec/API 不各自判断。
+    _pending = (getattr(getattr(assembly, "context", None),
+                        "event_journal", None) is None)
     return CommandContext(
         loop=assembly.loop,
         context=assembly.context,
@@ -301,12 +305,37 @@ def command_context_from(
         # 同名 = TypeError"multiple values"——main() 启动即崩）。dataclass
         # 默认 default_factory=list 兜底第三方展示的独立用法。
         current_session_id=assembly.current_session_id,
+        pending_session=_pending,
         emit=emit or (lambda text, level="info": None),
         _confirm_impl=confirm or (lambda prompt, command, args: False),
         select=select or (lambda title, options: None),
         render_history=render_history or (lambda msgs: None),
         **overrides,
     )
+
+
+#: 会话生命周期/退出命令：不把旧 pending 空会话落盘（产品层语义）。
+_LIFECYCLE_COMMANDS = frozenset({
+    "/new", "/cd", "/quit", "/exit", "/q", "/clear",
+})
+
+
+def _is_lifecycle_command(spec: Any, arg: str) -> bool:
+    """命令是否属于会话生命周期/退出（产品命令分发层唯一判据）。
+
+    `/workspace use` 与 `/sessions resume` 是同一生命周期的子命令入口：
+    前者切换工作区（重装配 + 新会话），后者接续既有 durable 会话——
+    两者都不得 materialize 当前 pending 空会话。
+    """
+    name = str(getattr(spec, "name", "") or "")
+    if name in _LIFECYCLE_COMMANDS:
+        return True
+    head = (str(arg or "").split() or [""])[0].lower()
+    if name == "/workspace":
+        return head == "use"
+    if name == "/sessions":
+        return head == "resume"
+    return False
 
 
 def dispatch_command(ctx: Any, spec: Any, text: str, *,
@@ -316,6 +345,11 @@ def dispatch_command(ctx: Any, spec: Any, text: str, *,
     调用方已通过 registry 命中 `spec`；本函数只填上下文、调用
     `orch.command_audit.run_command` 单源入口，并在调用后执行可选同步钩子。
     不查注册表、不捕获异常、不做展示——这些仍由调用方决定。
+
+    2026-12-05：非生命周期命令成功后，若上下文仍是 pending 新会话，经
+    产品层唯一 `materialize_pending_session` 建立事件真源 + 索引；命令
+    自身已 save_session 的路径在内层完成物化（此处 no-op）。生命周期/
+    退出命令保持 pending（旧空会话不落盘）。
     """
     stripped = text.lstrip()
     arg = stripped[len(spec.name):].strip()
@@ -325,6 +359,12 @@ def dispatch_command(ctx: Any, spec: Any, text: str, *,
     result = run_command(ctx, spec, arg)
     if after_sync is not None:
         after_sync(ctx)
+    if (bool(getattr(result, "ok", False))
+            and not _is_lifecycle_command(spec, arg)):
+        from deeparche.product.orch.actions.base import (
+            materialize_pending_session,
+        )
+        materialize_pending_session(ctx)
     return result
 
 
