@@ -3007,6 +3007,95 @@ def test_consume_turn_ignores_step_ready():
     print("✅ CLI 忽略 step_ready（未知类型不崩溃；正文/终态不受影响）")
 
 
+def test_cli_business_completion_uses_harness_candidates():
+    """方案 B：真实 CliControl 下业务命令补全走 Harness；本地命令仍走本地。"""
+    from types import SimpleNamespace
+
+    from prompt_toolkit.document import Document
+
+    from deeparche.product.cli import repl as repl_mod
+    from deeparche.product.cli.control import CliControl
+    from deeparche.product.cli.display_state import DISPLAY_MODES
+    from deeparche.product.cli.input_stack import (
+        CommandDirectory,
+        DeepArcheCompleter,
+    )
+    from deeparche.product.orch.workspaces import WorkspaceEntry
+
+    with scoped_user_config(prefix="cli_candidates_home_"):
+        work = scratch_path("cli_candidates_")
+        ws = Path(work) / "ws-harness"
+        ws.mkdir()
+        ws_norm = os.path.realpath(str(ws))
+        write_config(
+            work, "deeparche.toml",
+            '[approval]\nenabled = false\n'
+            '[snapshot]\nenabled = false\n'
+            '[providers.fake]\nname = "Fake"\n'
+            'base_url = "https://fake.local"\napi_key = "k"\n'
+            'protocol = "compatible"\nmodels = ["fake-model"]\n'
+            'default_model = "fake-model"\n'
+            f"\n[workspace.'{ws_norm}']\nalias = \"demo-ws\"\n",
+            encoding="utf-8")
+        ctl = CliControl(work)
+        try:
+            ctl.start()
+            registry = CommandDirectory.from_capabilities(ctl.capabilities())
+            calls: list[tuple[str, int]] = []
+            env = SimpleNamespace(control=ctl)
+
+            def _getter(text, cursor):
+                calls.append((text, cursor))
+                return repl_mod._runtime_candidates(env, text, cursor)
+
+            completer = DeepArcheCompleter(
+                None, {}, lambda: "", work_dir=work,
+                registry_getter=lambda: registry,
+                candidates_getter=_getter)
+            items = [it.text for it in completer.get_completions(
+                Document("/workspace use "), None)]
+            assert ws_norm in items, items
+            assert calls and calls[-1][0] == "/workspace use ", calls
+
+            calls.clear()
+            local = [it.text for it in completer.get_completions(
+                Document("/display "), None)]
+            assert local == list(DISPLAY_MODES), local
+            assert calls == [], "本地命令不得触达 Harness 候选"
+
+            # 无活动句柄 / 异常 ⇒ None；补全器安全回退本地 resolver。
+            no_handle = CliControl(work)
+            try:
+                no_env = SimpleNamespace(control=no_handle)
+                assert repl_mod._runtime_candidates(
+                    no_env, "/workspace use ", 15) is None
+                assert repl_mod._runtime_candidates(
+                    SimpleNamespace(control=None), "/workspace use ", 15) is None
+
+                class _Boom:
+                    def candidates(self, text, cursor=None):
+                        raise RuntimeError("harness down")
+
+                assert repl_mod._runtime_candidates(
+                    SimpleNamespace(control=_Boom()),
+                    "/workspace use ", 15) is None
+                fallback = DeepArcheCompleter(
+                    None, {}, lambda: "", work_dir=work,
+                    registry_getter=lambda: registry,
+                    workspaces_getter=lambda: [WorkspaceEntry(
+                        path=r"C:\local-fallback", alias="fb")],
+                    candidates_getter=lambda text, cursor:
+                        repl_mod._runtime_candidates(no_env, text, cursor))
+                values = [it.text for it in fallback.get_completions(
+                    Document("/workspace use "), None)]
+                assert values == [r"C:\local-fallback"], values
+            finally:
+                no_handle.close()
+        finally:
+            ctl.close()
+    print("✅ CLI 业务命令补全走 Harness 候选；本地命令/无句柄回退安全")
+
+
 if __name__ == "__main__":
     # cwd 隔离（**CLI 测试纪律**——见 MEMORY 与
     # `.tasks/EXPERIENCE/CLI交互测试的cwd陷阱-包目录污染-20261011.md`）：
@@ -3072,6 +3161,7 @@ if __name__ == "__main__":
         test_media_missing_files_exit2,
         test_cli_exec_delayed_materialization,
         test_exit_saved_session_hint_only_when_durable,
+        test_cli_business_completion_uses_harness_candidates,
     ]
     failed = 0
     for fn in tests:

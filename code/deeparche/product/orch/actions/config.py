@@ -326,8 +326,13 @@ def run_config(ctx: CommandContext, arg: str) -> CommandResult | None:
                     ctx.emit(f.name, L_INFO)
                 return CommandResult.ok_result()
             ctx.emit(f"备份目录：{d}（{len(files)} 个）", L_INFO)
-            for f in files[:10]:
+            shown = files[:10]
+            for f in shown:
                 ctx.emit(f"  {f.name}", L_DIM)
+            remaining = len(files) - len(shown)
+            if remaining > 0:
+                ctx.emit(f"  还有 {remaining} 个未显示；完整清单："
+                         f"/config backups --ids", L_DIM)
             return CommandResult.ok_result()
         if sub == "restore":
             if len(rest) != 1:

@@ -12,6 +12,43 @@
 > 2. **每版必打 tag**（`v<版本号>`，annotated）并随推送一起推到远端——tag 自
 >    `v0.38.2` 起恢复（此前 `v0.32.3` 之后停过一段时间）。
 
+## 0.50.10（2026-12-14 公开发布）
+
+> 状态：**公开发布**。本版为 0.50.9 之后的增量版本：CLI 补全统一候选链与完整候选数据、
+> 路径补全覆盖提升。
+
+### 能力变更
+
+- CLI 补全：业务命令参数/子命令统一消费 Harness `CliControl.candidates`
+  （唯一 resolver）；命令名/本地命令/路径补全保留 CLI 本地 resolver；
+  修复 workspace/mcp/persistent/cleanup 空候选与 workspace 全量列表卡顿；
+  中间光标按完整 token 替换。
+- event 候选：`/sessions fork|revert event` 候选改为完整 rows（不再固定 100 条），
+  按 session/context/journal/`event_version` 只读缓存失效；
+  `event_targets(limit>0, before_seq)` 公共分页语义不变。
+- `/sessions` 候选：恢复 1.0s TTL（`session_mgr`/`work_dir` 变化失效）；
+  `sessions()` 公共语义不变。
+- `/t` 补全：使用完整 `OutputHistory`（不再截取最近 20 条）。
+- `/config backups`：超过 10 条时提示剩余数量与 `--ids`。
+- 路径补全：上限 50 → 500（只列目录）。
+- 测试：补齐命令补全、API 契约、CLI 装配、Harness 服务与 `/config` 回归。
+
+### 验证
+
+- L1 230/230；L2 `DACH_SLOW_CACHE=1` 200 轮 + `projection_bench_10k`
+  （median<50ms / p95<80ms）；L3 `stress_300 --turns 3000` `prefix_breaks=0`
+  + `recovery_bench_3000`。
+- 两档 wheel + sdist；`check_dist_manifest`；干净 venv wheel smoke
+  （`deeparche --version == 0.50.10`、`--help` rc0）。
+
+### 缓存纪元
+
+| 项 | 0.50.9 | **0.50.10** |
+|---|---|---|
+| 工具数 | 39 | **39** |
+| `system_norm_sha256` | `c4e932604d074776…` | **`c4e932604d074776…`** |
+| `tools_sha256` | `ccf9aafdfc4de2d0…` | **`ccf9aafdfc4de2d0…`** |
+
 ## 0.50.9（2026-12-14 公开发布）
 
 > 状态：**公开发布**。本版为 0.50.6 之后的能力累积版本：step 成本只读投影

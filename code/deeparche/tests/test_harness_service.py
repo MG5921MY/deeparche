@@ -2611,6 +2611,59 @@ def test_real_runtime_roundtrip():
           "history/save/controller 转移）")
 
 
+def test_command_candidates_workspace_no_session_scan():
+    """方案 B：/workspace use 候选来自真实登记（不触发会话计数扫描）。"""
+    with scoped_user_config(prefix="harness_home_"):
+        work = _work("harness_candidates_ws_")
+        ws = Path(work) / "ws-demo"
+        ws.mkdir()
+        ws_norm = os.path.realpath(str(ws))
+        write_config(
+            work, "deeparche.toml",
+            _TOML + f"\n[workspace.'{ws_norm}']\nalias = \"demo-ws\"\n",
+            encoding="utf-8")
+        orig = _providers_mod.build_adapter
+        _providers_mod.build_adapter = lambda **k: _FakeAdapter()
+        os.environ["FAKE_KEY"] = "k"
+        try:
+            from deeparche.product.api import ProductRuntime
+
+            def _make(ref, *, restore=False):
+                return ProductRuntime(
+                    provider="fake", api_key="k",
+                    work_dir=ref.work_dir,
+                    session_id=ref.session_id or None,
+                    load_env=False, sandbox_mode="passthrough")
+
+            service = HarnessService(work, runtime_factory=_make)
+            handle = service.session.create(work)
+            try:
+                scanned: list[str] = []
+                orig_count = service._session_count
+
+                def _probe(path):
+                    scanned.append(str(path))
+                    return orig_count(path)
+
+                service._session_count = _probe
+                try:
+                    payload = service.command.candidates(
+                        handle, "/workspace use ")
+                finally:
+                    service._session_count = orig_count
+                values = [row["value"] for row in payload["candidates"]]
+                assert ws_norm in values, values
+                assert scanned == [], (
+                    "候选读取不得触发 WorkspaceInfo 会话计数扫描: "
+                    f"{scanned}")
+            finally:
+                service.session.close(handle)
+        finally:
+            _providers_mod.build_adapter = orig
+            os.environ.pop("FAKE_KEY", None)
+    print("✅ HarnessService /workspace use 候选真实路径（无会话计数扫描）")
+
+
 def test_real_create_materialize_fork_stream():
     with scoped_user_config(prefix="harness_home_"):
         work = _work("harness_real_create_")
@@ -4054,6 +4107,7 @@ def main() -> int:
         test_queue_slot_cleanup_stream_guard_and_reload_contract,
         test_startup_capabilities_projection,
         test_real_runtime_roundtrip,
+        test_command_candidates_workspace_no_session_scan,
         test_real_create_materialize_fork_stream,
         test_session_config_snapshot_open_resume,
         test_startup_pricing_live_after_session_resume,

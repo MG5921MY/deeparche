@@ -1085,6 +1085,341 @@ def test_command_directory_runtime_single_source():
           f"{len(LOCAL_COMMANDS)} 条；10 条工具命令全在；目录只读）")
 
 
+def test_harness_candidates_used_for_business_args():
+    """方案 B：业务命令参数/子命令消费 Harness 最终候选（不再二次引号）。"""
+    from prompt_toolkit.document import Document
+    from deeparche.product.cli.main import DeepArcheCompleter
+
+    calls: list[tuple[str, int]] = []
+    payload = {
+        "mode": "args", "command": "/workspace", "position": 0,
+        "prefix": "C:", "unknown_command": False,
+        "token_start": len("/workspace use "),
+        "token_end": len("/workspace use C:"),
+        "raw_prefix": "C:",
+        "candidates": [
+            {"value": r'"C:\A B"', "label": r"C:\A B", "detail": "目录"},
+        ],
+    }
+
+    def _getter(text, cursor):
+        calls.append((text, cursor))
+        return payload
+
+    c = DeepArcheCompleter(
+        None, {}, lambda: "", candidates_getter=_getter,
+        workspaces_getter=lambda: ["LOCAL-ONLY"])
+    text = "/workspace use C:"
+    items = list(c.get_completions(Document(text), None))
+    assert calls == [(text, len(text))], calls
+    assert [(it.text, it.start_position) for it in items] == [
+        (r'"C:\A B"', -2)], [(it.text, it.start_position) for it in items]
+    # API 已应用 quote_token：不得二次加引号。
+    assert items[0].text == r'"C:\A B"'
+    assert items[0].display_text == r"C:\A B"
+    assert items[0].display_meta_text == "目录"
+    # 空 token：回退 raw_prefix 长度（此处 0）。
+    payload.update(token_start=len("/workspace use "),
+                   token_end=len("/workspace use "), raw_prefix="",
+                   candidates=[{"value": "demo", "label": "demo",
+                                "detail": ""}])
+    items2 = list(c.get_completions(
+        Document("/workspace use "), None))
+    assert [(it.text, it.start_position) for it in items2] == [
+        ("demo", 0)], [(it.text, it.start_position) for it in items2]
+    # 空 dict 是**有效结果**：使用空候选，不静默回退第二数据源。
+    from deeparche.product.orch.workspaces import WorkspaceEntry
+    c_empty = DeepArcheCompleter(
+        None, {}, lambda: "",
+        candidates_getter=lambda text, cursor: {},
+        workspaces_getter=lambda: [
+            WorkspaceEntry(path=r"C:\local-only", alias="local")])
+    assert list(c_empty.get_completions(
+        Document("/workspace use "), None)) == []
+    print("✅ 业务命令参数补全 = Harness 最终候选（不二次引号；token span 正确）")
+
+
+def test_harness_candidates_middle_cursor_replaces_full_token():
+    """方案 B：API 按 cursor 截断时，CLI 仍按完整 raw token 替换。"""
+    from prompt_toolkit.document import Document
+    from deeparche.product.cli.main import DeepArcheCompleter
+
+    value = r'"C:\A B"'
+    text = '/workspace use "C:\\A B"'
+    cursor = len('/workspace use "C:\\A')
+    payload = {
+        "mode": "args", "command": "/workspace", "position": 0,
+        "prefix": r'C:\A', "token_start": len("/workspace use "),
+        "token_end": cursor, "raw_prefix": r'"C:\A',
+        "candidates": [{"value": value, "label": r"C:\A B",
+                        "detail": "目录"}],
+    }
+    c = DeepArcheCompleter(
+        None, {}, lambda: "",
+        candidates_getter=lambda text, cursor: payload)
+    items = list(c.get_completions(
+        Document(text, cursor_position=cursor), None))
+    assert [it.text for it in items] == [value]
+    assert items[0].start_position == -len(value), (
+        items[0].start_position, "中间光标必须替换完整 raw token")
+    print("✅ Harness 候选中间光标替换完整 raw token")
+
+
+def test_local_command_completion_skips_harness_candidates():
+    """CLI 本地命令仍走 LOCAL_SPECS/resolver（不触达 Harness 候选）。"""
+    from prompt_toolkit.document import Document
+    from deeparche.product.cli.display_state import DISPLAY_MODES
+    from deeparche.product.cli.main import DeepArcheCompleter
+
+    calls: list[tuple[str, int]] = []
+
+    def _getter(text, cursor):
+        calls.append((text, cursor))
+        return {"mode": "args", "prefix": "",
+                "candidates": [{"value": "HARNESS", "label": "HARNESS",
+                                "detail": ""}]}
+
+    c = DeepArcheCompleter(None, {}, lambda: "", candidates_getter=_getter)
+    items = list(c.get_completions(Document("/display "), None))
+    assert [it.text for it in items] == list(DISPLAY_MODES), items
+    assert calls == [], calls
+    # 命令名补全（单 token）同样不触达 Harness。
+    names = list(c.get_completions(Document("/cle"), None))
+    assert "/clear" in [it.text for it in names], names
+    assert calls == [], calls
+    print("✅ 本地命令/命令名补全不走 Harness 候选")
+
+
+def test_no_candidates_getter_falls_back_to_local_resolver():
+    """candidates_getter=None：保持既有 grammar resolver 行为。"""
+    from prompt_toolkit.document import Document
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.product.api.commands import register_commands
+    from deeparche.product.cli.main import DeepArcheCompleter
+    from deeparche.product.orch.workspaces import WorkspaceEntry
+
+    reg = ToolRegistry()
+    register_commands(reg)
+    c = DeepArcheCompleter(
+        None, {}, lambda: "", registry_getter=lambda: reg,
+        workspaces_getter=lambda: [
+            WorkspaceEntry(path=r"C:\ws-demo", alias="demo")])
+    values = [it.text for it in c.get_completions(
+        Document("/workspace use "), None)]
+    assert values == [r"C:\ws-demo"], values
+    print("✅ candidates_getter=None → 本地 resolver 回退（既有行为）")
+
+
+def test_path_completion_stays_local_with_harness_candidates():
+    """路径补全（/cd、/workspace add）不交 Harness（无目录扫描数据）。"""
+    from prompt_toolkit.document import Document
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.product.api.commands import register_commands
+    from deeparche.product.cli.main import DeepArcheCompleter
+
+    calls: list[str] = []
+
+    def _getter(text, cursor):
+        calls.append(text)
+        return {"mode": "args", "prefix": "", "raw_prefix": "",
+                "token_start": 0, "token_end": 0, "candidates": []}
+
+    reg = ToolRegistry()
+    register_commands(reg)
+    tmp = Path(tempfile.mkdtemp(prefix="cmpl_path_route_"))
+    (tmp / "alpha").mkdir()
+    c = DeepArcheCompleter(
+        None, {}, lambda: "", work_dir=str(tmp),
+        registry_getter=lambda: reg, candidates_getter=_getter)
+    cd_items = [it.text for it in c.get_completions(
+        Document(f"/cd {tmp}{os.sep}"), None)]
+    assert any("alpha" in value for value in cd_items), cd_items
+    add_items = [it.text for it in c.get_completions(
+        Document(f"/workspace add {tmp}{os.sep}"), None)]
+    assert any("alpha" in value for value in add_items), add_items
+    assert calls == [], calls
+    print("✅ 路径补全保持 CLI 本地扫描（不触达 Harness）")
+
+
+def test_help_command_names_stay_local_with_harness_candidates():
+    """`/help <命令>` 候选含 CLI 本地命令（本地 resolver 超集，不交 Harness）。"""
+    from prompt_toolkit.document import Document
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.product.api.commands import register_commands
+    from deeparche.product.cli.main import DeepArcheCompleter
+
+    calls: list[str] = []
+
+    def _getter(text, cursor):
+        calls.append(text)
+        return {"mode": "args", "prefix": "/", "raw_prefix": "/",
+                "token_start": 0, "token_end": 1,
+                "candidates": [{"value": "/HARNESS", "label": "/HARNESS",
+                                "detail": ""}]}
+
+    reg = ToolRegistry()
+    register_commands(reg)
+    c = DeepArcheCompleter(
+        None, {}, lambda: "", registry_getter=lambda: reg,
+        candidates_getter=_getter)
+    values = [it.text for it in c.get_completions(
+        Document("/help /"), None)]
+    assert "/clear" in values, values
+    assert "/workspace" in values, values
+    assert "/HARNESS" not in values, values
+    assert calls == [], calls
+    print("✅ /help 命令名候选保持本地（含 CLI 本地命令；不触达 Harness）")
+
+
+def test_path_completion_60_dirs_and_500_limit():
+    """路径补全：60 个目录全部出现；上限 500（只列目录）。"""
+    from prompt_toolkit.document import Document
+
+    from deeparche.product.cli.main import DeepArcheCompleter
+
+    tmp = tempfile.mkdtemp(prefix="cmpl_path_many_")
+    try:
+        for i in range(60):
+            Path(tmp, f"dir{i:02d}").mkdir()
+        c = DeepArcheCompleter(None, {}, lambda: "", work_dir=tmp)
+        base = Path(tmp).as_posix() + "/"
+        first = [it.text for it in c.get_completions(
+            Document(f"/cd {base}"), None)]
+        assert len(first) == 60, (len(first), first[:5])
+        expected_first = {f"{base}dir{i:02d}/" for i in range(60)}
+        assert set(first) == expected_first, first[:5]
+
+        # 超过上限：只保留前 500 个目录（排序稳定），不截断到旧的 50。
+        for i in range(60, 520):
+            Path(tmp, f"dir{i:03d}").mkdir()
+        capped = [it.text for it in c.get_completions(
+            Document(f"/cd {base}"), None)]
+        assert len(capped) == DeepArcheCompleter._PATH_ROW_LIMIT == 500, \
+            len(capped)
+        expected_all = ({f"{base}dir{i:02d}/" for i in range(60)}
+                        | {f"{base}dir{i:03d}/" for i in range(60, 520)})
+        assert len(set(capped)) == 500, len(set(capped))
+        assert all(text in expected_all for text in capped), capped[:5]
+    finally:
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("✅ 路径补全 60 目录完整 + 500 上限（只列目录）")
+
+
+def test_real_cli_assembly_candidates_complete_and_cached():
+    """真实 CLI 装配：`_setup_prompt_stack` + `CliControl` 业务候选。
+
+    覆盖：event 候选完整（160）、`/t` 25+、`/sessions` 候选 TTL 命中、
+    event 候选完整 rows 缓存命中（屏蔽完整事件源仍可补全）。
+    """
+    import types
+    from types import SimpleNamespace
+
+    from prompt_toolkit.document import Document
+
+    import deeparche.product.api.runtime as runtime_mod
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.product.api.commands import register_commands
+    from deeparche.product.cli import repl as repl_mod
+    from deeparche.product.cli.control import CliControl
+    from deeparche.product.cli.history import OutputHistory
+    from deeparche.tests._config_fixture import write_config
+    from deeparche.tests._test_bootstrap import scoped_user_config, scratch_path
+
+    work = scratch_path("cmpl_real_cli_")
+    write_config(work, "deeparche.toml",
+                 '[providers.p]\nname = "p"\n'
+                 'base_url = "https://example.invalid/v1"\n'
+                 'api_key = "k"\ndefault_model = "m"\n',
+                 encoding="utf-8")
+
+    class _FakeSession:
+        def __init__(self, **kwargs):
+            self.history = kwargs.get("history")
+            self.default_buffer = None
+
+    old_session = repl_mod.PromptSession
+    repl_mod.PromptSession = _FakeSession
+    try:
+        with scoped_user_config(prefix="cmpl_real_home_"):
+            ctl = CliControl(work)
+            ctl.start()
+            try:
+                runtime = ctl.service._runtime(ctl.handle)
+                ctx = runtime.components.context
+                seeded = [ctx.add_user(f"u{i:03d}").event_id
+                          for i in range(160)]
+                hist = OutputHistory()
+                for i in range(25):
+                    hist.add("tool_result", f"row {i}")
+                reg = ToolRegistry()
+                register_commands(reg)
+                env = SimpleNamespace(
+                    control=ctl, work_dir=work, toml_config={}, history=hist,
+                    command_registry=reg, input_history=None,
+                    providers_map={}, startup=SimpleNamespace(provider=""))
+                repl_mod._setup_prompt_stack(env)
+                assert env.completer is not None, "真实装配必须产出补全器"
+
+                def complete(text):
+                    return [it.text
+                            for it in env.completer.get_completions(
+                                Document(text), None)]
+
+                # event 候选走 Harness 完整 rows（不是本地候选面）。
+                for text in ("/sessions fork event ",
+                             "/sessions revert both event "):
+                    values = complete(text)
+                    assert values == seeded, (text, len(values))
+
+                # 缓存命中：屏蔽完整事件源后仍返回同一完整候选。
+                def _boom():
+                    raise RuntimeError("cache miss: full events reloaded")
+
+                runtime._full_events = _boom
+                try:
+                    assert complete("/sessions fork event ") == seeded
+                finally:
+                    del runtime._full_events
+
+                # /t：OutputHistory 全部条目（25+）均可补全。
+                t_values = complete("/t ")
+                assert "all" in t_values, t_values
+                entry_ids = [str(e.entry_id) for e in hist.get_all()]
+                assert len(entry_ids) == 25
+                assert set(entry_ids).issubset(set(t_values)), t_values
+
+                # /sessions 候选 TTL：真实装配下两次补全只扫描一次。
+                mgr = runtime.session_mgr
+                real_list = mgr.list_sessions
+                calls = {"n": 0}
+
+                def _counted():
+                    calls["n"] += 1
+                    return real_list()
+
+                mgr.list_sessions = _counted
+                clock = {"t": 1000.0}
+                orig_time = runtime_mod.time
+                runtime_mod.time = types.SimpleNamespace(
+                    monotonic=lambda: clock["t"])
+                try:
+                    complete("/sessions show ")
+                    complete("/sessions show ")
+                    assert calls["n"] == 1, calls
+                    clock["t"] += 1.1      # 越过 1.0s TTL
+                    complete("/sessions show ")
+                    assert calls["n"] == 2, calls
+                finally:
+                    runtime_mod.time = orig_time
+                    mgr.list_sessions = real_list
+            finally:
+                ctl.close()
+    finally:
+        repl_mod.PromptSession = old_session
+    print("✅ 真实 CLI 装配：160 event 候选 + /t 25 + sessions TTL + 缓存命中")
+
+
 if __name__ == "__main__":
     setup_stdout()
     fns = [v for k, v in sorted(globals().items())

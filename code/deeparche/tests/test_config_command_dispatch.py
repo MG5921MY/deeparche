@@ -383,6 +383,39 @@ def test_config_summary_shows_declared_modalities_and_status() -> None:
     print("✅ /config：declared modalities + 协议状态；切换后不残留旧能力")
 
 
+def test_config_backups_remainder_hint_and_ids_full():
+    """`/config backups`：默认最多 10 条 + 剩余数量/--ids 提示；--ids 全量。"""
+    from deeparche.product.orch.config_manager import backup_path
+
+    ctx, sink, wd = _fresh()
+    d = os.path.join(wd, ".deeparche")
+    os.makedirs(d, exist_ok=True)
+    target = os.path.join(d, "deeparche.toml")
+    with open(target, "w", encoding="utf-8") as fh:
+        fh.write('[display]\nverbose = false\n')
+    backup_dir = backup_path(target, kind="deeparche").parent
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    names = [f"deeparche.toml.bak.2026-01-01-00-00-{i:02d}"
+             for i in range(12)]
+    for name in names:
+        (backup_dir / name).write_text("x", encoding="utf-8")
+
+    handled = run_config(ctx, "backups")
+    out = "\n".join(sink)
+    assert handled is not None and handled.status == "ok", handled
+    shown = [line.strip() for line in sink if line.strip() in names]
+    assert len(shown) == 10, sink[-12:]
+    assert "还有 2 个未显示" in out, out
+    assert "/config backups --ids" in out, out
+
+    sink.clear()
+    handled = run_config(ctx, "backups --ids")
+    out = "\n".join(sink)
+    assert handled is not None and handled.status == "ok", handled
+    assert all(name in out for name in names), out
+    print("✅ /config backups：默认 10 条 + 剩余提示；--ids 全量 12 条")
+
+
 def main() -> None:
     setup_stdout()
     tests = [
@@ -398,6 +431,7 @@ def main() -> None:
         test_config_restore_outside_is_visible_failure,
         test_config_restore_missing_or_invalid_backup_is_user_error,
         test_phase3_init_generated_modes,
+        test_config_backups_remainder_hint_and_ids_full,
     ]
     failed = 0
     for fn in tests:

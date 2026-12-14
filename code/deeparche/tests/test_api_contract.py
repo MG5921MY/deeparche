@@ -1097,6 +1097,186 @@ def test_command_candidates_sessions_resume_view():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_event_candidates_full_rows_cache():
+    """事件候选完整 150+ rows + 只读缓存（版本/会话/context 失效）。"""
+    from types import SimpleNamespace
+
+    from deeparche.core.context import ContextManager
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.product.api import ProductRuntime
+    from deeparche.product.api.commands import register_commands
+    from deeparche.product.api.runtime import (
+        CommandRuntime, CostRuntime, SessionLifecycle, SessionRuntime,
+        WorkspaceAssembler,
+    )
+
+    def _bare_runtime(context, sid):
+        reg = ToolRegistry()
+        register_commands(reg)
+        rt = object.__new__(ProductRuntime)
+        rt.work_dir = "."
+        rt._generation = 1
+        rt._session_id_override = sid
+        rt.components = SimpleNamespace(context=context, tools=reg)
+        rt._attachments = {}
+        rt._controller_attachment_id = None
+        rt._services = (WorkspaceAssembler(rt), SessionRuntime(rt),
+                        CommandRuntime(rt), CostRuntime(rt),
+                        SessionLifecycle(rt))
+        return rt, reg
+
+    ctx = ContextManager("SYS")
+    users = [ctx.add_user(f"u{i:03d}") for i in range(160)]
+    rt, reg = _bare_runtime(ctx, "ses_event_cache")
+    att = rt.attach("observer")
+
+    def values(text, attachment_id=None):
+        attachment_id = attachment_id or att.attachment_id
+        return [row["value"] for row in rt.command_candidates(
+            attachment_id, text)["candidates"]]
+
+    expected = [ev.event_id for ev in users]
+    for text in ("/sessions fork event ", "/sessions revert both event "):
+        got = values(text)
+        assert len(got) == 160, (text, len(got))
+        assert got == expected, (text, got[:3], got[-3:])
+
+    # 公共分页语义不变：显式 limit 截断；limit=0 全量；before_seq 翻页。
+    full = rt.event_targets(limit=0)
+    assert [row[0] for row in full["rows"]] == expected
+    assert full["has_more"] is False and full["next_before_seq"] is None
+    page = rt.event_targets(limit=100)
+    assert [row[0] for row in page["rows"]] == expected[-100:]
+    assert page["has_more"] is True
+    assert page["next_before_seq"] == int(users[-100].seq)
+    older = rt.event_targets(limit=100, before_seq=page["next_before_seq"])
+    assert [row[0] for row in older["rows"]] == expected[:60]
+    assert older["has_more"] is False and older["next_before_seq"] is None
+
+    # 同 event_version 复用缓存：屏蔽完整事件源后仍返回同一候选。
+    original_full = rt._full_events
+
+    def _boom():
+        raise RuntimeError("cache miss: full events reloaded")
+
+    rt._full_events = _boom
+    try:
+        assert values("/sessions fork event ") == expected
+    finally:
+        del rt._full_events
+
+    calls = {"n": 0}
+
+    def _counted():
+        calls["n"] += 1
+        return original_full()
+
+    rt._full_events = _counted
+    try:
+        # 新事件 → event_version 变化 → 重建并包含新 user turn。
+        added = ctx.add_user("new-turn")
+        got = values("/sessions fork event ")
+        assert calls["n"] == 1, calls
+        assert len(got) == 161 and got[-1] == added.event_id, got[-1]
+        # 会话切换 → 失效重建。
+        rt._session_id_override = "ses_event_cache_2"
+        att2 = rt.attach("observer")
+        assert values("/sessions fork event ", att2.attachment_id) == got
+        assert calls["n"] == 2, calls
+        # context 替换（同一会话 id）→ 失效重建，候选来自新 context。
+        rt._session_id_override = "ses_event_cache"
+        att3 = rt.attach("observer")
+        ctx2 = ContextManager("SYS")
+        u2 = [ctx2.add_user("ctx2-a"), ctx2.add_user("ctx2-b")]
+        rt.components = SimpleNamespace(context=ctx2, tools=reg)
+        got2 = values("/sessions fork event ", att3.attachment_id)
+        assert calls["n"] == 3, calls
+        assert got2 == [ev.event_id for ev in u2], got2
+    finally:
+        del rt._full_events
+    print("✅ 事件候选完整 rows（160+）+ 缓存命中/版本/会话/context 失效")
+
+
+def test_command_candidates_sessions_ttl_cache():
+    """候选面 /sessions 1.0s TTL：重复按键复用；过期/mgr/work_dir 变化重读。"""
+    import types
+    from types import SimpleNamespace
+
+    import deeparche.product.api.runtime as runtime_mod
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.product.api import ProductRuntime
+    from deeparche.product.api.commands import register_commands
+    from deeparche.product.api.runtime import (
+        CommandRuntime, CostRuntime, SessionLifecycle, SessionRuntime,
+        WorkspaceAssembler,
+    )
+
+    class _Meta:
+        def __init__(self, sid):
+            self.session_id = sid
+            self.agent_kind = "primary"
+            self.name = ""
+            self.last_active = 0.0
+            self.role = "main"
+
+    class _Store:
+        def __init__(self, rows):
+            self.rows = list(rows)
+            self.calls = 0
+
+        def list_sessions(self):
+            self.calls += 1
+            return list(self.rows)
+
+    def _bare_runtime(store, work_dir):
+        reg = ToolRegistry()
+        register_commands(reg)
+        rt = object.__new__(ProductRuntime)
+        rt.work_dir = work_dir
+        rt._generation = 1
+        rt._session_id_override = "ses_sessions_ttl"
+        rt.session_mgr = store
+        rt.components = SimpleNamespace(tools=reg)
+        rt._attachments = {}
+        rt._controller_attachment_id = None
+        rt._services = (WorkspaceAssembler(rt), SessionRuntime(rt),
+                        CommandRuntime(rt), CostRuntime(rt),
+                        SessionLifecycle(rt))
+        return rt
+
+    store = _Store([_Meta("ses-a"), _Meta("ses-b")])
+    rt = _bare_runtime(store, "wd-a")
+    att = rt.attach("observer")
+
+    def values(attachment_id=None):
+        attachment_id = attachment_id or att.attachment_id
+        return [row["value"] for row in rt.command_candidates(
+            attachment_id, "/sessions show ")["candidates"]]
+
+    clock = {"t": 1000.0}
+    orig_time = runtime_mod.time
+    runtime_mod.time = types.SimpleNamespace(monotonic=lambda: clock["t"])
+    try:
+        assert values() == ["ses-a", "ses-b"], values()
+        clock["t"] += 0.5
+        assert values() == ["ses-a", "ses-b"]
+        assert store.calls == 1, store.calls
+        clock["t"] += 1.1              # 累计 1.6s：越过 1.0s TTL
+        assert values() == ["ses-a", "ses-b"]
+        assert store.calls == 2, store.calls
+        store2 = _Store([_Meta("ses-c")])
+        rt.session_mgr = store2
+        assert values() == ["ses-c"]
+        assert store2.calls == 1, store2.calls
+        rt.work_dir = "wd-b"
+        att2 = rt.attach("observer")
+        assert values(att2.attachment_id) == ["ses-c"]
+        assert store2.calls == 2, store2.calls
+    finally:
+        runtime_mod.time = orig_time
+    print("✅ /sessions 候选 TTL（1.0s 内复用；过期/mgr/work_dir 变化重读）")
+
+
 def _write_agent_preset(anchor: Path, name: str, description: str) -> Path:
     preset_dir = anchor / name
     preset_dir.mkdir(parents=True, exist_ok=True)
@@ -1458,6 +1638,86 @@ def test_agent_candidates_api_cli_live_parity():
           "快照/active/caps 不变；无写盘；磁盘配置不热读）")
 
 
+def test_command_candidates_business_commands_real_data():
+    """方案 B：真实 ProductRuntime 对业务命令参数给出真实候选（非空）。"""
+    from deeparche.core.command_grammar import quote_token
+    from deeparche.core.request_cleanup import (
+        KIND_CLEANUP,
+        CleanupPlan,
+        CleanupRule,
+        CleanupTarget,
+        plan_event_payload,
+    )
+    from deeparche.product.api import ProductRuntime
+    from deeparche.tests._test_bootstrap import scoped_user_config
+
+    with scoped_user_config(prefix="contract_candidates_home_"):
+        work = Path(tempfile.mkdtemp(prefix="contract_candidates_ws_"))
+        ws = work / "ws-demo"
+        ws.mkdir()
+        ws_norm = os.path.realpath(str(ws))
+        write_config(
+            work, "deeparche.toml",
+            _TOML + f"\n[workspace.'{ws_norm}']\nalias = \"demo-ws\"\n",
+            encoding="utf-8")
+        rt = None
+        try:
+            with _fake_provider():
+                rt = ProductRuntime(
+                    provider="fake", api_key="k", work_dir=str(work),
+                    sandbox_mode="passthrough", load_env=False)
+                att = rt.attach("observer")
+
+                def values(text):
+                    payload = rt.command_candidates(att.attachment_id, text)
+                    return [row["value"] for row in payload["candidates"]]
+
+                quoted_ws = quote_token(ws_norm)
+                for text in ("/workspace use ", "/workspace rename ",
+                             "/workspace remove ", "/sessions copy --to "):
+                    got = values(text)
+                    assert quoted_ws in got, (text, got)
+
+                class _McpServers:
+                    @staticmethod
+                    def list_servers():
+                        return [{"name": "restart-demo", "tools": 1,
+                                 "lazy": 0, "tool_names": [],
+                                 "reconnecting": None, "command": "demo"}]
+
+                rt.components.mcp_manager = _McpServers()
+                got = values("/mcp restart ")
+                assert "restart-demo" in got, got
+
+                ctx = rt.components.context
+                pid = ctx.inject_persistent("契约候选：项目约定", level="user")
+                for text in ("/persistent show ", "/persistent set ",
+                             "/persistent remove "):
+                    got = values(text)
+                    assert pid in got, (text, got)
+
+                op_id = "cln-contract-candidates"
+                plan = CleanupPlan(
+                    op_id=op_id,
+                    rule=CleanupRule(op_id=op_id,
+                                     categories=("reasoning",),
+                                     scope="before_current"),
+                    targets=[CleanupTarget(
+                        event_id="evt-contract", part_index=0,
+                        category="reasoning", reason="contract",
+                        original_bytes=1, placeholder="…")])
+                ctx.append_control(KIND_CLEANUP, plan_event_payload(plan),
+                                   critical=True)
+                got = values("/cleanup restore ")
+                assert op_id in got, got
+        finally:
+            if rt is not None:
+                rt.close()
+            shutil.rmtree(work, ignore_errors=True)
+    print("✅ 业务命令 API 候选真实数据（workspace/sessions copy/mcp/"
+          "persistent/cleanup）")
+
+
 def test_approval_presenter_compat():
     """CLI/API 共享 presenter=auto|local|bus；auto 只由宿主策略解析。"""
     from deeparche.product.orch import approval_presenters as p
@@ -1512,9 +1772,12 @@ if __name__ == "__main__":
         test_runtime_approval_bridge_internal,
         test_event_targets_full_journal_source,
         test_command_candidates_sessions_resume_view,
+        test_event_candidates_full_rows_cache,
+        test_command_candidates_sessions_ttl_cache,
         test_command_candidates_agents_api_live,
         test_command_candidates_agents_api_settings_snapshot,
         test_agent_candidates_api_cli_live_parity,
+        test_command_candidates_business_commands_real_data,
         test_approval_presenter_compat,
         test_runtime_min_smoke_mock_llm,
         test_cli_import_guard,

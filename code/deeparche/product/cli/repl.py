@@ -144,6 +144,22 @@ def _config_completion_data(env: "_CliEnv",
         return empty
 
 
+def _runtime_candidates(env: "_CliEnv", text: str,
+                        cursor: int) -> dict | None:
+    """业务命令候选的 Harness 最终结果（方案 B——**唯一数据面**）。
+
+    `None` = 无活动句柄/调用失败/不可用：补全器回退本地 resolver（测试/
+    离线路径），不在 CLI 侧复制候选数据。
+    """
+    control = getattr(env, "control", None)
+    if control is None:
+        return None
+    try:
+        return control.candidates(text, cursor) or None
+    except Exception:                                          # noqa: BLE001
+        return None
+
+
 def _event_ids_getter(env: "_CliEnv") -> list[tuple[str, str, str]]:
     """`/sessions fork|revert event` 的 event 候选（harness 单源）。
 
@@ -858,10 +874,6 @@ def _setup_prompt_stack(env: _CliEnv):
                             "efforts", ()) or ())
                 return efforts or tuple(THINKING_EFFORTS)
 
-            def _mcp_getter() -> list:
-                caps = getattr(env, "caps", None)
-                return [m.name for m in (getattr(caps, "mcp", ()) or ())]
-
             def _skill_getter() -> list:
                 caps = getattr(env, "caps", None)
                 return [(s.name, s.description)
@@ -907,23 +919,21 @@ def _setup_prompt_stack(env: _CliEnv):
                 efforts_getter=_efforts_getter,
                 agents_getter=_agents_getter,
                 subagent_getter=lambda: [],
-                mcp_servers_getter=_mcp_getter,
-                workspaces_getter=lambda: (
-                    tuple(env.control.workspaces())
-                    if getattr(env, "control", None) is not None else ()),
                 approval_ids_getter=_approval_ids_getter,
                 skill_names_getter=_skill_getter,
                 transcript_getter=lambda: [
                     (str(e.entry_id), e.entry_type)
                     for e in ((env.history.get_all()
                                if getattr(env, "history", None) else [])
-                              or [])][-20:],
-                persistent_ids_getter=lambda: [],
-                cleanup_ops_getter=lambda: [],
+                              or [])],
                 event_ids_getter=lambda: _event_ids_getter(env),
                 config_getter=lambda kind="deeparche": _config_completion_data(
                     env, kind),
                 registry_getter=lambda: getattr(env, "command_registry", None),
+                # 方案 B：业务命令参数/子命令候选 = Harness 最终结果
+                # （唯一 resolver）；命令名/本地命令/路径补全仍走本地。
+                candidates_getter=lambda text, cursor: _runtime_candidates(
+                    env, text, cursor),
             )
             kb = _build_prompt_keybindings(paste_attachments, known_paste_paths)
             prompt_session = PromptSession(

@@ -175,6 +175,11 @@ _MISSING = object()
 #: tick/扫描源），输出经交互面注入的 `notice` 即时通道（服务面静默）。
 _SUBAGENT_STATUS_INTERVAL_S = 10.0
 
+#: `/sessions` 候选数据 TTL（秒）。只服务 `_candidate_arg_data("sessions")`
+#: 的按键级补全：1.0s 内复用同一会话列表，过期/session_mgr/work_dir 变化
+#: 后重读；`ProductRuntime.sessions()` 公共语义不变。
+_CANDIDATE_SESSIONS_TTL_S = 1.0
+
 
 def _snapshot_assembly_state(runtime: Any) -> dict[str, Any]:
     """入口快照：只取实例 `__dict__`（不经 `__getattr__` 组合委托）。"""
@@ -2998,6 +3003,48 @@ class CommandRuntime:
             self._full_events_for_targets(), limit=limit,
             before_seq=before_seq)
 
+    def _candidate_event_target_rows(self) -> list:
+        """fork/revert event 候选的完整 rows（EventLog 只读派生缓存）。
+
+        `visible_event_page` 仍是唯一投影实现；缓存只保存它的完整结果，
+        避免每次按键重读完整事件源。失效键 = 当前 session id + context
+        身份 + journal 身份 + `context.event_version`（长度 + 末事件 ID）：
+        同一版本直接复用；新事件版本、会话切换、context 替换 ⇒ key 变化
+        后重建。缓存不写盘，不是第二真源，也不改变 `event_targets`
+        公共分页语义。
+        """
+        context = getattr(self, "context", None)
+        journal = (getattr(context, "event_journal", None)
+                   if context is not None else None)
+        key = (str(self.session_id or ""), context, journal,
+               getattr(context, "event_version", None))
+        cached = getattr(self, "_event_target_candidates_cache", None)
+        if cached is not None and cached[0] == key:
+            return list(cached[1])
+        rows = self.event_targets(limit=0)["rows"]
+        self._event_target_candidates_cache = (key, rows)
+        return list(rows)
+
+    def _candidate_sessions(self) -> list:
+        """`/sessions` 候选数据（1.0s TTL；只服务候选面）。
+
+        候选按键级高频读取会话目录；1.0s 内复用同一结果（与旧 CLI 本地
+        补全 TTL 同值），过期或 session_mgr/work_dir 变化后重读。
+        读取异常不写入缓存（下次调用实时重试），错误由候选面的
+        `_safe_candidates` 转空候选——候选不阻断输入；
+        `ProductRuntime.sessions()` 公共语义不变。
+        """
+        owner = (getattr(self, "session_mgr", None),
+                 str(getattr(self, "work_dir", "") or ""))
+        now = time.monotonic()
+        cached = getattr(self, "_sessions_candidates_cache", None)
+        if (cached is not None and cached[0] == owner
+                and now - cached[1] < _CANDIDATE_SESSIONS_TTL_S):
+            return list(cached[2])
+        sessions = list(self.sessions() or [])
+        self._sessions_candidates_cache = (owner, now, sessions)
+        return list(sessions)
+
     def _candidate_arg_data(self, source: str, text: str) -> dict:
         """按候选源注入**仅需的**数据（与 CLI 补全器数据面同源）。"""
         from types import SimpleNamespace
@@ -3006,7 +3053,8 @@ class CommandRuntime:
         if source in STATIC_ARGS:
             return {}
         if source == "sessions":
-            return {"sessions": self._safe_candidates(self.sessions)}
+            return {"sessions": self._safe_candidates(
+                self._candidate_sessions)}
         if source in ("models", "providers"):
             return {"providers": dict(getattr(self, "_providers", {}) or {}),
                     "toml_config": getattr(self, "_toml_config", {}) or {},
@@ -3037,7 +3085,7 @@ class CommandRuntime:
                 or {})}
         if source == "event_ids":
             return {"event_ids": self._safe_candidates(
-                lambda: self.event_targets(limit=100)["rows"])}
+                self._candidate_event_target_rows)}
         if source == "subagent_tasks":
             mgr = getattr(self, "_subagent_mgr", None)
             return {"subagent_tasks": self._safe_candidates(

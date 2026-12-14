@@ -16,7 +16,7 @@ from prompt_toolkit.document import Document
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
 
-from deeparche.core.command_grammar import quote_token
+from deeparche.core.command_grammar import quote_token, tokenize
 from deeparche.llm.adapter import THINKING_EFFORTS
 from deeparche.product.cli.colors import DIM, RESET
 from deeparche.product.cli.commands import LOCAL_COMMANDS, LOCAL_SPECS
@@ -123,6 +123,9 @@ class DeepArcheCompleter(Completer):
     # （磁盘扫描）结果，过期后重新读取
     _SESSION_CACHE_TTL = 1.0
 
+    #: 路径补全候选上限（只列目录；2026-12-14 由 50 提升到 500）。
+    _PATH_ROW_LIMIT = 500
+
     def __init__(self, session_mgr, providers, get_current_id, *,
                  checkpoint_getter=None, work_dir=".", efforts=None, efforts_getter=None,
                  agents_getter=None,
@@ -138,7 +141,8 @@ class DeepArcheCompleter(Completer):
                  config_getter=None,
                  cleanup_ops_getter=None,
                  event_ids_getter=None,
-                 registry_getter=None) -> None:
+                 registry_getter=None,
+                 candidates_getter=None) -> None:
         self._session_mgr = session_mgr
         self._providers = providers  # 注册表 dict 引用（切换后自动最新）
         self._get_current_id = get_current_id
@@ -176,6 +180,9 @@ class DeepArcheCompleter(Completer):
         self._event_ids_getter = event_ids_getter or (lambda: [])
         # 命令注册表（**语法/源声明的唯一处**）——装配期经可变容器延迟取
         self._registry_getter = registry_getter
+        # 业务命令参数/子命令候选的 Harness 最终结果（方案 B——唯一数据面；
+        # None = 离线/测试/无活动句柄 ⇒ 回退本地 resolver）
+        self._candidates_getter = candidates_getter
         # /sessions resume 会话列表 TTL 缓存（2026-09-14 P5）：(时戳, 结果列表)
         self._sessions_cache: tuple[float, list] | None = None
 
@@ -256,7 +263,7 @@ class DeepArcheCompleter(Completer):
                 continue
             value = f"{disp}{name}{sep}"
             rows.append((value, f"{name}{sep}", "目录"))
-            if len(rows) >= 50:
+            if len(rows) >= self._PATH_ROW_LIMIT:
                 break
         return rows
 
@@ -374,12 +381,120 @@ class DeepArcheCompleter(Completer):
             display_meta=meta,
         )
 
+    #: CLI 本地解析保持的候选源（Harness 候选面不含这些展示层数据）：
+    #: - paths：目录扫描由 CLI `_path_rows` 提供；
+    #: - command_names：`/help <命令>` 需包含 CLI 本地命令（LOCAL_SPECS）。
+    _LOCAL_ONLY_SOURCES = frozenset({"paths", "command_names"})
+
+    def _uses_local_only_source(self, text: str, cursor: int) -> bool:
+        """当前补全位是否落在 CLI 本地数据源（`paths`/`command_names`）。
+
+        这些位不路由到 Harness：路径扫描与 CLI 本地命令清单只在展示层
+        维护（Harness 候选面不含它们）。这里只跑 resolver 的**源判定**
+        （数据为空），不产出候选；异常按非本地源处理（交给 Harness 或本地回退）。
+        """
+        seen: set[str] = set()
+
+        def _record(source: str, _text: str) -> dict:
+            seen.add(str(source or ""))
+            return {}
+
+        try:
+            resolve_completion(
+                text, cursor, self._registry(),
+                CompletionView(data_for=_record),
+                extra_commands=LOCAL_SPECS.values())
+        except Exception:  # noqa: BLE001
+            return False
+        return bool(seen & self._LOCAL_ONLY_SOURCES)
+
+    def _harness_candidates(self, text: str, cursor: int) -> dict | None:
+        """业务命令参数/子命令的 Harness 最终候选（方案 B）。
+
+        - 命令名补全（单 token）、CLI 本地命令、CLI 路径/命令名补全仍走
+          本地 resolver；
+        - 其余 `/命令 <args>` 统一消费 `CliControl.candidates`（唯一 resolver
+          在 Harness）；
+        - getter 缺失/异常/无活动句柄 ⇒ None（调用方回退本地 resolver）。
+        """
+        getter = self._candidates_getter
+        if getter is None:
+            return None
+        raw = str(text or "")
+        if not raw.lstrip().startswith("/"):
+            return None
+        try:
+            tokens = tokenize(raw, cursor=cursor)
+        except Exception:  # noqa: BLE001
+            return None
+        if len(tokens) < 2 or tokens[0].value in LOCAL_COMMANDS:
+            return None
+        if self._uses_local_only_source(raw, cursor):
+            return None
+        try:
+            payload = getter(raw, cursor)
+        except Exception:  # noqa: BLE001
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    @staticmethod
+    def _harness_completions(payload: dict, text: str, cursor: int):
+        """API 候选行 → prompt_toolkit Completion（值已由 API 加引号）。"""
+        mode = str(payload.get("mode") or "")
+        prefix = str(payload.get("prefix") or "")
+        try:
+            token_start = int(payload.get("token_start") or 0)
+            token_end = int(payload.get("token_end") or 0)
+        except (TypeError, ValueError):
+            token_start = token_end = 0
+        raw_prefix = str(payload.get("raw_prefix") or "")
+        if mode == "args":
+            # API 会按 cursor 截断 raw；中间光标时其 token_end 只到 cursor。
+            # CLI 仍按完整 token 替换（与本地 resolver/F2 语义一致）。
+            try:
+                tokens = tokenize(str(text or ""), cursor=cursor)
+            except Exception:  # noqa: BLE001
+                tokens = []
+            full_token = next(
+                (t for t in tokens if int(t.start) == token_start), None)
+            if full_token is not None and full_token.end > token_start:
+                start_position = -(full_token.end - token_start)
+            elif token_end > token_start:
+                start_position = -(token_end - token_start)
+            else:
+                start_position = -len(raw_prefix)
+        else:
+            start_position = -len(prefix)
+        for row in (payload.get("candidates") or []):
+            if not isinstance(row, dict):
+                continue
+            value = str(row.get("value") or "")
+            if not value:
+                continue
+            label = str(row.get("label") or "")
+            detail = str(row.get("detail") or "")
+            yield Completion(
+                value,
+                start_position=start_position,
+                display=label or value,
+                display_meta=detail,
+            )
+
     def get_completions(self, document: Document, complete_event):
         """**唯一 resolver**：grammar → 当前节点 → view 数据 → Completion。
 
-        命令名/子命令/flag/positional/free_text 都由 `resolve_completion`
-        判定；本类不再按 `/xxx ` 手写分支，也不维护第二套位次表。
+        业务命令参数/子命令经 Harness `candidates` 取最终结果（方案 B）；
+        命令名/本地命令/路径与命令名清单补全仍走本地 `resolve_completion`。
+        Harness getter 缺失/不可用（None）时回退本地 resolver——不静默换
+        第二数据源。
         """
+        harness = self._harness_candidates(
+            document.text, document.cursor_position)
+        if harness is not None:
+            yield from self._harness_completions(
+                harness, document.text, document.cursor_position)
+            _ = complete_event
+            return
         view = CompletionView(data_for=self._arg_data)
         result = resolve_completion(
             document.text, document.cursor_position, self._registry(), view,
