@@ -273,7 +273,10 @@ def test_env_source_layer_exact_overrides_system():
 
 def test_auth_writer_idempotent():
     """auth 写入器幂等：.env 替换/追加；toml 创建/追加/拒绝改写。"""
-    from deeparche.product.cli.auth import _write_env, _write_toml
+    from deeparche.product.process.auth import (
+        write_env as _write_env,
+        write_toml as _write_toml,
+    )
 
     tmp = Path(tempfile.mkdtemp(prefix="auth_w_"))
     env_path = tmp / ".env"
@@ -407,8 +410,8 @@ def test_auth_write_rolls_back_on_toml_failure():
     builtins.input = lambda prompt="": next(vals)
     try:
         with mock.patch.object(sys.stdin, "isatty", return_value=False), \
-                mock.patch.object(auth_mod, "_write_toml",
-                                  side_effect=RuntimeError("boom")), \
+                mock.patch("deeparche.product.process.auth.write_toml",
+                           side_effect=RuntimeError("boom")), \
                 contextlib.redirect_stdout(io.StringIO()):
             rc = auth_mod.run_auth_wizard("local", work_dir=work)
     finally:
@@ -477,8 +480,8 @@ def test_auth_write_restores_previous_files():
     builtins.input = lambda prompt="": next(vals)
     try:
         with mock.patch.object(sys.stdin, "isatty", return_value=False), \
-                mock.patch.object(auth_mod, "_write_toml",
-                                  side_effect=RuntimeError("boom")), \
+                mock.patch("deeparche.product.process.auth.write_toml",
+                           side_effect=RuntimeError("boom")), \
                 contextlib.redirect_stdout(io.StringIO()):
             rc = auth_mod.run_auth_wizard("local", work_dir=work)
     finally:
@@ -505,8 +508,8 @@ def test_auth_audit_failure_rolls_back():
     builtins.input = lambda prompt="": next(vals)
     try:
         with mock.patch.object(sys.stdin, "isatty", return_value=False), \
-                mock.patch.object(auth_mod, "_audit_auth",
-                                  side_effect=RuntimeError("audit down")), \
+                mock.patch("deeparche.product.process.auth.audit_auth",
+                           side_effect=RuntimeError("audit down")), \
                 contextlib.redirect_stdout(io.StringIO()):
             rc = auth_mod.run_auth_wizard("local", work_dir=work)
     finally:
@@ -666,7 +669,7 @@ def test_auth_secret_redaction_and_missing_key_reconfigure():
     import os
     import tomllib
     from unittest import mock
-    from deeparche.product.cli import auth as auth_mod
+    from deeparche.product.process import auth as auth_api
 
     work, cfg, toml, env = _auth_existing_work("auth_redact_")
     old = os.environ.pop("MIMO_API_KEY", None)
@@ -690,7 +693,7 @@ def test_auth_secret_redaction_and_missing_key_reconfigure():
         assert rc == 0, out
         before = toml.read_bytes()
         with mock.patch.object(
-                auth_mod, "_update_toml",
+                auth_api, "_update_toml",
                 side_effect=RuntimeError("backend rejected sk-new3")):
             rc, out = _run_auth_with_inputs(
                 work, ["MiMo4", "https://new3", "sk-new3", "m1", "m1", "y"],
@@ -742,7 +745,7 @@ def test_config_new_file_modes():
 
 def test_toml_quote_escaping():
     """TOML 转义（2026-08-15 F3 加固——注入防御）。"""
-    from deeparche.product.cli.auth import _provider_block
+    from deeparche.product.process.auth import _provider_block
     block = _provider_block("evil", 'a"b', "https://x/\n# 注入", "E_API_KEY",
                             ["m1"], 'd"m')
     assert 'name = "a\\"b"' in block, f"引号应转义: {block}"
@@ -823,11 +826,11 @@ def test_auth_command_registered():
 
 def test_provider_id_validation():
     """供应商 id 校验（2026-08-16 审查修复 BUG-3——toml 节头注入/嵌套）。"""
-    from deeparche.product.cli.auth import _validate_provider_id
+    from deeparche.product.process.auth import validate_provider_id
     for ok in ("myvendor", "my-vendor_2", "X123"):
-        assert _validate_provider_id(ok), f"{ok} 应合法"
+        assert validate_provider_id(ok), f"{ok} 应合法"
     for bad in ("a.b", 'a"b', "a]b", "a b", "a/b", ""):
-        assert not _validate_provider_id(bad), f"{bad} 应非法"
+        assert not validate_provider_id(bad), f"{bad} 应非法"
     print("✅ 供应商 id 校验（点号嵌套/引号注入拒绝）")
 
 
@@ -1231,11 +1234,11 @@ def test_auth_invalid_provider_shape_fail_visible_no_write():
     print("✅ B10/M2：非法 provider 形状 fail-visible，不写 env/audit")
 
 def test_auth_new_does_not_ignore_toml_refusal():
-    """B10：_write_toml 返回未改写时 _commit_new 必须失败并回滚 .env。"""
+    """B10：write_toml 返回未改写时 commit_new 必须失败并回滚 .env。"""
     import contextlib
     import io
     from unittest import mock
-    from deeparche.product.cli import auth as auth_mod
+    from deeparche.product.process import auth as auth_api
 
     root = Path(tempfile.mkdtemp(prefix="auth_refuse_"))
     cfg = root / "project" / ".deeparche"
@@ -1247,11 +1250,11 @@ def test_auth_new_does_not_ignore_toml_refusal():
         "api_key": "${BAD_API_KEY}", "models": ["m"],
         "default_model": "m", "_key": "sk-secret",
     }
-    with mock.patch.object(auth_mod, "_preflight_toml", lambda *a: None), \
-            mock.patch.object(auth_mod, "_write_toml",
+    with mock.patch.object(auth_api, "_preflight_toml", lambda *a: None), \
+            mock.patch.object(auth_api, "write_toml",
                               return_value="已存在同名供应商节——未改写"), \
             contextlib.redirect_stdout(io.StringIO()):
-        rc = auth_mod._commit_new(
+        rc = auth_api.commit_new_provider(
             "bad", fields, target="local", env_path=env, toml_path=toml,
             cfg_dir=cfg, note="test")
     assert rc == 1
@@ -1401,6 +1404,115 @@ def test_init_local_shadow_and_auth_boundary():
             else:
                 os.environ[key] = value
 
+def test_channel_config_dir_paths():
+    """DEC-000137：渠道配置目录 = 来源层/config/channels/<name>（绝对路径）。
+
+    - local 来源：<work>/.deeparche/config/channels/<name>；
+    - user 来源：~/.deeparche/config/channels/<name>（隔离 home）；
+    - 无来源：与 source_dir 现有创建点一致（默认 user；include_user=False 退 local）；
+    - 返回绝对路径；create=False 不创建任何目录（含 config/channels 中间层）。
+    """
+    from deeparche.product.orch.config import channel_config_dir, source_dir
+
+    root = Path(tempfile.mkdtemp(prefix="cfg_channel_dir_"))
+    home = root / "home"
+    _patch_user_dir(home)
+    work = root / "proj"
+    work.mkdir()
+
+    # 无来源：与 source_dir 的创建点一致（默认 user；隔离后 = home）
+    none_user = channel_config_dir("demo", work_dir=str(work))
+    assert none_user == (source_dir(str(work))
+                         / "config" / "channels" / "demo"), none_user
+    assert none_user == (home / ".deeparche" / "config" / "channels" / "demo"), \
+        none_user
+    assert none_user.is_absolute()
+    assert not none_user.parent.exists(), "create=False 不得创建 config/"
+    none_local = channel_config_dir(
+        "demo", work_dir=str(work), include_user=False)
+    assert none_local == (work / ".deeparche" / "config" / "channels"
+                          / "demo"), none_local
+    assert none_local.is_absolute()
+
+    # local 来源：本地级出现配置后，路径随来源切到 <work>/.deeparche
+    write_config(work, "deeparche.toml", "max_turns = 3\n")
+    assert resolve_config_source(str(work)).layer == "local"
+    local = channel_config_dir("demo", work_dir=str(work))
+    assert local == (work / ".deeparche" / "config" / "channels"
+                     / "demo"), local
+    assert local.is_absolute()
+    assert not local.exists() and not local.parent.exists()
+
+    # user 来源：删除本地级、只在隔离 home 放配置
+    import shutil
+    shutil.rmtree(work / ".deeparche")
+    write_config(home, "deeparche.toml", "max_turns = 5\n")
+    assert resolve_config_source(str(work)).layer == "user"
+    user = channel_config_dir("demo", work_dir=str(work))
+    assert user == (home / ".deeparche" / "config" / "channels"
+                    / "demo"), user
+    assert user.is_absolute()
+    assert not user.exists() and not user.parent.exists()
+    print("✅ channel 配置路径（local/user/无来源；绝对；create=False 不创建）")
+
+
+def test_channel_config_dir_create_and_guards():
+    """DEC-000137：create=True 创建；非法名拒绝；旧扁平文件不读/不 fallback。"""
+    from unittest import mock
+    from deeparche.product.orch.config import channel_config_dir
+
+    root = Path(tempfile.mkdtemp(prefix="cfg_channel_guard_"))
+    _patch_user_dir(root / "home")
+    work = root / "proj"
+    write_config(work, "deeparche.toml", "max_turns = 3\n")
+
+    created = channel_config_dir("demo", work_dir=str(work), create=True)
+    assert created.is_absolute()
+    assert created == (work / ".deeparche" / "config" / "channels"
+                       / "demo"), created
+    assert created.is_dir(), "create=True 应创建目录"
+    # 幂等（exist_ok=True）
+    assert channel_config_dir("demo", work_dir=str(work),
+                              create=True) == created
+
+    # 旧扁平 <config>/channels/<name>.toml 存在：路径仍指向新命名空间；
+    # 调用期间禁止读取配置内容（机械守卫：不读、不 fallback）。
+    legacy = work / ".deeparche" / "channels" / "demo.toml"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_text("[broken toml\n", encoding="utf-8")
+    with mock.patch.object(Path, "read_text",
+                           side_effect=AssertionError("不得读取配置内容")), \
+            mock.patch.object(Path, "open",
+                              side_effect=AssertionError("不得读取配置内容")):
+        resolved = channel_config_dir("demo", work_dir=str(work))
+    assert resolved == created and resolved != legacy, resolved
+    assert resolved.name == "demo"
+    assert resolved.parent.name == "channels"
+    assert resolved.parent.parent.name == "config"
+    assert legacy.read_text(encoding="utf-8") == "[broken toml\n", \
+        "旧扁平文件应原样保留（不读/不迁移）"
+
+    # 非法名：空 / 分隔符 / 穿越 / NUL（显式拒绝，不猜改名）
+    bad_names = ["", ".", "..", "a/b", "a\\b", "a\x00b", "../escape"]
+    for bad in bad_names:
+        try:
+            channel_config_dir(bad, work_dir=str(work), include_user=False)
+        except ValueError as exc:
+            assert "channel_name" in str(exc), exc
+        else:
+            raise AssertionError(f"非法 channel_name 未拒绝: {bad!r}")
+    # 拒绝发生在创建之前：create=True 也不得落盘穿越目录
+    try:
+        channel_config_dir("../escape", work_dir=str(work),
+                           include_user=False, create=True)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("穿越名 create=True 未拒绝")
+    assert not (work / "escape").exists()
+    print("✅ channel 配置目录守卫（create=True/非法名/旧扁平不读不 fallback）")
+
+
 if __name__ == "__main__":
     tests = [
         test_two_layer_first_hit_source,
@@ -1437,6 +1549,8 @@ if __name__ == "__main__":
         test_config_composition_foundation,
         test_file_text_encodings_config,
         test_mode_only_semantics,
+        test_channel_config_dir_paths,
+        test_channel_config_dir_create_and_guards,
     ]
     failed = 0
     for fn in tests:

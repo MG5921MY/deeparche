@@ -2576,6 +2576,8 @@ class ContextManager:
         source_window_id: str | None = None,
         branch_head_event_id: str | None = None,
         reason: str = "revert",
+        target_user_event_id: str | None = None,
+        target_user_seq: int | None = None,
     ) -> ConversationEvent:
         """B3：一次 `sys_branch` append 同时提交 revert + 分支坐标。
 
@@ -2584,7 +2586,10 @@ class ContextManager:
         - `target_event_id=None` = 空视图（target_seq=0）；
         - `target_seq` 唯一由 `target_event_id` 的当前 seq 推导；显式值仅作
           校验，不一致立即 fail-visible（不自动修正）；
-        - `source_window_id`/`branch_head_event_id` 是分支重建/undo 坐标。
+        - `source_window_id`/`branch_head_event_id` 是分支重建/undo 坐标；
+        - `target_user_event_id`/`target_user_seq` 是用户选择的 user turn
+          start（审计/分支信息）；与 `target_event_id`（实际 cut boundary）
+          分开存储，不互相代偿。checkpoint/undo 不伪造 selected（None/0）。
         """
         if reason not in ("revert", "undo"):
             raise ValueError(f"非法分支原因：{reason!r}")
@@ -2614,6 +2619,29 @@ class ContextManager:
             if seq <= 0:
                 raise ContextWindowError(
                     f"分支 target_seq 必须 > 0：{seq!r}")
+        user_id = (str(target_user_event_id)
+                   if target_user_event_id is not None else None)
+        if user_id is None:
+            if target_user_seq not in (None, 0):
+                raise ContextWindowError(
+                    "无 selected user 时 target_user_seq 必须为 0/None："
+                    f"{target_user_seq!r}")
+            user_seq = 0
+        else:
+            if not user_id.strip():
+                raise ContextWindowError(
+                    f"target_user_event_id 必须非空：{user_id!r}")
+            if target_user_seq is None:
+                raise ContextWindowError(
+                    "selected user 必须同时提供 target_user_seq")
+            user_seq = int(target_user_seq)
+            if user_seq <= 0:
+                raise ContextWindowError(
+                    f"selected user target_user_seq 必须 > 0：{user_seq!r}")
+            if seq and user_seq <= seq:
+                raise ContextWindowError(
+                    "selected user 必须位于 cut boundary 之后："
+                    f"{user_seq!r} <= {seq!r}")
         if source_window_id is None and self._window is not None:
             source_window_id = str(self._window.window_id)
         payload = {
@@ -2623,6 +2651,8 @@ class ContextManager:
             "source_window_id": source_window_id,
             "branch_head_event_id": branch_head_event_id,
             "reason": reason,
+            "target_user_event_id": user_id,
+            "target_user_seq": user_seq,
         }
         # 原子边界：journal append（critical fsync）成功后才清理内存窗口；
         # 失败路径不会提交事件，也不会产生 revert/branch 半状态。

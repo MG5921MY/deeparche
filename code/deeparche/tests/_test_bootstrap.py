@@ -183,6 +183,37 @@ def isolate_temp_dir() -> str:
     return _scratch.ensure_root()
 
 
+def install_completer_test_registry() -> None:
+    """测试面注入：给未显式传 `registry_getter` 的补全器提供真实命令注册表。
+
+    E4（2026-12-09）删除了 `input_stack` 的 `registry=None` 旁路
+    （ToolRegistry/register_commands）——补全器只消费调用方注入的运行时目录。
+    脚本测试未装配会话，因此在**测试进程**内注入同一 `register_commands`
+    注册表；生产代码无此回退。
+    """
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.product.api.commands import register_commands
+    from deeparche.product.cli.input_stack import DeepArcheCompleter
+
+    if getattr(DeepArcheCompleter, "_test_registry_installed", False):
+        return
+    orig = DeepArcheCompleter._registry
+
+    def _registry(self):
+        reg = orig(self)
+        if reg is not None:
+            return reg
+        reg = getattr(self, "_test_registry", None)
+        if reg is None:
+            reg = ToolRegistry()
+            register_commands(reg)
+            self._test_registry = reg
+        return reg
+
+    DeepArcheCompleter._registry = _registry
+    DeepArcheCompleter._test_registry_installed = True
+
+
 # 导入即生效（兼容既有文件的零参数习惯——迁移期允许直接 import 不调用）
 setup_stdout()
 isolate_temp_dir()      # 必须先于 isolate_user_config

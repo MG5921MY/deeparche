@@ -831,7 +831,7 @@ def register_product_tools(
         emit: 反馈回调（persistent 通知；None = 静默）
         process_owner: 常驻进程归属（runtime/子代理；None = 工作区级不过滤）
         session_id_getter: **当前会话 id 的活取值**（延迟绑定 callable——会话中途
-            `/new` `/fork` `/sessions resume` 会换 id ⇒ 每次调用重新取）。**一次入参、全部
+            `/new` `/sessions fork` `/sessions resume` 会换 id ⇒ 每次调用重新取）。**一次入参、全部
             会话级工具家族同源**（2026-10-13 修接线）：落点/命名由
             `product/tools/_state.py` 单源决定，本函数按家族分发（builtin 工具经
             参数注入、pack 经工具状态注册表）⇒ 调用方**只需回答"当前会话是谁"**，
@@ -847,7 +847,7 @@ def register_product_tools(
 
     # 产品 pack 的状态变化也要即时投影到当前 context（goal 的 pack 注册契约
     # 只有 work_dir/tools_config，没有 context 注入位）。与 persistent 工具
-    # 共用**同一活取值器**：延迟绑定，/new /fork /sessions resume 后仍指向当前 context。
+    # 共用**同一活取值器**：延迟绑定，/new /sessions fork /sessions resume 后仍指向当前 context。
     registry.context_getter = persistent_context_getter
 
     root_cfg = dict(tools_config or {})

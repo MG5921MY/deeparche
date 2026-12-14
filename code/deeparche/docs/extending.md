@@ -308,8 +308,12 @@ DSH 桌面端取代其定位 ⇒ 与 webui 同批封存归档（`code/archived/d
 - **B5 压缩窗口**：`sys_compaction` 是单一事件，payload 同时承载
   summary/index/tail/pinned/prefix 与 ContextWindowCheckpoint；旧
   `sys_compaction + sys_context_window` 双事件 fail-visible，不迁移/双读；
-- **成本**：assistant 事件内聚 `usage/step_usages`；`CostTracker`/`cost_data`/
-  `usage_ledger` 是投影缓存；父成本见 `derive_parent_cost`（自身 + 子结果摘要）；
+- **成本**：assistant 事件内聚 `usage/step_usages`；终态 `usage.elapsed` 是
+  turn 级生成耗时 durable 事实（`sys_turn_meta.generation_ms` 同值；
+  `duration_ms` 是 wall 语义，不得冒充生成耗时）；resume 成本行从事件重建
+  tok/s/生成耗时，不依赖 usage 窗口；旧事件 `elapsed=0` 显示“未记录”。
+  `CostTracker`/`cost_data`/`usage_ledger` 是投影缓存；父成本见
+  `derive_parent_cost`（自身 + 子结果摘要）；
 - **旧 WAL**：`sessions/<id>.jsonl*` 不再读/写/迁移；`delete`/drop 仅按文件名
   清理残留。
 **WebUI 主题与 i18n（已归档，2026-10-01）**：主题（`theme.toml` 清单 + 亮暗
@@ -339,6 +343,35 @@ enabled = true                 # false = 跳过（stderr 可见）
 ```
 
 边界：不做卡片按钮回调/富媒体/thread 细分路由（backlog）；不改队列/内核。
+
+**渠道工具 pack 的默认配置源（DEC-000132）**：`channel.toml [channel].tools`
+声明的 pack 根仍由 `product.process` 安装；pack 本身与其他工具包同契约，默认从
+根 `deeparche.toml [tools.<pack>]` 读取配置（`<pack>` = 该 pack 的
+`tool.toml [tool].name`，不是最终工具 public name）。scoped 视图只把该 pack
+自己的 `[tools.<pack>]` + `tool.toml [tool].config_requires` 交给
+`register(registry, *, work_dir, tools_config=None)`：
+
+```toml
+# channel.toml
+[channel]
+name = "my_channel"
+tools = "tools/packs"
+
+# tools/packs/echo/tool.toml
+[tool]
+name = "echo"
+tools = ["echo_send"]
+entry = "entry.py:register"
+
+# deeparche.toml —— 渠道 pack echo 的默认配置（与产品/用户/agent pack 同一契约）
+[tools.echo]
+timeout_s = 10
+```
+
+渠道实例/transport/display 等非工具配置仍归渠道自身
+（`ChannelContext.config` 或渠道目录），不迁入 `[tools]`；渠道若要完全自定义
+工具配置，可在 runtime 级显式传 `tools_config`（显式 dict 完全接管，不自动
+合并根 `[tools]`；本层不提供 channel.toml/config.toml 自动加载）。
 
 ## 1.1 注册的生效时机（**写盘 ≠ 立即生效**）
 
@@ -412,7 +445,7 @@ register_product_tools(registry, work_dir,
 - **统一信封** `{"schema", "updated_at", "data"}`——外层由策略写，`data` 你自己定
 - **默认不落盘**：未注入 / 会话未就绪 ⇒ 内存（`InMemoryStateStore`）；
   要持久化必须在**装配期登记取值器**（`register_tool_state(registry, "my_tool", getter)`）
-- **生命周期**：`/fork` **复制**（原会话保留）· `/sessions copy` 跨工作区**随会话一起走** ·
+- **生命周期**：`/sessions fork` **复制**（原会话保留）· `/sessions copy` 跨工作区**随会话一起走** ·
   `/sessions delete` 一并清除（**唯一**清理路径——`delete` 经会话产物集合收口）——
   实现见下方 §1.3（**你不需要写任何搬运代码**；嵌套子目录也会被携带）
 - **接线（谁负责把"当前会话"告诉工具面）**：**装配方**调
@@ -446,13 +479,13 @@ class MySidecar:
         return [(f"{session_id}.mine.json", p)] if p.is_file() else []
 
     def fork_rel(self, rel: str, old_sid: str, new_sid: str) -> str:
-        """`/fork` 时把 rel 里的旧会话标识换成新的——**只有你知道自己的命名**。"""
+        """`/sessions fork` 时把 rel 里的旧会话标识换成新的——**只有你知道自己的命名**。"""
         return new_sid + rel[len(old_sid):]
 
 register_sidecar(MySidecar())                # 装配期登记一次（同名覆盖 ⇒ 幂等）
 ```
 
-登记后自动生效，**三处生命周期代码零改动**：`/fork` 复制（原会话保留）·
+登记后自动生效，**三处生命周期代码零改动**：`/sessions fork` 复制（原会话保留）·
 `/sessions copy` 跨工作区随会话搬运（sha256 校验 + 不覆盖 + 失败回滚）·
 `/sessions delete` 一并清除。
 
@@ -745,7 +778,7 @@ S2（2026-11-30）：嵌套能力不再由父授予（无 `allow_nested`）—�
 使用与语义：
 
 - 模型经内置 `subagent` 工具调用（`subagent_type` = 声明类型名）；
-- **审批恒上浮**：子代理内确认请求回父层 `on_confirm`（同步执行同样生效）；
+- **审批恒上浮**：子代理内确认请求回父层 `on_approval`（同步执行同样生效）；
 - 管理工具族：`subagent_wait` / `subagent_status` / `subagent_cancel` /
   `subagent_session` / `subagent_list` / `subagent_cancel_all`；
 - 异步结果经后台容器取回（`drain_results`——`ProductRuntime`/CLI 已接线）。
@@ -796,38 +829,55 @@ S2（2026-11-30）：嵌套能力不再由父授予（无 `allow_nested`）—�
   完全隔离；**项目不需要是 git 仓库**——系统装有 git 即可）；
 - **自动轮次快照**：每轮对话结束自动记录（文件回退精确到轮）；
 - **命令**：`/checkpoint [名称]`、`/checkpoints`、
-  `/revert status | both [n|名称] | context [n|名称] | files [n|名称] | undo [n]`；
-  根 `/revert` 无参只显示栈状态/用法，**不执行回退**；
-- **错误与默认值（D 系列）**：`/revert` 的 0 轮/目标不存在与 `/revert undo` 的
-  非数字/负数/0 都是**用户错误**（`user_error`，exit 2），不中止 `--exec` batch；
-  target 缺省 1、undo 缺省 1（非法参数不静默降级）；
-- **显式模式**（2026-12-01——模式是第一 token，target/n 是第二 token）：
+  `/sessions revert status | undo [n|all] |
+  <context|both|files> event <user_event_id> | turn <n> | checkpoint <label>`
+  （scope 必须显式且在最前；旧顺序不解析；event 只接受 user turn start）；
+  `/sessions revert` 根无参只显示栈状态/用法，**不执行回退**；
+- **错误与默认值（D 系列）**：`/sessions revert` 的 0 轮/目标不存在与
+  `/sessions revert undo` 的非数字/负数/0 都是**用户错误**（`user_error`，
+  exit 2），不中止 `--exec` batch；target 缺省由 `turn 1`/`event` 指定、
+  undo 缺省 1（非法参数不静默降级）；目标解析顺序 =
+  会话激活→存在→可见→user turn start；event target 稳定 code =
+  `target_not_found` / `target_not_visible` / `target_not_user_turn`
+  （assistant/tool/control 不静默映射）；checkpoint 是独立保存点，
+  不参与 user-only target 改造；
+- **scope**（2026-12-06——与 event/turn/checkpoint 目标组合）：
   - `both` = **文件与对话都回滚**；
   - `context` = 只回退**对话**（截断可见上下文）——**工作区文件不动**；
   - `files` = 只回滚**文件**——**对话保留**（"改错了但分析/经验有效"时用）；
   - `undo` = 按栈条目 scope 撤销最近 N 次：`both`=文件+上下文+replay、
     `context-only`=仅上下文+replay、`files-only`=仅文件（**不写 `sys_branch`、
-    不清窗口、不 replay 上下文**）；
-  - 旧 `--context-only`/`--files-only` 与独立 `/revert-undo` **已删除**，
-    零兼容（不可用即 fail-visible）；
+    不清窗口、不 replay 上下文**）；空栈 no-op（`performed=False`）；
+  - 旧 `/revert`、`--context-only`/`--files-only` 与独立 `/revert-undo`
+    **已删除**，零兼容（不可用即 fail-visible）；
   - ⚠ `files` 后对话仍记着"改过某文件"而工作区已回滚 ⇒ 后续模型可能
     基于失效记忆断言文件内容（它通常会重新读文件，但非必然；不做自动 resync）；
   - ⚠ `context` 后发新消息会**永久丢弃**那段对话（软回退转物理截断），
     而文件保持已改 ⇒ 那批变更**再也无法经 undo 撤销**（只能 git/手动）；
-- **语义**：软回退——`/revert` 只隐藏消息（发新消息才永久化）；文件
-  **只恢复 agent 改过的**（用户自己的修改不受影响）；`/revert undo`
+- **语义**：软回退——`/sessions revert` 只隐藏消息（发新消息才永久化）；文件
+  **只恢复 agent 改过的**（用户自己的修改不受影响）；`/sessions revert undo`
   逐轮恢复**实际做过的那一边**（`context-only` 的条目只恢复对话、
   `files-only` 的条目只恢复文件——栈条目自证，无需版本区分）；
 - **事件（B3）**：回滚与 durable 分支是**同一个逻辑操作**，只写一条
-  `sys_branch`（`branch_id/target_event_id/target_seq/source_window_id/
-  branch_head_event_id/reason`），一次 critical append；不再写
-  `sys_revert` 第二事件。旧 `sys_revert`/旧 `revert_event_id` 数据
-  fail-visible（删除或重建，不迁移/不双读）。`sys_branch` 同时承担
-  模型/展示的 revert 投影与 resume 分支坐标；目标之后的 hidden 事件不复活；
+  `sys_branch`（必填 `branch_id/target_event_id/target_seq/source_window_id/
+  branch_head_event_id/reason`，可选 `target_user_event_id/target_user_seq`），
+  一次 critical append；不再写 `sys_revert` 第二事件。字段语义：
+  `target_event_id/target_seq` = 实际 cut boundary（最后保留事件，供投影与
+  分支重建）；`target_user_event_id/target_user_seq` = selected user turn
+  start（仅 event/turn 回退写入；checkpoint/undo 为 None/0）。旧 branch 缺
+  selected 字段仍按 `target_event_id` 投影，不迁移、不伪造。旧
+  `sys_revert`/旧 `revert_event_id` 数据 fail-visible（删除或重建，不迁移/
+  不双读）。`sys_branch` 同时承担模型/展示的 revert 投影与 resume 分支坐标；
+  目标之后的 hidden 事件不复活；
 - **前端接入**（命令面）：先 `att = ProductRuntime.attach("controller")`，再
-  `ProductRuntime.execute_command(att.attachment_id, "/revert both 1")`，完成后
-  `detach(att.attachment_id)`；`confirm` 是确认回调（缺省恒拒绝，非交互环境
-  不会静默回滚）。
+  `ProductRuntime.execute_command(att.attachment_id, "/sessions revert both turn 1")`，
+  完成后 `detach(att.attachment_id)`；`confirm` 是确认回调（缺省恒拒绝，非交互
+  环境不会静默回滚）。结构化 API 走 `revert_plan`/`revert_commit`/
+  `revert_undo`（同一 `SessionBranchService`）。
+- **fork**（2026-12-06）：`/sessions fork [event <user_event_id>]` 只复制对话
+  前缀到新 session journal，不操作工作区文件；`/sessions fork` 无参 = 当前头；
+  event 目标只接受 user turn start，目标 user event 不进入新分支；
+  assistant/tool/control 一律拒绝（`target_not_user_turn`，不静默映射）。
 
 ### 持久注入（persistent——D1）
 
@@ -867,7 +917,7 @@ def my_tool(..., dump_dir: str | None = None, budget: int = 20000) -> str:
 | 工具包 / hooks / 预设 / 权限 / Skills / MCP | 稳定 | 破坏性变更走 minor + 版本注释 |
 | 工具输出落盘（`store_preview`/`store_output`/`ToolLimits`） | 稳定 | 同上 |
 | 子代理（预设 `mode="all"` / `[subagent]`） | 稳定 | 同上 |
-| 检查点与回滚（`/checkpoint` `/revert`） | 稳定 | 同上 |
+| 检查点与回滚（`/checkpoint` `/sessions revert`） | 稳定 | 同上 |
 | 命令注册（CommandDef/CommandContext） | 稳定 | 同上 |
 | ProductRuntime / Agent / AssemblyConfig / assemble_session / ProductSessionAssembler | 稳定 | 同上；Tier 2 三符号在 `deeparche.product` 与 `deeparche.product.api` 同一导出口径 |
 | `product.orch.*` / `product.tools.*` / `product.cli.*` | 内部 | 不承诺——经 product / product.api 公共面 |

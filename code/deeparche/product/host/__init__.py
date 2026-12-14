@@ -1,20 +1,28 @@
-"""产品进程组合根：渠道宿主的选项中立化、生命周期与启动。
+"""低层运行时宿主：`HarnessHost`（进程级 session 生命周期协调器）。
 
-- `options.py`：`ChannelHostOptions`（中性输入，不依赖 argparse）；
-- `lifecycle.py`：`ChannelHostLifecycle` / `ChannelInterruptSupervisor`；
-- `runtime_host.py`：`launch_host(options, registry=...)`。
+- `harness_host.py`：`HarnessHost`（registry / writer lease / generation，
+  单源复用 `product.api.owner.RuntimeOwner`）。
 
-边界：本包可 import `product.api` / `product.channels`，不 import
-`product.cli`；`product.api` / `product.channels` 不 import 本包。
+边界（DEC-000126 D6）：本包只保留低层运行时宿主，只被
+`product.harness` 使用；渠道启动、选项、生命周期与中断收口属于
+`product.process`。本包不 import `product.cli` / `product.process`；
+`product.api` / `product.channels` 不 import 本包。
 """
 
-from .lifecycle import ChannelHostLifecycle, ChannelInterruptSupervisor
-from .options import ChannelHostOptions
-from .runtime_host import launch_host
+from .harness_host import (
+    HarnessHost,
+    OpenResult,
+    WriterHeld,
+    WriterLease,
+    WriterLeaseError,
+    WriterLeaseMismatch,
+)
 
 __all__ = [
-    "ChannelHostLifecycle",
-    "ChannelHostOptions",
-    "ChannelInterruptSupervisor",
-    "launch_host",
+    "HarnessHost",
+    "OpenResult",
+    "WriterHeld",
+    "WriterLease",
+    "WriterLeaseError",
+    "WriterLeaseMismatch",
 ]

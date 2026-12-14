@@ -148,12 +148,18 @@ def cmd_agent(ctx: CommandContext, arg: str) -> CommandResult:
                 sampling=merged)
             apply_to_components(ctx.components, st, presets=ctx.cost_presets,
                                 media_exts=ctx.media_exts)
+            # PLAN-000425：先定稿 agent 再 persist=True——否则本次采样分支
+            # 落盘的是旧 agent（命令末尾还会统一 save_session）。
+            ctx.session.checkpoint["agent"] = new_preset.name
             write_command_state(ctx, st, persist=True)
             for _note in st.notes:
                 ctx.emit(f"  {_note}", L_WARN)
     ctx.agent_prompt_text = new_prompt
     ctx.start_preset = new_preset
     ctx.session.checkpoint["agent"] = new_preset.name
+    # PLAN-000425：命令级 durability——切换成功即落盘（与 /thinking 同入口），
+    # 否则不发新消息直接退出后 resume 仍回到旧 agent。
+    save_session(ctx)
     ctx.emit(f"  agent: {new_preset.name}（{new_preset.description}）", L_OK)
     ctx.emit(f"  提示词: system identity（原位重建）"
              f" | tools: {len(new_tools.names)} 个", L_DIM)

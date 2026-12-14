@@ -3,7 +3,8 @@
 语义
 ----
 - 一个 session 同一时刻只允许一个**可写** owner；
-- 锁由 OS 持有（Windows ``msvcrt.locking`` / macOS·Linux ``fcntl.flock``），
+- 锁由 OS 持有（Windows ``msvcrt.locking`` / macOS·Linux ``fcntl.flock``；
+  OS 原语单源 = ``core/file_lock.py``，输入历史共用），
   进程退出/句柄关闭由 OS 自动释放——**不以锁文件是否存在判断占用**；
 - 锁目录与 writer 元数据集中在 ``sessions/.locks/<safe-sid>/``：
   ``writer.lock``（OS 锁文件）与 ``writer.json``（诊断元数据），**不进入**
@@ -31,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from deeparche.core.atomic import replace_with_retry
+from deeparche.core.file_lock import ensure_lock_byte, try_lock, unlock
 
 __all__ = [
     "SessionBusy", "SessionLeaseError", "SessionLeaseLost",
@@ -194,50 +196,6 @@ def _write_owner(path: Path, owner: LeaseOwner) -> None:
                       RuntimeWarning, stacklevel=2)
 
 
-def _ensure_lock_byte(fh) -> None:
-    """Windows/Unix 锁都需要至少 1 字节可锁区域。"""
-    fh.seek(0, os.SEEK_END)
-    if fh.tell() == 0:
-        fh.write(b"\0")
-        fh.flush()
-
-
-def _lock(fh, *, nonblocking: bool) -> bool:
-    """尝试获取 OS 排它锁；返回 True=成功 / False=被占用。"""
-    if os.name == "nt":
-        import msvcrt
-        fh.seek(0)
-        mode = msvcrt.LK_NBLCK if nonblocking else msvcrt.LK_LOCK
-        try:
-            msvcrt.locking(fh.fileno(), mode, 1)
-            return True
-        except OSError:
-            return False
-    import fcntl
-    flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
-    try:
-        fcntl.flock(fh.fileno(), flags)
-        return True
-    except BlockingIOError:
-        return False
-    except OSError as exc:
-        # EAGAIN/EACCES 等占用类错误按 busy；其他错误（磁盘/描述符）向上抛。
-        import errno
-        if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
-            return False
-        raise
-
-
-def _unlock(fh) -> None:
-    if os.name == "nt":
-        import msvcrt
-        fh.seek(0)
-        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-        return
-    import fcntl
-    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-
-
 class SessionLease:
     """一个 session 的 writable OS 租约（持有到 release/进程退出）。"""
 
@@ -266,8 +224,8 @@ class SessionLease:
             raise SessionLeaseError(
                 f"无法打开会话锁文件（{sid}）：{exc}") from exc
         try:
-            _ensure_lock_byte(fh)
-            if not _lock(fh, nonblocking=nonblocking):
+            ensure_lock_byte(fh)
+            if not try_lock(fh, nonblocking=nonblocking):
                 fh.close()
                 raise SessionBusy(sid, read_owner(root, sid))
         except SessionBusy:
@@ -309,7 +267,7 @@ class SessionLease:
             host=socket.gethostname(), started_at=time.time(),
             writer_epoch=epoch, released=True))
         try:
-            _unlock(fh)
+            unlock(fh)
         finally:
             fh.close()
 
@@ -338,9 +296,9 @@ def lease_is_held(sessions_dir: str | Path, session_id: str) -> bool:
         if fh.tell() == 0:
             return False                 # 无锁区域 ⇒ 不可能被持有
         fh.seek(0)
-        if not _lock(fh, nonblocking=True):
+        if not try_lock(fh, nonblocking=True):
             return True
-        _unlock(fh)
+        unlock(fh)
         return False
     except OSError:
         return False

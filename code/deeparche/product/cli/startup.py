@@ -43,7 +43,6 @@ import shutil
 import sys
 from dataclasses import dataclass
 from functools import lru_cache
-from pathlib import Path
 from typing import Any
 
 from wcwidth import wcswidth
@@ -311,23 +310,28 @@ def print_startup(report: StartupReport, *, density: str = "normal",
 # ============================================================
 
 def _config_rows(work_dir: str, trust_paths: tuple[Any, ...]) -> tuple[Row, ...]:
-    """CONFIG 分区：来源层 / 各层状态 / 信任摘要（数据来自 config/workspaces）。"""
-    from deeparche.product.orch.workspaces import config_paths
+    """CONFIG 分区：来源层 / 各层状态 / 信任摘要（harness 投影单源）。
 
+    各层根目录/存在性取自 Harness 投影的 `trust_paths`（= `config_paths`
+    同源数据）；生效层 = 首个"有任一配置文件"的层（本地级 > 用户级）——
+    与来源判定同一优先级，不重新读盘、不新增第二配置源。
+    """
     rows: list[Row] = [Row("Priority", "local > user · highest existing wins")]
-    # 来源层判定单源（config.resolve_config_source）——用 config_paths 的 tier 映射，
-    # 不在这里重新猜层名。
-    from deeparche.product.orch.config import resolve_config_source
-    src = resolve_config_source(work_dir)
-
+    tiers: list[str] = []
+    for cp in trust_paths:
+        if cp.tier not in tiers:
+            tiers.append(cp.tier)
+    active_tier = next(
+        (tier for tier in tiers
+         if any(cp.exists for cp in trust_paths if cp.tier == tier)), "")
     by_tier: dict[str, list[Any]] = {}
-    for cp in config_paths(work_dir):
+    for cp in trust_paths:
         by_tier.setdefault(cp.tier, []).append(cp)
     for tier, label in (("本地级", "local"), ("用户级", "user")):
         cps = by_tier.get(tier) or []
         if not cps:
             continue
-        active = tier == src.label
+        active = tier == active_tier
         exists = any(cp.exists for cp in cps)
         status = "active" if active else ("inactive" if exists else "absent")
         rows.append(Row(label, f"{status:<9}{cps[0].root}",
@@ -336,10 +340,6 @@ def _config_rows(work_dir: str, trust_paths: tuple[Any, ...]) -> tuple[Row, ...]
     # 信任摘要（数据 = TrustDecision.paths；不是重新判定）
     tier_en = {"本地级": "local", "用户级": "user"}
     kind_en = {"配置": "config", "权限": "permission", ".env": ".env"}
-    tiers: list[str] = []
-    for cp in trust_paths:
-        if cp.tier not in tiers:
-            tiers.append(cp.tier)
     for i, tier in enumerate(tiers):
         cps = [cp for cp in trust_paths if cp.tier == tier]
         marks = " · ".join(
@@ -361,7 +361,7 @@ def snapshot_unavailable_notice(reason: str) -> tuple[str, str]:
     return (
         "⚠ 快照不可用（本会话）\n"
         "    快照基线未建立。\n"
-        "    /checkpoint /revert 不可用；会话继续。\n"
+        "    /checkpoint /sessions revert 不可用；会话继续。\n"
         "    可调整 [snapshot] 的预算、超时或排除规则，或禁用快照。",
         "warn",
     )

@@ -81,20 +81,23 @@ def run_cli_supervisor(args: Any, argv: list[str], work_dir: str,
               file=sys.stderr)
         return 2
 
-    # 父进程先用同一信任决策 fail-fast，避免 child 在非交互 trust gate
-    # 退出后只显示成 crash/heartbeat_timeout。授权必须仍是显式动作。
-    from deeparche.product.orch.workspaces import (
-        normalize_path, require_trusted)
+    # 父进程先用同一信任投影 fail-fast（Harness workspace.trust 单源），
+    # 避免 child 在非交互 trust gate 退出后只显示成 crash/heartbeat_timeout。
+    from deeparche.product.cli.control import CliControl
     allow_val = str(getattr(args, "allow_workdir", None) or "").strip()
-    allow_flag = bool(allow_val
-                      and normalize_path(allow_val) == normalize_path(work_dir))
-    decision = require_trusted(work_dir, interactive=False,
-                               allow_flag=allow_flag)
-    if not decision.allowed:
+    allow_flag = bool(
+        allow_val
+        and os.path.normcase(os.path.realpath(os.path.abspath(allow_val)))
+        == os.path.normcase(os.path.realpath(os.path.abspath(work_dir))))
+    control = CliControl(work_dir)
+    try:
+        info = control.trust(work_dir)
+    finally:
+        control.close()
+    if not info.trusted and not allow_flag:
         print(f"Error: 未登记工作区，拒绝 --supervise 启动：{work_dir}",
               file=sys.stderr)
-        if decision.fix_hint:
-            print(f"  {decision.fix_hint}", file=sys.stderr)
+        print(f'  --allow-workdir "{work_dir}"', file=sys.stderr)
         return 3
 
     # F25C：调参只来自 [supervisor]；非法配置在 spawn 前 fail-visible。

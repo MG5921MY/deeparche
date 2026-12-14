@@ -1,9 +1,11 @@
 """
 SystemModelCallService —— 通道 C 唯一入口（批 S1 2026-09-23）。
 
-定位：**产品替系统问模型**（审批决策 / 命名 / 摘要…）——单次、无状态、**强制
-JSON**、独立成本行。**不是工具**：不进 ToolRegistry / `list_schemas`（模型不可见；
-守卫有测试）；主模型不得「调用 reviewer 工具」。
+定位：**产品替系统问模型**（审批决策 / 命名 / 摘要…）——单次、无状态、
+输出契约按 Spec（`output_mode`：`json` 默认 / `text`）、独立成本行。
+`json` 模式非法输出 → Spec fallback；`text` 模式直接消费文本，**不**解析
+JSON、不做 JSON fallback。**不是工具**：不进 ToolRegistry / `list_schemas`
+（模型不可见；守卫有测试）；主模型不得「调用 reviewer 工具」。
 
 配置（S0 §配置可发现性）：
 
@@ -44,6 +46,7 @@ from deeparche.orch.providers import (
     api_key_hint,
     resolve_api_key,
 )
+from deeparche.orch.session_lock import SessionLeaseLost
 from deeparche.product.orch.model_calls.parsers import (
     fallback_value,
     parse_json_output,
@@ -59,6 +62,7 @@ from deeparche.product.orch.model_calls.spec import (
 from deeparche.core.compaction import (  # noqa: E402
     DEFAULT_NO_RESPONSE_TIMEOUT_S,
     collect_stream,
+    summary_output_budget,
 )
 
 
@@ -74,6 +78,10 @@ class InvokeResult:
     model: str = ""
     usage: Any = None
     error: str = ""                   # 失败原因（可见——不回显密钥）
+    #: 本次流式调用的完成原因（PLAN-000428 C3：text 输出必须能识别截断）。
+    finish_reason: str = ""
+    #: 流中出现的工具调用（text 契约不接受；摘要输出验证用）。
+    tool_calls: Any = None
 
 
 @dataclass
@@ -265,7 +273,10 @@ class SystemModelCallService:
     # ------------------------------------------------------------------
 
     def invoke(self, name: str, **fields: Any) -> Any:
-        """通道 C 调用（返回解析后的 JSON 值；失败 → Spec.fallback 保守返回）。"""
+        """通道 C 调用（json 模式返回解析后的 JSON；text 模式返回文本）。
+
+        失败 → Spec.fallback 保守返回。
+        """
         return self.invoke_detailed(name, **fields).value
 
     def invoke_detailed(self, name: str, *, session: dict | None = None,
@@ -295,13 +306,23 @@ class SystemModelCallService:
                        and session.get("messages"))
         affinity_key = self._affinity_key(spec, _inject)
 
-        runtime = self._runtime_for(spec, cfg, affinity_key=affinity_key)
-        if runtime.unavailable:
-            return _fail(runtime.unavailable)
         try:
             prompt = self._render_prompt(spec, cfg, fields, isolated=not _inject)
         except SpecError as exc:
             return _fail(str(exc))
+        # 传输层重试（PLAN-000428 C1）：仅 `retry_transport=True` 的 Spec 把
+        # 有效 `max_retries` 下发给本次流式请求。既有调用（title/reviewer）
+        # 保持"带 inactivity timeout ⇒ SDK 请求级重试 0"的原语义。
+        # `_build_clients` 已校验过同一配置，这里复用同一解析函数取值。
+        _retry_override = (
+            self._resolve_limits(spec, cfg)[2] if spec.retry_transport else None)
+        # PLAN-000428 C3：text 输出（摘要）的输出预算按**实际输入**与
+        # 目标模型 context_window 推导（core 单源，product 不自算 token）；
+        # json 契约不改变。
+        runtime = self._runtime_for(
+            spec, cfg, affinity_key=affinity_key, input_text=prompt)
+        if runtime.unavailable:
+            return _fail(runtime.unavailable)
         if _inject:
             # D1：注入式——复用会话真前缀（**不得**把历史渲染成单块文本）
             messages = list(session["messages"]) + [
@@ -316,7 +337,10 @@ class SystemModelCallService:
                                 f"[model_calls.{spec.name}] 未提供会话前缀"
                                 "——回退隔离式请求（前缀缓存不命中）")
             messages = [{"role": "user", "content": prompt}]
-            tools = None
+            # 隔离请求**不暴露任何工具**（PLAN-000428 C1）：显式 `[]` 与
+            # `None` 在协议层等价（`if tools:`），但 `[]` 让"无工具"成为
+            # 可断言契约（摘要器不得看到主会话工具面）。
+            tools = []
 
         last_error = ""
         for target, llm in runtime.targets:
@@ -333,6 +357,15 @@ class SystemModelCallService:
                             "spec": spec.name,
                             "max_tokens": getattr(spec, "max_tokens", None),
                         })
+                except SessionLeaseLost as exc:
+                    # title 是 best-effort 派生：旧会话 lease 已释放时连请求事实
+                    # 都无法落盘 ⇒ 静默跳过（保留旧 title/名，不跨会话写）。
+                    if spec.name == "title":
+                        return InvokeResult(
+                            name=spec.name, value=fallback, ok=False,
+                            fallback_used=True,
+                            error=f"旧写者跳过: {exc}")
+                    return _fail(f"请求意图落盘失败，已中止发送: {exc}")
                 except Exception as exc:  # noqa: BLE001
                     return _fail(f"请求意图落盘失败，已中止发送: {exc}")
             self._step += 1
@@ -340,10 +373,22 @@ class SystemModelCallService:
                 # 0.44.4 CMP-2B：侧调用统一走流式 + inactivity 门槛
                 # （每收到任意 token/数据块重置；传输层同值 read timeout）。
                 # 无 detached future：异常在调用线程传播，finally 关闭流。
+                # C1：`_retry_override` 仅 summarize 有值——无输出/网络失败
+                # 由传输层按 Spec.max_retries 重试；其余 Spec 不传此参数，
+                # 保持既有"timeout ⇒ 0 重试"语义。
+                _stream_kwargs: dict[str, Any] = {
+                    "no_response_timeout_s": runtime.no_response_timeout_s}
+                if _retry_override is not None:
+                    _stream_kwargs["max_retries"] = _retry_override
+                if spec.output_mode == "text":
+                    # C3：未知 adapter 事件不静默吞掉（摘要 text 契约）。
+                    _stream_kwargs["strict_events"] = True
+                _unknown_types: list[str] = []
                 text, _calls, usage, _reasoning, _finish = collect_stream(
-                    llm.stream(
-                        messages, tools=tools,
-                        no_response_timeout_s=runtime.no_response_timeout_s))
+                    llm.stream(messages, tools=tools, **_stream_kwargs),
+                    reject_unknown_types=(spec.output_mode == "text"),
+                    unknown_types=(_unknown_types
+                                   if spec.output_mode == "text" else None))
             except Exception as exc:  # noqa: BLE001 —— 失败可见 + 保守返回
                 last_error = f"{target['id']}: {type(exc).__name__}: {exc}"
                 warnings.warn(f"[model_calls.{spec.name}] 调用失败（{last_error}）",
@@ -357,10 +402,54 @@ class SystemModelCallService:
                         name=spec.name, model=str(target.get("model") or ""),
                         provider=str(target.get("id") or ""), usage=usage,
                         cost_line=_cost_line)
+                except SessionLeaseLost as exc:
+                    # F3（PLAN-000422 T3）：title / 辅助模型结果是 best-effort
+                    # 派生——旧会话收口/切换后 lease 已释放 ⇒ 不写旧 journal、
+                    # 不 RuntimeWarning。title 直接按 Spec fallback 跳过（保留
+                    # 旧 title/名；绝不跨会话写）；其他 Spec 的结果仍可消费，
+                    # 仅结果事实事件跳过。critical 命令审计不走本分支。
+                    if spec.name == "title":
+                        return InvokeResult(
+                            name=spec.name, value=fallback, ok=False,
+                            fallback_used=True, provider=target["id"],
+                            model=target["model"], usage=usage,
+                            error=f"旧写者跳过: {exc}")
                 except Exception as exc:  # noqa: BLE001
                     warnings.warn(
                         f"[model_calls.{spec.name}] 结果事件落盘失败: {exc}",
                         RuntimeWarning, stacklevel=3)
+            # 输出契约（`output_mode`）：
+            # - text：直接返回文本（压缩摘要）。不 parse JSON、不做 JSON
+            #   fallback、不做语义重试——空/纯空白即语义失败，返回 fallback
+            #   并立即结束（不会向同一目标再发一次请求）。
+            # - json：既有契约（title/reviewer 不改变）。
+            if spec.output_mode == "text":
+                value = text.strip()
+                if not value:
+                    return _fail(
+                        f"输出为空（text 契约；{target['id']}）")
+                # PLAN-000428 C3：toolCall/未知流内容不属于 text 摘要契约；
+                # 截断/过滤不冒充完整输出（不截断、不切换备用目标——语义失败）。
+                if _unknown_types:
+                    return _fail(
+                        "输出包含未知流事件类型 "
+                        f"{_unknown_types!r}（text 契约不接受；"
+                        f"{target['id']}）")
+                if _calls:
+                    return _fail(
+                        f"输出包含 toolCall（text 契约不接受；{target['id']}）")
+                reason = str(_finish or "").strip().lower()
+                if reason in ("length", "max_tokens", "content_filter",
+                              "tool_calls"):
+                    return _fail(
+                        f"输出未完整结束（finish_reason={reason!r}；"
+                        f"{target['id']}）——不截断冒充成功")
+                self._audit(spec, cfg, fields, value, target["id"])
+                return InvokeResult(name=spec.name, value=value, ok=True,
+                                    provider=target["id"],
+                                    model=target["model"], usage=usage,
+                                    finish_reason=str(_finish or ""),
+                                    tool_calls=_calls)
             parsed = parse_json_output(spec, text)
             if parsed is None:
                 return _fail(
@@ -369,7 +458,9 @@ class SystemModelCallService:
             self._audit(spec, cfg, fields, parsed, target["id"])
             return InvokeResult(name=spec.name, value=parsed, ok=True,
                                 provider=target["id"], model=target["model"],
-                                usage=usage)
+                                usage=usage,
+                                finish_reason=str(_finish or ""),
+                                tool_calls=_calls)
         return _fail(f"全部目标失败（{last_error or '无可用目标'}）")
 
     # ------------------------------------------------------------------
@@ -390,8 +481,26 @@ class SystemModelCallService:
         return str(cfg.get("provider") or spec.provider
                    or self.fallback_id()).strip()
 
+    def model_limits(self, name: str) -> dict:
+        """该 Spec 目标模型的预算配置（`context_window`/`max_output_tokens`）。
+
+        PLAN-000428 C2：摘要输入预算由目标模型上下文决定（不是固定字符
+        截断）。本方法只读配置链（不建客户端、不碰网络/凭证）；解析失败
+        返回 `{}`——预算推导失败不得阻断摘要调用本身。
+        """
+        spec = self.spec(name)
+        cfg = self.call_config(name)
+        try:
+            targets = self._resolve_targets(spec, cfg)
+        except Exception:  # noqa: BLE001 —— 预算推导是可选诊断
+            return {}
+        if not targets:
+            return {}
+        return dict(targets[0].get("mcfg") or {})
+
     def _runtime_for(self, spec: ModelCallSpec, cfg: dict,
-                     *, affinity_key: str = "") -> _SpecRuntime:
+                     *, affinity_key: str = "",
+                     input_text: str = "") -> _SpecRuntime:
         """构造本次调用的目标与客户端——**每次重新解析，不缓存**。
 
         2026-10-20 装配链审计 **F8**：此前按 spec 名缓存 `_SpecRuntime`（`_runtimes`），
@@ -413,7 +522,8 @@ class SystemModelCallService:
             return runtime
         (runtime.targets, runtime.unavailable,
          runtime.no_response_timeout_s) = self._build_clients(
-            spec, cfg, targets, affinity_key=affinity_key)
+            spec, cfg, targets, affinity_key=affinity_key,
+            input_text=input_text)
         return runtime
 
     def _resolve_targets(self, spec: ModelCallSpec, cfg: dict) -> list[dict]:
@@ -512,7 +622,8 @@ class SystemModelCallService:
 
     def _build_clients(self, spec: ModelCallSpec, cfg: dict,
                        targets: list[dict], *,
-                       affinity_key: str = "") -> tuple[list, str, float]:
+                       affinity_key: str = "",
+                       input_text: str = "") -> tuple[list, str, float]:
         from deeparche.orch.providers import (
             ThinkingConfig, build_llm_client, resolve_headers,
             resolve_request_extensions)
@@ -524,6 +635,7 @@ class SystemModelCallService:
                             else DEFAULT_NO_RESPONSE_TIMEOUT_S)
         clients: list = []
         missing: list[str] = []
+        budget_error = ""
         for t in targets:
             # 凭证：`spec.api_key` 经统一解析（配置加载出口）**已是终值**——
             # 直接取用，不再经"环境变量名"中介（2026-10-15）。
@@ -540,6 +652,21 @@ class SystemModelCallService:
             # ① 输出上限：显式 `max_tokens` > **目标模型配置** > 不传（端点默认）
             out_limit = (max_tokens if max_tokens is not None
                          else mcfg.get("max_output_tokens"))
+            # PLAN-000428 C3：text 输出（摘要）预算 =
+            #   min(model_max_output, context_window - estimated_input
+            #       - 安全余量)
+            # 不设固定 4K、不做生成后截断；上下文放不下即 fail-closed。
+            # json 契约（title/reviewer）保持原输出上限语义。
+            if spec.output_mode == "text" and input_text:
+                out_limit = summary_output_budget(
+                    context_window=int(mcfg.get("context_window") or 0),
+                    output_cap=out_limit,
+                    input_text=input_text)
+                if out_limit == 0:
+                    budget_error = (
+                        "上下文预算不足：输入 + 安全余量 >= context_window"
+                        f"（model_calls.{spec.name}）——不截断摘要，fail-closed")
+                    continue
             # ② 思考：显式 > Spec 显式 > **目标模型配置**（与对话同源——不再发明）
             think = cfg.get("thinking")
             if think is None:
@@ -581,8 +708,14 @@ class SystemModelCallService:
                 max_retries=max_retries,      # 请求级重试；no-response 流会覆盖为 0
             )))
         if not clients:
+            if budget_error:
+                return [], budget_error, no_response
             return [], (f"缺少凭证（环境变量: {', '.join(missing) or '无目标'}）"
                         f"——见 model_calls.{spec.name}.api_key"), no_response
+        if budget_error:
+            # 部分目标因预算被跳过（如主目标上下文不足）：可见告警；其余目标
+            # 仍可正常调用（不把一处配置问题扩大成全部失败）。
+            self._warn_once(spec.name, "output-budget", budget_error)
         return clients, "", no_response
 
     def validate(self, name: str) -> None:

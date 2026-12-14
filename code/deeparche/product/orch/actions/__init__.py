@@ -47,7 +47,7 @@ from deeparche.product.orch.actions.helpers import (
     fmt_session_time,
 )
 from deeparche.product.orch.actions.revert import (
-    cmd_revert,
+    cmd_sessions_revert,
 )
 from deeparche.product.orch.actions.runtime import (  # 2026-10-02：/sandbox /cancel（运行控制域）
     cmd_cancel,
@@ -61,7 +61,7 @@ from deeparche.product.orch.actions.session import (
     cmd_config,
     cmd_cost,
     cmd_diff,
-    cmd_fork,
+    cmd_sessions_fork,
     cmd_cost_display,
     cmd_max_turns,
     cmd_verbose,
@@ -95,7 +95,7 @@ __all__ = [
     "cmd_config",
     "cmd_cost",
     "cmd_diff",
-    "cmd_fork",
+    "cmd_sessions_fork",
     "cmd_cost_display",
     "cmd_max_turns",
     "cmd_verbose",
@@ -104,7 +104,7 @@ __all__ = [
     "cmd_new",
     "cmd_provider",
     "cmd_resume",
-    "cmd_revert",
+    "cmd_sessions_revert",
     "cmd_save",
     "cmd_sessions",
     "cmd_thinking",

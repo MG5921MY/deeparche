@@ -1517,7 +1517,7 @@ def test_skills_command_subcommands():
 
 
 def test_fork_keeps_compaction_policy():
-    """0.43.1 P1-1：/fork 复用同一 loop/context，不误换 compaction。"""
+    """0.43.1 P1-1：/sessions fork 复用同一 loop，不误换 compaction。"""
     work = tempfile.mkdtemp(prefix="fork_comp_")
     try:
         ctx = make_ctx(work)
@@ -1527,15 +1527,15 @@ def test_fork_keeps_compaction_policy():
         ctx.emit = lambda t, l="info": feedback.append(t)
         reg = ToolRegistry()
         register_commands(reg)
-        reg.find_command("/fork").handler(ctx, "")
-        assert ctx.loop is old_loop, "/fork 不得替换 loop"
+        reg.find_command("/sessions").handler(ctx, "fork")
+        assert ctx.loop is old_loop, "/sessions fork 不得替换 loop"
         assert ctx.components.compaction is old_policy, \
-            "/fork 不得新建/切换 compaction policy"
+            "/sessions fork 不得新建/切换 compaction policy"
         assert ctx.components.loop is old_loop
         assert any("已分叉新会话" in f for f in feedback), feedback
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    print("✅ /fork 保持同一 loop/compaction policy")
+    print("✅ /sessions fork 保持同一 loop/compaction policy")
 
 
 def test_revert_hierarchy_modes():
@@ -1552,7 +1552,7 @@ def test_revert_hierarchy_modes():
     if _sh.which("git") is None:
         print("  [跳过] git 不可用")
         return
-    from deeparche.product.orch.actions.revert import cmd_revert
+    from deeparche.product.orch.actions.revert import cmd_sessions_revert
     from deeparche.product.orch.revert import record_turn_snapshot
 
     def scenario():
@@ -1591,7 +1591,7 @@ def test_revert_hierarchy_modes():
 
     # ① context：文件不动 + 对话截断 + 如实文案
     work, ctx, out = scenario()
-    res = cmd_revert(ctx, "context 1")
+    res = cmd_sessions_revert(ctx, "context turn 1")
     text = "\n".join(out)
     assert res.ok, res
     assert _read(work) == "changed", f"context 不得动文件：{_read(work)!r}"
@@ -1604,7 +1604,7 @@ def test_revert_hierarchy_modes():
     # ② files：对话不动 + 文件回滚 + 如实文案
     work, ctx, out = scenario()
     before = list(ctx.context.turns)
-    res = cmd_revert(ctx, "files 1")
+    res = cmd_sessions_revert(ctx, "files turn 1")
     text = "\n".join(out)
     assert res.ok, res
     assert _read(work) is None, "files 应回滚文件（回到会话起点=删除）"
@@ -1616,7 +1616,7 @@ def test_revert_hierarchy_modes():
 
     # ③ both（target 缺省 = 1）：两者都做 + 既有文案
     work, ctx, out = scenario()
-    res = cmd_revert(ctx, "both")
+    res = cmd_sessions_revert(ctx, "both turn 1")
     text = "\n".join(out)
     assert res.ok, res
     assert _read(work) is None, "both 应回滚文件"
@@ -1626,10 +1626,10 @@ def test_revert_hierarchy_modes():
     assert "可撤销：执行后栈" in text, text
     _sh.rmtree(work, ignore_errors=True)
 
-    # ④ 根 /revert 无参 & status：只读，不执行回退；status 字段齐全
+    # ④ 根 /sessions revert 无参 & status：只读，不执行回退；status 字段齐全
     work, ctx, out = scenario()
     turns_before = list(ctx.context.turns)
-    res = cmd_revert(ctx, "")
+    res = cmd_sessions_revert(ctx, "")
     text = "\n".join(out)
     assert res.ok, res
     assert "回退栈" in text and "用法" in text, text
@@ -1637,11 +1637,11 @@ def test_revert_hierarchy_modes():
         "根 /revert 不得压栈/回退"
     assert list(ctx.context.turns) == turns_before and _read(work) == "changed"
     out.clear()
-    cmd_revert(ctx, "files 1")            # 造一条栈，供 status 只读显示
+    cmd_sessions_revert(ctx, "files turn 1")            # 造一条栈，供 status 只读显示
     stack_before = [dict(e) for e in ctx.session.checkpoint["revert_stack"]]
     turns_before = list(ctx.context.turns)
     out.clear()
-    res = cmd_revert(ctx, "status")
+    res = cmd_sessions_revert(ctx, "status")
     text = "\n".join(out)
     assert res.ok, res
     for needle in ("scope=", "target=", "files=", "messages=",
@@ -1654,12 +1654,12 @@ def test_revert_hierarchy_modes():
     _sh.rmtree(work, ignore_errors=True)
 
     # ⑤ 旧旗标 / 裸数字（模式缺失）：可见 user_error，且什么都不做
-    for arg, needle in (("--context-only 1", "未知子命令"),
-                        ("--files-only 1", "未知子命令"),
-                        ("1", "未知子命令")):
+    for arg, needle in (("--context-only 1", "未知回退子命令"),
+                        ("--files-only 1", "未知回退子命令"),
+                        ("1", "未知回退子命令")):
         work, ctx, out = scenario()
         before = list(ctx.context.turns)
-        res = cmd_revert(ctx, arg)
+        res = cmd_sessions_revert(ctx, arg)
         text = "\n".join(out)
         assert (res.status, res.exit_code) == ("user_error", 2), (arg, res)
         assert needle in text, f"{arg} 应可见报错：{text}"
@@ -1669,7 +1669,7 @@ def test_revert_hierarchy_modes():
 
     # ⑥ undo 无参 = 1（与 target 缺省一致；不静默改成别的次数）
     work, ctx, out = scenario()
-    cmd_revert(ctx, "files 1")
+    cmd_sessions_revert(ctx, "files turn 1")
     assert len(ctx.session.checkpoint.get("revert_stack") or []) == 1
     # files-only undo：不写 sys_branch、不清窗口、不 replay 上下文
     events_before = list(ctx.context.events)
@@ -1677,10 +1677,10 @@ def test_revert_hierarchy_modes():
     render_calls: list = []
     ctx.render_history = lambda *a, **k: render_calls.append(a)
     out.clear()
-    undone = cmd_revert(ctx, "undo")
+    undone = cmd_sessions_revert(ctx, "undo")
     assert undone.ok, undone
     assert not (ctx.session.checkpoint.get("revert_stack") or []), \
-        "无参 /revert undo 应只撤销 1 次"
+        "无参 /sessions revert undo 应只撤销 1 次"
     assert any("已撤销 1 次回退" in t for t in out), out
     assert list(ctx.context.events) == events_before, \
         "files-only undo 不得写 sys_branch/任何事件"
@@ -1692,22 +1692,22 @@ def test_revert_hierarchy_modes():
 
     # ⑦ context undo：replay 必须在 return 前可达（死代码回归）
     work, ctx, out = scenario()
-    cmd_revert(ctx, "context 1")
+    cmd_sessions_revert(ctx, "context turn 1")
     out.clear()
-    cmd_revert(ctx, "status")
+    cmd_sessions_revert(ctx, "status")
     assert any("scope=context-only" in t and "messages=" in t
                and "messages=0" not in t for t in out), out
     render_calls = []
     ctx.render_history = lambda *a, **k: render_calls.append(a)
     out.clear()
-    undone = cmd_revert(ctx, "undo")
+    undone = cmd_sessions_revert(ctx, "undo")
     assert undone.ok, undone
     assert render_calls, "context undo 必须在 return 前 replay 历史（死代码回归）"
     _sh.rmtree(work, ignore_errors=True)
 
     # ⑧ undo 预览后确认；取消（含非交互默认 False）= 零文件/零上下文修改
     work, ctx, out = scenario()
-    cmd_revert(ctx, "files 1")
+    cmd_sessions_revert(ctx, "files turn 1")
     stack_before = [dict(e) for e in ctx.session.checkpoint["revert_stack"]]
     file_before = _read(work)                 # files 回滚后的工作区状态
     turns_before = list(ctx.context.turns)
@@ -1715,7 +1715,7 @@ def test_revert_hierarchy_modes():
     window_before = getattr(ctx.context, "context_window", None)
     out.clear()
     ctx._confirm_impl = lambda prompt, command, args: False
-    cancelled = cmd_revert(ctx, "undo")
+    cancelled = cmd_sessions_revert(ctx, "undo")
     text = "\n".join(out)
     assert cancelled.ok, cancelled
     assert "已取消撤销" in text, text
@@ -1729,13 +1729,13 @@ def test_revert_hierarchy_modes():
     _sh.rmtree(work, ignore_errors=True)
 
     work, ctx, out = scenario()
-    cmd_revert(ctx, "context 1")
+    cmd_sessions_revert(ctx, "context turn 1")
     stack_before = [dict(e) for e in ctx.session.checkpoint["revert_stack"]]
     turns_before = list(ctx.context.turns)
     events_before = list(ctx.context.events)
     out.clear()
     ctx._confirm_impl = lambda prompt, command, args: False
-    cancelled = cmd_revert(ctx, "undo")
+    cancelled = cmd_sessions_revert(ctx, "undo")
     text = "\n".join(out)
     assert cancelled.ok, cancelled
     assert "已取消撤销" in text, text
@@ -1751,33 +1751,34 @@ def test_revert_hierarchy_modes():
 
 
 def test_revert_user_state_errors_and_undo_argument():
-    """D3/D4：0 轮/目标不存在与 /revert undo 非法参数 → user_error（exit2）。
+    """D3/D4：0 轮/目标不存在与 /sessions revert undo 非法参数 → user_error（exit2）。
 
     - 用户状态错误不得标 internal_error（否则 --exec batch 被中止）；
     - undo 非数字/负数/0 必须报错，不得静默降级为 1。
     """
-    from deeparche.product.orch.actions.revert import cmd_revert
+    from deeparche.product.orch.actions.revert import cmd_sessions_revert
     work = tempfile.mkdtemp(prefix="revert_err_")
     try:
         ctx = make_ctx(work)
         out: list[str] = []
         ctx.emit = lambda t, l="info": out.append(t)
-        for arg in ("both 1", "both 0", "both 15", "context 0", "files 0"):
-            result = cmd_revert(ctx, arg)
+        for arg in ("both turn 1", "both turn 0", "both turn 15",
+                    "context turn 0", "files turn 0"):
+            result = cmd_sessions_revert(ctx, arg)
             assert (result.status, result.exit_code) == ("user_error", 2), (
                 arg, result)
             assert any("轮" in t for t in out), out
             out.clear()
         for arg in ("undo abc", "undo -1", "undo 0", "undo 1.5"):
-            result = cmd_revert(ctx, arg)
+            result = cmd_sessions_revert(ctx, arg)
             assert (result.status, result.code, result.exit_code) == (
                 "user_error", "invalid_argument", 2), (arg, result)
             out.clear()
         # 无参仍合法（默认 1 的落地行为由 test_revert_hierarchy_modes ⑥ 验证）
-        assert cmd_revert(ctx, "undo").ok
+        assert cmd_sessions_revert(ctx, "undo").ok
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    print("✅ /revert both|context|files 0轮/超范围 + undo 非数字/负数/0："
+    print("✅ /sessions revert turn 0轮/超范围 + undo 非数字/负数/0："
           "user_error(exit2)")
 
 
@@ -2144,7 +2145,7 @@ def test_revert_no_file_change_messages():
     if _sh.which("git") is None:
         print("  [跳过] git 不可用")
         return
-    from deeparche.product.orch.actions.revert import cmd_revert
+    from deeparche.product.orch.actions.revert import cmd_sessions_revert
     from deeparche.product.orch.revert import record_turn_snapshot
     from deeparche.core.types import Part, Turn
     from deeparche.orch.transcript import DisplayProjector, turn_dicts
@@ -2165,7 +2166,7 @@ def test_revert_no_file_change_messages():
         ctx.emit = lambda t, l="info": out.append(t)
         return work, ctx, out
 
-    dialogue_only = "无文件变更，只回退对话（/revert undo 可恢复）"
+    dialogue_only = "无文件变更，只回退对话（/sessions revert undo 可恢复）"
 
     # ① files-only 无文件：准确文案 + 状态/上下文不变 + 不生成空 undo 条目
     work, ctx, out = scenario()
@@ -2173,7 +2174,7 @@ def test_revert_no_file_change_messages():
     events_before = list(ctx.context.events)
     confirm_calls: list = []
     ctx._confirm_impl = lambda *a: (confirm_calls.append(a), True)[1]
-    res = cmd_revert(ctx, "files 1")
+    res = cmd_sessions_revert(ctx, "files turn 1")
     text = "\n".join(out)
     assert res.ok, res
     assert "文件：无变更" in text, text
@@ -2186,7 +2187,7 @@ def test_revert_no_file_change_messages():
     assert list(ctx.context.turns) == turns_before, "files-only 不得改对话"
     assert list(ctx.context.events) == events_before, "files-only 不得写事件"
     out.clear()
-    res = cmd_revert(ctx, "status")
+    res = cmd_sessions_revert(ctx, "status")
     status = "\n".join(out)
     assert res.ok, res
     assert "回退栈：空" in status, status
@@ -2207,7 +2208,7 @@ def test_revert_no_file_change_messages():
     }]
     confirm_calls = []
     ctx._confirm_impl = lambda *a: (confirm_calls.append(a), True)[1]
-    res = cmd_revert(ctx, "files cp-empty")
+    res = cmd_sessions_revert(ctx, "files checkpoint cp-empty")
     text = "\n".join(out)
     assert res.ok, res
     assert "文件：无变更" in text, text
@@ -2240,7 +2241,7 @@ def test_revert_no_file_change_messages():
     }]
     confirm_calls = []
     ctx._confirm_impl = lambda *a: (confirm_calls.append(a), True)[1]
-    res = cmd_revert(ctx, "files cp-nohash")
+    res = cmd_sessions_revert(ctx, "files checkpoint cp-nohash")
     text = "\n".join(out)
     assert (res.status, res.exit_code) == ("user_error", 2), res
     assert "文件：无法回滚（目标点无可用文件快照）" in text, text
@@ -2255,7 +2256,7 @@ def test_revert_no_file_change_messages():
 
     # ④ both 无文件：既有文案不变；对话确实回退
     work, ctx, out = scenario()
-    res = cmd_revert(ctx, "both 1")
+    res = cmd_sessions_revert(ctx, "both turn 1")
     text = "\n".join(out)
     assert res.ok, res
     assert dialogue_only in text, text
@@ -2264,7 +2265,7 @@ def test_revert_no_file_change_messages():
 
     # ⑤ context-only 无文件：既有文案不变
     work, ctx, out = scenario()
-    res = cmd_revert(ctx, "context 1")
+    res = cmd_sessions_revert(ctx, "context turn 1")
     text = "\n".join(out)
     assert res.ok, res
     assert dialogue_only in text, text
@@ -2287,7 +2288,7 @@ def test_revert_no_file_change_messages():
     events_before = list(ctx.context.events)
     confirm_calls = []
     ctx._confirm_impl = lambda *a: (confirm_calls.append(a), True)[1]
-    res = cmd_revert(ctx, "files 1")
+    res = cmd_sessions_revert(ctx, "files turn 1")
     text = "\n".join(out)
     assert (res.status, res.exit_code) == ("user_error", 2), res
     assert "文件：无法回滚（目标点无可用文件快照）" in text, text
@@ -2321,7 +2322,7 @@ def test_revert_no_hash_preflight_and_both_context_semantics():
     if _sh.which("git") is None:
         print("  [跳过] git 不可用")
         return
-    from deeparche.product.orch.actions.revert import cmd_revert
+    from deeparche.product.orch.actions.revert import cmd_sessions_revert
     from deeparche.product.orch.revert import record_turn_snapshot
     from deeparche.core.types import Part, Turn
     from deeparche.orch.transcript import DisplayProjector, turn_dicts
@@ -2351,7 +2352,7 @@ def test_revert_no_hash_preflight_and_both_context_semantics():
     # ① both 无 hash：文件不可恢复警告 + 上下文仍回退；undo 只回上下文
     work, ctx, out = scenario(with_snapshot=False)
     write(work, "keep")
-    res = cmd_revert(ctx, "both 1")
+    res = cmd_sessions_revert(ctx, "both turn 1")
     text = "\n".join(out)
     assert res.ok, res
     assert "文件：无法恢复 1 个（目标点无可用文件快照）——仅回退上下文" in text, text
@@ -2366,7 +2367,7 @@ def test_revert_no_hash_preflight_and_both_context_semantics():
     assert entry["hash"] is None and entry["files"] == ["out1.txt"], entry
     assert entry["messages"] > 0, "both 条目有对话回退 ⇒ 不是空 undo 条目"
     out.clear()
-    undone = cmd_revert(ctx, "undo")
+    undone = cmd_sessions_revert(ctx, "undo")
     assert undone.ok, undone
     assert len(ctx.context.turns) == 3, "undo 应恢复上下文"
     assert read(work) == "keep", "both no-hash undo 不得改文件"
@@ -2376,7 +2377,7 @@ def test_revert_no_hash_preflight_and_both_context_semantics():
     # ② context-only 无 hash：文件不回滚（既有语义）；上下文回退；undo 只回上下文
     work, ctx, out = scenario(with_snapshot=False)
     write(work, "keep")
-    res = cmd_revert(ctx, "context 1")
+    res = cmd_sessions_revert(ctx, "context turn 1")
     text = "\n".join(out)
     assert res.ok, res
     assert "文件：**不回滚** 1 个（工作区保持现状）" in text, text
@@ -2388,7 +2389,7 @@ def test_revert_no_hash_preflight_and_both_context_semantics():
     assert stack[0]["hash"] is None, "context-only 不产生文件快照 hash"
     assert stack[0]["messages"] > 0, "context-only 条目有对话回退"
     out.clear()
-    undone = cmd_revert(ctx, "undo")
+    undone = cmd_sessions_revert(ctx, "undo")
     assert undone.ok, undone
     assert len(ctx.context.turns) == 3, "undo 应恢复上下文"
     assert read(work) == "keep", "context-only undo 不得改文件"
@@ -2407,7 +2408,7 @@ def test_revert_no_hash_preflight_and_both_context_semantics():
     events_before = list(ctx.context.events)
     confirm_calls = []
     ctx._confirm_impl = lambda *a: (confirm_calls.append(a), True)[1]
-    res = cmd_revert(ctx, "files 1")
+    res = cmd_sessions_revert(ctx, "files turn 1")
     text = "\n".join(out)
     assert (res.status, res.exit_code) == ("user_error", 2), res
     assert "文件：无法回滚（目标点无可用文件快照）" in text, text
@@ -2430,7 +2431,7 @@ def test_revert_no_hash_preflight_and_both_context_semantics():
     write(work, "changed")
     confirm_calls = []
     ctx._confirm_impl = lambda *a: (confirm_calls.append(a), True)[1]
-    res = cmd_revert(ctx, "files 1")
+    res = cmd_sessions_revert(ctx, "files turn 1")
     text = "\n".join(out)
     assert res.ok, res
     assert "文件：恢复 1 个" in text, text
@@ -2444,7 +2445,7 @@ def test_revert_no_hash_preflight_and_both_context_semantics():
     assert entry["hash"] and entry["files"] == ["out1.txt"], entry
     assert entry["messages"] == 0, "files-only 条目不改上下文"
     out.clear()
-    undone = cmd_revert(ctx, "undo")
+    undone = cmd_sessions_revert(ctx, "undo")
     assert undone.ok, undone
     assert read(work) == "changed", "undo 应恢复到 pre-revert 状态"
     assert not (ctx.session.checkpoint.get("revert_stack") or []), "undo 应弹栈"

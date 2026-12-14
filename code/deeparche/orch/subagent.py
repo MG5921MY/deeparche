@@ -1282,6 +1282,16 @@ class SubAgentDriver:
             _start_turn = len(getattr(sub_loop.context, "turns", ()) or ())
         except Exception:  # noqa: BLE001 —— 计数失败按 0（旧行为）
             _start_turn = 0
+        # T1（2026-12-10）：子会话成本条目同样绑定真实 assistant 事件——
+        # 记录任务起点坐标与既有 ledger 长度，结束后只绑定本次新建 turn。
+        try:
+            _start_seq = (int(sub_loop.context.events[-1].seq)
+                          if getattr(sub_loop.context, "events", None) else 0)
+        except Exception:  # noqa: BLE001
+            _start_seq = 0
+        _tracker = self._active.get(subagent_id, {}).get("tracker")
+        _cost_turns_before = len(
+            getattr(_tracker, "structured_turns", ()) or ())
         with self._active_lock:
             _info = self._active.get(subagent_id)
             if _info is not None:
@@ -1333,6 +1343,23 @@ class SubAgentDriver:
         except Exception as exc:
             st.status = "error"
             st.outputs.append(f"子代理执行异常: {exc}")
+        # T1：assistant 终止事件 durable 后绑定本次新建 TurnCost（只绑新记录）。
+        _assistant_eid = None
+        try:
+            for _ev in reversed(sub_loop.context.events):
+                if int(_ev.seq) <= _start_seq:
+                    break
+                _turn = (_ev.payload.get("turn") or {}) \
+                    if _ev.kind == "turn" else {}
+                if _turn.get("role") == "assistant":
+                    _assistant_eid = _ev.event_id
+                    break
+        except Exception:  # noqa: BLE001 —— 绑定失败不阻断子代理结果
+            _assistant_eid = None
+        if _assistant_eid and _tracker is not None:
+            _binder = getattr(_tracker, "bind_last_turn", None)
+            if callable(_binder):
+                _binder(_assistant_eid, created_after=_cost_turns_before)
         return self._drive_finalize(subagent_id, st)
 
     def _drive_handle_confirm(

@@ -1,5 +1,5 @@
 """
-会话消息日志（2026-08-05——/revert /sessions resume /save /checkpoint 的数据源；
+会话消息日志（2026-08-05——/sessions revert /sessions resume /save /checkpoint 的数据源；
 2026-08-19 阶段3——从 api 下沉 core：纯消息收集容器（零 api 依赖）——
 主代理/子代理/展示层共用单一事实源）。
 
@@ -33,7 +33,7 @@ class SessionLog:
         log.append_tool_call("id1", "file_read", {"path": "a.py"}, reasoning="...")
         log.append_tool_result("id1", "file_read", "内容...")
         log.append_assistant("完成", reasoning="...", has_tool_calls=False)
-        entries = log.to_list()   # /revert /sessions resume /save 数据源
+        entries = log.to_list()   # /sessions revert /sessions resume /save 数据源
     """
 
     def __init__(self, entries: list[dict] | None = None) -> None:

@@ -100,21 +100,67 @@ def test_sandbox_mode_descriptions():
 
 
 def test_revert_completion_sources():
-    """`/revert` 层级候选：模式固定顺序；target 1..5 在 labels 前；旧 flag 消失。"""
-    modes = [v for v, _l, _f in resolve_args("revert_modes")]
-    assert modes == ["both", "context", "files", "undo", "status"], modes
+    """`/sessions revert` 候选：子命令顺序；scope/轮数/标签；旧 /revert 源消失。"""
+    modes = [v for v, _l, _f in resolve_args("revert_args")]
+    assert modes == ["status", "event", "turn", "checkpoint", "undo"], modes
+    assert [v for v, _l, _f in resolve_args("revert_scopes")] == [
+        "context", "both", "files"]
+    assert [v for v, _l, _f in resolve_args("revert_turn_counts")] == [
+        "1", "2", "3", "4", "5"]
+    assert "revert_modes" not in SOURCES, "旧 /revert 模式源必须删除"
     assert "revert_flags" not in SOURCES, "旧 /revert flag 源必须删除"
-    assert resolve_args("revert_flags") == [], "旧 /revert flag 不得再给候选"
+    assert resolve_args("revert_modes") == [], "旧 /revert 模式不得再给候选"
     checkpoint = {"points": [{"label": "v1"}, {"label": "v2"}],
                   "revert_stack": [{}, {}]}
-    targets = resolve_args("checkpoints", checkpoint=checkpoint)
-    assert [v for v, _l, _f in targets] == ["1", "2", "3", "4", "5", "v1", "v2"]
-    assert all("轮数" in footer for _v, _l, footer in targets[:5])
-    assert all("检查点" in footer for _v, _l, footer in targets[5:])
+    labels = resolve_args("checkpoint_labels", checkpoint=checkpoint)
+    assert [v for v, _l, _f in labels] == ["v1", "v2"]
+    assert all("检查点" in footer for _v, _l, footer in labels)
     undos = resolve_args("revert_undo", checkpoint=checkpoint)
-    assert [v for v, _l, _f in undos] == ["1", "2"]
-    assert all("撤销最近" in footer for _v, _l, footer in undos)
-    print("✅ /revert 候选源（模式顺序 / target 数字在前 / undo 栈深 / 旧 flag 消失）")
+    assert [v for v, _l, _f in undos] == ["1", "2", "all"]
+    assert all("撤销" in footer for _v, _l, footer in undos)
+    events = resolve_args("event_ids", event_ids=[
+        ("evt-1", "evt-1 user hi", "seq 1 · user")])
+    assert [v for v, _l, _f in events] == ["evt-1"]
+    sessions = [v for v, _l, _f in resolve_args("sessions_args")]
+    assert "fork" in sessions and "revert" in sessions, sessions
+    print("✅ /sessions revert 候选源（子命令顺序 / scope / 轮数 / 标签 / "
+          "undo 栈深+all / event_ids / 旧源消失）")
+
+
+def test_sessions_revert_grammar_scope_first():
+    """PLAN-000402：revert 语法 scope-first；旧顺序/缺 scope fail-visible。"""
+    from deeparche.core.command_grammar import parse
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.product.api.commands import register_commands
+
+    reg = ToolRegistry()
+    register_commands(reg)
+    grammar = reg.find_command("/sessions").grammar
+    for text in (
+            "/sessions revert status",
+            "/sessions revert undo",
+            "/sessions revert undo all",
+            "/sessions revert context event evt-1",
+            "/sessions revert both event evt-1",
+            "/sessions revert files event evt-1",
+            "/sessions revert context turn 3",
+            "/sessions revert both turn 3",
+            "/sessions revert files turn 3",
+            "/sessions revert context checkpoint checkpoint-1",
+            "/sessions revert both checkpoint checkpoint-1",
+            "/sessions revert files checkpoint checkpoint-1",
+    ):
+        parsed = parse(grammar, text)
+        assert not parsed.errors, (text, parsed.errors)
+    for text in (
+            "/sessions revert event evt-1 context",      # 旧顺序
+            "/sessions revert turn 3 both",              # 旧顺序
+            "/sessions revert checkpoint checkpoint-1",  # 缺 scope
+            "/sessions revert context event",            # 缺 target
+    ):
+        parsed = parse(grammar, text)
+        assert parsed.errors, f"旧顺序/缺参必须拒绝: {text}"
+    print("✅ /sessions revert grammar scope-first（正例 + 旧顺序拒绝）")
 
 
 def test_todo_ids_and_statuses():
@@ -165,10 +211,15 @@ def test_command_grammar_windows_quoting():
 
 
 def test_cleanup_args_fixed_positions():
-    """PLAN-000073：`/cleanup` 固定位置词表（status/preview/apply/restore）。"""
+    """PLAN-000073 / PLAN-000429：`/cleanup` 固定位置词表。
+
+    类别候选 = 能力全集（core CATEGORIES 单源）+ all；手动执行是否允许
+    仍由 [context.cleanup].manual_categories 白名单拒绝（补全层只提示能力）。
+    """
     for source, expected in (
             ("cleanup_args", ["status", "preview", "apply", "restore"]),
-            ("cleanup_categories", ["media", "tool_results", "all"]),
+            ("cleanup_categories",
+             ["media", "tool_results", "reasoning", "all"]),
             ("cleanup_scopes", ["before_current", "older_than:12"])):
         values = [v for v, _label, _footer in resolve_args(source)]
         assert values == expected, (source, values)

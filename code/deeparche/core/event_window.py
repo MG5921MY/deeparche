@@ -100,6 +100,8 @@ CONTEXT_WINDOW_CHECKPOINT_FIELDS: tuple[str, ...] = (
 )
 
 #: `sys_branch` 的必填字段（B3 单事件——缺一即 fail-visible）。
+#: `target_user_event_id` / `target_user_seq` 是可选的新增审计字段：
+#: 旧分支事件缺少它们仍可按 `target_event_id` 投影（不迁移、不伪造 selected）。
 BRANCH_MARKER_FIELDS: tuple[str, ...] = (
     "branch_id",
     "target_event_id",
@@ -239,6 +241,8 @@ class BranchMarker:
       推导，loader 交叉校验，不自动修正；
     - `source_window_id`：回滚发生时活动窗口（None = 当时无窗口）；
     - `branch_head_event_id`：回滚前的视图头（undo 恢复目标）；
+    - `target_user_event_id` / `target_user_seq`：用户选择的 user turn
+      start（仅 user target 回退写入；checkpoint/undo 为 None/0）；
     - `reason`：`revert` / `undo`。
     """
 
@@ -248,6 +252,8 @@ class BranchMarker:
     source_window_id: str | None
     branch_head_event_id: str | None
     reason: str
+    target_user_event_id: str | None = None
+    target_user_seq: int = 0
 
     def __post_init__(self) -> None:
         _require_str(self.branch_id, "branch_id")
@@ -265,6 +271,18 @@ class BranchMarker:
             _require_str(self.source_window_id, "source_window_id")
         if self.branch_head_event_id is not None:
             _require_str(self.branch_head_event_id, "branch_head_event_id")
+        if self.target_user_event_id is None:
+            if self.target_user_seq != 0:
+                raise ContextWindowError(
+                    "BranchMarker 无 selected user 时 target_user_seq 必须为 0")
+        else:
+            _require_str(self.target_user_event_id, "target_user_event_id")
+            if self.target_user_seq <= 0:
+                raise ContextWindowError(
+                    "BranchMarker target_user_seq 必须 > 0")
+            if self.target_user_seq <= self.target_seq:
+                raise ContextWindowError(
+                    "BranchMarker selected user 必须位于 cut boundary 之后")
         if self.reason not in BRANCH_REASONS:
             raise ContextWindowError(
                 f"BranchMarker.reason 非法：{self.reason!r}")
@@ -277,6 +295,8 @@ class BranchMarker:
             "source_window_id": self.source_window_id,
             "branch_head_event_id": self.branch_head_event_id,
             "reason": self.reason,
+            "target_user_event_id": self.target_user_event_id,
+            "target_user_seq": self.target_user_seq,
         }
 
     @classmethod
@@ -300,6 +320,8 @@ class BranchMarker:
             source_window_id=data.get("source_window_id"),
             branch_head_event_id=data.get("branch_head_event_id"),
             reason=data.get("reason"),
+            target_user_event_id=data.get("target_user_event_id"),
+            target_user_seq=data.get("target_user_seq") or 0,
         )
 
 

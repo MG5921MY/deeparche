@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
 """批 S3：压缩摘要迁入通道 C（SystemModelSummarizer）测试 —— 2026-09-24。
 
-覆盖（S3 任务书口径）：
-1. **单源**：Mock invoke JSON `{"summary": …}` → 压缩结果含纯摘要正文 +
-   摘要文本（与现格式一致）；请求为单条 user 消息（模板渲染——无第二套拼装）
-2. **失败 → fail-closed**：JSON 不合契约 → summary_failed，不修改上下文
-3. **默认开可用性**：未配 `[model_calls.summarize].provider` → 回退主会话供应商
+PLAN-000428 C1（2026-12-12）：摘要改为**隔离请求 + text 输出契约**。
+本文件覆盖：
+
+1. **单源**：Mock text（Markdown 摘要）→ 压缩结果含摘要正文 + 摘要文本；
+   请求为单条 user 消息（无主会话 system/tools/session 前缀）
+2. **text 契约**：非 JSON 的 Markdown 被接受；不 parse JSON、无 JSON fallback
+3. **失败 → fail-closed**：空/纯空白输出 → summary_failed，不修改上下文；
+   语义失败只调用一次（不向同一目标重复请求）
+4. **默认开可用性**：未配 `[model_calls.summarize].provider` → 回退主会话供应商
    （装配期 overrides——与 title 同口径）；`enabled = false` → 零请求（fail-closed）
-4. **自定义 Summarizer 注入仍生效**（协议不破——平台可测性）
-5. **摘要提示词**：智能体级 `initial_prompt` 进"额外要求"层；
+5. **自定义 Summarizer 注入仍生效**（协议不破——平台可测性）
+6. **摘要提示词**：智能体级 `initial_prompt` 进"额外要求"层；
    显式 `update_summary_prompt` 覆盖初始值；模板缺 `{guidance}` 时可见告警
    （冲突可见——不静默丢弃）；全局 `[prompts].summary_prompt` 已删除
-6. **输入边界**：零泄漏（凭证不进 prompt）+ 总长度上限（超限保留最近部分）
-7. **平台注入点**：`build_agent(summarizer=…)` 生效；缺省 = LLMSummarizer（不变）
-8. **成本独立行**：summarize calls ≥ 1（与 title 同口径——不并入主会话）
+7. **输入边界**：零泄漏（凭证不进 prompt）+ 总长度上限（超限保留最近部分）
+8. **平台注入点**：`build_agent(summarizer=…)` 生效；缺省 = LLMSummarizer（不变）
+9. **成本独立行**：summarize calls ≥ 1（与 title 同口径——不并入主会话）
+10. **手动/自动统一**：两条路径都是隔离请求（tools=[]、无 session 前缀），
+    不产生"未提供会话前缀"告警
+11. **无响应 inactivity**（CMP-2B）：timer reset / abort / 无后台
 
 运行：python tests/test_summarize.py
 """
@@ -31,11 +38,17 @@ from deeparche.tests._config_fixture import write_config
 from deeparche.tests._test_bootstrap import setup_stdout  # noqa: E402,F401
 
 from deeparche.core.compaction import (  # noqa: E402
+    COMPACTION_KIND,
+    SUMMARY_BUDGET_MARKER,
+    SUMMARY_PREVIOUS_FLAG,
     SUMMARY_SYSTEM_PROMPT,
+    SUMMARY_TEXT_MAX_CHARS,
+    SUMMARY_TOOL_RESULT_MAX_CHARS,
     CompactionPolicy,
     Summarizer,
 )
-from deeparche.core.types import Part, Turn  # noqa: E402
+from deeparche.core.token_estimate import estimate_tokens  # noqa: E402
+from deeparche.core.types import Part, Turn, Usage  # noqa: E402
 from deeparche.product.orch.model_calls import (  # noqa: E402
     SystemModelCallService,
     SystemModelSummarizer,
@@ -43,11 +56,7 @@ from deeparche.product.orch.model_calls import (  # noqa: E402
 )
 from deeparche.product.orch.model_calls.spec import (  # noqa: E402
     SUMMARIZE_PROMPT,
-    SUMMARIZE_PROMPT_INJECTED,
-)
-from deeparche.product.orch.model_calls.summarizer import (  # noqa: E402
-    INPUT_MAX_CHARS,
-    TRUNCATED_NOTE,
+    default_specs,
 )
 
 PROVIDERS_TOML = """\
@@ -69,6 +78,15 @@ provider = "fake"
 """
 
 
+class _Sink(list):
+    """请求日志（兼容既有 `sink[-1]`/`sink == []`；`.tools` 记录工具面）。"""
+
+    def __init__(self):
+        super().__init__()
+        self.tools: list = []
+        self.stream_kwargs: list[dict] = []
+
+
 class _FakeAdapter:
     model = "fake-model"
     base_url = "https://fake.invalid/v1"
@@ -82,13 +100,19 @@ class _FakeAdapter:
     _client = None
 
     def __init__(self, text: str = "", exc: Exception | None = None,
-                 sink: list | None = None):
+                 sink: _Sink | None = None, *,
+                 usage: Usage | None = None, finish: str = "stop",
+                 events: list[dict] | None = None):
         self._text = text
         self._exc = exc
-        self._sink = sink if sink is not None else []
+        self._sink = sink if sink is not None else _Sink()
+        self._usage = usage
+        self._finish = finish
+        self._events = events
 
     def chat(self, messages, tools=None, capabilities=None, format=None):
         self._sink.append(messages)
+        self._sink.tools.append(tools)
         if self._exc is not None:
             raise self._exc
         return self._text, None, None, None, "stop"
@@ -97,19 +121,111 @@ class _FakeAdapter:
                     **kwargs):
         """0.44.4 CMP-2B：侧调用走流式（同一假文本）。"""
         self._sink.append(messages)
+        self._sink.tools.append(tools)
+        self._sink.stream_kwargs.append(dict(kwargs))
         if self._exc is not None:
             raise self._exc
+        if self._events is not None:
+            for ev in self._events:
+                yield ev
+            return
         if self._text:
             yield {"type": "text", "delta": self._text}
-        yield {"type": "done", "usage": None, "finish_reason": "stop"}
+        yield {"type": "done", "usage": self._usage,
+               "finish_reason": self._finish}
 
 
 @contextlib.contextmanager
 def _fake_adapter(text: str = "", *, exc: Exception | None = None):
     import deeparche.orch.providers as providers_mod
     real = providers_mod.build_adapter
-    sink: list = []
+    sink = _Sink()
     providers_mod.build_adapter = lambda **k: _FakeAdapter(text, exc, sink)
+    os.environ["MC_FAKE_KEY"] = "k"
+    try:
+        yield sink
+    finally:
+        providers_mod.build_adapter = real
+        os.environ.pop("MC_FAKE_KEY", None)
+
+
+@contextlib.contextmanager
+def _matrix_adapter(**kwargs):
+    """C4：参数化 fake adapter（文本/usage/finish/events），记录流 kwargs。"""
+    import deeparche.orch.providers as providers_mod
+    real = providers_mod.build_adapter
+    sink = _Sink()
+    providers_mod.build_adapter = lambda **k: _FakeAdapter(sink=sink, **kwargs)
+    os.environ["MC_FAKE_KEY"] = "k"
+    try:
+        yield sink
+    finally:
+        providers_mod.build_adapter = real
+        os.environ.pop("MC_FAKE_KEY", None)
+
+
+@contextlib.contextmanager
+def _partial_error_adapter():
+    """先产出 partial 文本再报传输错误（验证不续写/不拼接 partial）。"""
+    import deeparche.orch.providers as providers_mod
+    real = providers_mod.build_adapter
+    sink = _Sink()
+
+    class _Partial(_FakeAdapter):
+        def chat_stream(self, messages, tools=None, capabilities=None,
+                        format=None, **kwargs):
+            self._sink.append(messages)
+            self._sink.tools.append(tools)
+            self._sink.stream_kwargs.append(dict(kwargs))
+            yield {"type": "text", "delta": "PARTIAL-不应进入摘要"}
+            yield {"type": "error", "delta": "Stream error: boom"}
+
+    providers_mod.build_adapter = lambda **k: _Partial(sink=sink)
+    os.environ["MC_FAKE_KEY"] = "k"
+    try:
+        yield sink
+    finally:
+        providers_mod.build_adapter = real
+        os.environ.pop("MC_FAKE_KEY", None)
+
+
+@contextlib.contextmanager
+def _capturing_adapter(text: str = ""):
+    """捕获通道 C 传给 `build_adapter` 的 kwarg（输出预算断言）。"""
+    import deeparche.orch.providers as providers_mod
+    real = providers_mod.build_adapter
+    captured: dict = {}
+
+    def _build(**kwargs):
+        captured.update(kwargs)
+        return _FakeAdapter(text)
+
+    providers_mod.build_adapter = _build
+    os.environ["MC_FAKE_KEY"] = "k"
+    try:
+        yield captured
+    finally:
+        providers_mod.build_adapter = real
+        os.environ.pop("MC_FAKE_KEY", None)
+
+
+@contextlib.contextmanager
+def _scripted_adapter(events: list[dict]):
+    """按脚本产出流事件（C3：toolCall/unknown/length/reasoning-only）。"""
+    import deeparche.orch.providers as providers_mod
+    real = providers_mod.build_adapter
+    sink = _Sink()
+
+    class _Scripted(_FakeAdapter):
+        def chat_stream(self, messages, tools=None, capabilities=None,
+                        format=None, **kwargs):
+            self._sink.append(messages)
+            self._sink.tools.append(tools)
+            self._sink.stream_kwargs.append(dict(kwargs))
+            for ev in events:
+                yield ev
+
+    providers_mod.build_adapter = lambda **k: _Scripted(sink=sink)
     os.environ["MC_FAKE_KEY"] = "k"
     try:
         yield sink
@@ -145,51 +261,160 @@ def _long_turns() -> list[Turn]:
     return turns
 
 
-def _policy(summarizer) -> CompactionPolicy:
+def _policy(summarizer, **kwargs) -> CompactionPolicy:
     policy = CompactionPolicy(max_tokens=4096, tail_tokens=800,
-                              summarizer=summarizer)
+                              summarizer=summarizer, **kwargs)
     policy.api_input = 4000            # 单轨：真实 input 越 hard（3276）
     return policy
+
+
+def _matrix_policy(summarizer, **kwargs) -> CompactionPolicy:
+    """C4 矩阵策略：不预置 api_input（各状态显式设置）。"""
+    kwargs.setdefault("max_tokens", 4096)
+    kwargs.setdefault("tail_turns", 2)
+    kwargs.setdefault("pinned_user_policy", "none")
+    return CompactionPolicy(summarizer=summarizer, **kwargs)
+
+
+class _CountingSummarizer(Summarizer):
+    """确定性摘要桩：记录调用次数与输入；fail=True 表示语义失败。"""
+
+    def __init__(self, text: str | None = None, *, fail: bool = False):
+        self.calls = 0
+        self.messages: list[dict] = []
+        self._text = _summary8() if text is None else text
+        self._fail = fail
+
+    def summarize(self, messages, instructions="", **kwargs):
+        self.calls += 1
+        self.messages = list(messages)
+        return None if self._fail else self._text
+
+
+def _snapshot(turns: list[Turn]) -> list[tuple]:
+    return [(t.event_id, t.role, t.kind, t.text) for t in turns]
+
+
+def _has_marker(turns: list[Turn]) -> bool:
+    return any(t.kind == COMPACTION_KIND for t in turns)
+
+
+def _request_shape_turns() -> list[Turn]:
+    marker = Turn(role="user", kind=COMPACTION_KIND, parts=[
+        Part(type="text", text="OLD-SUMMARY-A 旧目标/旧约束")])
+    early = _turn(
+        "user",
+        "EARLY-GOAL 保留目标；[约束] 必须保留；路径 src/a.py；"
+        "命令 pytest -q；错误 E123；决策 D1")
+    assistant = Turn(role="assistant", parts=[
+        Part(type="text", text="ASSISTANT-FINAL 最终文本"),
+        Part(type="reasoning", text="REASON-MUST-NOT-ENTER",
+             thinking_signature="SIG-MUST-NOT-ENTER"),
+        Part(type="tool_call", tool_call_id="c1", tool_name="file_read",
+             tool_arguments={"path": "src/a.py"}),
+        Part(type="tool_call", tool_call_id="c2", tool_name="shell",
+             tool_arguments={"command": "pytest -q"}),
+    ])
+    tool = Turn(role="tool", parts=[
+        Part(type="tool_result", tool_call_id="c1", tool_name="file_read",
+             tool_result="RESULT-ONE file_read fact"),
+        Part(type="tool_result", tool_call_id="c2", tool_name="shell",
+             tool_result="ERROR-CANARY: permission denied"),
+    ])
+    media = Turn(role="user", parts=[
+        Part(type="media", media_base64="BASE64-CANARY" + "A" * 50000,
+             media_path="media/x.png", mime_type="image/png")])
+    middle = _turn("user", "MIDDLE 内容")
+    middle_a = _turn("assistant", "MIDDLE 回答")
+    tail_u = _turn("user", "TAIL-MARKER 最近尾巴")
+    tail_a = _turn("assistant", "TAIL-ANSWER 最近回答")
+    return [marker, early, assistant, tool, media, middle, middle_a,
+            tail_u, tail_a]
+
+
+def _assert_failed_summary(*, name: str, adapter_kwargs: dict,
+                           turns: list[Turn], work: Path,
+                           expect_cost: int = 1) -> None:
+    snap = _snapshot(turns)
+    with _isolated_user_config(), _matrix_adapter(**adapter_kwargs) as sink, \
+            warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        svc = SystemModelCallService(str(work))
+        summ = SystemModelSummarizer(str(work), service=svc)
+        policy = _matrix_policy(summ)
+        policy.api_input = 4000
+        assert policy.maybe_compact(turns) is None, name
+        assert policy.stuck_reason == "summary_failed", (name, policy.stuck_reason)
+        assert policy.last_summary is None and policy.last_compaction == {}, name
+        assert _snapshot(turns) == snap, name
+        assert not _has_marker(turns), name
+        assert len(sink) == 1, f"{name}: 语义失败不得重复请求"
+        calls = svc.cost_lines().get("summarize", {}).get("calls", 0)
+        assert calls == expect_cost, (name, calls)
 
 
 def _text_of(result: list[Turn]) -> str:
     return "\n".join(t.text or "" for t in result)
 
 
+def _summary8(*, goal: str = "完成 PLAN-000428 C3",
+              next_step: str = "验证摘要输出") -> str:
+    """C3 checkpoint 契约：8 段 heading + 标签条目（成功路径固定夹具）。"""
+    return (
+        f"## Goal\n- [GOAL] {goal}\n"
+        "## Constraints & Preferences\n- [约束] 质量优先；不设 4K 固定上限\n"
+        "## Completed Work\n- [已执行] 摘要请求已隔离\n"
+        f"## Current State\n- [下一步] {next_step}\n"
+        "## Blockers\n- (none)\n"
+        "## Key Decisions\n- [决策] 采用 8 段 + 标签骨架\n"
+        "## Pending User Asks\n- (none)\n"
+        "## Critical Context & Files\n"
+        "- [文件] code/deeparche/core/compaction.py\n"
+    )
+
+
+_MARKDOWN_SUMMARY = _summary8()
+
+
 # ============================================================
-# 1. 单源：JSON 摘要经通道 C → 纯摘要正文（typed 标记）
+# 1. 单源：text 摘要经通道 C → 纯摘要正文（typed 标记）
 # ============================================================
 
-def test_json_summary_flows_through_channel_c():
+def test_text_summary_flows_through_channel_c():
     work = _workdir()
-    with _isolated_user_config(), _fake_adapter('{"summary": "要点摘要A"}') as sink:
+    with _isolated_user_config(), _fake_adapter(_MARKDOWN_SUMMARY) as sink:
         svc = SystemModelCallService(str(work))
         summ = SystemModelSummarizer(str(work), service=svc)
         result = _policy(summ).maybe_compact(_long_turns())
         assert result is not None, "长历史应触发压缩"
         text = _text_of(result)
-        assert "要点摘要A" in text, "模型摘要应进入摘要 turn"
+        assert "[GOAL] 完成 PLAN-000428 C3" in text, "模型摘要应进入摘要 turn"
         assert "<compaction-summary" not in text, "摘要不得包 XML 标签"
         assert "Summary of earlier conversation" not in text, "不得加英文引导句"
         assert "Earlier conversation compacted" not in text, "非机械折叠路径"
-        # 请求单源：单条 user 消息 = 通道 C 模板渲染（JSON 契约 + 折叠轮次）
-        prompt = sink[-1][-1]["content"]
-        assert '"summary"' in prompt, prompt[:200]
-        assert '{"summary": "…"}' in prompt, prompt[:400]
+        # 请求单源：单条 user 消息 = 通道 C 模板渲染（text 契约 + 折叠轮次）
+        sent = sink[-1]
+        assert len(sent) == 1 and sent[0]["role"] == "user", sent
+        prompt = sent[0]["content"]
+        assert '{"summary"' not in prompt, prompt[:200]
+        assert '**只输出 JSON**' not in prompt, prompt[:400]
         assert "[GOAL]" in prompt and "[TODO]" in prompt, prompt[:400]
         assert "不是 goal/todo 工具" in prompt, prompt[:400]
         assert SUMMARY_SYSTEM_PROMPT.strip() in prompt, \
-            "产品隔离式 prompt 必须复用 core 标签契约"
+            "产品摘要 prompt 必须复用 core 标签契约"
         assert "[Assistant]" in prompt and "助手回答 0" in prompt, prompt[:400]
+        # 隔离：无主会话 system/tools
+        assert all(m.get("role") != "system" for m in sent), sent
+        assert sink.tools[-1] == [], f"摘要请求必须 tools=[]: {sink.tools[-1]!r}"
         # 成本独立行（与 title 同口径——不并入主会话）
         lines = svc.cost_lines()
         assert lines["summarize"]["calls"] == 1, lines
         assert lines["summarize"]["policy"] == "independent_line", lines
-    print("✅ JSON 摘要经通道 C（纯摘要正文 + typed 标记）+ 独立成本行")
+    print("✅ text 摘要经通道 C（纯摘要正文 + typed 标记）+ 独立成本行")
 
 
 def test_product_summary_prompt_contract():
-    """0.43：产品摘要模板复用 core 标签契约，不维护第二份标签列表。"""
+    """0.43：产品摘要模板复用 core 标签契约；C1：文本输出（无 JSON）。"""
     core = SUMMARY_SYSTEM_PROMPT.strip()
     required = (
         "[GOAL]", "[TODO]", "[用户要求]", "[约束]", "[事实]", "[决策]",
@@ -197,51 +422,97 @@ def test_product_summary_prompt_contract():
         "[未执行]", "[推测]", "[建议]", "[未验证]", "[风险]", "[下一步]",
         "[等待决定]", "[需要信息]", "[偏离]", "[经验]",
     )
-    for prompt in (SUMMARIZE_PROMPT, SUMMARIZE_PROMPT_INJECTED):
-        assert prompt.startswith(core), "产品模板必须以 core 标签契约为前缀"
-        for tag in required:
-            assert prompt.count(tag) == core.count(tag), \
-                f"{tag} 出现次数漂移（产品不得维护第二份标签列表）"
-        assert '{{"summary": "…"}}' in prompt, "产品模板缺少 JSON 契约"
+    assert SUMMARIZE_PROMPT.startswith(core), "产品模板必须以 core 标签契约为前缀"
+    for tag in required:
+        assert SUMMARIZE_PROMPT.count(tag) == core.count(tag), \
+            f"{tag} 出现次数漂移（产品不得维护第二份标签列表）"
+    assert '{"summary"' not in SUMMARIZE_PROMPT, "C1：摘要不再有 JSON 契约"
+    assert "只输出 JSON" not in SUMMARIZE_PROMPT
     assert "{guidance}" in SUMMARIZE_PROMPT
-    assert "{guidance}" in SUMMARIZE_PROMPT_INJECTED
     assert "{turns}" in SUMMARIZE_PROMPT
-    assert "{turns}" not in SUMMARIZE_PROMPT_INJECTED
-    print("✅ 产品摘要模板复用 core 标签契约（无第二份标签列表）")
+    assert "不要调用工具" in SUMMARIZE_PROMPT
+    assert "不要继续对话" in SUMMARIZE_PROMPT
+    print("✅ 产品摘要模板复用 core 标签契约（text 输出，无 JSON）")
 
 
-def test_product_summary_prompt_guidance_and_json_contract():
-    """0.43：产品模板保留 {guidance} 注入层与 JSON 输出契约。"""
-    injected = SUMMARIZE_PROMPT_INJECTED.format(guidance="额外要求XYZ")
-    assert "额外要求XYZ" in injected
-    assert '{"summary": "…"}' in injected
-    assert "{guidance}" not in injected
-    assert "{turns}" not in SUMMARIZE_PROMPT_INJECTED
-    isolated = SUMMARIZE_PROMPT.format(
+def test_product_summary_prompt_guidance_and_text_contract():
+    """0.43：产品模板保留 {guidance} 注入层；C1：输出为 Markdown/纯文本。"""
+    rendered = SUMMARIZE_PROMPT.format(
         guidance="额外要求ABC", turns="TURNS-MARKER")
-    assert "额外要求ABC" in isolated
-    assert "TURNS-MARKER" in isolated
-    assert '{"summary": "…"}' in isolated
-    print("✅ 产品摘要模板（guidance 注入 + JSON 契约 + 隔离式 turns）")
+    assert "额外要求ABC" in rendered
+    assert "TURNS-MARKER" in rendered
+    assert "{guidance}" not in rendered
+    assert "{turns}" not in rendered
+    assert '{"summary"' not in rendered
+    print("✅ 产品摘要模板（guidance 注入 + 隔离式 turns + text 契约）")
 
 
-# ============================================================
-# 2. JSON 失败 → fail-closed（不抛死）
-# ============================================================
+def test_render_fold_turns_tool_facts_previous_and_budget():
+    """C2：tool_calls/多 result/previous summary 进入 render；预算裁中间。"""
+    messages = [
+        {"role": "user", "content": "OLD-GOAL 旧目标/旧约束",
+         SUMMARY_PREVIOUS_FLAG: True},
+        {"role": "user", "content": "EARLY-GOAL 新目标"},
+        {"role": "assistant", "content": "最终文本",
+         "reasoning_content": "REASON-MUST-NOT-ENTER",
+         "tool_calls": [
+             {"id": "c1", "name": "file_read",
+              "arguments": {"path": "src/a.py"}},
+             {"id": "c2", "name": "shell",
+              "arguments": {"command": "pytest -q"}},
+         ]},
+        {"role": "tool", "tool_results": [
+            {"id": "c1", "name": "file_read", "content": "RESULT-ONE"},
+            {"id": "c2", "name": "shell", "content": "RESULT-TWO"},
+        ]},
+    ]
+    text = render_fold_turns(messages)
+    assert "[Previous summary]" in text and "OLD-GOAL" in text, text
+    assert "最终文本" in text
+    assert "file_read" in text and "src/a.py" in text and "c1" in text, text
+    assert "shell" in text and "pytest -q" in text and "c2" in text, text
+    assert "RESULT-ONE" in text and "RESULT-TWO" in text, text
+    assert "REASON-MUST-NOT-ENTER" not in text, text
+    # 预算：首尾保留，中间显式省略（不按固定字符截断“只留最近部分”）。
+    big = [{"role": "user", "content": "OLD-GOAL 必须保留",
+            SUMMARY_PREVIOUS_FLAG: True}]
+    big.append({"role": "user", "content": "EARLY-GOAL 必须保留"})
+    big.extend({"role": "user", "content": "A" * 3000} for _ in range(50))
+    big.append({"role": "user", "content": "TAIL-MARKER 最近状态"})
+    budgeted = render_fold_turns(big, max_tokens=900)
+    assert "OLD-GOAL" in budgeted and "EARLY-GOAL" in budgeted, budgeted
+    assert "TAIL-MARKER" in budgeted, budgeted
+    assert SUMMARY_BUDGET_MARKER.split("{count}")[0] in budgeted, budgeted
+    print("✅ render：tool_calls/多结果/旧摘要进入；预算裁中间保留首尾")
 
-def test_injected_summary_reuses_session_prefix():
-    """D1（P2-a）：摘要请求复用**会话真前缀**——前缀字节不变 ⇒ 缓存命中。
 
-    修 B1：旧路径把折叠区间渲染成**全新文本** ⇒ 供应商前缀缓存**零命中**
-    ⇒ 长会话百万级未命中账单。注入式请求 = 会话 system+tools+消息
-    （**逐字节不变**）+ 追加一条 user 指令 ⇒ 折叠内容落在已缓存前缀里。
-    依据：deepseek-harness `summarizer.ts:25-31` + codex `compact.rs`。
-    """
-    work = _workdir()
-    with _isolated_user_config(), _fake_adapter('{"summary": "要点B"}') as sink:
+def test_summarize_input_budget_from_model_context():
+    """C2：输入预算由目标模型 context_window/max_output_tokens 推导。"""
+    work = _workdir(_SUMMARIZE_ON + """
+[models."fake-model"]
+context_window = 4096
+max_output_tokens = 1024
+""")
+    with _isolated_user_config():
         svc = SystemModelCallService(str(work))
         summ = SystemModelSummarizer(str(work), service=svc)
-        # 会话真前缀（与主会话请求逐字节相同的 messages + tools）
+        assert summ._input_budget() == 4096 - 1024 - 1024, summ._input_budget()
+        explicit = SystemModelSummarizer(str(work), service=svc,
+                                         max_input_tokens=777)
+        assert explicit._input_budget() == 777
+    print("✅ 摘要输入预算 = context_window - max_output_tokens - 安全余量")
+
+
+# ============================================================
+# 2. 隔离请求：session 参数被忽略；tools=[]；text 失败 → fail-closed
+# ============================================================
+
+def test_summarize_ignores_session_prefix():
+    """C1：即使调用方传 session，摘要仍为隔离请求（不发送前缀/tools）。"""
+    work = _workdir()
+    with _isolated_user_config(), _fake_adapter(_summary8()) as sink:
+        svc = SystemModelCallService(str(work))
+        summ = SystemModelSummarizer(str(work), service=svc)
         prefix_msgs = [
             {"role": "system", "content": "SYS-稳定前缀"},
             {"role": "user", "content": "用户问题"},
@@ -253,96 +524,192 @@ def test_injected_summary_reuses_session_prefix():
                                               "properties": {}}}}]
         out = summ.summarize([{"role": "user", "content": "折叠区内容"}],
                              session={"messages": prefix_msgs, "tools": tools})
-        assert out == "要点B", out
+        assert out == _summary8().strip(), out
         sent = sink[-1]
-        # ① 前缀**逐字节不变**（缓存命中的前提）
-        assert sent[:len(prefix_msgs)] == prefix_msgs, \
-            f"会话前缀必须逐字节不变: {sent[:len(prefix_msgs)]}"
-        # ② 唯一新增 = 最后一条 user 指令
-        assert len(sent) == len(prefix_msgs) + 1, sent
-        assert sent[-1]["role"] == "user", sent[-1]
-        assert '"summary"' in sent[-1]["content"], sent[-1][:200]
-        assert '{"summary": "…"}' in sent[-1]["content"], sent[-1][:400]
-        assert "[GOAL]" in sent[-1]["content"] and "[TODO]" in sent[-1]["content"], \
-            sent[-1][:400]
-        assert "不是 goal/todo 工具" in sent[-1]["content"], sent[-1][:400]
-        assert SUMMARY_SYSTEM_PROMPT.strip() in sent[-1]["content"], \
-            "产品注入式 prompt 必须复用 core 标签契约"
-        # ③ 指令**不含**折叠区渲染文本（模型看真实对话，不看渲染块）
-        assert "[Assistant]" not in sent[-1]["content"], sent[-1][:300]
-        assert "折叠区内容" not in sent[-1]["content"], sent[-1][:300]
-    print("✅ 注入式摘要复用会话真前缀（字节不变 ⇒ 缓存命中；修 B1）")
+        assert len(sent) == 1, f"不得携带会话前缀: {sent}"
+        assert sent[0]["role"] == "user", sent[0]
+        assert "折叠区内容" in sent[0]["content"], sent[0][:300]
+        assert "SYS-稳定前缀" not in sent[0]["content"], sent[0][:300]
+        assert "助手回答" not in sent[0]["content"], sent[0][:300]
+        assert sink.tools[-1] == [], f"不得暴露主会话工具: {sink.tools[-1]!r}"
+    print("✅ 摘要忽略 session 前缀（单条 user + tools=[]）")
 
 
-def test_g1_injected_prefix_source_guard():
-    """G1 **真前缀**（源码级守卫）：摘要请求必须复用会话前缀。
-
-    红证：把 `session_prefixed` 置 False / 注入分支改回"单条 user" ⇒ 红。
-    """
-    from pathlib import Path
-
+def test_c1_isolated_text_contract_guard():
+    """C1 源码/契约守卫：summarize 隔离 + text；title/reviewer JSON 不变。"""
     import deeparche.product.orch.model_calls.service as svc_mod
-    from deeparche.product.orch.model_calls.spec import default_specs
+    import deeparche.product.orch.model_calls.spec as spec_mod
 
     specs = default_specs()
-    assert specs["summarize"].session_prefixed is True, \
-        "summarize 必须声明**注入式**（复用会话前缀——修 B1）"
-    src = Path(svc_mod.__file__).read_text(encoding="utf-8")
-    assert 'session["messages"]' in src, "请求必须取会话前缀消息"
-    assert "messages, tools=tools" in src, \
-        "请求必须携带工具面（真前缀的一部分）"
-    assert "no_response_timeout_s=runtime.no_response_timeout_s" in src, \
-        "侧调用必须使用统一的无响应 inactivity 阈值"
-    print("✅ G1 真前缀（源码级：注入式声明 + 取会话前缀 + 带工具面）")
+    sm = specs["summarize"]
+    assert sm.session_prefixed is False, "C1：摘要不得复用会话前缀"
+    assert sm.output_mode == "text", "C1：摘要为 text 输出"
+    assert not sm.output_schema, "C1：text 模式不声明 JSON 必填键"
+    assert specs["reviewer"].output_mode == "json"
+    assert specs["title"].output_mode == "json"
+    assert specs["title"].output_schema.get("required") == ["title"]
+    spec_src = Path(spec_mod.__file__).read_text(encoding="utf-8")
+    assert "SUMMARIZE_PROMPT_INJECTED" not in spec_src, \
+        "旧注入式 JSON prompt 必须删除（零兼容）"
+    svc_src = Path(svc_mod.__file__).read_text(encoding="utf-8")
+    assert 'spec.output_mode == "text"' in svc_src, \
+        "服务必须在 text 模式直接返回文本（不 parse JSON）"
+    assert "parse_json_output" in svc_src, "json 模式仍走既有解析"
+    print("✅ C1 契约守卫（summarize 隔离/text；title/reviewer JSON 不变）")
 
 
-def test_injected_vs_isolated_request_size():
-    """D9 成本对照（B1 的量化证据）：注入式 vs 隔离式的**未命中规模**。
-
-    隔离式：折叠区间经 `render_fold_turns` 渲染成**全新文本** ⇒ 该文本对
-    供应商是从未见过的输入 ⇒ **全部未命中**。
-    注入式：会话前缀（主会话已发过 ⇒ **可命中**）+ 追加指令 ⇒ 仅指令未命中。
-
-    0.43：产品**有意复用** core 标签契约；取消动态部分 10×，采用明确预算：
-    完整注入式 prompt < 隔离式，且 ≤ 800 tok。实际值由本测试输出记录。
-    """
-    from deeparche.core.token_estimate import estimate_tokens
-    from deeparche.product.orch.model_calls.spec import SUMMARIZE_PROMPT_INJECTED
-    from deeparche.product.orch.model_calls.summarizer import render_fold_turns
-
-    fold = [{"role": "assistant", "content": "助手回答" * 200},
-            {"role": "tool", "name": "t", "content": "工具结果" * 300},
-            {"role": "assistant", "content": "再一段助手回答" * 200}]
-    isolated = estimate_tokens(render_fold_turns(fold))
-    injected = estimate_tokens(SUMMARIZE_PROMPT_INJECTED.format(guidance=""))
-    assert injected < isolated, \
-        f"注入式 prompt 必须小于隔离式: {injected} vs {isolated}"
-    assert injected <= 800, f"注入式 prompt 超出 800 tok 预算: {injected}"
-    ratio = isolated / injected
-    print(f"✅ 成本基线：注入式 {injected} tok / 隔离式 {isolated} tok "
-          f"= {ratio:.2f}×（≤800 tok）")
-
-
-def test_json_failure_fail_closed():
-    """JSON/契约失败 → summary_failed；不机械折叠、不改上下文。"""
+def test_text_failure_fail_closed():
+    """空/纯空白 text → summary_failed；不机械折叠、不改上下文、不重试。"""
     work = _workdir()
     turns = _long_turns()
     snapshot = [(t.event_id, t.text) for t in turns]
-    with _isolated_user_config(), _fake_adapter("这不是 JSON 输出"), \
+    with _isolated_user_config(), _fake_adapter("   ") as sink, \
             warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         svc = SystemModelCallService(str(work))
         summ = SystemModelSummarizer(str(work), service=svc)
         policy = _policy(summ)
         result = policy.maybe_compact(turns)
-        assert result is None, "摘要失败必须 fail-closed"
+        assert result is None, "空摘要必须 fail-closed"
         assert policy.stuck_reason == "summary_failed", policy.stuck_reason
         assert policy.last_summary is None and policy.last_compaction == {}
         assert [(t.event_id, t.text) for t in turns] == snapshot
+        assert len(sink) == 1, f"语义失败不得重复请求: {len(sink)}"
         assert any("model_calls.summarize" in str(w.message) for w in caught), \
             [str(w.message) for w in caught]
         assert svc.cost_lines()["summarize"]["calls"] == 1, "调用已发生"
-    print("✅ JSON 失败 → summary_failed（无机械折叠/上下文不变）")
+    print("✅ 空 text → summary_failed（单次调用；上下文不变）")
+
+
+def test_partial_output_discarded_no_stitch():
+    """传输中途错误：partial 文本被丢弃，不做续写/拼接、不产生摘要。"""
+    work = _workdir()
+    turns = _long_turns()
+    with _isolated_user_config(), _partial_error_adapter() as sink, \
+            warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        svc = SystemModelCallService(str(work))
+        summ = SystemModelSummarizer(str(work), service=svc)
+        policy = _policy(summ)
+        assert policy.maybe_compact(turns) is None
+        assert policy.stuck_reason == "summary_failed"
+        assert len(sink) == 1, f"partial 失败不得重发: {len(sink)}"
+        assert "summarize" not in svc.cost_lines(), svc.cost_lines()
+        assert "PARTIAL" not in str(policy.last_summary or "")
+    print("✅ partial 输出丢弃（不续写/不拼接；fail-closed）")
+
+
+# ============================================================
+# 2b. C3：输出预算（模型/上下文）与 8 段/toolCall/截断验证
+# ============================================================
+
+def test_output_budget_model_max_and_context():
+    """C3：输出预算 = min(model_max_output, context - input - 余量)；不固定 4K。"""
+    work = _workdir(_SUMMARIZE_ON + """
+[models."fake-model"]
+context_window = 65536
+max_output_tokens = 16384
+""")
+    with _isolated_user_config(), _capturing_adapter(_summary8()) as captured:
+        svc = SystemModelCallService(str(work))
+        summ = SystemModelSummarizer(str(work), service=svc)
+        out = summ.summarize([{"role": "user", "content": "短输入"}])
+        assert out == _summary8().strip(), out
+        assert captured.get("max_output_tokens") == 16384, captured
+        assert captured.get("max_output_tokens") > 4096, \
+            "不得把 4096 当摘要输出硬上限"
+    # 上下文放不下：不建请求、不截断摘要、fail-closed。
+    work2 = _workdir(_SUMMARIZE_ON + """
+[models."fake-model"]
+context_window = 1024
+max_output_tokens = 16384
+""")
+    with _isolated_user_config(), _capturing_adapter(_summary8()) as captured2, \
+            warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        svc2 = SystemModelCallService(str(work2))
+        summ2 = SystemModelSummarizer(str(work2), service=svc2)
+        assert summ2.summarize([{"role": "user", "content": "短输入"}]) is None
+        assert not captured2, f"上下文预算不足不得建立请求: {captured2}"
+        assert "summarize" not in svc2.cost_lines(), svc2.cost_lines()
+    print("✅ 输出预算按模型 max_output/context（>4K；不足 fail-closed）")
+
+
+def test_output_contract_fail_closed_single_request():
+    """C3：缺 heading/顺序错/toolCall/未知内容/length/reasoning-only → 失败。"""
+    good = _summary8()
+    missing = good.replace("## Blockers\n- (none)\n", "")
+    swapped = good.replace(
+        "## Blockers\n- (none)\n"
+        "## Key Decisions\n- [决策] 采用 8 段 + 标签骨架\n",
+        "## Key Decisions\n- [决策] 采用 8 段 + 标签骨架\n"
+        "## Blockers\n- (none)\n")
+    assert missing != good and swapped != good
+
+    def _text_events(text: str, finish: str = "stop") -> list[dict]:
+        return [{"type": "text", "delta": text},
+                {"type": "done", "usage": None, "finish_reason": finish}]
+
+    cases = [
+        ("missing-heading", _text_events(missing), 1),
+        ("heading-order", _text_events(swapped), 1),
+        ("toolcall-text", _text_events(
+            good + '\n<tool_call>{"name": "x"}</tool_call>\n'), 1),
+        ("toolcall-event", [
+            {"type": "text", "delta": good},
+            {"type": "tool_call_done",
+             "tool_call": {"id": "c1", "name": "x", "arguments": {}}},
+            {"type": "done", "usage": None, "finish_reason": "tool_calls"},
+        ], 1),
+        ("finish-length", _text_events(good, "length"), 1),
+        ("unknown-event", [
+            {"type": "text", "delta": good},
+            {"type": "mystery", "delta": "?"},
+            {"type": "done", "usage": None, "finish_reason": "stop"},
+        ], 1),
+        ("reasoning-only", [
+            {"type": "reasoning", "delta": "R"},
+            {"type": "done", "usage": None, "finish_reason": "stop"},
+        ], 1),
+    ]
+    for name, events, expected_cost in cases:
+        work = _workdir()
+        turns = _long_turns()
+        snapshot = [(t.event_id, t.text) for t in turns]
+        with _isolated_user_config(), _scripted_adapter(events) as sink, \
+                warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            svc = SystemModelCallService(str(work))
+            summ = SystemModelSummarizer(str(work), service=svc)
+            policy = _policy(summ)
+            assert policy.maybe_compact(turns) is None, name
+            assert policy.stuck_reason == "summary_failed", (name, policy.stuck_reason)
+            assert policy.last_summary is None and policy.last_compaction == {}, name
+            assert [(t.event_id, t.text) for t in turns] == snapshot, name
+            assert len(sink) == 1, f"{name}: 语义失败不得重复请求 {len(sink)}"
+            calls = svc.cost_lines().get("summarize", {}).get("calls", 0)
+            assert calls == expected_cost, (name, calls)
+    print("✅ 输出验证 fail-closed（单次请求；无重试/JSON fallback）")
+
+
+def test_long_summary_saved_without_truncation():
+    """C3：>4K token 的真实摘要完整保存，无生成后截断。"""
+    long = _summary8(goal="长" * 2500, next_step="态" * 2500)
+    assert len(long) > 4096 and estimate_tokens(long) > 4096, \
+        (len(long), estimate_tokens(long))
+    work = _workdir()
+    with _isolated_user_config(), _fake_adapter(long) as sink:
+        svc = SystemModelCallService(str(work))
+        summ = SystemModelSummarizer(str(work), service=svc)
+        policy = _policy(summ)
+        result = policy.maybe_compact(_long_turns())
+        assert result is not None, "长摘要应成功压缩"
+        assert len(sink) == 1, len(sink)
+        assert policy.last_summary == long.strip(), "摘要正文不得被截断"
+        assert estimate_tokens(policy.last_summary) > 4096, \
+            estimate_tokens(policy.last_summary)
+        assert svc.cost_lines()["summarize"]["calls"] == 1
+    print("✅ >4K token 摘要完整保存（无生成后截断）")
 
 
 # ============================================================
@@ -352,7 +719,8 @@ def test_json_failure_fail_closed():
 def test_provider_fallback_and_disabled():
     # 未配 [model_calls.summarize].provider → 装配期 overrides 回退主会话供应商
     work = _workdir(PROVIDERS_TOML)
-    with _isolated_user_config(), _fake_adapter('{"summary": "要点摘要B"}'):
+    with _isolated_user_config(), _fake_adapter(
+            _summary8(goal="要点摘要B")):
         svc = SystemModelCallService(str(work),
                                      overrides={"summarize": {"provider": "fake"}})
         summ = SystemModelSummarizer(str(work), service=svc)
@@ -360,7 +728,7 @@ def test_provider_fallback_and_disabled():
         assert result is not None and "要点摘要B" in _text_of(result), "回退主供应商应可用"
     # enabled = false → 不请求；摘要失败 → 不压缩（不再机械折叠）
     work2 = _workdir(_SUMMARIZE_ON.replace("enabled = true", "enabled = false"))
-    with _isolated_user_config(), _fake_adapter('{"summary": "不应出现"}') as sink:
+    with _isolated_user_config(), _fake_adapter("不应出现") as sink:
         svc2 = SystemModelCallService(str(work2))
         summ2 = SystemModelSummarizer(str(work2), service=svc2)
         policy2 = _policy(summ2)
@@ -398,7 +766,7 @@ def test_custom_summarizer_protocol():
 
 def test_initial_prompt_and_explicit_priority():
     work = _workdir()
-    with _isolated_user_config(), _fake_adapter('{"summary": "S"}') as sink:
+    with _isolated_user_config(), _fake_adapter(_summary8()) as sink:
         svc = SystemModelCallService(str(work))
         summ = SystemModelSummarizer(str(work), service=svc,
                                      initial_prompt="初始要求XYZ")
@@ -416,7 +784,7 @@ def test_initial_prompt_and_explicit_priority():
 def test_guidance_placeholder_conflict_visible():
     toml_text = _SUMMARIZE_ON + 'prompt = "总结（不含 guidance 占位符）：{turns}"\n'
     work = _workdir(toml_text)
-    with _isolated_user_config(), _fake_adapter('{"summary": "S"}'), \
+    with _isolated_user_config(), _fake_adapter(_summary8()), \
             warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         svc = SystemModelCallService(str(work))
@@ -431,7 +799,7 @@ def test_guidance_placeholder_conflict_visible():
                      'enabled = true\nprovider = "fake"\n'
                      'prompt_file = "sum_prompt.md"\n')
     (work2 / "sum_prompt.md").write_text("总结（无占位符）：{turns}", encoding="utf-8")
-    with _isolated_user_config(), _fake_adapter('{"summary": "S"}'), \
+    with _isolated_user_config(), _fake_adapter(_summary8()), \
             warnings.catch_warnings(record=True) as caught2:
         warnings.simplefilter("always")
         svc2 = SystemModelCallService(str(work2))
@@ -444,30 +812,78 @@ def test_guidance_placeholder_conflict_visible():
 
 
 # ============================================================
-# 6. 输入边界：零泄漏 + 总长度上限
+# 6. 输入边界：零泄漏 + 无固定字符上限 + 早期 Goal 保留
 # ============================================================
 
-def test_input_boundary_no_secret_and_cap():
+def test_input_boundary_no_secret_and_early_goal():
     work = _workdir()
-    with _isolated_user_config(), _fake_adapter('{"summary": "S"}') as sink:
+    with _isolated_user_config(), _fake_adapter(_summary8()) as sink:
         os.environ["MC_FAKE_KEY"] = "sk-LEAK-CANARY-999"   # 凭证（不得进 prompt）
         svc = SystemModelCallService(str(work))
         summ = SystemModelSummarizer(str(work), service=svc)
         _policy(summ).maybe_compact(_long_turns())
         prompt = sink[-1][-1]["content"]
         assert "sk-LEAK-CANARY-999" not in prompt, "凭证不得进入摘要 prompt"
-    # 总上限：超限保留最近部分（前置省略标记）
-    big = [{"role": "user", "content": "A" * 2000} for _ in range(200)]
+    # C2：删除固定 100000 字符总上限——无预算时不裁；早期 Goal 与尾部都在。
+    big = [{"role": "user", "content": "EARLY-GOAL 约束：必须保留早期目标"}]
+    big.extend({"role": "user", "content": "A" * 2000} for _ in range(200))
     big.append({"role": "user", "content": "TAIL-MARKER" + "B" * 2000})
     text = render_fold_turns(big)
-    assert len(text) <= INPUT_MAX_CHARS + len(TRUNCATED_NOTE), len(text)
-    assert text.startswith(TRUNCATED_NOTE), "超限应有省略标记"
-    assert "TAIL-MARKER" in text, "超限应保留最近部分（与保留尾部语义一致）"
-    print("✅ 输入边界（零泄漏 + 总上限保留最近部分）")
+    assert "EARLY-GOAL" in text, "固定字符截断不得丢失早期 Goal/约束"
+    assert "TAIL-MARKER" in text
+    assert len(text) > 100_000, f"不应再有固定 100k 字符上限: {len(text)}"
+    # 有 token 预算时：裁中间、保首尾（不是“只保留最近部分”）。
+    budgeted = render_fold_turns(big, max_tokens=1200)
+    assert "EARLY-GOAL" in budgeted, budgeted[:400]
+    assert "TAIL-MARKER" in budgeted, budgeted[-400:]
+    assert "上下文预算省略" in budgeted, budgeted
+    print("✅ 输入边界（零泄漏 + 无固定字符上限 + 首尾 Goal/约束保留）")
 
 
 # ============================================================
-# 7. 平台注入点：build_agent(summarizer=…) / 缺省 LLMSummarizer 不变
+# 7. 手动/自动统一：两条路径都是隔离请求、无 prefix warning
+# ============================================================
+
+def test_auto_and_manual_share_isolated_request():
+    work = _workdir()
+    prefix = {
+        "messages": [
+            {"role": "system", "content": "SYS-不应出现"},
+            {"role": "user", "content": "主会话前缀"},
+        ],
+        "tools": [{"type": "function",
+                   "function": {"name": "x", "parameters": {
+                       "type": "object", "properties": {}}}}],
+    }
+    with _isolated_user_config(), _fake_adapter(_MARKDOWN_SUMMARY) as sink, \
+            warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        svc = SystemModelCallService(str(work))
+        summ = SystemModelSummarizer(str(work), service=svc)
+        # 自动：前缀提供者已绑定
+        p_auto = _policy(summ, prefix_provider=lambda: prefix)
+        assert p_auto.maybe_compact(_long_turns()) is not None
+        sent_auto, tools_auto = sink[-1], sink.tools[-1]
+        # 手动：compact_now（不绑定 prefix——与真实 /compact 同路径）
+        p_manual = _policy(summ)
+        assert p_manual.compact_now(_long_turns())[0] is not None
+        sent_manual, tools_manual = sink[-1], sink.tools[-1]
+        for sent, tools in ((sent_auto, tools_auto),
+                            (sent_manual, tools_manual)):
+            assert len(sent) == 1 and sent[0]["role"] == "user", sent
+            assert "SYS-不应出现" not in sent[0]["content"], sent[0][:300]
+            assert "主会话前缀" not in sent[0]["content"], sent[0][:300]
+            assert tools == [], f"摘要请求必须 tools=[]: {tools!r}"
+            assert "[Assistant]" in sent[0]["content"]
+        assert not any("未提供会话前缀" in str(w.message) for w in caught), \
+            [str(w.message) for w in caught]
+        assert p_auto.last_compaction["injected"] is False
+        assert p_manual.last_compaction["injected"] is False
+    print("✅ 手动/自动压缩统一（隔离请求；无 no-session prefix warning）")
+
+
+# ============================================================
+# 8. 平台注入点：build_agent(summarizer=…) / 缺省 LLMSummarizer 不变
 # ============================================================
 
 def test_build_agent_summarizer_injection():
@@ -496,7 +912,7 @@ def test_tagged_summary_body_preserved_by_channel_c():
     """0.43：标签化摘要正文经通道 C 进入压缩标记后不得被剥掉。"""
     work = _workdir()
     with _isolated_user_config(), _fake_adapter(
-            '{"summary": "[GOAL] 目标\\n[下一步] 继续"}'):
+            _summary8(goal="目标", next_step="继续")):
         svc = SystemModelCallService(str(work))
         summ = SystemModelSummarizer(str(work), service=svc)
         result = _policy(summ).maybe_compact(_long_turns())
@@ -521,8 +937,10 @@ def test_build_messages_readonly_snapshot():
     c.build_messages()
     assert c.sent_ids == {t.event_id for t in c.turns if t.event_id}
     print("✅ build_messages 只读快照（sent IDs 不变）")
+
+
 # ============================================================
-# 8. 无响应 inactivity（CMP-2B）：timer reset / abort / 无后台
+# 9. 无响应 inactivity（CMP-2B）：timer reset / abort / 无后台
 # ============================================================
 
 def test_no_response_error_aborts_and_closes():
@@ -708,26 +1126,407 @@ def test_summary_no_response_fail_closed():
     print("✅ 摘要无响应 → summary_failed（无成本/结果事件；上下文不变）")
 
 
+# ============================================================
+# C4：mock 状态矩阵（PLAN-000428 C4 / OUT-000678）
+# ============================================================
+
+def test_c4_trigger_and_structure_matrix():
+    # ① no_turns：轮次不足 2
+    c = _CountingSummarizer()
+    p = _matrix_policy(c)
+    assert p.compact_now([_turn("user", "only")]) == (None, "no_turns")
+    assert c.calls == 0
+
+    # ② nothing_older：1 个完整回合 + T=2
+    c = _CountingSummarizer()
+    p = _matrix_policy(c, max_tokens=100000, tail_turns=2)
+    out, why = p._compact([_turn("user", "u"), _turn("assistant", "a")],
+                          force=True)
+    assert out is None and why == "nothing_older", (out, why)
+    assert c.calls == 0
+
+    # ③ nothing_foldable：region 全是 pinned 用户消息
+    c = _CountingSummarizer()
+    p = _matrix_policy(c, max_tokens=100000, tail_turns=1,
+                       pinned_user_policy="all")
+    out, why = p._compact(
+        [_turn("user", "u0"), _turn("user", "u1"), _turn("user", "u2")],
+        force=True)
+    assert out is None and why == "nothing_foldable", (out, why)
+    assert c.calls == 0
+
+    # ④ below_economy：自动路径可折叠量低于经济性下限
+    c = _CountingSummarizer()
+    p = _matrix_policy(c, max_tokens=100000, tail_turns=2,
+                       economy_min_tokens=10 ** 9)
+    out, why = p._compact(_long_turns(), force=False)
+    assert out is None and why == "below_economy", (out, why)
+    assert c.calls == 0
+
+    # ⑤ auto hard：真实 usage 越 hard 自动压缩
+    c = _CountingSummarizer()
+    p = _matrix_policy(c)
+    p.api_input = 3300                      # hard=3276，force=3686
+    assert p.maybe_compact(_long_turns()) is not None
+    assert c.calls == 1
+
+    # ⑥ auto force：越 force 时跳过经济性
+    c = _CountingSummarizer()
+    p = _matrix_policy(c, economy_min_tokens=10 ** 9)
+    p.api_input = 4000                      # >= force
+    assert p.maybe_compact(_long_turns()) is not None
+    assert c.calls == 1
+
+    # ⑦ soft：只标记不压缩；回落到软阈值以下清标记
+    c = _CountingSummarizer()
+    p = _matrix_policy(c)
+    p.api_input = 2500                      # soft=2048，hard=3276
+    assert p.maybe_compact(_long_turns()) is None
+    assert p.soft_exceeded is True
+    assert c.calls == 0
+    p.api_input = 1000
+    assert p.maybe_compact(_long_turns()) is None
+    assert p.soft_exceeded is False
+
+    # ⑧ 无真实 usage：不决策（不猜估算）
+    c = _CountingSummarizer()
+    p = _matrix_policy(c)
+    assert p.api_input is None
+    assert p.maybe_compact(_long_turns()) is None
+    assert c.calls == 0
+
+    # ⑨ manual /compact：无 usage 也执行；force 跳过经济性
+    c = _CountingSummarizer()
+    p = _matrix_policy(c, economy_min_tokens=10 ** 9)
+    out, why = p.compact_now(_long_turns())
+    assert out is not None and why == "", (out, why)
+    assert c.calls == 1
+
+    # ⑩ 失败：上下文完全不变、无 compaction marker、只一次请求
+    c = _CountingSummarizer(fail=True)
+    turns = _long_turns()
+    snap = _snapshot(turns)
+    p = _matrix_policy(c)
+    p.api_input = 4000
+    assert p.maybe_compact(turns) is None
+    assert p.stuck_reason == "summary_failed", p.stuck_reason
+    assert p.last_summary is None and p.last_compaction == {}
+    assert _snapshot(turns) == snap
+    assert not _has_marker(turns)
+    assert c.calls == 1
+    print("✅ C4 触发/结构矩阵（no_turns/nothing_older/nothing_foldable/"
+          "below_economy/hard/force/soft/无 usage/manual/失败原子）")
+
+
+def test_c4_request_shape_matrix():
+    work = _workdir()
+    turns = _request_shape_turns()
+    prefix = {
+        "messages": [
+            {"role": "system", "content": "SYS-MAIN 主会话 system"},
+            {"role": "user", "content": "PREFIX-USER 主会话前缀"},
+        ],
+        "tools": [{"type": "function",
+                   "function": {"name": "main_tool", "parameters": {
+                       "type": "object", "properties": {}}}}],
+    }
+    with _isolated_user_config(), _matrix_adapter(text=_summary8()) as sink, \
+            warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        svc = SystemModelCallService(str(work))
+        summ = SystemModelSummarizer(str(work), service=svc)
+        auto = _matrix_policy(summ, tail_turns=2)
+        auto.prefix_provider = lambda: prefix
+        auto.api_input = 4000
+        assert auto.maybe_compact(turns) is not None
+        auto_prompt = sink[-1][0]["content"]
+        auto_tools = sink.tools[-1]
+        manual = _matrix_policy(summ, tail_turns=2)
+        assert manual.compact_now(turns)[0] is not None
+        manual_prompt = sink[-1][0]["content"]
+        manual_tools = sink.tools[-1]
+    assert auto_prompt == manual_prompt, "手动/自动请求形状必须完全一致"
+    for sent, tools in ((sink[-2], auto_tools),
+                        (sink[-1], manual_tools)):
+        assert len(sent) == 1 and sent[0]["role"] == "user", sent
+        assert all(m.get("role") != "system" for m in sent), sent
+        assert tools == [], f"摘要请求必须 tools=[]: {tools!r}"
+    prompt = auto_prompt
+    assert "EARLY-GOAL" in prompt and "[约束] 必须保留" in prompt
+    assert "ASSISTANT-FINAL 最终文本" in prompt
+    assert "[Tool call: file_read (c1)]" in prompt and "src/a.py" in prompt
+    assert "[Tool call: shell (c2)]" in prompt and "pytest -q" in prompt
+    assert "[Tool: file_read (c1)]" in prompt and "RESULT-ONE" in prompt
+    assert "[Tool: shell (c2)]" in prompt and "ERROR-CANARY" in prompt
+    assert "[Previous summary]" in prompt
+    assert prompt.count("OLD-SUMMARY-A") == 1, "旧 marker 不得作为普通轮次重复进入"
+    assert "[Attached image/png: media/x.png]" in prompt, prompt[:2000]
+    assert "BASE64-CANARY" not in prompt, "media base64 不得进入摘要输入"
+    assert "REASON-MUST-NOT-ENTER" not in prompt
+    assert "SIG-MUST-NOT-ENTER" not in prompt
+    assert "TAIL-MARKER" not in prompt and "TAIL-ANSWER" not in prompt
+    assert "SYS-MAIN" not in prompt and "PREFIX-USER" not in prompt
+    assert "main_tool" not in prompt
+    assert not any("未提供会话前缀" in str(w.message) for w in caught), \
+        [str(w.message) for w in caught]
+    assert auto.last_compaction["injected"] is False
+    assert manual.last_compaction["injected"] is False
+    assert svc.cost_lines()["summarize"]["calls"] == 2
+    print("✅ C4 请求形状矩阵（tools=[]/无主 system/no-session/marker 过滤/"
+          "previous summary/recent tail/media base64/手动自动一致）")
+
+
+def test_c4_output_state_matrix():
+    good = _summary8()
+    missing_one = good.replace("## Blockers\n- (none)\n", "")
+    missing_many = missing_one.replace("## Pending User Asks\n- (none)\n", "")
+    swapped = good.replace(
+        "## Blockers\n- (none)\n"
+        "## Key Decisions\n- [决策] 采用 8 段 + 标签骨架\n",
+        "## Key Decisions\n- [决策] 采用 8 段 + 标签骨架\n"
+        "## Blockers\n- (none)\n")
+    extra = good + "## Extra\n- (none)\n"
+    duplicated = good + "## Goal\n- [GOAL] duplicate\n"
+    assert len({good, missing_one, missing_many, swapped, extra,
+                duplicated}) == 6
+
+    cases = [
+        ("empty", {"text": ""}),
+        ("whitespace", {"text": "   \n\t "}),
+        ("missing-one", {"text": missing_one}),
+        ("missing-many", {"text": missing_many}),
+        ("heading-order", {"text": swapped}),
+        ("extra-heading", {"text": extra}),
+        ("duplicate-heading", {"text": duplicated}),
+        ("toolcall-text", {"text": good + '\n<tool_call>{"name": "x"}'
+                                   "</tool_call>\n"}),
+        ("toolcall-event", {"events": [
+            {"type": "text", "delta": good},
+            {"type": "tool_call_done",
+             "tool_call": {"id": "c1", "name": "x", "arguments": {}}},
+            {"type": "done", "usage": None, "finish_reason": "tool_calls"},
+        ]}),
+        ("unknown-event", {"events": [
+            {"type": "text", "delta": good},
+            {"type": "mystery", "delta": "?"},
+            {"type": "done", "usage": None, "finish_reason": "stop"},
+        ]}),
+        ("reasoning-only", {"events": [
+            {"type": "reasoning", "delta": "R"},
+            {"type": "done", "usage": None, "finish_reason": "stop"},
+        ]}),
+        ("finish-length", {"text": good, "finish": "length"}),
+        ("finish-max-tokens", {"text": good, "finish": "max_tokens"}),
+        ("finish-content-filter", {"text": good, "finish": "content_filter"}),
+        ("finish-tool-calls", {"text": good, "finish": "tool_calls"}),
+    ]
+    for name, kwargs in cases:
+        _assert_failed_summary(name=name, adapter_kwargs=kwargs,
+                               turns=_long_turns(), work=_workdir(),
+                               expect_cost=1)
+
+    # partial：先 text 后 transport error；不续写/不拼接，不产生 cost 行
+    _assert_failed_summary(
+        name="partial-error",
+        adapter_kwargs={"events": [
+            {"type": "text", "delta": "PARTIAL-不应进入摘要"},
+            {"type": "error", "delta": "Stream error: boom"},
+        ]},
+        turns=_long_turns(), work=_workdir(), expect_cost=0)
+
+    # >4K 摘要完整保存（不生成后截断）
+    long = _summary8(goal="长" * 2500, next_step="态" * 2500)
+    assert estimate_tokens(long) > 4096
+    work = _workdir()
+    with _isolated_user_config(), _matrix_adapter(text=long) as sink:
+        svc = SystemModelCallService(str(work))
+        summ = SystemModelSummarizer(str(work), service=svc)
+        policy = _matrix_policy(summ)
+        policy.api_input = 4000
+        assert policy.maybe_compact(_long_turns()) is not None
+        assert policy.last_summary == long.strip()
+        assert estimate_tokens(policy.last_summary) > 4096
+        assert len(sink) == 1
+        assert svc.cost_lines()["summarize"]["calls"] == 1
+
+    # 输出预算不足：不建立请求、不截断冒充成功
+    work2 = _workdir(_SUMMARIZE_ON + """
+[models."fake-model"]
+context_window = 1024
+max_output_tokens = 16384
+""")
+    with _isolated_user_config(), _capturing_adapter(_summary8()) as captured, \
+            warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        svc2 = SystemModelCallService(str(work2))
+        summ2 = SystemModelSummarizer(str(work2), service=svc2)
+        assert summ2.summarize([{"role": "user", "content": "短输入"}]) is None
+        assert not captured, f"上下文预算不足不得建请求: {captured}"
+        assert "summarize" not in svc2.cost_lines()
+    print("✅ C4 输出状态矩阵（空/缺/顺序/toolCall/unknown/reasoning/length/"
+          "partial/输出预算/>4K 不截断）")
+
+
+def test_c4_content_attention_matrix():
+    turns = [
+        _turn("user", "EARLY-GOAL 保留目标；[约束] 保留约束"),
+        Turn(role="assistant", parts=[
+            Part(type="tool_call", tool_call_id="c1", tool_name="shell",
+                 tool_arguments={"command": "pytest -q"})]),
+        Turn(role="tool", parts=[
+            Part(type="tool_result", tool_call_id="c1", tool_name="shell",
+                 tool_result="X" * 10000 + " ERROR-TAIL")]),
+        _turn("user", "用户问题 1"), _turn("assistant", "回答 1"),
+        _turn("user", "用户问题 2"), _turn("assistant", "回答 2"),
+        _turn("user", "TAIL-MARKER"), _turn("assistant", "TAIL-ANSWER"),
+    ]
+    work = _workdir()
+    with _isolated_user_config(), _matrix_adapter(text=_summary8()) as sink:
+        svc = SystemModelCallService(str(work))
+        summ = SystemModelSummarizer(str(work), service=svc)
+        policy = _matrix_policy(summ, tail_turns=2)
+        policy.api_input = 4000
+        assert policy.maybe_compact(turns) is not None
+    prompt = sink[-1][0]["content"]
+    assert "EARLY-GOAL" in prompt and "[约束] 保留约束" in prompt
+    assert "pytest -q" in prompt and "src/a.py" not in prompt
+    assert prompt.count("X") == SUMMARY_TOOL_RESULT_MAX_CHARS, \
+        prompt.count("X")
+    assert "X" * (SUMMARY_TOOL_RESULT_MAX_CHARS + 1) not in prompt
+    assert "ERROR-TAIL" not in prompt, "截断后的工具结果尾部不应进入"
+    assert SUMMARY_SYSTEM_PROMPT.strip() in prompt
+    assert "不是 todo 工具状态" in prompt
+    assert "不是 goal 工具状态" in prompt
+    assert SUMMARY_TEXT_MAX_CHARS >= SUMMARY_TOOL_RESULT_MAX_CHARS
+    print("✅ C4 内容/注意力矩阵（工具事实/截断/Goal 约束路径命令错误决策/"
+          "[TODO] 语义/模型模板）")
+
+
+def test_c4_cost_retry_matrix():
+    good = _summary8()
+    usage = Usage(input_tokens=100, output_tokens=50, cache_read_tokens=20)
+
+    # ① 单次成功 = 一次通道 C 调用 + 一次 usage；成本行字段正确
+    work = _workdir()
+    with _isolated_user_config(), \
+            _matrix_adapter(text=good, usage=usage) as sink:
+        svc = SystemModelCallService(str(work))
+        summ = SystemModelSummarizer(str(work), service=svc)
+        assert summ.summarize([{"role": "user", "content": "输入"}]) == good.strip()
+        assert len(sink) == 1
+        line = svc.cost_lines()["summarize"]
+        assert line["calls"] == 1, line
+        assert line["policy"] == "independent_line", line
+        assert line["input_tokens"] == 100, line
+        assert line["output_tokens"] == 50, line
+        assert line["cache_read_tokens"] == 20, line
+
+    # ② transport 重试下发：默认 3 / 显式 0；timeout 为 inactivity 单源
+    work = _workdir()
+    with _isolated_user_config(), _matrix_adapter(text=good) as sink:
+        svc = SystemModelCallService(str(work))
+        summ = SystemModelSummarizer(str(work), service=svc)
+        assert summ.summarize([{"role": "user", "content": "输入"}]) == good.strip()
+        kwargs = sink.stream_kwargs[-1]
+        assert kwargs.get("max_retries") == 3, kwargs
+        assert kwargs.get("timeout") == 180.0, kwargs
+    with _isolated_user_config(), _matrix_adapter(text=good) as sink0:
+        svc0 = SystemModelCallService(
+            str(work), overrides={"summarize": {"max_retries": 0}})
+        summ0 = SystemModelSummarizer(str(work), service=svc0)
+        assert summ0.summarize(
+            [{"role": "user", "content": "输入"}]) == good.strip()
+        assert sink0.stream_kwargs[-1].get("max_retries") == 0, \
+            sink0.stream_kwargs[-1]
+
+    # ③ 语义失败不重试：一次请求、一次调用（cost 行记录已发生）
+    work = _workdir()
+    with _isolated_user_config(), \
+            _matrix_adapter(text="不是 8 段摘要") as sink:
+        svc = SystemModelCallService(str(work))
+        summ = SystemModelSummarizer(str(work), service=svc)
+        assert summ.summarize([{"role": "user", "content": "输入"}]) is None
+        assert len(sink) == 1
+        assert svc.cost_lines()["summarize"]["calls"] == 1
+
+    # ④ transport partial error 不续写/不拼接；无完成 = 无 cost 行
+    work = _workdir()
+    with _isolated_user_config(), _matrix_adapter(events=[
+            {"type": "text", "delta": "PARTIAL"},
+            {"type": "error", "delta": "Stream error: boom"},
+    ]) as sink:
+        svc = SystemModelCallService(str(work))
+        summ = SystemModelSummarizer(str(work), service=svc)
+        assert summ.summarize([{"role": "user", "content": "输入"}]) is None
+        assert len(sink) == 1
+        assert "summarize" not in svc.cost_lines()
+    print("✅ C4 成本/重试矩阵（一次成功一次 usage/成本行/max_retries 3 与 0/"
+          "语义失败单次/partial 不续写无 cost）")
+
+
+def test_c4_media_url_data_url_not_leaked():
+    """请求形状边界：media_url 的 data URL 也不得把 base64 送进摘要。
+
+    当前 `_summary_media_marker` 直接取 `media_url` 作为占位；当
+    `media_url` 是 `data:image/png;base64,...`（Part 契约允许的输入形式）
+    时整段 base64 会进入摘要 prompt。该断言用于暴露该缺口；修复前本项失败。
+    """
+    data_url = "data:image/png;base64," + "DATAURL-CANARY" * 2000
+    turns = [
+        _turn("user", "EARLY-GOAL"),
+        _turn("assistant", "早期回答"),
+        Turn(role="user", parts=[
+            Part(type="media", media_url=data_url, mime_type="image/png")]),
+        _turn("assistant", "回答"),
+        _turn("user", "TAIL-MARKER"), _turn("assistant", "TAIL-ANSWER"),
+    ]
+    work = _workdir()
+    with _isolated_user_config(), _matrix_adapter(text=_summary8()) as sink:
+        svc = SystemModelCallService(str(work))
+        summ = SystemModelSummarizer(str(work), service=svc)
+        policy = _matrix_policy(summ, tail_turns=1)
+        assert policy.compact_now(turns)[0] is not None
+    prompt = sink[-1][0]["content"]
+    assert "[Attached image/png:" in prompt
+    assert "DATAURL-CANARY" not in prompt, (
+        "media_url 的 data URL base64 进入了摘要输入——"
+        f"片段: {prompt[prompt.find('data:image'):][:160]!r}")
+    assert "data:image/png;base64" not in prompt.lower()
+    print("✅ media_url data URL 不泄漏 base64（占位只留 mime/path）")
+
+
 if __name__ == "__main__":
     tests = [
-        test_json_summary_flows_through_channel_c,
+        test_text_summary_flows_through_channel_c,
         test_product_summary_prompt_contract,
-        test_product_summary_prompt_guidance_and_json_contract,
-        test_injected_summary_reuses_session_prefix,
-        test_g1_injected_prefix_source_guard,
-        test_injected_vs_isolated_request_size,
-        test_json_failure_fail_closed,
+        test_product_summary_prompt_guidance_and_text_contract,
+        test_summarize_ignores_session_prefix,
+        test_render_fold_turns_tool_facts_previous_and_budget,
+        test_summarize_input_budget_from_model_context,
+        test_c1_isolated_text_contract_guard,
+        test_text_failure_fail_closed,
+        test_partial_output_discarded_no_stitch,
+        test_output_budget_model_max_and_context,
+        test_output_contract_fail_closed_single_request,
+        test_long_summary_saved_without_truncation,
         test_provider_fallback_and_disabled,
         test_custom_summarizer_protocol,
         test_initial_prompt_and_explicit_priority,
         test_guidance_placeholder_conflict_visible,
-        test_input_boundary_no_secret_and_cap,
+        test_input_boundary_no_secret_and_early_goal,
+        test_auto_and_manual_share_isolated_request,
         test_build_agent_summarizer_injection,
         test_tagged_summary_body_preserved_by_channel_c,
         test_build_messages_readonly_snapshot,
         test_no_response_error_aborts_and_closes,
         test_no_response_transport_reset_and_abort,
         test_summary_no_response_fail_closed,
+        test_c4_trigger_and_structure_matrix,
+        test_c4_request_shape_matrix,
+        test_c4_output_state_matrix,
+        test_c4_content_attention_matrix,
+        test_c4_cost_retry_matrix,
+        test_c4_media_url_data_url_not_leaked,
     ]
     failed = 0
     for fn in tests:

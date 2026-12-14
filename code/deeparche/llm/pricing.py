@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import copy
 import time as _time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping
@@ -1199,6 +1199,33 @@ class CostTracker:
             turn_id=f"turn:{_turn_no}", entries=tuple(_entries),
             total_by_unit=_totals, unpriced_entries=_unpriced))
 
+    def bind_last_turn(self, event_id: str | None, *,
+                       created_after: int = 0) -> bool:
+        """把**本轮新建**的最后一个 TurnCost 绑定到真实 assistant 事件。
+
+        T1（2026-12-10）：assistant 终止事件 durable 后由回合编排调用——
+        entries/turn 的 event_id 从 None 更新为真实 event_id，turn_id 同步
+        为事件 id（stored ledger 与事件投影同坐标）。只绑定**新追加**的
+        TurnCost（``created_after`` = 本轮开始前的 structured_turns 长度），
+        旧记录不回溯改写；已绑定/候选重复（同一事件不得被两轮占用）时
+        保持原样并返回 False。
+        """
+        if not event_id or len(self.structured_turns) <= int(created_after):
+            return False
+        last = self.structured_turns[-1]
+        if not last.entries:
+            return False
+        if any(e.event_id for e in last.entries):
+            return False
+        for turn in self.structured_turns:
+            if any(e.event_id == event_id for e in turn.entries):
+                return False
+        entries = tuple(replace(e, event_id=event_id, turn_id=event_id)
+                        for e in last.entries)
+        self.structured_turns[-1] = replace(
+            last, turn_id=event_id, entries=entries)
+        return True
+
     def add_keepalive(self, usage: Usage | None, *,
                       cost: float | None = None,
                       at: float | None = None,
@@ -1265,9 +1292,9 @@ class CostTracker:
 
     # ---- 展示便捷 API（R3 2026-09-16 边界裁定）----
     # format_summary / format_full / _fmt_num / fmt_prices 保留在平台层
-    # （llm）：平台示例（examples/dev/platform）需在**零 product 依赖**下打印
-    # 成本（ROADMAP §零.1 纯度约束）——下沉 product 会迫使平台演示违规。
-    # 产品特有语义（REPL 回退链等）只在调用侧（product/cli）文档说明；
+    # （llm）：平台示例（examples/dev/platform）需在**零产品层依赖**下打印
+    # 成本（ROADMAP §零.1 纯度约束）——下沉会让平台演示依赖产品层而违规。
+    # 产品特有语义（REPL 回退链等）只在调用侧（CLI）文档说明；
     # UNSET 为公开哨兵。纯显示层——不影响 usage 数据/上下文/缓存字节。
 
     @staticmethod
@@ -1413,7 +1440,7 @@ class CostTracker:
           不是 `read / (read + miss)`。
         - 本轮费用 = 记录时快照 `turn_costs[-1]`（= 当前累计 - 上一轮累计）。
         - 命令后模式（`last_call` 显式传入）：无 `last_single` ⇒ 上下文块不显示；
-          `/new` `/fork` 传 None ⇒ 无本轮块，只有全局块。
+          `/new` `/sessions fork` 传 None ⇒ 无本轮块，只有全局块。
         - 纯显示层——不影响 usage 数据/context/缓存命中（system 字节稳定）。
         """
         t = self.total

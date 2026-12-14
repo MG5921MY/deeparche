@@ -14,14 +14,12 @@
      定义不是调用，本判据自然不判它）。出现第二个调用点 ⇒ 红：
      "某面漏了装配"会变成"两面各调一次"的漂移形态。
 
-  S2 **回合边界刷新覆盖**：`flush_turn_boundary` 必须被**三面**调用
-     （`product/cli/repl.py` 交互面 · `product/cli/tasks.py` 脚本面 ·
-     `product/api/runtime.py` 服务面）。缺任一面 ⇒ 红（该面的后台结果
-     会永久丢失——正是 2026-10-13 修掉的缺陷）。
+  S2 **回合边界刷新单源**（T5）：`flush_turn_boundary` 只在
+     `product/api/runtime.py` 的队列回合路径调用。CLI/--task 经
+     `HarnessService.turn.stream` 走同一条运行时路径，不再自建接线。
 
-  S3 **续跑驱动覆盖**：`next_turn_input` 必须被**两面**调用
-     （`product/cli/repl.py` + `product/api/runtime.py`）。缺任一面 ⇒ 红
-     （该面永不续跑）。
+  S3 **续跑驱动单源**：`next_turn_input` 只在
+     `product/api/runtime.py` 调用；CLI 经同一回合路径继承。
 
   S4 **ctx 规模取值单源**：`product/**` **不得**读取 `last_ctx_input`
      ——该字段是 `CostTracker` 的内部量。上下文规模（ctx）在展示层只能经
@@ -54,15 +52,12 @@ S1_NAME = "startup_sync"
 
 #: S2 —— 回合边界刷新：这些面**必须**调用 `flush_turn_boundary`
 S2_REQUIRED_CALLERS = {
-    "product/cli/repl.py",
-    "product/cli/tasks.py",
     "product/api/runtime.py",
 }
 S2_NAME = "flush_turn_boundary"
 
 #: S3 —— 续跑驱动件：这些面**必须**调用 `next_turn_input`
 S3_REQUIRED_CALLERS = {
-    "product/cli/repl.py",
     "product/api/runtime.py",
 }
 S3_NAME = "next_turn_input"

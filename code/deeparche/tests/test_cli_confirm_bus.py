@@ -88,7 +88,7 @@ def test_non_tty_publishes_and_panel_is_visible() -> None:
     bus = FileApprovalBus(wd)
 
     seen, th = _answer_when_published(bus, APPROVE)
-    result, out = _capture(confirm, "回退到 检查点 t-a？", "/revert", "t-a")
+    result, out = _capture(confirm, "回退到 检查点 t-a？", "/sessions revert context event", "evt-1")
     th.join(timeout=5)
 
     assert "id" in seen, "确认必须发布到总线（外部主体才看得到）"
@@ -106,7 +106,7 @@ def test_external_deny_cancels() -> None:
     bus = FileApprovalBus(wd)
 
     seen, th = _answer_when_published(bus, DENY)
-    result, _out = _capture(confirm, "确认？", "/revert", "1")
+    result, _out = _capture(confirm, "确认？", "/sessions revert both turn", "1")
     th.join(timeout=5)
 
     assert "id" in seen, "请求应已发布"
@@ -120,7 +120,7 @@ def test_panel_points_to_timeout_switch() -> None:
     bus = FileApprovalBus(wd)
 
     seen, th = _answer_when_published(bus, DENY)
-    _result, out = _capture(confirm, "确认？", "/revert", "1")
+    _result, out = _capture(confirm, "确认？", "/sessions revert both turn", "1")
     th.join(timeout=5)
 
     assert seen.get("timeout_s") is None, "缺省应无超时（无限等）"
@@ -132,9 +132,11 @@ def test_no_batch_shortcut_returns() -> None:
     """结构锁（反向）：`_make_confirm` 不得再有 `batch` 形参。
 
     这条守着"批处理一律拒绝"的特判不被加回来——它曾以"批处理没有决策方"为
-    由砍掉了一个可用能力（外部主体本可作答）。
+    由砍掉了一个可用能力（外部主体本可作答）。T5 后命令确认由 Harness
+    `command.execute(confirm=...)` 注入，`_make_confirm` 位于 repl。
     """
-    src_path = os.path.join(code_dir, "deeparche", "product", "cli", "main.py")
+    src_path = os.path.join(
+        code_dir, "deeparche", "product", "cli", "repl.py")
     with open(src_path, encoding="utf-8") as fh:
         tree = ast.parse(fh.read())
 
@@ -146,14 +148,15 @@ def test_no_batch_shortcut_returns() -> None:
     assert "batch" not in params, \
         f"_make_confirm 不应再有 batch 形参（实际：{params}）——批处理同样走总线"
 
-    build = next((n for n in ast.walk(tree)
-                  if isinstance(n, ast.FunctionDef)
-                  and n.name == "_build_command_ctx"), None)
-    assert build is not None, "未找到 _build_command_ctx"
-    call = next((n for n in ast.walk(build)
+    dispatch = next((n for n in ast.walk(tree)
+                     if isinstance(n, ast.FunctionDef)
+                     and n.name == "_dispatch_business_command"), None)
+    assert dispatch is not None, "未找到 _dispatch_business_command"
+    call = next((n for n in ast.walk(dispatch)
                  if isinstance(n, ast.Call)
-                 and getattr(n.func, "id", "") == "command_context_from"), None)
-    assert call is not None, "未找到 command_context_from 调用"
+                 and isinstance(n.func, ast.Attribute)
+                 and n.func.attr == "command"), None)
+    assert call is not None, "未找到 control.command 调用"
     confirm_kw = next((k for k in call.keywords if k.arg == "confirm"), None)
     assert confirm_kw is not None, "未传 confirm"
     value = confirm_kw.value

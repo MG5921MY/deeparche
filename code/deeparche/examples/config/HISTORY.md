@@ -12,6 +12,18 @@
 - 不复制当前模板，不提供当前可粘贴配置片段。
 - 当前行为、当前默认值、当前安全警告只留在 `*.example.toml`。
 
+## 2026-12-06 — 输入历史升级为 workspace API
+
+- 类型：added / changed
+- 新增 `[display].input_history_max`（默认 200）与
+  `input_history_max_bytes`（默认 1048576）；独立于 `history_max`
+  （后者仍是 `/t` 输出历史条数）。
+- 输入历史改存 `<work_dir>/.deeparche/input_history`（JSONL，UTF-8，
+  workspace-scoped；不进入会话/事件/模型上下文）。
+- CLI 不再写包目录 `.deeparche_history`；旧文件不读取、不迁移、不双读。
+- 产品 API：`ProductRuntime.input_history / record_input_history /
+  clear_input_history`；渠道只经 API 消费。
+
 ## 2026-11-30 — hot_reload always-on、skills 独立懒刷新
 
 - 类型：removed / added / changed

@@ -7,7 +7,10 @@ from pathlib import Path
 
 code_dir = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(code_dir))
-from deeparche.tests._test_bootstrap import setup_stdout  # 任务E单源
+from deeparche.tests._test_bootstrap import (  # 任务E单源
+    install_completer_test_registry, setup_stdout)
+
+install_completer_test_registry()
 from deeparche.tests.support.context_fixture import write_event_session
 
 
@@ -165,9 +168,15 @@ def test_command_completion_delegation():
     from prompt_toolkit.document import Document
     from deeparche.product.cli.main import DeepArcheCompleter
 
-    c = DeepArcheCompleter(None, make_providers(), lambda: "mimo")
-    items = list(c.get_completions(Document("/rev"), None))
-    assert any(it.text.startswith("/revert") for it in items)
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.product.api.commands import register_commands
+    reg = ToolRegistry()
+    register_commands(reg)
+    c = DeepArcheCompleter(None, make_providers(), lambda: "mimo",
+                           registry_getter=lambda: reg)
+    items = list(c.get_completions(Document("/sess"), None))
+    assert any(it.text.startswith("/sessions") for it in items)
+    assert not any(it.text.startswith("/revert") for it in items)
 
 
 def test_command_completion_no_double_slash():
@@ -260,6 +269,8 @@ def test_declared_args_source_all_have_candidates():
         mgr, make_providers(), lambda: "mimo",
         checkpoint_getter=lambda: {"points": [{"label": "v1"}],
                                    "revert_stack": [1, 2]},
+        event_ids_getter=lambda: [
+            ("evt-1", "evt-1 user hi", "seq 1 · user")],
         agents_getter=lambda: [("build", "内置")],
         subagent_getter=lambda: ["bg-1"],
         # `/mcp restart <名称>` 与 `/workspace <子命令> <路径>` 第二位的数据源
@@ -643,44 +654,193 @@ def test_path_completion_quote_and_rebind():
 
 
 def test_revert_completion():
-    """/revert <TAB>：模式精确顺序 + 中文 label；target 1..5 在 labels 前。"""
+    """/sessions revert 补全：scope-first + undo all + event_id/标签候选。"""
     from prompt_toolkit.document import Document
     from deeparche.product.cli.main import DeepArcheCompleter
 
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.product.api.commands import register_commands
+    reg = ToolRegistry()
+    register_commands(reg)
+    event_rows = [
+        ("evt-aaaa1111", "evt-aaaa user: hello", "seq 1 · user"),
+        ("evt-bbbb2222", "evt-bbbb user: next", "seq 3 · user"),
+    ]
     c = DeepArcheCompleter(None, make_providers(), lambda: "mimo",
                            checkpoint_getter=lambda: {
                                "points": [{"label": "v1", "hash": "x"}, {"label": "v2", "hash": "y"}],
                                "revert_stack": [{"point": 5}, {"point": 3}],
-                           })
-    items = list(c.get_completions(Document("/revert "), None))
+                           },
+                           event_ids_getter=lambda: event_rows,
+                           registry_getter=lambda: reg)
+    items = list(c.get_completions(Document("/sessions revert "), None))
     assert [it.text for it in items] == [
-        "both", "context", "files", "undo", "status"], [it.text for it in items]
-    assert all(str(it.display) != it.text for it in items), \
-        "模式候选必须带中文 label（不是裸英文）"
-    assert all("（" in str(it.display) for it in items), \
-        [str(it.display) for it in items]
-    modes_text = {it.text: str(it.display_meta) for it in items}
-    assert "文件" in modes_text["both"] and "上下文" in modes_text["both"]
-    assert "只" in modes_text["files"] and "旧记忆" in modes_text["files"]
-    assert "--context-only" not in [it.text for it in items]
-    assert "--files-only" not in [it.text for it in items]
-    # target：轮数 1..5 在前，检查点 labels 在后
-    for mode in ("both", "context", "files"):
-        targets = list(c.get_completions(Document(f"/revert {mode} "), None))
-        assert [it.text for it in targets] == ["1", "2", "3", "4", "5", "v1", "v2"], \
-            (mode, [it.text for it in targets])
-        metas = [str(it.display_meta) for it in targets]
-        assert all("轮数" in m for m in metas[:5]), metas
-        assert all("检查点" in m for m in metas[5:]), metas
-    # undo：1..min(栈深,10)；status：无后续候选
-    undos = list(c.get_completions(Document("/revert undo "), None))
-    assert [it.text for it in undos] == ["1", "2"], [it.text for it in undos]
-    assert all("撤销最近" in str(it.display_meta) for it in undos)
-    assert list(c.get_completions(Document("/revert status "), None)) == []
-    # 过滤：模式位不再混入检查点；检查点过滤发生在 target 位
-    assert list(c.get_completions(Document("/revert v"), None)) == []
-    items2 = list(c.get_completions(Document("/revert both v"), None))
+        "status", "undo", "context", "both", "files"], [it.text for it in items]
+    modes = {it.text: str(it.display_meta) for it in items}
+    assert modes["status"], modes
+    scopes = list(c.get_completions(
+        Document("/sessions revert both "), None))
+    assert [it.text for it in scopes] == ["event", "turn", "checkpoint"], \
+        [it.text for it in scopes]
+    # turn：轮数 1..5
+    targets = list(c.get_completions(
+        Document("/sessions revert context turn "), None))
+    assert [it.text for it in targets] == ["1", "2", "3", "4", "5"], \
+        [it.text for it in targets]
+    # event：可见安全 event_id；checkpoint：标签；undo：1..min(栈深,10)+all
+    evs = list(c.get_completions(
+        Document("/sessions revert context event "), None))
+    assert [it.text for it in evs] == [v for v, _l, _f in event_rows], \
+        [it.text for it in evs]
+    assert all("seq " in str(it.display_meta) for it in evs)
+    labels = list(c.get_completions(
+        Document("/sessions revert files checkpoint "), None))
+    assert [it.text for it in labels] == ["v1", "v2"], [it.text for it in labels]
+    undos = list(c.get_completions(Document("/sessions revert undo "), None))
+    assert [it.text for it in undos] == ["1", "2", "all"], \
+        [it.text for it in undos]
+    assert all("撤销" in str(it.display_meta) for it in undos)
+    assert list(c.get_completions(
+        Document("/sessions revert status "), None)) == []
+    # 过滤：scope 位只出 scope；checkpoint 位过滤标签
+    assert [it.text for it in c.get_completions(
+        Document("/sessions revert con"), None)] == ["context"]
+    items2 = list(c.get_completions(
+        Document("/sessions revert both checkpoint v"), None))
     assert sorted(it.text for it in items2) == ["v1", "v2"]
+    # 旧顺序（目标在 scope 前）不再有候选
+    assert list(c.get_completions(
+        Document("/sessions revert event "), None)) == []
+    assert list(c.get_completions(
+        Document("/sessions revert turn 1 "), None)) == []
+    # fork：唯一子命令 event；event 位复用可见安全 event_id
+    forks = list(c.get_completions(Document("/sessions fork "), None))
+    assert [it.text for it in forks] == ["event"], [it.text for it in forks]
+    fork_events = list(c.get_completions(
+        Document("/sessions fork event "), None))
+    assert [it.text for it in fork_events] == [v for v, _l, _f in event_rows]
+    # 旧 /revert 命令已删除：不再有候选/解析
+    assert list(c.get_completions(Document("/revert "), None)) == []
+
+
+def test_visible_event_rows_filters_unsafe_events():
+    """event_ids 数据源：仅可见 user turn start；排除 assistant/tool/control。"""
+    from deeparche.core.context import ContextManager
+    from deeparche.core.types import Part, Turn
+    from deeparche.product.cli.input_stack import visible_event_rows
+
+    ctx = ContextManager("SYS")
+    u1 = ctx.add_user("hello")
+    tool_call = ctx.add_assistant(Turn(role="assistant", parts=[Part(
+        type="tool_call", tool_call_id="c1", tool_name="file_read",
+        tool_arguments={"path": "a.txt"})]))
+    tool_result = ctx.add_tool_result("c1", "file_read", "ok")
+    if tool_result is None:
+        tool_result = ctx.events[-1]
+    final = ctx.add_assistant(Turn(
+        role="assistant", parts=[Part(type="text", text="done")]))
+    u2 = ctx.add_user("next")
+    rows = visible_event_rows(ctx.events)
+    ids = [row[0] for row in rows]
+    assert ids == [u1.event_id, u2.event_id], ids
+    assert final.event_id not in ids, "assistant final 不是独立回滚坐标"
+    assert tool_call.event_id not in ids, "assistant tool_call（residual）不得补全"
+    assert tool_result.event_id not in ids, "tool result 不得补全"
+    assert all("user" in row[1] for row in rows)
+    assert all("· user" in row[2] for row in rows)
+    assert len(visible_event_rows(ctx.events, limit=1)) == 1
+    # reset 后旧事件不可见 ⇒ 无候选
+    ctx.reset_with_turns([])
+    assert visible_event_rows(ctx.events) == []
+    print("✅ event_ids 数据源（可见安全过滤 + 上限 + reset 后不可见）")
+
+
+def test_visible_event_page_pagination():
+    """event target 分页：limit/before_seq/has_more/next_before_seq；limit=0 全量。"""
+    from deeparche.core.context import ContextManager
+    from deeparche.product.orch.completion_view import (
+        visible_event_page, visible_event_rows)
+
+    ctx = ContextManager("SYS")
+    users = [ctx.add_user(f"u{i}") for i in range(1, 6)]
+    full_ids = [ev.event_id for ev in users]
+    seqs = [int(ev.seq) for ev in users]
+
+    page = visible_event_page(ctx.events, limit=2)
+    assert [row[0] for row in page["rows"]] == full_ids[-2:], page
+    assert page["has_more"] is True, page
+    assert page["next_before_seq"] == seqs[-2], page
+
+    older = visible_event_page(
+        ctx.events, limit=2, before_seq=page["next_before_seq"])
+    assert [row[0] for row in older["rows"]] == full_ids[1:3], older
+    assert older["has_more"] is True, older
+    assert older["next_before_seq"] == seqs[1], older
+
+    first = visible_event_page(
+        ctx.events, limit=2, before_seq=older["next_before_seq"])
+    assert [row[0] for row in first["rows"]] == full_ids[:1], first
+    assert first["has_more"] is False, first
+    assert first["next_before_seq"] is None, first
+
+    all_page = visible_event_page(ctx.events, limit=0)
+    assert [row[0] for row in all_page["rows"]] == full_ids, all_page
+    assert all_page["has_more"] is False, all_page
+    assert all_page["next_before_seq"] is None, all_page
+    # 兼容：旧入口复用同一分页实现
+    assert visible_event_rows(ctx.events, limit=2) == page["rows"]
+    assert visible_event_rows(ctx.events) == all_page["rows"]
+    print("✅ event target 分页（limit=2 游标翻页 + limit=0 全量）")
+
+
+def test_event_ids_getter_harness_wiring():
+    """真实 `_event_ids_getter(env)` 接线：control.event_targets → completer。"""
+    from types import SimpleNamespace
+
+    from prompt_toolkit.document import Document
+
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.product.api.commands import register_commands
+    from deeparche.product.cli.main import DeepArcheCompleter
+    from deeparche.product.cli.repl import _event_ids_getter
+
+    rows = [
+        ("evt-aaaa1111", "evt-aaaa user: hello", "seq 1 · user"),
+        ("evt-bbbb2222", "evt-bbbb user: next", "seq 3 · user"),
+    ]
+    calls: list[tuple[int, object]] = []
+
+    class _Control:
+        def event_targets(self, *, limit=100, before_seq=None):
+            calls.append((limit, before_seq))
+            return {"rows": list(rows), "has_more": False,
+                    "next_before_seq": None}
+
+    env = SimpleNamespace(control=_Control())
+    assert _event_ids_getter(env) == rows
+    assert calls == [(0, None)], calls
+
+    reg = ToolRegistry()
+    register_commands(reg)
+    c = DeepArcheCompleter(
+        None, make_providers(), lambda: "mimo",
+        event_ids_getter=lambda: _event_ids_getter(env),
+        registry_getter=lambda: reg)
+    fork = [it.text for it in c.get_completions(
+        Document("/sessions fork event "), None)]
+    revert = [it.text for it in c.get_completions(
+        Document("/sessions revert both event "), None)]
+    expected = [value for value, _label, _footer in rows]
+    assert fork == expected, fork
+    assert revert == expected, revert
+
+    class _Broken:
+        def event_targets(self, **_kwargs):
+            raise RuntimeError("harness down")
+
+    assert _event_ids_getter(SimpleNamespace(control=_Broken())) == []
+    assert _event_ids_getter(SimpleNamespace(control=None)) == []
+    print("✅ 真实 event_ids getter 接线（fork/revert event 候选；异常空候选）")
 
 
 def test_thinking_display_completion():
@@ -807,7 +967,7 @@ def test_help_covers_all_commands():
     for name in list(LOCAL_COMMANDS):
         assert name in out, f"帮助缺本地命令: {name}"
     import deeparche.product.cli.main as cli_main
-    for name in cli_main._all_command_names():
+    for name in cli_main._all_command_names(reg):
         assert name in out, f"补全清单命令未在帮助中: {name}"
     # WebUI/--exec 形态（无本地段）——注册表命令仍在
     out2: list[str] = []
@@ -862,6 +1022,67 @@ def test_help_single_command_detail_and_unknown():
     text = "\n".join(out)
     assert "未知命令: /nope" in text and "/help 查看全部" in text, text
     print("✅ /help <命令>（单命令详情 + 候选清单 + 无 / 前缀 + 未知命令可见）")
+
+
+def test_command_directory_runtime_single_source():
+    """R3（2026-12-08）：启动台/补全命令集合 = 运行时 scoped registry 投影。
+
+    旧实现有**第二份** display registry（`_build_display_registry` 自建
+    `ToolRegistry` + `register_commands`）⇒ 启动台标语/补全清单**看不到**
+    随工具族注册的命令（`/tools` `/skills` `/persistent` `/subagent-cancel`
+    `/goal` `/todo` `/notices` `/mcp` `/code_index` `/feishu`）。
+
+    现单源：`CommandDirectory.from_capabilities(control.capabilities())`，
+    即 `ProductRuntime.tools`（scoped registry，与命令分发同一对象）的
+    只读投影 + `cli/commands.LOCAL_COMMANDS`。本测试锁死三点：
+    1. 目录与真实会话能力投影一致（不是自建表）；
+    2. 10 条工具自带命令全部可见；
+    3. 目录是只读的（没有 add/unregister/execute 入口）。
+    """
+    import tempfile
+
+    from deeparche.product.harness import HarnessService
+    from deeparche.product.cli.commands import LOCAL_COMMANDS
+    from deeparche.product.cli.input_stack import CommandDirectory
+    from deeparche.tests._config_fixture import write_config
+
+    tool_owned = ("/tools", "/skills", "/persistent", "/subagent-cancel",
+                  "/goal", "/todo", "/notices", "/mcp", "/code_index",
+                  "/feishu")
+    work = tempfile.mkdtemp(prefix="cmd_dir_")
+    write_config(
+        work, "deeparche.toml",
+        '[agent]\nprovider = "b"\n'
+        '[providers.b]\nbase_url = "https://b.example.com"\n'
+        'api_key = "kb"\nmodels = ["mb"]\ndefault_model = "mb"\n',
+        encoding="utf-8")
+    service = HarnessService(work)
+    handle = service.session.create(work)
+    try:
+        caps = service.capabilities(handle)
+        expected = {str(getattr(row, "name", ""))
+                    for row in (caps.commands or ())}
+        directory = CommandDirectory.from_capabilities(caps)
+    finally:
+        service.session.close(handle)
+
+    names = set(directory.command_names())
+    assert names == expected, (
+        f"目录必须等于运行时能力投影（缺 {sorted(expected - names)} / "
+        f"多 {sorted(names - expected)}）")
+    for name in tool_owned:
+        assert name in names, f"工具自带命令未进入目录: {name}"
+    for name in LOCAL_COMMANDS:
+        assert name in set(LOCAL_COMMANDS), name
+    # 只读：无注册/执行面（执行只走 Harness CommandService）
+    for forbidden in ("add_command", "unregister_command", "execute",
+                      "dispatch"):
+        assert not hasattr(directory, forbidden), (
+            f"命令目录不得暴露 {forbidden}（第二执行/注册面）")
+    assert directory.find_command("/tools") is not None
+    assert directory.find_command("/nope") is None
+    print(f"✅ 命令目录单源（运行时投影 {len(names)} 条 + LOCAL "
+          f"{len(LOCAL_COMMANDS)} 条；10 条工具命令全在；目录只读）")
 
 
 if __name__ == "__main__":

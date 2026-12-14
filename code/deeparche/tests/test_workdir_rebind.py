@@ -140,7 +140,7 @@ def test_w2_w3_rebuild_effect_and_idempotent():
         assert "hot_reload" not in reasons, res
         assert reasons.get("channel_tools"), res
         assert all(item.get("reason") for item in res["not_rebuilt"]), res
-        assert res["preserved"] == [{"item": "on_confirm", "state": "live"}], res
+        assert res["preserved"] == [{"item": "on_approval", "state": "live"}], res
         assert res["queue"] == "cleared", res
         # 幂等（同目录重复调用）
         res2 = rt.reload_workspace(str(d2))

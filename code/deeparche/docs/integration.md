@@ -49,7 +49,7 @@ rt = ProductRuntime(
 
 # 同步回合：审批回调 = 你的策略；emit = 你的日志/SSE 通道
 result = rt.run("分析当前目录结构",
-                on_confirm=lambda name, args, risk, sys_r, model_r: "approve",
+                on_approval=lambda info: "approve",   # ApprovalInfo（身份+展示）
                 emit=lambda text, level="info": logger.info("[%s] %s", level, text))
 print(result.final_content)
 print(rt.cost_summary())                          # "本轮 … | 累计 … | ¥…"
@@ -95,12 +95,12 @@ rt2.close()
 
 **命令桥范围**（与 `CONTRACT.md`《服务面细则》单一权威——本处为摘要）：
 
-- **业务命令 30 条**（`register_commands`；摘要——完整清单见
+- **业务命令 29 条**（`register_commands`；摘要——完整清单见
   `CONTRACT.md`）：`/agent` `/approval` `/auth` `/cancel`
   `/cd` `/checkpoint` `/checkpoints` `/cleanup` `/compact` `/config`
-  `/cost` `/cost-display` `/decide` `/diff` `/fork` `/help` `/max-turns`
+  `/cost` `/cost-display` `/decide` `/diff` `/help` `/max-turns`
   `/model` `/name` `/new` `/pending` `/provider` `/pwd` `/reload`
-  `/revert` `/sandbox` `/save` `/sessions`（含 resume/show）
+  `/sandbox` `/save` `/sessions`（含 resume/show/fork/revert）
   `/thinking` `/verbose` `/workspace`；
 - **能力命令随工具族注册**：`/tools` `/notices` `/code_index` `/todo`
   `/skills` `/persistent` `/mcp` `/subagent-cancel` `/goal` `/feishu`；
@@ -147,22 +147,47 @@ rt2.close()
 | `text` | `delta` | 正文增量（渲染主通道） |
 | `tool_call` | `tool_name` / `tool_arguments` | 工具调用开始 |
 | `tool_result` | `tool_name` / `tool_result` / `tool_status` / `error_code` / `elapsed` | 工具结果（含错误码与耗时） |
-| `confirm_request` | 同上 + `reason` / `model_reason` | 审批请求（经 `on_confirm` 决策） |
+| `confirm_request` | 同上 + `reason` / `model_reason` | 审批请求（经 `on_approval` 决策） |
 | `compaction` | `delta` = `start`/`end` | 上下文压缩成对事件 |
 | `tool_result_rewrite` | `tool_call_id` / `delta` | 崩溃回收（2026-09-14）：未送达工具结果被改写为失败说明——展示层同步消息日志（用户提示由 `warn` 承载） |
 | `done` | `content` / `usage` / `extra` | 回合完成（usage = 本轮累计；content = 末轮正文——工具轮叙述见 tool_call 条目） |
+| `step_ready` | `step_id` / `step_index` / `assistant_event_id` / `turn_id` / `usage` | 单个**新** LLM step 就绪（assistant 事件 durable 后；usage 为该次调用，不是轮累计；`turn_id` = 终态 assistant event_id，中间/未终态为 None；无新 step 的终态/取消不发，结束/取消看 done；**不含 cost**——step 成本以产品层 `cost.steps`/`StepCostView` 为准，前端不自建价格） |
 | `warn` | `delta` | 非致命提醒（如轮次预警） |
 | `error` | `delta` | 回合错误 |
 
+**step 成本（G1-G6 2026-12-13）**：`step_ready` 只是通知引用（`usage` 为
+单次调用；不含 cost/pricing），且只在 assistant 事件带来**新 step** 时发出；
+无新 step 的终态/取消不发（结束/取消由 `done` + `cost.steps` 表达，不复制
+既有 step）。step 成本唯一真源是 `rt.cost_steps(...)` /
+Harness `cost.steps(handle, ...)`（产品层 `product/orch/cost_view.py` 的同一
+`StepCostView` 只读投影）。
+中断时已完成 step 可查，未收到 done usage 的 step 不生成；前端收到
+`step_ready` 后更新 token/context 并查询/刷新投影，不得自建价格表，
+也不得对通知累加金额。
+
+**cost.steps 查询边界（2026-12-13）**：实时 step 用
+`rt.cost_steps(event_id=...)` / `step_id="<event_id>:<step_index>"`
+查询当前 Context 热窗口——只投影该 assistant 事件，不触发 EventLog 全量
+重建（`source="hot_context"`）；event 不在热窗口时返回 `steps=[]` +
+`diagnostics[{kind: "not_in_hot_context"}]`，不自动全量扫描。历史/resume
+仍用 `turn_id`/无 event 参数的完整事件页（`source="history"`）。回合结束
+对账直接使用 `done.cost.entries`（当前轮 step entries），不要调用
+`cost.steps(turn_id)` 重复全量投影。
+
 消费方式两种：`rt.run(on_event=回调)`（推）或 `rt.stream()` 迭代（拉）。
-审批回调返回值：`"approve"` / `"deny"` / `"remember"`（非法值视同拒绝；
-缺省 `on_confirm=None` → 安全拒绝——**非交互环境不会静默放行**）。
+审批回调 `on_approval(info: ApprovalInfo)` 返回值：`"approve"` / `"deny"` /
+`"remember"`（非法值视同拒绝；缺省 `on_approval=None` → 安全拒绝——**非交互
+环境不会静默放行**）。`ApprovalInfo` 字段：`request_id` / `session_id` /
+`call_id` / `args_hash` / `source`（身份，来自确认事件/loop ticket）+
+`tool_name` / `args_display` / `risk_line` / `model_reason` / `system_reason` /
+`status`（展示，实时确认 `requested`）。身份必须用身份字段，不得解析展示
+字符串；`source` 为空表示主代理。
 
 ## 4. 自定义前端要素
 
 - **反馈通道**：`emit(text, level)` —— level ∈ `ok/warn/err/dim/info`（自定义
   前端自行映射颜色/日志/SSE）。
-- **确认弹窗**：命令动作（如 `/revert`、`/sessions delete`、`/new`）经
+- **确认弹窗**：命令动作（如 `/sessions revert`、`/sessions delete`、`/new`）经
   `command_context(confirm=...)` 注入；缺省恒拒绝（安全默认）。
   这是**命令确认原语**的展示实现。CLI 侧（`_confirm_yn`）已接入**展示方选档**
   （与工具审批同一套）：`auto`（TTY⇒本地面板 / 非 TTY⇒**跨进程总线**——经
@@ -188,7 +213,7 @@ rt2.close()
 ## 5. 服务端清单（建议）
 
 1. 每请求/每会话构造 `ProductRuntime`（轻量——装配为纯内存操作）；
-2. `on_confirm` 接你的审批系统（超时→`"deny"`——安全默认）；
+2. `on_approval` 接你的审批系统（超时→`"deny"`——安全默认）；
 3. `emit`/`on_event` 接 SSE/WebSocket/日志；
 4. 会话持久化用默认文件存储或注入自定义 `SessionStore`（协议实现）；
 5. `close()` 释放 MCP 子进程（幂等）。
@@ -205,6 +230,36 @@ rt2.close()
 |---|---|---|
 | 热重载（`[tools] hot_reload*`） | 装配总是创建管理器；源 = `tools` / `mcp`（`tools` 聚合用户 / 当前 active agent / 渠道工具根；`mcp` 聚合全局 / 当前 active agent） | 同源（`ProductRuntime` / `assemble_session` 走同一装配）；`ProductRuntime(extra_dirs=[...])` 追加产品工具源目录；skills 独立懒刷新，hooks 不自动热重载 |
 | 能力变更通知（A5：技能/MCP 变更） | 启动 `capabilities.startup_sync` + 回合边界 drain（打印+注入+落盘） | 启动调 `startup_sync(work_dir, skill_manager, mcp_manager)`；回合边界取 `take_notices(...)` 自行投递（或直接消费 `skill_changes` / `mcp_changes` 工具拉取） |
-| 审批审计 | 决策点自动落盘 | **已内置**：服务面决策经 `audited_decision` 单点落盘（含 `on_confirm=None` 的 policy 拒绝） |
+| 审批审计 | 决策点自动落盘 | **已内置**：服务面决策经 `audited_decision` 单点落盘（含 `on_approval=None` 的 policy 拒绝） |
 | persistent 工具族 | 自动注册 | **已内置**（2026-09-16 U2 与 CLI 同源注册） |
 | 文件工具边界 | 审批链 + `path_args` | 同源（审批关闭时无工作区边界——见 extending.md 安全与路径策略） |
+
+## 7. 渠道/宿主（`product.harness`——唯一渠道公共 PyAPI）
+
+服务面嵌入（上文）用 `ProductRuntime`；**渠道/宿主控制器**只依赖
+`deeparche.product.harness`（不直接依赖 `ProductRuntime` / `CommandContext` /
+内部 `product.orch`）：
+
+```python
+from deeparche.product.harness import HarnessService, SessionRef
+
+service = HarnessService("/srv/app")
+handle = service.session.create()          # 或 open/resume(SessionRef)
+try:
+    result = service.turn.run(handle, "你好", on_event=render_event)
+    service.command.execute(handle, "/sessions", emit=log)
+finally:
+    service.session.close(handle)          # 释放 writer lease
+```
+
+- `session.create` 只建内存 pending（首次 turn 才物化）；`session.open` 不应用
+  产品恢复语义，`session.resume` 应用 checkpoint 配置快照；`restore_info`
+  可只读诊断恢复来源（`checkpoint` / `fallback` / `none`）。
+- `turn.stream` / `turn.drive` / `turn.run` 同会话单 driver——第二个 driver
+  显式 `HarnessError("turn_busy")`；渠道不自建第二 queue/审批/事件总线。
+- 渠道工具（`channel.toml [channel].tools`）的解析/安装/卸载归
+  `product.process`（经 runtime_factory/宿主装配落地），`harness` 只消费已
+  初始化 runtime。
+
+完整最小示例：`examples/dev/product/quickstart_harness.py`；契约细则见
+CONTRACT.md §产品·harness。

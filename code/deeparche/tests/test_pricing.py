@@ -17,7 +17,7 @@ from deeparche.tests._test_bootstrap import setup_stdout  # 任务E单源
 
 from deeparche.core.types import Usage  # noqa: E402
 from deeparche.llm.pricing import (  # noqa: E402
-    CostTracker, ModelPricing, Money,
+    CostTracker, ModelPricing, Money, PricingSnapshot,
 )
 
 
@@ -1254,6 +1254,161 @@ def test_cache_rate_display_contract():
 
     print("✅ 缓存命中率显示契约（估算/无缓存/真实/异常 + summary/full 同源）")
 
+def test_loop_persists_turn_generation_elapsed():
+    """TG1（PLAN-000423）：终态 assistant 事件持久化 turn 级生成耗时。
+
+    - 多工具轮 = 全部 LLM 调用的生成阶段累计（不是最后一步、不是 step 相加）；
+    - 中间 tool_call assistant 不写成本行（elapsed 保持 0）；
+    - token/费用口径不变（只用已有 Usage.elapsed）。
+    """
+    import time as _time
+
+    from deeparche.core.context import ContextManager
+    from deeparche.core.loop import AgentLoop
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.core.types import StreamEvent
+
+    class TwoCallLLM:
+        """两次调用：先工具轮，再终态——每步都有可测生成段。"""
+
+        def __init__(self):
+            self.calls = 0
+
+        def stream(self, messages, tools=None, capabilities=None):
+            self.calls += 1
+            if self.calls == 1:
+                yield StreamEvent(type="text", delta="先查目录")
+                _time.sleep(0.05)
+                yield StreamEvent(type="tool_call", tool_call={
+                    "name": "noop", "arguments": {}, "id": "c1"})
+                yield StreamEvent(
+                    type="done", content="",
+                    usage=Usage(input_tokens=10, output_tokens=3, calls=1))
+            else:
+                yield StreamEvent(type="text", delta="最终答复")
+                _time.sleep(0.05)
+                yield StreamEvent(
+                    type="done", content="最终答复",
+                    usage=Usage(input_tokens=7, output_tokens=4, calls=1))
+
+    tools = ToolRegistry()
+
+    @tools.register(name="noop", description="noop",
+                    parameters={"type": "object", "properties": {}})
+    def noop(**kwargs):
+        return "ok"
+
+    ctx = ContextManager(system_message="s")
+    sink_calls = []
+    loop = AgentLoop(
+        llm=TwoCallLLM(), context=ctx, tools=tools,
+        usage_sink=lambda u, last, elapsed, steps: sink_calls.append(
+            (u, last, elapsed, list(steps or ()))))
+    events = list(loop.run_stream("任务"))
+    assert events and events[-1].type == "done", events[-1:]
+    assert any(e.type == "tool_call" for e in events)
+
+    assistant_events = [
+        e for e in ctx.events
+        if e.kind == "turn"
+        and (e.payload.get("turn") or {}).get("role") == "assistant"]
+    assert len(assistant_events) == 2, assistant_events
+    mid_usage = assistant_events[0].payload.get("usage") or {}
+    assert mid_usage.get("elapsed") == 0.0, \
+        f"中间 tool_call assistant 不写生成耗时: {mid_usage}"
+    final_usage = assistant_events[-1].payload.get("usage") or {}
+    assert final_usage.get("input_tokens") == 17, final_usage
+    assert final_usage.get("output_tokens") == 7, final_usage
+    assert final_usage.get("calls") == 2, final_usage
+    assert final_usage.get("elapsed", 0.0) >= 0.08, \
+        f"终态 elapsed 应为两调用累计（非末次）: {final_usage}"
+
+    assert len(sink_calls) == 1, sink_calls
+    sink_usage, _last, sink_elapsed, sink_steps = sink_calls[0]
+    assert sink_elapsed == final_usage["elapsed"], (sink_elapsed, final_usage)
+    assert sink_usage.input_tokens == 17 and sink_usage.output_tokens == 7
+    assert [u.output_tokens for u in sink_steps] == [3, 4]
+    print("✅ TG1：终态 assistant usage.elapsed = turn 累计生成耗时"
+          "（中间工具轮不写；token 不变）")
+
+
+def test_cancel_or_error_turn_never_fabricates_elapsed():
+    """TG1：取消 partial 只写已知 turn elapsed；错误轮不伪造 assistant。"""
+    import time as _time
+
+    from deeparche.core.context import ContextManager
+    from deeparche.core.loop import AgentLoop
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.core.types import CANCELLED_MARKER, StreamEvent
+
+    class CancelLLM:
+        """第一调用完成工具轮；第二调用产出部分文本后取消（无 done 记账）。"""
+
+        def __init__(self):
+            self.calls = 0
+            self.loop = None
+
+        def stream(self, messages, tools=None, capabilities=None):
+            self.calls += 1
+            if self.calls == 1:
+                yield StreamEvent(type="text", delta="先查")
+                _time.sleep(0.05)
+                yield StreamEvent(type="tool_call", tool_call={
+                    "name": "noop", "arguments": {}, "id": "c1"})
+                yield StreamEvent(
+                    type="done", content="",
+                    usage=Usage(input_tokens=10, output_tokens=2, calls=1))
+            else:
+                yield StreamEvent(type="text", delta="部分答复")
+                self.loop.cancel()
+                # 取消后 done 不被消费：该调用的 usage 不得进入已保存事实。
+                yield StreamEvent(
+                    type="done", content="部分答复",
+                    usage=Usage(input_tokens=99, output_tokens=9, calls=1))
+
+    tools = ToolRegistry()
+
+    @tools.register(name="noop", description="noop",
+                    parameters={"type": "object", "properties": {}})
+    def noop(**kwargs):
+        return "ok"
+
+    ctx = ContextManager(system_message="s")
+    llm = CancelLLM()
+    loop = AgentLoop(llm=llm, context=ctx, tools=tools)
+    llm.loop = loop
+    events = list(loop.run_stream("任务"))
+    assert events[-1].type == "done" and events[-1].content == CANCELLED_MARKER
+    assistant_events = [
+        e for e in ctx.events
+        if e.kind == "turn"
+        and (e.payload.get("turn") or {}).get("role") == "assistant"]
+    assert len(assistant_events) == 2, assistant_events
+    partial = assistant_events[-1].payload.get("usage") or {}
+    assert partial.get("input_tokens") == 10, partial
+    assert partial.get("output_tokens") == 2, partial
+    assert partial.get("calls") == 1, partial
+    assert partial.get("elapsed", 0.0) >= 0.04, \
+        f"取消 partial 应写入已知 turn elapsed: {partial}"
+
+    class ErrorLLM:
+        def stream(self, messages, tools=None, capabilities=None):
+            yield StreamEvent(
+                type="error", delta="boom",
+                usage=Usage(input_tokens=5, output_tokens=1, calls=1))
+
+    err_ctx = ContextManager(system_message="s")
+    err_loop = AgentLoop(llm=ErrorLLM(), context=err_ctx, tools=ToolRegistry())
+    err_events = list(err_loop.run_stream("任务"))
+    assert err_events[-1].type == "done"
+    assert err_ctx.turns and all(t.role == "user" for t in err_ctx.turns), \
+        "错误轮不得伪造 assistant 事件"
+    assert not [e for e in err_ctx.events
+                if e.kind == "turn"
+                and (e.payload.get("turn") or {}).get("role") == "assistant"]
+    print("✅ TG1：取消 partial 写已知 elapsed；错误轮不伪造")
+
+
 if __name__ == "__main__":
     tests = [
         test_format_summary_in_no_double_count,
@@ -1288,6 +1443,8 @@ if __name__ == "__main__":
         test_cost_data_event_projection_and_schema,
         test_cost_schema_and_money_type_gates,
         test_cache_rate_display_contract,
+        test_loop_persists_turn_generation_elapsed,
+        test_cancel_or_error_turn_never_fabricates_elapsed,
     ]
     failed = 0
     for fn in tests:

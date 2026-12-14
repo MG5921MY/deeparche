@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 from dataclasses import dataclass, field, replace
@@ -45,8 +46,15 @@ from deeparche.core.event_window import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT
 # 并行工具线程数默认值单源（2026-10-16 A2⑥——`[agent] max_parallel_tools`
 # 的产品默认 = 内核常量；此前 config.py / BuildConfig / AgentLoop 三处各写 4）
 from deeparche.core.tools import DEFAULT_MAX_PARALLEL_TOOLS
+# 清理能力全集单源（`[context.cleanup]` 默认/校验共用 core CATEGORIES）
+from deeparche.core.request_cleanup import CATEGORIES as CLEANUP_CATEGORIES
 from deeparche.orch.model_config import deep_merge, load_toml
 from deeparche.product.orch.command_visibility import CommandVisibilityPolicy
+from deeparche.product.orch.input_history import (
+    DEFAULT_INPUT_HISTORY_LOCK_TIMEOUT,
+    MAX_INPUT_HISTORY_LOCK_TIMEOUT,
+    MIN_INPUT_HISTORY_LOCK_TIMEOUT,
+)
 # 展示页缓存契约（默认 3 / 上限 16）单源在 TranscriptWindow 模块
 from deeparche.product.orch.transcript_view import (
     DEFAULT_EVENT_PAGE_CACHE_PAGES,
@@ -104,6 +112,10 @@ DEFAULTS = {
     # [display]（展示层读取；由 resolve_session_config 解析）
     #   verbose      bool   false   展开工具详情
     #   history_max  int    50      输出历史最大条目数（> 0；不是事件页大小）
+    #   input_history_max       int 200     输入历史最大条数（> 0；workspace-scoped）
+    #   input_history_max_bytes int 1048576 输入历史文件字节上限（> 0；超限删最旧）
+    #   input_history_lock_timeout float 2.0 输入历史跨进程锁有界等待秒数
+    #                                       （0.05..30.0；超时 fail-visible）
     #   event_page_size int  100    事件历史每页事件数（1..1000；API limit 可覆盖）
     #   event_page_cache_pages int 3 展示页内存缓存页数（1..16）
     #   [display.commands]（产品展示投影；EventLog/审计不受影响）
@@ -112,14 +124,27 @@ DEFAULTS = {
     #        "<命令全名>" = "both"|"input"|"output"|"none"（精确匹配；
     #        未注册命令保持 dormant——不生效、不阻塞）
     #
+    # [input.attachments]（对话输入附件；由 resolve_input_attachments_config 解析）
+    #   enabled                bool  true   总开关（false = 拒绝 attach/turn 附件）
+    #   auto_cleanup           bool  false  自动清理开关（默认关闭；不启动 daemon）
+    #   max_bytes_per_file     int   0      单文件上限（字节）；0 = 不设硬上限
+    #   max_files_per_turn     int   0      单个 turn 附件数上限；0 = 不设硬上限
+    #   max_bytes_per_session  int   0      单会话累计上限（字节）；0 = 不设硬上限
+    #   orphan_ttl_seconds     int   0      未绑定 orphan 的 TTL；0 = 永不自动清理
+    #   allowed_exts           list  []     允许的扩展名（含点）；空 = 不限制
+    #                                       （非空时仅接受这些扩展名，仅作输入附件判定）
+    #
     # [context.cleanup]（请求投影历史清理——PLAN-000073；由
     #   resolve_session_config 解析；只改模型请求投影，不改 EventLog）
     #   enabled                  bool  true      总开关（false = 不创建规则/不自动清理；
     #                                             手动命令报 disabled；已持久化 marker
     #                                             仍可 restore）
-    #   manual_categories        list  ["media","tool_results"]
+    #   manual_categories        list  ["media","tool_results","reasoning"]
+    #                                    手动白名单（显式 list = 替换默认，不并集；
+    #                                    /cleanup all = 当前 list）
     #   auto_mode                str   "on_413"  off | on_413 | older_than_turns
-    #   auto_categories          list  ["media"]
+    #   auto_categories          list  ["media"] 自动白名单（默认仅 media；
+    #                                             不与 manual 共享）
     #   auto_older_than_turns    int   12        仅 older_than_turns：保留最近 N 个完整回合
     #
     # [snapshot]（文件回退能力——每轮自动快照 + /checkpoint 手动；
@@ -264,6 +289,12 @@ class SessionConfig:
     compact_no_response_timeout_s: float = DEFAULT_NO_RESPONSE_TIMEOUT_S
     display_verbose: bool = False
     display_history_max: int = 50
+    # 输入历史（workspace-scoped；独立于 history_max——后者是 /t 输出历史）
+    display_input_history_max: int = 200
+    display_input_history_max_bytes: int = 1048576
+    # 跨进程锁有界等待（默认/范围单源 = product/orch/input_history 常量）
+    display_input_history_lock_timeout: float = \
+        DEFAULT_INPUT_HISTORY_LOCK_TIMEOUT
     # 展示页默认大小/缓存页数（2026-11-19 配置透传）——默认值单源：
     # 页面大小 = core/event_window.DEFAULT_PAGE_LIMIT；
     # 缓存页数 = product/orch/transcript_view.DEFAULT_EVENT_PAGE_CACHE_PAGES。
@@ -277,7 +308,8 @@ class SessionConfig:
     # [context.cleanup]（PLAN-000073）——core 侧由 CleanupSettings 承载；
     # 本处只保存产品层解析结果，装配层显式构造 CleanupSettings。
     cleanup_enabled: bool = True
-    cleanup_manual_categories: tuple[str, ...] = ("media", "tool_results")
+    # 手动白名单默认 = 能力全集（core CATEGORIES）；auto 仍仅 media。
+    cleanup_manual_categories: tuple[str, ...] = CLEANUP_CATEGORIES
     cleanup_auto_mode: str = "on_413"
     cleanup_auto_categories: tuple[str, ...] = ("media",)
     cleanup_auto_older_than_turns: int = 12
@@ -291,6 +323,23 @@ class SupervisorSettings:
     startup_grace_s: float = 120.0
     max_restarts: int = 2
     backoff_base_s: float = 0.5
+
+
+@dataclass(frozen=True)
+class InputAttachmentConfig:
+    """`[input.attachments]` 对话输入附件配置（默认值单源）。
+
+    0 = 不设硬上限 / 永不自动清理；数值默认值只在这里声明，服务代码不得
+    再内联大小/数量/TTL 魔法数字。
+    """
+
+    enabled: bool = True
+    auto_cleanup: bool = False
+    max_bytes_per_file: int = 0
+    max_files_per_turn: int = 0
+    max_bytes_per_session: int = 0
+    orphan_ttl_seconds: int = 0
+    allowed_exts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -452,6 +501,25 @@ def _validate_session(session: SessionConfig) -> SessionConfig:
     if session.display_history_max <= 0:
         raise ValueError(
             f"[display].history_max 必须 > 0，实际 {session.display_history_max}")
+    # 输入历史上限（2026-12-06）：条数/字节各自独立；0/负数 fail-visible。
+    if session.display_input_history_max <= 0:
+        raise ValueError(
+            "[display].input_history_max 必须 > 0，"
+            f"实际 {session.display_input_history_max}")
+    if session.display_input_history_max_bytes <= 0:
+        raise ValueError(
+            "[display].input_history_max_bytes 必须 > 0，"
+            f"实际 {session.display_input_history_max_bytes}")
+    # 跨进程锁有界等待（2026-12-07）：只接受有限浮点；范围与默认单源见
+    # product/orch/input_history 常量——非法值 fail-visible，不静默回退。
+    if not math.isfinite(session.display_input_history_lock_timeout) or not (
+            MIN_INPUT_HISTORY_LOCK_TIMEOUT
+            <= session.display_input_history_lock_timeout
+            <= MAX_INPUT_HISTORY_LOCK_TIMEOUT):
+        raise ValueError(
+            "[display].input_history_lock_timeout 必须在 "
+            f"{MIN_INPUT_HISTORY_LOCK_TIMEOUT}..{MAX_INPUT_HISTORY_LOCK_TIMEOUT}"
+            f" 秒之间，实际 {session.display_input_history_lock_timeout}")
     # 展示页大小/缓存页数（2026-11-19）：0/负数/超上限 fail-visible，
     # 不解释为“全量”，也不静默夹取。
     if not 1 <= session.display_event_page_size <= MAX_PAGE_LIMIT:
@@ -465,7 +533,7 @@ def _validate_session(session: SessionConfig) -> SessionConfig:
             f"1..{MAX_EVENT_PAGE_CACHE_PAGES}，"
             f"实际 {session.display_event_page_cache_pages}")
     # [context.cleanup]（PLAN-000073）：非法值可见报错，不静默回退。
-    _cleanup_cats = {"media", "tool_results"}
+    _cleanup_cats = set(CLEANUP_CATEGORIES)
     for key, cats in (
             ("manual_categories", session.cleanup_manual_categories),
             ("auto_categories", session.cleanup_auto_categories)):
@@ -624,6 +692,14 @@ def resolve_session_config(toml_config: dict | None) -> SessionConfig:
         display_verbose=_bool_value(display, "verbose", "[display]", False),
         display_history_max=_int_value(display, "history_max", "[display]", 50,
                                        minimum=1),
+        display_input_history_max=_int_value(
+            display, "input_history_max", "[display]", 200, minimum=1),
+        display_input_history_max_bytes=_int_value(
+            display, "input_history_max_bytes", "[display]", 1048576,
+            minimum=1),
+        display_input_history_lock_timeout=_float_value(
+            display, "input_history_lock_timeout", "[display]",
+            DEFAULT_INPUT_HISTORY_LOCK_TIMEOUT),
         display_event_page_size=_int_value(
             display, "event_page_size", "[display]", DEFAULT_PAGE_LIMIT,
             minimum=1),
@@ -636,7 +712,7 @@ def resolve_session_config(toml_config: dict | None) -> SessionConfig:
             cleanup, "enabled", "[context.cleanup]", True),
         cleanup_manual_categories=_str_list_value(
             cleanup, "manual_categories", "[context.cleanup]",
-            ("media", "tool_results")),
+            CLEANUP_CATEGORIES),
         cleanup_auto_mode=_str_value(
             cleanup, "auto_mode", "[context.cleanup]", "on_413"),
         cleanup_auto_categories=_str_list_value(
@@ -670,6 +746,57 @@ def resolve_effective_session(
         if changes:
             session = _validate_session(replace(session, **changes))
     return session
+
+
+def resolve_input_attachments_config(
+        toml_config: dict | None) -> InputAttachmentConfig:
+    """解析 `[input.attachments]`（默认值单源 + 非法值 fail-visible）。
+
+    `0` 是明确的“不设硬上限/永不自动清理”语义，不是缺省猜测；负数、
+    `auto_cleanup=true` 且 TTL=0、扩展名含路径分隔等非法配置都在这里
+    直接报错（不静默回退）。
+    """
+    input_cfg = _section(toml_config, "input")
+    attachments = _section(input_cfg, "attachments")
+    base = InputAttachmentConfig()
+    cfg = InputAttachmentConfig(
+        enabled=_bool_value(
+            attachments, "enabled", "[input.attachments]", base.enabled),
+        auto_cleanup=_bool_value(
+            attachments, "auto_cleanup", "[input.attachments]",
+            base.auto_cleanup),
+        max_bytes_per_file=_int_value(
+            attachments, "max_bytes_per_file", "[input.attachments]",
+            base.max_bytes_per_file, minimum=0),
+        max_files_per_turn=_int_value(
+            attachments, "max_files_per_turn", "[input.attachments]",
+            base.max_files_per_turn, minimum=0),
+        max_bytes_per_session=_int_value(
+            attachments, "max_bytes_per_session", "[input.attachments]",
+            base.max_bytes_per_session, minimum=0),
+        orphan_ttl_seconds=_int_value(
+            attachments, "orphan_ttl_seconds", "[input.attachments]",
+            base.orphan_ttl_seconds, minimum=0),
+        allowed_exts=_str_list_value(
+            attachments, "allowed_exts", "[input.attachments]",
+            base.allowed_exts),
+    )
+    if cfg.auto_cleanup and cfg.orphan_ttl_seconds <= 0:
+        raise ValueError(
+            "[input.attachments].auto_cleanup=true 时必须设置 "
+            "orphan_ttl_seconds > 0（否则不会自动清理任何附件）")
+    normalized: list[str] = []
+    for item in cfg.allowed_exts:
+        ext = str(item).strip().lower()
+        if not ext.startswith("."):
+            ext = f".{ext}"
+        if ext in (".", "..") or "/" in ext or "\\" in ext or "\x00" in ext:
+            raise ValueError(
+                "[input.attachments].allowed_exts 只能包含扩展名（如 .txt），"
+                f"实际 {item!r}")
+        if ext not in normalized:
+            normalized.append(ext)
+    return replace(cfg, allowed_exts=tuple(normalized))
 
 
 # ============================================================
@@ -1030,6 +1157,52 @@ def source_dir(work_dir: str = ".", *, include_user: bool = True) -> Path:
     if include_user:
         return user_config_dir()
     return Path(work_dir) / local_config_dir_name()
+
+
+def channel_config_dir(channel_name: str, *, work_dir: str = ".",
+                       include_user: bool = True,
+                       create: bool = False) -> Path:
+    """渠道私有配置目录（DEC-000137）：`<来源层>/config/channels/<名称>/`。
+
+    路径（来源唯一——与 `source_dir` 同源，不合并 local/user）：
+
+    - local：`<work_dir>/.deeparche/config/channels/<名称>/`
+    - user ：`~/.deeparche/config/channels/<名称>/`
+
+    平台**只提供路径**：渠道自行管理该目录下的文件/格式；平台不自动
+    loader、不注入配置、不与 `deeparche.toml [tools.<pack>]` 双读/merge。
+    旧扁平 `.deeparche/channels/<名称>.toml` 不读取、不迁移、不 fallback；
+    本函数也不改变 channel pack 的扫描根。
+
+    Args:
+        channel_name: 渠道名——必须是单段目录名（拒绝空名、`.`/`..`、
+            `/`、`\\`、NUL；不猜改名）
+        work_dir: 工作目录（来源判定与 `source_dir` 一致）
+        include_user: False 时只认项目本地级（测试/沙箱隔离）
+        create: True 才 `mkdir(parents=True, exist_ok=True)`；默认不创建
+
+    Returns:
+        绝对路径（不读取/解析该路径下的任何配置内容）
+
+    Raises:
+        ValueError: `channel_name` 为空或构成路径穿越/非法名
+    """
+    if not isinstance(channel_name, str):
+        raise ValueError(
+            "channel_name 必须是字符串，"
+            f"实际 {type(channel_name).__name__}")
+    if (not channel_name or channel_name in (".", "..")
+            or ".." in channel_name or "/" in channel_name
+            or "\\" in channel_name or "\x00" in channel_name
+            or Path(channel_name).drive):
+        raise ValueError(
+            f"非法 channel_name {channel_name!r}：必须是单段目录名"
+            "（不含 / \\ .. NUL）")
+    path = (source_dir(work_dir, include_user=include_user)
+            / "config" / "channels" / channel_name).absolute()
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def config_write_target(work_dir: str = ".", *,

@@ -308,6 +308,9 @@ class DisplayPage:
     before_cursor: int | None = None
     after_cursor: int | None = None
     view_epoch: int = 0
+    #: 本页事件范围内的统一工具执行耗时（sys_tool_timing 派生；
+    #: 与 records 同页读取，不另读事件源）。
+    tool_timings: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -318,6 +321,7 @@ class DisplayPage:
             "before_cursor": self.before_cursor,
             "after_cursor": self.after_cursor,
             "view_epoch": int(self.view_epoch),
+            "tool_timings": [dict(t) for t in self.tool_timings],
         }
 
 

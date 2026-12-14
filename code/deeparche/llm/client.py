@@ -160,6 +160,8 @@ class LLMClient:
     def stream(self, messages: list[dict], tools: list[dict] | None = None,
                capabilities: dict | None = None, format: dict | None = None,
                *, reasoning=(), no_response_timeout_s: float | None = None,
+               max_retries: int | None = None,
+               strict_events: bool = False,
                ) -> Iterator[StreamEvent]:
         """流式对话——SDK 流式事件 → StreamEvent（协议无关映射）。
 
@@ -175,8 +177,16 @@ class LLMClient:
             no_response_timeout_s: **供应商无响应/连接挂起** inactivity 阈值
                 （秒）。非 None 时作为本次请求的传输层 read timeout 下发给
                 SDK（每次 socket read 重置 ⇒ 任意 token/数据块都会重置），
-                并禁用 SDK 请求级重试——否则超时会被 SDK 重试，无法在阈值
+                并默认禁用 SDK 请求级重试——否则超时会被 SDK 重试，无法在阈值
                 处真正中止。None = 主对话旧行为（连接层 timeout/retry）。
+            max_retries: **本次请求的传输层重试覆盖**（仅 `retry_transport=True`
+                的侧调用显式传入）：非 None 时下发 SDK 请求级重试次数；与
+                `no_response_timeout_s` 同时使用时，重试仍受同一 inactivity
+                阈值约束（每次尝试各自计时）。None = 旧语义（带 timeout 时
+                请求级重试为 0；不带 timeout 时用客户端级配置）。
+            strict_events: 未知 adapter 事件类型转成 `unknown` 事件交付（不再
+                静默忽略）。仅摘要 text 契约使用——由 `collect_stream` 的
+                `reject_unknown_types` fail-closed；默认 False 主对话零变化。
 
         Yields:
             StreamEvent：reasoning、text、tool_call、done、error
@@ -193,6 +203,8 @@ class LLMClient:
             _extra["reasoning"] = reasoning
         if no_response_timeout_s is not None:
             _extra["timeout"] = float(no_response_timeout_s)
+        if max_retries is not None:
+            _extra["max_retries"] = int(max_retries)
         _stream_iter = None
         try:
             _stream_iter = self.adapter.chat_stream(
@@ -237,6 +249,14 @@ class LLMClient:
                         ev.get("usage"), messages, text_buf, reasoning_buf,
                         capabilities, model=getattr(self.adapter, "model", None)),
                         finish_reason=ev.get("finish_reason", ""))
+                elif etype and strict_events:
+                    # 默认静默忽略未知事件（主对话零变化）；摘要 text 契约
+                    # 打开 strict_events 后交付 unknown，由 collect_stream
+                    # reject_unknown_types fail-closed。
+                    yield StreamEvent(
+                        type="unknown",
+                        delta=f"unknown event: {etype}",
+                        extra={"event_type": etype})
         except Exception as exc:
             # SDK 流式中断（连接/协议错误）——转为 error 事件，不向上抛；
             # 附错误分类（崩溃回收的传输层知识——2026-09-14：是否"可判定为

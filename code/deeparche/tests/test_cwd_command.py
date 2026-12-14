@@ -52,7 +52,7 @@ def _fake_rebuild(target: str) -> dict:
             {"item": "channel_tools", "reason": "无激活渠道工具绑定"},
             {"item": "hot_reload", "reason": "装配未提供热重载管理器"},
         ],
-        "preserved": [{"item": "on_confirm", "state": "live"}],
+        "preserved": [{"item": "on_approval", "state": "live"}],
         "queue": "cleared",
         "noop": False,
     }
@@ -156,7 +156,7 @@ def test_cd_allows_trusted_and_reports_boundary():
             assert "已重建" in text and "workspace" in text, text
             assert "未重建" in text and "channel_tools" in text, text
             assert "无激活渠道工具绑定" in text, text          # 未重建原因可见
-            assert "保留" in text and "on_confirm=live" in text, text
+            assert "保留" in text and "on_approval=live" in text, text
             assert "队列：已清空" in text, text
             # 幂等：目标与当前同一 ⇒ noop（真实序列）
             ctx2, out2 = _ctx(root, hook="real", current=os.path.realpath(str(proj)))

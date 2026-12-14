@@ -1,0 +1,39 @@
+DeepArche 0.50.7                                                                                                               session <SESSION_ID> · compatible
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+RUNTIME
+  Model        legacy_fake/legacy-fake-model
+  Capabilities text · ctx 262144
+  Effective requestthinking=high
+  Endpoint     https://fake.invalid/v1
+  Thinking     on (high)                          Pricing  精确（deepseek）
+  Agent        code · 编程 Agent 主提示词——适用于代码开发、调试、重构、脚本编写、工程交付场景 Prompt   system
+  Subagents    builder, code                      Limits   conc ≤∞ · total ≤∞
+  Approval     auto → bus（非 TTY，走跨主体总线）（来源=default）
+  Protocol     compatible                         Verbose  off
+
+SANDBOX
+  Mode         passthrough
+
+WORKSPACE
+  Path         <WORKDIR>
+
+CONFIG
+  Priority     local > user · highest existing wins
+  local        active   <WORKDIR>\.deeparche
+  user         absent   <HOME>\.deeparche
+  Trusted      local config ✓ · permission — · .env ✓
+               user  config — · permission — · .env —
+
+CAPABILITIES
+  Tools        50 registered · /tools
+  Skills       0 discovered · /skills
+  Commands     45 · /help
+
+CACHE
+  System       prefix byte-stable
+  Compaction   soft 0.5 · hard 0.8 · force 0.9 · tail 0 · turns 2
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Enter submit · Esc+Enter newline · Shift+Enter (WT CSI-u) · paste image auto-injected
+/help commands · /q quit

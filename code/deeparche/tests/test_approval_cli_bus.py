@@ -650,7 +650,7 @@ def test_scope_close_wakes_waiting_bus_approval():
     assert svc.list_pending() == []
     print("✅ scope.close 唤醒审批等待：cancelled 终态、不派发、无残留")
 def _make_switch_ctx(wd: str, *, with_journal: bool = False):
-    """构造真实 CommandContext + 旧 scope/service，供 /new /fork handler 使用。"""
+    """构造真实 CommandContext + 旧 scope/service，供 /new /sessions fork handler 使用。"""
     from pathlib import Path
 
     from deeparche.core.context import ContextManager
@@ -705,7 +705,7 @@ def _make_switch_ctx(wd: str, *, with_journal: bool = False):
         tail_id = str(ctx.turns[-1].event_id)
         ctx.add_assistant(Turn(role="assistant", parts=[
             Part(type="text", text="窗口回答")]))
-        # Phase 5b：真实 durable 窗口 + 热事件 evict（/fork 必须复制 journal
+        # Phase 5b：真实 durable 窗口 + 热事件 evict（/sessions fork 必须复制 journal
         # 全量历史，而不是只复制当前窗口）。
         ctx.apply_compaction({
             "summary": "SUM", "source": "model", "index": 1,
@@ -803,8 +803,8 @@ def test_new_rebinds_new_approval_port():
 
 
 def test_fork_rebinds_new_session_approval_identity():
-    """M1.2e：真实 /fork → 新 session id 的新 service；旧 events 前缀不变。"""
-    from deeparche.product.orch.actions import cmd_fork
+    """M1.2e：真实 /sessions fork → 新 session id 的新 service；旧 events 前缀不变。"""
+    from deeparche.product.orch.actions import cmd_sessions_fork
 
     wd = _ws()
     command_ctx, old_ctx, old_scope, old_service, tools, runs = (
@@ -817,7 +817,7 @@ def test_fork_rebinds_new_session_approval_identity():
     old_file_events = load_events(store.sessions_dir, "old")[0]
     assert len(old_file_events) > len(old_events), \
         "fixture 必须已产生 durable 窗口 + 热事件 evict"
-    cmd_fork(command_ctx, "")
+    cmd_sessions_fork(command_ctx, [])
     new_sid = command_ctx.current_session_id
     assert new_sid != "old"
     assert command_ctx.scope is not old_scope
@@ -877,7 +877,7 @@ def test_fork_rebinds_new_session_approval_identity():
     assert {e.payload["session_id"] for e in resumed} == {new_sid}
     command_ctx.scope.close()
     assert not old_scope.closed
-    print("✅ /fork：新 journal/approval/session；旧 journal 不变；新会话可恢复")
+    print("✅ /sessions fork：新 journal/approval/session；旧 journal 不变；新会话可恢复")
 
 def _run_switch_bus_ask(loop, wd: str, answer: tuple[str, str]):
     """真实 CLI bus 路径（/new /fork 后的 ask）——不直连 resolve_confirm。"""

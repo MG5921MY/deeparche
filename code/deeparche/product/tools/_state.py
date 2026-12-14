@@ -21,7 +21,7 @@
 5. **生命周期**（2026-10-13 收口）：fork **复制**（原会话保留）· 跨工作区复制随会话
    一起走 · 删除会话 ⇒ 删该目录。**实现不在本文件**——统一由
    `product/orch/session_store.py` 的**旁路产物名册**按目录整体搬运
-   （`register_sidecar` 登记一次；`/fork`、`/sessions copy`、删除三处零改动）。
+   （`register_sidecar` 登记一次；`/sessions fork`、`/sessions copy`、删除三处零改动）。
    本文件因此只保留"**落点**"（`session_state_dir`）与"**怎么存**"。
 
 不做（用户裁定）：**不设文件大小上限**（避免未经调研的限制导致功能异常）。
@@ -260,7 +260,7 @@ def session_state_getter(sessions_dir: str | os.PathLike[str],
     """**延迟绑定**取值器：`() -> ToolStateStore | None`（供装配期注入工具面）。
 
     为什么延迟绑定：工具在**装配期**注册，而"当前会话 id"要到**运行期**才有，
-    且会中途变化（`/new`、`/fork`）⇒ 每次调用重新取。
+    且会中途变化（`/new`、`/sessions fork`）⇒ 每次调用重新取。
 
     会话 id 未就绪（`None`/空）或取值异常 ⇒ 返回 `None` ⇒ 工具侧退回内存
     （**默认不落盘**，不阻断工具可用）。

@@ -43,31 +43,6 @@ def _message_chunks(source: Any) -> Iterator[Iterable[dict]]:
     yield chain((first,), iterator)
 
 
-def print_trust_display(decision, *, detail: bool = False) -> None:
-    """渲染启动信任门禁展示（**带色**；两档密度——2026-10-11 用户裁定）。
-
-    - `detail=False`（默认）：**精简档**——每层一行（层名 + 各类型状态标记）。
-      启动横幅不该把 6 行绝对路径铺满屏；
-    - `detail=True`：**明细档**（层头 + 目录 + 文件名单行）——`[display].verbose / /verbose` 时用；
-      交互确认提示天然走明细档（那是需要知情的时刻，见 `workspaces.require_trusted`）。
-
-    样式在**展示层**注入：`workspaces.render_trust_display` 只认语义键与前后缀
-    （编排层不得 import 展示层——分层守卫在案）。
-    """
-    from deeparche.product.orch.workspaces import render_trust_display
-    style = {
-        "title": (DIM, RESET),      # 解释文字：压暗
-        "tier": (BOLD, RESET),      # 结构骨架：用明度分层（色相留给语义）
-        "path": (DIM, RESET),       # 长路径：压暗
-        "ok": (GREEN, RESET),       # 存在
-        "absent": (DIM, RESET),     # 缺省（不是错误——不用红）
-        "ws": (CYAN, RESET),        # 当前工作区（"你在这里"）
-        "warn": (YELLOW, RESET),    # 显式授权提示（沿用既有语义色）
-    }
-    for line in render_trust_display(decision, detail=detail, style=style):
-        print(line)
-
-
 def _local_ts(iso: str | None) -> str:
     """ISO8601（UTC 显式 Z）→ 本地「YYYY-MM-DD HH:MM:SS」（S1 2026-09-26）。
 
@@ -81,6 +56,31 @@ def _local_ts(iso: str | None) -> str:
         return datetime.fromisoformat(s).astimezone().strftime("%Y-%m-%d %H:%M:%S")
     except Exception:  # noqa: BLE001 —— 非法 ts 显示占位（不炸渲染）
         return "—"
+
+
+def render_user_ts(ts: Any) -> None:
+    """渲染用户输入时间（独立浅灰行——live/history **单源**）。
+
+    缺失/非法 ts 统一显示 `[—]`（不伪造时间——ASSESSMENT-000078）。
+    """
+    print(f"{DIM}  [{_local_ts(ts)}]{RESET}")
+
+
+def render_turn_footer(renderer: DisplayRenderer, completed_at: Any,
+                       duration_ms: Any, stopped: bool = False) -> None:
+    """回合底部时间框（live/history **单源**）：separator → 状态行。
+
+    - 成功：`✓ completed_at · duration`；缺失 completed_at 显示 `✓ —`；
+    - `stopped=True`：只显示中断状态，不显示成功 `✓`（不伪造完成）。
+    """
+    renderer.separator()
+    if stopped:
+        print(f"{DIM}  （此轮被用户中断）{RESET}")
+        return
+    suffix = (f" · {int(duration_ms) / 1000:.1f}s"
+              if isinstance(duration_ms, (int, float)) and duration_ms
+              else "")
+    print(f"{DIM}  ✓ {_local_ts(completed_at)}{suffix}{RESET}")
 
 
 def render_user_message(msg: dict, renderer: DisplayRenderer) -> None:
@@ -97,8 +97,9 @@ def render_user_message(msg: dict, renderer: DisplayRenderer) -> None:
     if not content:
         return
     renderer.user_input(content)
-    # D 定稿（2026-10-02 用户方案）：时间戳独立浅灰行（不挤占正文前缀）
-    print(f"{DIM}  [{_local_ts(msg.get('ts'))}]{RESET}")
+    # D 定稿（2026-10-02 用户方案）：时间戳独立浅灰行（不挤占正文前缀）；
+    # 2026-12-12 PLAN-000430：user_ts 在上分隔线**外**（与 live 同一顺序）。
+    render_user_ts(msg.get("ts"))
     renderer.separator()
 
 
@@ -123,7 +124,7 @@ def _render_history(
     """
     # 2026-08-17（渲染收敛）：工具参数解析单源（与 EventLog 序列化共用——
     # 此前两处独立实现 json.loads 容错——行为漂移风险）
-    from deeparche.product.orch.checkpoint import parse_tool_arguments
+    from deeparche.core.types import parse_tool_arguments
     for chunk in _message_chunks(messages_log):
         for msg in chunk:
             _render_history_message(msg, renderer, cost_rows,
@@ -174,20 +175,15 @@ def _render_history_message(
                 renderer.tool_call(name, args_dict)
 
         # 显示文本回复（中断轮标记——2026-08-17 取消数据保存）
-        # D 定稿（2026-10-02）：时间戳独立浅灰行（正文零前缀——长会话扫描友好）
+        # 2026-12-12 PLAN-000430：完成时间移到下分隔线**外**（footer 单源）。
         if content:
-            _dur = msg.get("duration_ms")
-            _suffix = (f" · {int(_dur) / 1000:.1f}s"
-                       if isinstance(_dur, (int, float)) and _dur else "")
             renderer.text_full(content)
-            print(f"{DIM}  [{_local_ts(msg.get('ts'))}{_suffix}]{RESET}")
-        if msg.get("stopped"):
-            renderer.text_full(f"{DIM}（此轮被用户中断）{RESET}")
+        _stopped = bool(msg.get("stopped"))
+        if content or _stopped:
+            render_turn_footer(renderer, msg.get("ts"),
+                               msg.get("duration_ms"), stopped=_stopped)
 
-        if content or msg.get("stopped"):
-            renderer.separator()
-
-            # 该轮 cost 行紧跟本轮内容（2026-08-17——与 REPL 每轮同款）
+            # 该轮 cost 行紧跟本轮 footer（2026-08-17——与 REPL 每轮同款）
             _eid = str(msg.get("event_id") or "")
             if cost_rows is not None and _eid in cost_rows:
                 for _ln in str(cost_rows[_eid]).splitlines():
@@ -200,6 +196,7 @@ def _render_history_message(
         renderer.tool_result(
             name, content,
             status="error" if msg.get("error_code") else "ok",
+            duration_ms=msg.get("duration_ms"),
             error_code=msg.get("error_code", ""))
 
     elif role == "command":

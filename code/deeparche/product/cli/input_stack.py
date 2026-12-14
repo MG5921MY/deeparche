@@ -11,7 +11,7 @@ import os
 import time
 from typing import Any
 
-from prompt_toolkit.completion import Completer, Completion, WordCompleter
+from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.document import Document
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
@@ -22,38 +22,85 @@ from deeparche.product.cli.colors import DIM, RESET
 from deeparche.product.cli.commands import LOCAL_COMMANDS, LOCAL_SPECS
 from deeparche.product.cli.display_state import DISPLAY_MODES
 from deeparche.product.cli.media import _detect_clipboard_image
-from deeparche.product.orch.actions import fmt_session_time
 from deeparche.product.orch.command_completion import (
     config_completion_kind, resolve_completion,
 )
-from deeparche.product.orch.completion_view import CompletionView
+from deeparche.product.orch.completion_view import (
+    CompletionView,
+    visible_event_rows,
+)
 
 
-def _all_command_names(registry=None) -> list[str]:
-    """全部命令清单（单源：注册表业务命令 + cli/commands.LOCAL_COMMANDS）。
+def _all_command_names(registry: Any) -> list[str]:
+    """全部命令清单（单源：运行时命令目录投影 + LOCAL_COMMANDS）。
 
-    2026-09-14（banner 与 /help 同源）：registry 非 None 时直接取传入
-    注册表（装配期 master registry——已含 LOCAL 之外的实时业务命令，
-    如 /tools /skills /mcp /persistent /subagent-cancel）与 LOCAL 的
-    并集——启动横幅清单与 /help 完全一致；None 保持原行为（内部新建
-    注册表——测试/旧调用零改动）。
+    2026-09-14（banner 与 /help 同源）：取传入的运行时命令目录
+    （harness `CapabilitiesInfo.commands` 的 `CommandDirectory` 投影）与
+    LOCAL 的并集——启动横幅清单与 /help 完全一致。
+
+    2026-12-09 E4：`registry=None` 时**不再自建 ToolRegistry/
+    register_commands**（删旁路注册表）；None 只表示"当前无运行时命令目录"，
+    清单仅含 LOCAL，不复制业务命令源。
     """
-    if registry is not None:
-        return sorted(set(LOCAL_COMMANDS) | set(registry.command_names()))
-    from deeparche.product.api.commands import register_commands
-    from deeparche.core.tools import ToolRegistry
-    reg = ToolRegistry()
-    register_commands(reg)
-    return sorted(reg.command_names() + list(LOCAL_COMMANDS))
+    names = registry.command_names() if registry is not None else ()
+    return sorted(set(LOCAL_COMMANDS) | set(names))
 
-def _default_registry():
-    """默认命令注册表（测试/独立调用；装配期由调用方注入实时 registry）。"""
-    from deeparche.core.tools import ToolRegistry
-    from deeparche.product.api.commands import register_commands
-    reg = ToolRegistry()
-    register_commands(reg)
-    return reg
 
+class CommandDirectory:
+    """运行时命令目录的**只读投影**（启动台/补全单源）。
+
+    数据来自 harness `CapabilitiesInfo.commands`（`CommandInfo.name/help/
+    grammar`），即 `ProductRuntime.tools`（scoped registry）的命令面投影。
+    本类**只有读**：`command_names` / `list_commands` / `find_command`；
+    没有注册、没有执行、没有 parser——执行仍只走 Harness CommandService。
+    """
+
+    __slots__ = ("_rows", "_by_name")
+
+    def __init__(self, rows: Any = ()) -> None:
+        items = []
+        by_name = {}
+        for row in (rows or ()):
+            name = str(getattr(row, "name", "") or "")
+            if not name:
+                continue
+            spec = _DirectoryCommand(
+                name=name,
+                help=str(getattr(row, "help", "") or ""),
+                grammar=getattr(row, "grammar", None))
+            items.append(spec)
+            by_name[name] = spec
+        self._rows = tuple(sorted(items, key=lambda c: c.name))
+        self._by_name = by_name
+
+    @classmethod
+    def from_capabilities(cls, caps: Any) -> "CommandDirectory":
+        """从 harness 能力投影取命令目录（`caps.commands` 缺失 = 空目录）。"""
+        return cls(getattr(caps, "commands", ()) or ())
+
+    def command_names(self) -> list[str]:
+        return [spec.name for spec in self._rows]
+
+    def list_commands(self) -> list:
+        return list(self._rows)
+
+    def find_command(self, text: str) -> Any:
+        name = text.split()[0].lower() if text.split() else text
+        return self._by_name.get(name)
+
+    def empty(self) -> bool:
+        return not self._rows
+
+
+class _DirectoryCommand:
+    """命令目录视图的单条记录（name/help/grammar——无 handler）。"""
+
+    __slots__ = ("name", "help", "grammar")
+
+    def __init__(self, *, name: str, help: str, grammar: Any) -> None:
+        self.name = name
+        self.help = help
+        self.grammar = grammar
 
 def _feishu_subcommand(text: str) -> str:
     """从 `/feishu <sub> ...` 提取首个子命令（候选只读数据）。"""
@@ -90,6 +137,7 @@ class DeepArcheCompleter(Completer):
                  persistent_ids_getter=None,
                  config_getter=None,
                  cleanup_ops_getter=None,
+                 event_ids_getter=None,
                  registry_getter=None) -> None:
         self._session_mgr = session_mgr
         self._providers = providers  # 注册表 dict 引用（切换后自动最新）
@@ -124,10 +172,10 @@ class DeepArcheCompleter(Completer):
         self._config_getter = config_getter or (lambda _kind="deeparche": {})
         # /cleanup restore 的 op-id（只读清理计划投影）
         self._cleanup_ops_getter = cleanup_ops_getter or (lambda: [])
+        # /sessions fork|revert event 的 event_id（只读当前 loop/context 投影）
+        self._event_ids_getter = event_ids_getter or (lambda: [])
         # 命令注册表（**语法/源声明的唯一处**）——装配期经可变容器延迟取
         self._registry_getter = registry_getter
-        # 命令名补全器（**首次使用时构建**——装配期 registry 可能尚未就绪）
-        self._cmds: WordCompleter | None = None
         # /sessions resume 会话列表 TTL 缓存（2026-09-14 P5）：(时戳, 结果列表)
         self._sessions_cache: tuple[float, list] | None = None
 
@@ -147,21 +195,13 @@ class DeepArcheCompleter(Completer):
         if work_dir is not None:
             self._work_dir = work_dir
         self._sessions_cache = None
-        self._cmds = None
 
     # ------------------------------------------------------------------
     # 注册表 / 候选源
     # ------------------------------------------------------------------
 
     def _registry(self):
-        reg = self._registry_getter() if self._registry_getter else None
-        return reg if reg is not None else _default_registry()
-
-    def _command_completer(self) -> WordCompleter:
-        if self._cmds is None:
-            self._cmds = WordCompleter(_all_command_names(self._registry()),
-                                       ignore_case=True, sentence=True)
-        return self._cmds
+        return self._registry_getter() if self._registry_getter else None
 
     def _todo_items(self) -> list:
         """从当前注册表的 todo 只读投影取 ID 候选（不在 CLI 读写业务）。"""
@@ -234,8 +274,10 @@ class DeepArcheCompleter(Completer):
         if source == "thinking_args":
             return {"efforts": list(self._efforts_getter()
                                     if self._efforts_getter else self._efforts)}
-        if source in ("checkpoints", "revert_undo"):
+        if source in ("checkpoints", "checkpoint_labels", "revert_undo"):
             return {"checkpoint": self._checkpoint_getter() or {}}
+        if source == "event_ids":
+            return {"event_ids": self._safe(self._event_ids_getter)}
         if source == "subagent_tasks":
             return {"subagent_tasks": list(self._subagent_getter() or [])}
         if source == "display_modes":

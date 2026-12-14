@@ -1,0 +1,93 @@
+{
+  "schema": 1,
+  "meta": {
+    "task": "OUT-000647 / REPORT-000648（E0b baseline 固化修正）",
+    "created": "2026-12-09",
+    "current_fixture": "code/deeparche/tests/fixtures/cli_surface",
+    "description": "已批准的 current -> final CLI/渠道面差异清单。final 与 current 比较时只允许命中此处声明的路径；未声明差异一律视为回归。",
+    "rules": [
+      "current fixture 冻结，不得为了迁移通过而更新；本清单只记录已批准差异。",
+      "未列出的差异一律视为回归，比较失败（不 skip、不 xfail 隐藏）。",
+      "每条差异必须引用 DEC 与落地任务；新增差异先登记再迁移。",
+      "approval/channel 的迁移影响未确定前不得在此预设路径。"
+    ]
+  },
+  "reserved": {
+    "approval": "ApprovalInfo 签名变化已由 approval-info-public-signature（DEC-000126/E2）登记；审批面板文案未改，面板输出路径仍不预设，后续如需改变必须单独登记。",
+    "channel": "channel 迁移影响已由 E5（channel-host-harness-context）确定并登记；后续 channel 路径变化必须另立条目。"
+  },
+  "approved_changes": [
+    {
+      "id": "attachment-image-default-path",
+      "source": "DEC-000128",
+      "task": "PLAN-000411 E2/E4（InputAttachment 默认路径块）",
+      "summary": "image 附件不再默认自动生成 media_parts；默认生成文本路径块（身份/审计/回退）。",
+      "fixture_paths": [
+        "current_behaviors.json:attachment.current_behavior",
+        "current_behaviors.json:attachment.last_user_message",
+        "current_behaviors.json:blocked.current_attachment_auto_media"
+      ]
+    },
+    {
+      "id": "attachment-media-option",
+      "source": "DEC-000128",
+      "task": "PLAN-000411 E2/E4（attachment_media=path|auto）",
+      "summary": "turn.submit/stream/run 增加 attachment_media 参数（默认 path；显式 auto 才在 turn 组装时按模型能力生成 media_parts，路径块始终保留）。",
+      "fixture_paths": [
+        "current_behaviors.json:attachment.public_signatures"
+      ]
+    },
+    {
+      "id": "attachment-audio-video-default-path",
+      "source": "DEC-000128",
+      "task": "PLAN-000411 E2/E4（非 image 附件默认路径块）",
+      "summary": "audio/video 附件默认只生成文本路径块；显式 attachment_media=auto 时才按模型能力编码 media_parts，不支持的 modality 回退路径块。",
+      "fixture_paths": [
+        "current_behaviors.json:attachment.audio*",
+        "current_behaviors.json:attachment.video*"
+      ]
+    },
+    {
+      "id": "capabilities-agent-efforts-providers-media",
+      "source": "DEC-000126",
+      "task": "PLAN-000411 E2（capabilities 公共面补齐）",
+      "summary": "CapabilitiesInfo 新增只读 agent_options/model_efforts/providers/media 投影；启动台/CLI 展示文案未改。",
+      "fixture_paths": [
+        "current_startup.json:capabilities_projection.agent_options",
+        "current_startup.json:capabilities_projection.model_efforts",
+        "current_startup.json:capabilities_projection.providers",
+        "current_startup.json:capabilities_projection.media",
+        "current_startup.json:startup_projection.capabilities.agent_options",
+        "current_startup.json:startup_projection.capabilities.model_efforts",
+        "current_startup.json:startup_projection.capabilities.providers",
+        "current_startup.json:startup_projection.capabilities.media"
+      ]
+    },
+    {
+      "id": "approval-info-public-signature",
+      "source": "DEC-000126",
+      "task": "PLAN-000411 E2（ApprovalInfo 一步替换五参）",
+      "summary": "公开审批回调由五参 on_confirm 替换为单参 on_approval(ApprovalInfo)；turn.submit/stream/run 增加 attachment_media 时签名列表同步变化（审批面板文案不变）。",
+      "fixture_paths": [
+        "current_behaviors.json:attachment.public_signatures.submit.parameters",
+        "current_behaviors.json:attachment.public_signatures.stream.parameters",
+        "current_behaviors.json:attachment.public_signatures.run.parameters"
+      ]
+    },
+    {
+      "id": "channel-host-harness-context",
+      "source": "DEC-000127",
+      "task": "PLAN-000411 E5（channels/process 收敛）",
+      "summary": "非 CLI 渠道由 process 经 HarnessService + SessionHandle 启动；ChannelContext 不再携带 ProductRuntime/工具 API；channel tools 安装/卸载归 process；fake Display 生命周期与 host 建/卸/关顺序保持不变。",
+      "fixture_paths": [
+        "current_behaviors.json:channel.launcher.after_activate.api_calls",
+        "current_behaviors.json:channel.launcher.after_stop.api_calls",
+        "current_behaviors.json:channel.launcher.after_activate.context.api_has_install_channel_tools",
+        "current_behaviors.json:channel.launcher.after_activate.context.harness_is_facade",
+        "current_behaviors.json:channel.launcher.after_activate.context.harness_has_turn_command_event",
+        "current_behaviors.json:channel.launcher.after_activate.context.session_is_handle",
+        "current_behaviors.json:channel.boundary"
+      ]
+    }
+  ]
+}

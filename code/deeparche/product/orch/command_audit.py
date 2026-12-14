@@ -38,6 +38,11 @@ def run_command(ctx: Any, spec: Any, arg: str) -> CommandResult:
     /`/fork`）——之后落盘保证 `input`/`output` **成对**落在同一个（当前生效的）
     日志里，不产生无配对的孤儿记录。
 
+    `/cd` / `/workspace use` 是**重装配换 session**：旧 Context/journal 已收口。
+    面的解析器（`_resolve_command_context`）此时返回**新当前 session** 的
+    CommandContext，审计写新 journal；旧 ctx 保持原样（旧 title 线程仍持有
+    旧 Context/session_id）。解析失败 ⇒ 不写旧 journal、只发可见 warning。
+
     Args:
         ctx: 命令上下文（`CommandContext`——自带 `messages_log` / `session_mgr`
             / `current_session_id` / `cost_tracker` / `loop`）
@@ -101,8 +106,41 @@ def run_command(ctx: Any, spec: Any, arg: str) -> CommandResult:
             result = CommandResult.internal_error(
                 "missing_result", "handler 未产生 CommandResult")
         ctx.last_command_result = result
-        _record_pair(ctx, name, arg, chunks, err, call_id)
+        audit_ctx = _resolve_audit_context(ctx, result)
+        if audit_ctx is not None:
+            _record_pair(audit_ctx, name, arg, chunks, err, call_id)
     return result
+
+
+def _resolve_audit_context(ctx: Any, result: CommandResult) -> Any:
+    """命令重装配换 session 后，改用**新当前 session** 的 CommandContext 落审计。
+
+    `/cd` / `/workspace use` 成功后旧 Context/journal 已收口；command_audit 是
+    critical/durable 审计，不能退回旧 journal。但也不得原地改写旧 ctx（旧
+    title 异步线程仍持有旧 Context/session_id）——由面的解析器新建上下文。
+
+    返回:
+        新/原上下文：本次审计的写入点；
+        None：无法安全重建（解析器失败）——调用方**不写旧 journal**，只发
+        可见 warning；绝不把审计丢失伪装成成功。
+    """
+    resolver = getattr(ctx, "_resolve_command_context", None)
+    if not callable(resolver):
+        return ctx
+    try:
+        new_ctx = resolver()
+    except Exception as exc:                         # noqa: BLE001 —— 不吞审计失败
+        warnings.warn(
+            "命令审计上下文重绑失败（不写旧 journal）: "
+            f"{type(exc).__name__}: {exc}", RuntimeWarning, stacklevel=3)
+        return None
+    if new_ctx is None:
+        return ctx
+    new_ctx.command_name = str(getattr(ctx, "command_name", "") or "")
+    new_ctx.command_arg = str(getattr(ctx, "command_arg", "") or "")
+    new_ctx.parsed_args = getattr(ctx, "parsed_args", None)
+    new_ctx.last_command_result = result
+    return new_ctx
 
 
 def _emit(ctx: Any, text: str, level: str = "info") -> None:

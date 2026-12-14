@@ -21,7 +21,7 @@
 
 **状态落点**（2026-10-13 校准）：`<sessions_dir>/<session_id>.state/goal.json` ——
 **会话级**，由 `product/orch/session_store.py` 的旁路产物名册按目录整体携带
-（`/sessions resume` 恢复 · `/fork` 复制 · `/sessions delete` 一并清除）。
+（`/sessions resume` 恢复 · `/sessions fork` 复制 · `/sessions delete` 一并清除）。
 旧工作区级落点 `<work_dir>/.deeparche/goal.json` **已废弃**（R4 裁定，不做旧版本兼容）。
 
 缓存红线：description/schema 为稳定契约（无版本号/无动态数量）。
@@ -238,7 +238,7 @@ def register(registry, *, work_dir: str,
                     "预算可选：**只能传收紧值**（≤ 配置 `[tools.goal]` 上限；超过即拒绝；"
                     "配置为 0 时该键**无上限**，可传任意值）——"
                     "放宽预算请由用户 `/goal set --rounds/--cost`。"
-                    "状态属**本会话**（随会话保存：`/sessions resume` 恢复、`/fork` 复制；"
+                    "状态属**本会话**（随会话保存：`/sessions resume` 恢复、`/sessions fork` 复制；"
                     "`/new` 开新会话 ⇒ 无目标）。",
         parameters={"type": "object",
                     "properties": {"text": {"type": "string",

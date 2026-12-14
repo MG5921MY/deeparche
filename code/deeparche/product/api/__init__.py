@@ -3,8 +3,9 @@ deeparche.product.api —— 产品服务契约（多前端稳定面）。
 
 稳定面分层（单一权威见 `CONTRACT.md`）：
 - **Tier 1（渠道/服务推荐面）** `ProductRuntime`：装配 + 会话 + 命令 + 回合 +
-  成本，回调注入（emit/confirm/select/on_event）、零展示依赖——CLI/WebUI/服务/
-  批处理同构复用（B3 2026-09-12）。
+  成本，回调注入（emit/confirm/select/on_event/on_approval）、零展示依赖——
+  CLI/WebUI/服务/批处理同构复用（B3 2026-09-12）。审批回调是单参
+  `on_approval(ApprovalInfo)`（DEC-000126 D2）。
 - **Tier 2（受支持的进阶低层面）** `AssemblyConfig` / `assemble_session` /
   `ProductSessionAssembler`：自定义装配与子代理装配；不是渠道日常入口，
   但属于产品稳定面，第三方/高级前端可按契约使用。
@@ -35,6 +36,7 @@ def reload_workspace(*, target: str, rebuild, current: str = "") -> dict:
 
 from deeparche.product.api.runtime import ProductRuntime
 from deeparche.product.api.display import (
+    ApprovalInfo,
     Attachment,
     AttachmentError,
     AttachConflict,
@@ -46,6 +48,7 @@ from deeparche.product.api.display import (
     SessionRef,
     Snapshot,
     StaleGeneration,
+    ToolTimingView,
 )
 from deeparche.product.api.owner import OpenResult, RuntimeOwner
 from deeparche.product.orch.assembly import (
@@ -56,6 +59,7 @@ from deeparche.product.orch.assembly import (
 
 __all__ = [
     "ProductRuntime",
+    "ApprovalInfo",
     "Attachment",
     "AttachmentError",
     "AttachConflict",
@@ -69,6 +73,7 @@ __all__ = [
     "SessionRef",
     "Snapshot",
     "StaleGeneration",
+    "ToolTimingView",
     "AssemblyConfig",
     "assemble_session",
     "ProductSessionAssembler",

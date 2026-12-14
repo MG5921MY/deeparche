@@ -92,8 +92,9 @@ def _chat_responses(adapter, messages, tools, capabilities=None,
     return content, tool_calls, usage, reasoning, finish_reason
 
 def _stream_responses(adapter, messages, tools, capabilities=None,
-                      response_format=None, *, timeout=None):
-    client = adapter._stream_client(timeout)
+                      response_format=None, *, timeout=None,
+                      max_retries: int | None = None):
+    client = adapter._stream_client(timeout, max_retries=max_retries)
     # R2 2026-09-16：请求 kwargs 经公共构建（与 _chat_responses 同源）
     kwargs = adapter._kwargs_responses(messages, tools, capabilities,
                                     response_format, stream=True,
@@ -267,9 +268,10 @@ class ResponsesStrategy:
 
     @staticmethod
     def stream(adapter, messages, tools=None, capabilities=None, response_format=None,
-               *, reasoning=(), timeout=None):
+               *, reasoning=(), timeout=None, max_retries=None):
         return _stream_responses(adapter, messages, tools, capabilities,
-                                 response_format, timeout=timeout)
+                                 response_format, timeout=timeout,
+                                 max_retries=max_retries)
 
     @staticmethod
     def text_block(adapter, text):

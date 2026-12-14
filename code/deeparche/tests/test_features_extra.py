@@ -1384,45 +1384,30 @@ def test_agent_skill_dirs_recycled_on_switch():
     print("✅ 预设技能目录切出回收（发现集不再泄漏）")
 
 
-def test_interrupt_handler_live_loop_lookup():
-    """SIGINT 处理器调用期取值（2026-09-14 修复）。
-
-    背景：/sessions resume、/new 会替换会话 loop；此前处理器闭包捕获装配期 loop →
-    切换后第一按"取消中"作用于旧 loop（当前轮次不被取消）、第二按直接强退。
-    """
+def test_interrupt_handler_live_control_lookup():
+    """Ctrl+C 处理器调用期取当前 Harness 控制面（会话切换后仍取消当前回合）。"""
     from deeparche.product.cli.repl import _make_sigint_handler
 
-    class FakeLoop:
+    class FakeControl:
         def __init__(self):
-            self.cancelled = False
-
-        @property
-        def is_cancelled(self):
-            return self.cancelled
+            self.cancelled = 0
 
         def cancel(self):
-            self.cancelled = True
+            self.cancelled += 1
 
-    class FakeMgr:
-        def __init__(self):
-            self.count = 0
-
-        def cancel_all_subagents(self):
-            self.count += 1
-
-    slots = {"loop": FakeLoop()}
-    mgr = FakeMgr()
-    executing = {"flag": True, "force_exit": False}
-    handler = _make_sigint_handler(executing, lambda: slots["loop"], lambda: mgr)
-    first = slots["loop"]
+    slots = {"control": FakeControl()}
+    executing = {"flag": True, "force_exit": False, "cancel_sent": False}
+    handler = _make_sigint_handler(executing, lambda: slots["control"])
     handler(None, None)
-    assert first.cancelled and mgr.count == 1, (first.cancelled, mgr.count)
-    second = FakeLoop()
-    slots["loop"] = second      # 模拟 /sessions resume、/new 换 loop
+    assert slots["control"].cancelled == 1
+    assert executing["cancel_sent"] is True
+    # 下一回合复位后切换控制面（/sessions resume、/new）→ 作用于当前句柄
+    executing["cancel_sent"] = False
+    second = FakeControl()
+    slots["control"] = second
     handler(None, None)
-    assert second.cancelled, "切换后应作用于当前 loop（调用期取值）"
-    assert mgr.count == 2
-    print("✅ Ctrl+C 处理器调用期取值（会话切换后取消当前 loop）")
+    assert second.cancelled == 1
+    print("✅ Ctrl+C 处理器调用期取值（会话切换后取消当前 Harness 句柄）")
 
 
 def test_agent_capability_work_dir_is_explicit_and_used():
@@ -1531,7 +1516,7 @@ if __name__ == "__main__":
     test_apply_preset_agent_system_order()
     test_system_rebuild_preserves_persistent()
     test_agent_skill_dirs_recycled_on_switch()
-    test_interrupt_handler_live_loop_lookup()
+    test_interrupt_handler_live_control_lookup()
     test_agent_capability_work_dir_is_explicit_and_used()
     test_agent_tool_override_restored_on_switch_out()
     print("\n全部新增能力测试通过 ✅")

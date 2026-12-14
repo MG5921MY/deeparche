@@ -1,0 +1,3198 @@
+"""HarnessService：唯一渠道公共 PyAPI（组合产品领域服务，不复制业务）。
+
+2026-12-07 T4（PLAN-000406 §15.6 / §18）：本模块是**产品层 facade**：
+
+    workspace/session 结构操作      -> T1 WorkspaceService / T2 SessionService
+    open/resume/close              -> T3 HarnessHost + 既有 ProductRuntime 生命周期
+    turn/event/attachment/approval/
+    queue/command/config/cost/
+    input_history                  -> 现有 ProductRuntime 单源
+    input（对话输入附件）          -> T6 InputAttachmentService 单源
+
+硬边界：
+
+- 不暴露 ProductRuntime / CommandContext 对象或私有属性；
+- 不复制 turn/queue/approval/event 业务，不新增第二 registry；
+- 不复制 command grammar/parser（`CommandService` 只调用现有能力）；
+- workspace.use/session.create/session.fork/event.stream 复用既有
+  reload / pending 物化 / fork / events_since 单源；
+- 运行时 attachment 的 list/storage/cleanup 仍显式 `unsupported_capability`
+  （见 contracts）；对话输入附件走 `input.*`，不是文件管理器。
+"""
+
+from __future__ import annotations
+
+import os
+import queue
+import threading
+import time
+import uuid
+import warnings
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from typing import Any
+
+from deeparche.product.harness.cmd_service import CommandService
+from deeparche.product.harness.contracts import (
+    UNSUPPORTED_CAPABILITIES,
+    AgentInfo,
+    ApprovalDecisionInfo,
+    ApprovalInfo,
+    ApprovalRequestSpec,
+    ApprovalTicketInfo,
+    Attachment,
+    CapabilitiesInfo,
+    CleanupInfo,
+    CommandInfo,
+    CompactionInfo,
+    ConfigPathInfo,
+    HarnessError,
+    InputAttachmentRef,
+    InputStorageInfo,
+    McpServerInfo,
+    MediaBuildInfo,
+    MediaCapabilities,
+    ModelEffortsInfo,
+    PresetInfo,
+    ProviderInfo,
+    QueueAccepted,
+    QueueItemInfo,
+    QueueItemResult,
+    SessionCopyInfo,
+    SessionDeleteInfo,
+    SessionDetail,
+    SessionHandle,
+    SessionInfo,
+    SessionPage,
+    SessionRef,
+    SessionRestoreInfo,
+    SkillCapability,
+    StartupInfo,
+    TurnAccepted,
+    TurnInput,
+    TurnResultInfo,
+    TurnStatus,
+    WorkspaceBinding,
+    WorkspaceCreateInfo,
+    WorkspaceInfo,
+    WorkspaceTreeInfo,
+    WorkspaceTrustInfo,
+)
+from deeparche.product.api.display import (
+    AttachConflict,
+    AttachmentError,
+    PermissionDenied,
+    SessionNotOpen,
+    StaleGeneration,
+)
+from deeparche.product.host.harness_host import HarnessHost
+from deeparche.product.orch.input_queue import (
+    BUSINESS_KINDS,
+    KIND_COMMAND,
+    KIND_USER_TEXT,
+    payload_text,
+)
+from deeparche.product.orch.paths import sessions_dir
+from deeparche.product.orch.session_service import (
+    SessionService,
+    find_session_meta,
+    view_match,
+)
+from deeparche.product.orch.session_store import make_session_store
+from deeparche.product.orch.workspace_service import (
+    WorkspaceAliasConflict,
+    WorkspacePathMissing,
+    WorkspaceService,
+)
+from deeparche.product.orch.workspaces import config_paths
+
+__all__ = ["HarnessService"]
+
+_VIEWS = ("main", "subagent", "all")
+_ATTACHMENT_MEDIA_MODES = ("path", "auto")
+_UNSET = object()
+_DONE = object()
+
+
+# ============================================================
+# 错误映射（稳定 code；未知异常也收口为 internal_error）
+# ============================================================
+
+def _translate(exc: BaseException) -> HarnessError | None:
+    """把已知领域异常映射为 HarnessError；未知返回 None（由调用方收口）。"""
+    if isinstance(exc, HarnessError):
+        return exc
+    from deeparche.product.api.owner import WriterHeld, WriterLeaseMismatch
+
+    code = ""
+    if isinstance(exc, AttachConflict):
+        code = "attachment_conflict"
+    elif isinstance(exc, PermissionDenied):
+        code = "permission_denied"
+    elif isinstance(exc, StaleGeneration):
+        code = "stale_generation"
+    elif isinstance(exc, SessionNotOpen):
+        code = "session_not_open"
+    elif isinstance(exc, AttachmentError):
+        code = "attachment_error"
+    elif isinstance(exc, WriterHeld):
+        code = "writer_held"
+    elif isinstance(exc, WriterLeaseMismatch):
+        code = "permission_denied"
+    elif isinstance(exc, WorkspacePathMissing):
+        code = "workspace_path_missing"
+    elif isinstance(exc, WorkspaceAliasConflict):
+        code = "workspace_alias_conflict"
+    elif type(exc).__name__ == "SessionBusy":
+        code = "session_busy"
+    else:
+        code = str(getattr(exc, "code", "") or "")
+    if not code:
+        return None
+    return HarnessError(
+        code, str(exc) or type(exc).__name__,
+        details={"type": type(exc).__name__})
+
+
+def _raise_mapped(exc: BaseException) -> None:
+    mapped = _translate(exc)
+    if mapped is not None:
+        raise mapped from exc
+    raise HarnessError(
+        "internal_error", str(exc) or "内部错误",
+        details={"type": type(exc).__name__}) from exc
+
+
+@contextmanager
+def _mapped():
+    """服务面统一错误契约：已知领域错误保 code；其它不泄漏 traceback。"""
+    try:
+        yield
+    except HarnessError:
+        raise
+    except ValueError as exc:
+        if _translate(exc) is None:
+            raise HarnessError("invalid_argument", str(exc)) from exc
+        _raise_mapped(exc)
+    except Exception as exc:                              # noqa: BLE001
+        _raise_mapped(exc)
+
+
+# ============================================================
+# 小工具
+# ============================================================
+
+def _text(value: Any, name: str, *, required: bool = False) -> str:
+    text = str(value or "").strip()
+    if required and not text:
+        raise HarnessError("invalid_argument", f"{name} 不能为空")
+    return text
+
+
+def _nonneg_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise HarnessError("invalid_argument", f"{name} 必须是非负整数")
+    return value
+
+
+def _attachment_ids(value: Any) -> list[str]:
+    """turn attachments 参数：有序 id 数组（None/[] = 无附件）。"""
+    if value is None:
+        return []
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise HarnessError(
+            "invalid_argument",
+            f"attachments 必须是 attachment_id 数组，收到 "
+            f"{type(value).__name__}")
+    return [_text(item, "attachment_id", required=True) for item in value]
+
+
+def _attachment_media_mode(value: Any) -> str:
+    """附件媒体模式（DEC-000128）：`path`（默认）| `auto`。"""
+    text = _text(value, "attachment_media") or "path"
+    if text not in _ATTACHMENT_MEDIA_MODES:
+        raise HarnessError(
+            "invalid_argument",
+            f"attachment_media 只允许 {'/'.join(_ATTACHMENT_MEDIA_MODES)}，"
+            f"收到 {value!r}")
+    return text
+
+
+def _media_paths(value: Any, name: str) -> list[str]:
+    """`media.build` 的路径参数：单个路径或路径数组（空 = 无）。"""
+    if value is None:
+        return []
+    if isinstance(value, (str, os.PathLike)):
+        items: list[Any] = [value]
+    elif isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        raise HarnessError(
+            "invalid_argument",
+            f"{name} 必须是路径或路径数组，收到 {type(value).__name__}")
+    out: list[str] = []
+    for item in items:
+        if not isinstance(item, (str, os.PathLike)):
+            raise HarnessError(
+                "invalid_argument",
+                f"{name} 中含非路径项：{type(item).__name__}")
+        text = str(item).strip()
+        if not text:
+            raise HarnessError("invalid_argument", f"{name} 中含空路径")
+        out.append(text)
+    return out
+
+
+def _media_capabilities_dict(value: Any) -> dict:
+    """`media.build` 的能力门控入参 → 既有 `build_media_parts` 字典形状。"""
+    if value is None:
+        return {}
+    if isinstance(value, MediaCapabilities):
+        return {"modalities": list(value.modalities)}
+    if isinstance(value, dict):
+        return dict(value)
+    raise HarnessError(
+        "invalid_argument",
+        "capabilities 必须是 MediaCapabilities / dict / None，"
+        f"收到 {type(value).__name__}")
+
+
+def _attachment_row(ref: InputAttachmentRef) -> dict:
+    """附件元数据旁的稳定 payload 行（展示/审计用；不是第二内容源）。"""
+    return {
+        "attachment_id": ref.attachment_id,
+        "session_id": ref.session_id,
+        "display_name": ref.display_name,
+        "media_type": ref.media_type,
+        "size_bytes": ref.size_bytes,
+        "sha256": ref.sha256,
+        "path": ref.workspace_relative_path,
+        "status": ref.status,
+        "created_at": ref.created_at,
+    }
+
+
+def _validate_view(view: str) -> str:
+    text = _text(view, "view")
+    if text not in _VIEWS:
+        raise HarnessError(
+            "invalid_argument",
+            f"view 只允许 {'/'.join(_VIEWS)}，收到 {view!r}")
+    return text
+
+
+def _resolution_error(resolution: Any, *, ref: str) -> HarnessError:
+    matches = [str(getattr(m, "session_id", "") or "")
+               for m in (getattr(resolution, "matches", ()) or ())]
+    if str(getattr(resolution, "error", "")) == "not_found":
+        return HarnessError(
+            "session_not_found", f"会话不存在：{ref!r}",
+            details={"ref": ref})
+    return HarnessError(
+        "invalid_argument",
+        f"会话引用不是完整 id：{ref!r}",
+        details={"ref": ref, "matches": matches,
+                 "resolution": str(getattr(resolution, "error", "") or "")})
+
+
+def _session_info(meta: Any) -> SessionInfo:
+    """`orch.SessionMeta` → 稳定 DTO（字段缺省不猜测业务含义）。"""
+    return SessionInfo(
+        session_id=str(getattr(meta, "session_id", "") or ""),
+        name=str(getattr(meta, "name", "") or ""),
+        role=str(getattr(meta, "role", "") or ""),
+        agent=str(getattr(meta, "agent", "") or ""),
+        agent_kind=str(getattr(meta, "agent_kind", "") or "primary"),
+        parent_session_id=str(getattr(meta, "parent_session_id", "") or ""),
+        root_session_id=str(getattr(meta, "root_session_id", "") or ""),
+        depth=int(getattr(meta, "depth", 0) or 0),
+        created_at=float(getattr(meta, "created_at", 0.0) or 0.0),
+        last_active=float(getattr(meta, "last_active", 0.0) or 0.0),
+        message_count=int(getattr(meta, "message_count", 0) or 0),
+        count_is_estimate=bool(
+            getattr(meta, "count_is_estimate", False)),
+        count_stale=bool(getattr(meta, "count_stale", False)),
+        fork_parent_session_id=str(
+            getattr(meta, "fork_parent_session_id", "") or ""),
+        fork_root_session_id=str(
+            getattr(meta, "fork_root_session_id", "") or ""),
+        forked_from_event_id=str(
+            getattr(meta, "forked_from_event_id", "") or ""),
+        forked_at_seq=int(getattr(meta, "forked_at_seq", 0) or 0),
+        fork_name=str(getattr(meta, "fork_name", "") or ""),
+    )
+
+
+def _raise_use_failure(result: dict) -> None:
+    """`reload_workspace` 失败契约 → 稳定 HarnessError（hint 可直接展示）。"""
+    error = str(result.get("error") or "")
+    hint = str(result.get("hint") or "")
+    path = str(result.get("work_dir") or "")
+    if error == "not_a_dir":
+        raise HarnessError(
+            "workspace_path_missing", hint or f"目录不存在：{path}",
+            details={"path": path})
+    if error == "untrusted":
+        raise HarnessError(
+            "workspace_not_trusted", hint or f"未登记为工作区：{path}",
+            details={"path": path})
+    raise HarnessError(
+        "workspace_use_failed", hint or "工作区切换失败",
+        details={"error": error, "path": path})
+
+
+def _turn_result_info(result: Any) -> TurnResultInfo:
+    """回合结果稳定投影（`turn.run` / `turn.drive` 共用，不暴露内部对象）。"""
+    return TurnResultInfo(
+        final_content=str(getattr(result, "final_content", "") or ""),
+        reasoning_text=str(getattr(result, "reasoning_text", "") or ""),
+        cancelled=bool(getattr(result, "cancelled", False)),
+        abort_reason=getattr(result, "abort_reason", None),
+        dropped=int(getattr(result, "dropped", 0) or 0),
+    )
+
+
+# ============================================================
+# HarnessService
+# ============================================================
+
+class HarnessService:
+    """渠道公共控制面/执行 facade（进程内 PyAPI；不创建第二套业务）。
+
+    Args:
+        work_dir: 工作区基准（相对路径/缺省 = 当前目录；T1 同源归一）。
+        runtime_factory: 可选的 runtime 构造缝（测试/嵌入注入）；签名
+            `factory(ref, *, restore: bool)`——`session.open` 传 False、
+            `session.resume` 传 True、`session.create` 传 False（0 兼容）。
+            缺省用 `ProductRuntime(work_dir=..., session_id=..., ...)` 既有
+            生命周期。`session.create` 以空 `SessionRef.session_id` 调用它建
+            pending；注入实现必须让 runtime 自己生成内部 ID 并在
+            `runtime.session_ref` 暴露，否则 create 可见失败。
+        host: 可选的 `HarnessHost` 实例（测试/高级宿主）；缺省自建空 Host。
+        attachment_media: 渠道级附件默认媒体模式（`path` | `auto`；默认
+            `path`）。回合级 `attachment_media` 参数优先。
+
+    渠道工具（`channel.toml [channel].tools`）的解析/安装/卸载/回滚归
+    `product.process`（E5 经 runtime_factory/宿主装配落地）；本 facade 只
+    消费已初始化 runtime，不提供 channel tools 构造绑定或 install/uninstall。
+    """
+
+    def __init__(self, work_dir: str | None = None, *,
+                 runtime_factory: Callable[..., Any] | None = None,
+                 host: HarnessHost | None = None,
+                 attachment_media: str = "path") -> None:
+        from deeparche.product.orch.workspaces import normalize_path
+
+        self.work_dir = normalize_path(
+            os.path.abspath(str(work_dir or os.getcwd())))
+        self._workspace_service = WorkspaceService(self.work_dir)
+        self._runtime_factory = runtime_factory
+        self._host = host if host is not None else HarnessHost()
+        self.attachment_media = _attachment_media_mode(attachment_media)
+        # 进程内 driver lease（每 ProductRuntime 一个槽；不持久化/不跨进程）。
+        # stream/drive/run 共用同一 acquire；第二个 driver 可见 turn_busy。
+        self._driver_lock = threading.Lock()
+        self._driver_leases: dict[int, dict] = {}
+        # queue.create 的 per-item 回调转发槽（只路由事件/审批/展示，
+        # 不是第二业务队列；条目删除/消费后清理）。
+        self._drive_slot_lock = threading.Lock()
+        self._drive_slots: dict[tuple[int, str], "_DriveCallbacks"] = {}
+
+        self.workspace = _WorkspaceAPI(self)
+        self.session = _SessionAPI(self)
+        self.turn = _TurnAPI(self)
+        self.media = _MediaAPI(self)
+        self.event = _EventAPI(self)
+        self.attachment = _AttachmentAPI(self)
+        self.input = _InputAPI(self)
+        self.approval = _ApprovalAPI(self)
+        self.queue = _QueueAPI(self)
+        self.command = CommandService(
+            self._runtime, error_scope=_mapped,
+            rekey=self._rekey_after_command)
+        self.config = _ConfigAPI(self)
+        self.agents = _AgentsAPI(self)
+        self.cost = _CostAPI(self)
+        self.input_history = _InputHistoryAPI(self)
+
+    # ---- 内部：路径/工作区/存储 ----
+
+    def _canonical_work_dir(self, path: Any, *, required: bool = False) -> str:
+        text = _text(path, "work_dir", required=required)
+        return self._workspace_service.path_candidate(text or self.work_dir)
+
+    def _catalog(self, root: str) -> SessionService:
+        """T2 领域服务（存储构造单源 `make_session_store`）。"""
+        return SessionService(
+            make_session_store(sessions_dir(root)), work_dir=root)
+
+    def _session_count(self, root: str) -> tuple[int | None, bool]:
+        try:
+            return len(self._catalog(root).sessions()), True
+        except Exception:                                  # noqa: BLE001
+            return None, False
+
+    def _same_path(self, left: str, right: str) -> bool:
+        from deeparche.product.orch.workspaces import path_key
+        return path_key(left) == path_key(right)
+
+    def _workspace_info(
+            self, path: str, *,
+            entry: Any = None,
+            session_count: Any = _UNSET,
+            readable: bool = True) -> WorkspaceInfo:
+        status = self._workspace_service.trust_status(path)
+        active = self._same_path(path, self.work_dir)
+        if session_count is _UNSET:
+            session_count, count_readable = self._session_count(path)
+            readable = readable and count_readable
+        if entry is None:
+            name = os.path.basename(str(path).rstrip("\\/")) or str(path)
+            return WorkspaceInfo(
+                workspace_id=str(path), root=str(path), name=name,
+                alias="", source=("active" if active else "unregistered"),
+                pinned=False, trusted=status.trusted, active=active,
+                session_count=session_count, readable=readable)
+        return WorkspaceInfo(
+            workspace_id=str(entry.path), root=str(entry.path),
+            name=(str(getattr(entry, "name", "") or "")
+                  or os.path.basename(str(entry.path).rstrip("\\/"))
+                  or str(entry.path)),
+            alias=str(getattr(entry, "alias", "") or ""),
+            source=str(getattr(entry, "source", "") or ""),
+            pinned=bool(getattr(entry, "pinned", False)),
+            trusted=status.trusted, active=active,
+            session_count=session_count, readable=readable)
+
+    def _entry(self, ref: str) -> Any:
+        """已登记条目（路径精确 > alias > name；歧义/未命中可见拒绝）。"""
+        try:
+            entry = self._workspace_service.resolve(ref)
+        except ValueError as exc:
+            raise HarnessError("workspace_ambiguous", str(exc)) from exc
+        if entry is None:
+            raise HarnessError(
+                "workspace_not_found", f"工作区未登记：{ref!r}",
+                details={"ref": str(ref)})
+        return entry
+
+    def _resolve_workspace(self, ref: str) -> WorkspaceInfo:
+        """引用解析：已登记（别名/名称/路径）或现存未登记目录。"""
+        text = _text(ref, "workspace_ref", required=True)
+        try:
+            entry = self._workspace_service.resolve(text)
+        except ValueError as exc:
+            raise HarnessError("workspace_ambiguous", str(exc)) from exc
+        if entry is not None:
+            return self._workspace_info(entry.path, entry=entry)
+        candidate = self._workspace_service.path_candidate(text)
+        if os.path.isdir(candidate):
+            return self._workspace_info(candidate)
+        raise HarnessError(
+            "workspace_not_found", f"工作区不存在：{ref!r}",
+            details={"ref": text})
+
+    # ---- 内部：session/runtime ----
+
+    def _open_ref(self, ref: SessionRef, *, restore: bool,
+                  owner_id: str) -> SessionHandle:
+        root = self._canonical_work_dir(ref.work_dir, required=True)
+        sid = _text(ref.session_id, "session_id", required=True)
+        catalog = self._catalog(root)
+        resolution = catalog.resolve(sid)
+        if resolution.error:
+            raise _resolution_error(resolution, ref=sid)
+        target = SessionRef(root, sid, 0)
+        factory = self._factory(restore=restore)
+        result = self._host.open(target, runtime_factory=factory)
+        runtime = result.runtime
+        actual_ref = runtime.session_ref
+        owner = _text(owner_id, "owner_id") or f"harness-{uuid.uuid4().hex}"
+        lease = self._host.acquire_writer(actual_ref, owner)
+        try:
+            attachment = runtime.attach("controller")
+        except BaseException:
+            # 只在本次调用**新建** runtime 时回滚 writer；复用既有 runtime
+            # 时释放会把原持有者的 lease 静默撤掉（同 owner 重复 open）。
+            if result.created:
+                self._host.release_writer(actual_ref, owner)
+            raise
+        return SessionHandle(
+            session_ref=actual_ref,
+            attachment=attachment,
+            owner_id=owner,
+            lease_id=str(getattr(lease, "lease_id", "") or ""),
+            created=bool(result.created),
+        )
+
+    def _factory(self, *, restore: bool) -> Callable[[SessionRef], Any]:
+        if self._runtime_factory is not None:
+            injected = self._runtime_factory
+
+            def _injected(ref: SessionRef) -> Any:
+                # open/resume 意图必须传给注入 factory（0 兼容协议升级）：
+                # 渠道 host/嵌入方据此决定是否应用产品配置恢复。
+                return injected(ref, restore=restore)
+
+            return _injected
+
+        def _make(ref: SessionRef) -> Any:
+            from deeparche.product.api import ProductRuntime
+            if not str(ref.session_id or ""):
+                # pending：内部 session_id 由装配生成（客户端不可指定）；
+                # 不传 session_id ⇒ 只建内存 pending，不做 resume/落盘。
+                return ProductRuntime(
+                    work_dir=ref.work_dir,
+                    restore_product_state=False,
+                )
+            return ProductRuntime(
+                work_dir=ref.work_dir,
+                session_id=ref.session_id,
+                restore_product_state=bool(restore),
+            )
+
+        return _make
+
+    def _open_pending(self, root: str, owner_id: str) -> SessionHandle:
+        """建 pending runtime 并纳入 Host（首次 turn 才物化）。
+
+        内部 ID 由装配生成（`SessionRef.session_id`），不接受客户端自定义；
+        失败路径关闭已构造 runtime，不留未登记活引用。
+        """
+        runtime = self._factory(restore=False)(SessionRef(root, "", 0))
+        if runtime is None:
+            raise HarnessError(
+                "internal_error", "pending runtime 构造返回 None")
+        ref = getattr(runtime, "session_ref", None)
+        if ref is None or not str(getattr(ref, "session_id", "") or ""):
+            try:
+                runtime.close()
+            except Exception:                              # noqa: BLE001
+                pass
+            raise HarnessError(
+                "internal_error",
+                "pending session 未生成内部 session_id")
+        try:
+            self._host.adopt(runtime, session_ref=ref)
+        except BaseException:
+            try:
+                runtime.close()
+            except Exception:                              # noqa: BLE001
+                pass
+            raise
+        owner = _text(owner_id, "owner_id") or f"harness-{uuid.uuid4().hex}"
+        try:
+            lease = self._host.acquire_writer(ref, owner)
+            attachment = runtime.attach("controller")
+        except BaseException:
+            try:
+                self._host.close(ref)
+            except Exception:                              # noqa: BLE001
+                pass
+            raise
+        return SessionHandle(
+            session_ref=ref,
+            attachment=attachment,
+            owner_id=owner,
+            lease_id=str(getattr(lease, "lease_id", "") or ""),
+            created=True,
+        )
+
+    def _switch_base(self, root: str) -> None:
+        """切换 facade 默认工作区（不触碰已打开 runtime 的装配）。"""
+        self.work_dir = self._workspace_service.path_candidate(root)
+        self._workspace_service = WorkspaceService(self.work_dir)
+
+    def _resolve_handle(
+            self, handle: SessionHandle) -> tuple[Any, Attachment]:
+        """句柄 → 活跃 runtime + 仍有效的 attachment（generation 单源校验）。"""
+        if not isinstance(handle, SessionHandle):
+            raise HarnessError(
+                "invalid_argument",
+                f"需要 SessionHandle，收到 {type(handle).__name__}")
+        try:
+            runtime = self._host.get(handle.session_ref)
+            attachment = runtime.get_attachment(
+                handle.attachment.attachment_id)
+            if attachment is None:
+                raise HarnessError(
+                    "attachment_not_found",
+                    f"attachment 不存在："
+                    f"{handle.attachment.attachment_id!r}")
+            if attachment.session_ref != runtime.session_ref:
+                raise HarnessError(
+                    "stale_generation",
+                    "attachment 与当前 session generation 不匹配")
+            return runtime, attachment
+        except HarnessError:
+            raise
+        except Exception as exc:                           # noqa: BLE001
+            _raise_mapped(exc)
+
+    def _runtime(self, handle: SessionHandle) -> Any:
+        runtime, _attachment = self._resolve_handle(handle)
+        return runtime
+
+    def _require_controller(
+            self, handle: SessionHandle) -> tuple[Any, Attachment]:
+        runtime, attachment = self._resolve_handle(handle)
+        if attachment.role != "controller":
+            raise HarnessError(
+                "permission_denied", "observer attachment 只读")
+        return runtime, attachment
+
+    # ---- 内部：driver lease（同会话单 driver；turn_busy 可见） ----
+
+    @staticmethod
+    def _driver_key(runtime: Any) -> int:
+        """lease 作用域 = 本进程 ProductRuntime（rekey 后仍是同一队列 owner）。"""
+        return id(runtime)
+
+    def _acquire_driver(self, runtime: Any, kind: str,
+                        item_id: str = "") -> str:
+        """取得唯一 driver lease；已有 driver → HarnessError(turn_busy)。"""
+        key = self._driver_key(runtime)
+        token = uuid.uuid4().hex
+        with self._driver_lock:
+            holder = self._driver_leases.get(key)
+            if holder is not None:
+                raise HarnessError(
+                    "turn_busy",
+                    f"会话已有 driver 在运行：{holder.get('kind', '')}",
+                    details={"kind": str(holder.get("kind", "")),
+                             "item_id": str(holder.get("item_id", ""))})
+            self._driver_leases[key] = {
+                "token": token, "kind": str(kind),
+                "item_id": str(item_id or "")}
+        return token
+
+    def _set_driver_item(self, runtime: Any, token: str,
+                         item_id: str) -> None:
+        """入队后补登 driver 正在驱动的条目 id（仅诊断投影）。"""
+        key = self._driver_key(runtime)
+        with self._driver_lock:
+            holder = self._driver_leases.get(key)
+            if holder is not None and holder.get("token") == token:
+                holder["item_id"] = str(item_id or "")
+
+    def _release_driver(self, runtime: Any, token: str) -> None:
+        """释放本 driver 的 lease（幂等；token 不匹配不误放他人）。"""
+        key = self._driver_key(runtime)
+        with self._driver_lock:
+            holder = self._driver_leases.get(key)
+            if holder is not None and holder.get("token") == token:
+                del self._driver_leases[key]
+
+    def _owns_driver(self, runtime: Any, token: str) -> bool:
+        key = self._driver_key(runtime)
+        with self._driver_lock:
+            holder = self._driver_leases.get(key)
+            return holder is not None and holder.get("token") == token
+
+    def _driver_status(self, runtime: Any) -> dict | None:
+        key = self._driver_key(runtime)
+        with self._driver_lock:
+            holder = self._driver_leases.get(key)
+            if holder is None:
+                return None
+            return {"kind": str(holder.get("kind", "")),
+                    "item_id": str(holder.get("item_id", ""))}
+
+    # ---- 内部：queue.create 回调转发槽（仅事件/审批/展示路由） ----
+
+    def _register_drive_slot(self, runtime: Any, item_id: str,
+                             slot: "_DriveCallbacks") -> None:
+        key = (self._driver_key(runtime), str(item_id))
+        with self._drive_slot_lock:
+            self._drive_slots[key] = slot
+
+    def _pop_drive_slot(self, runtime: Any,
+                        item_id: str) -> "_DriveCallbacks | None":
+        key = (self._driver_key(runtime), str(item_id))
+        with self._drive_slot_lock:
+            return self._drive_slots.pop(key, None)
+
+    def _discard_drive_slots(self, runtime: Any, item_ids: Any) -> None:
+        runtime_key = self._driver_key(runtime)
+        with self._drive_slot_lock:
+            for item_id in item_ids:
+                self._drive_slots.pop(
+                    (runtime_key, str(item_id)), None)
+
+    def _discard_all_drive_slots(self, runtime: Any) -> None:
+        """会话切换：旧 pending 被旧队列丢弃 ⇒ 对应转发槽一并清理。"""
+        runtime_key = self._driver_key(runtime)
+        with self._drive_slot_lock:
+            stale = [key for key in self._drive_slots
+                     if key[0] == runtime_key]
+            for key in stale:
+                del self._drive_slots[key]
+
+    def _prune_drive_slots(self, runtime: Any, attachment: Attachment) -> None:
+        """清理该 runtime 已不在 pending/in_flight 的槽。"""
+        pending = {
+            str(row.get("item_id") or "")
+            for row in runtime.queue_pending(attachment.attachment_id)}
+        queue_obj = getattr(runtime, "input_queue", None)
+        flying = (queue_obj.in_flight_item
+                  if queue_obj is not None else None)
+        if flying:
+            pending.add(str(flying.get("item_id") or ""))
+        runtime_key = self._driver_key(runtime)
+        with self._drive_slot_lock:
+            stale = [key for key in self._drive_slots
+                     if key[0] == runtime_key and key[1] not in pending]
+            for key in stale:
+                del self._drive_slots[key]
+
+    def _unsupported(self, name: str) -> None:
+        reason = UNSUPPORTED_CAPABILITIES.get(name, "当前无底层能力")
+        raise HarnessError(
+            "unsupported_capability",
+            f"{name} 不在当前公共面：{reason}",
+            details={"capability": name, "reason": reason})
+
+    def _input_attachments(self, runtime: Any) -> Any:
+        """InputAttachmentService（工作区单源；配置从当前来源层读取）。"""
+        from deeparche.product.orch.config import load_config
+        from deeparche.product.orch.input_attachment import (
+            InputAttachmentService,
+        )
+
+        work_dir = str(getattr(runtime, "work_dir", "") or "")
+        if not work_dir:
+            raise HarnessError(
+                "internal_error", "runtime 缺少 work_dir（既有契约）")
+        return InputAttachmentService(
+            work_dir, toml_config=load_config(work_dir))
+
+    def _rekey_after_command(self, handle: SessionHandle, runtime: Any,
+                             new_ref: SessionRef) -> SessionHandle:
+        """命令改变会话后的 Host 接续（不复制命令 handler 业务）。
+
+        `/new`、`/sessions resume|fork`、`/cd`、`/workspace use` 会在同一
+        runtime 上换 session/work_dir/generation：旧 attachment 已不可用
+        （或已由命令自身 detach），这里统一失效旧句柄、把 Host registry
+        key/writer lease 迁到新坐标，并用同一 writer 重新取 controller。
+        """
+        runtime.detach_all()
+        # 会话切换：旧队列 pending 不迁移，其 drive 回调槽一并失效。
+        self._discard_all_drive_slots(runtime)
+        try:
+            self._host.rekey(handle.session_ref, new_ref)
+        except ValueError as exc:
+            raise HarnessError(
+                "command_session_rekey_failed", str(exc),
+                details={"session_id": str(new_ref.session_id)}) from exc
+        attachment = runtime.attach("controller")
+        if self._same_path(handle.session_ref.work_dir, self.work_dir):
+            self._switch_base(new_ref.work_dir)
+        return SessionHandle(
+            session_ref=new_ref,
+            attachment=attachment,
+            owner_id=handle.owner_id,
+            lease_id=handle.lease_id,
+            created=False,
+        )
+
+    # ---- 启动/能力只读投影（CLI 启动台；不暴露内部对象） ----
+
+    def startup(self, handle: SessionHandle) -> StartupInfo:
+        """当前会话启动台投影（provider/model/agent/sandbox/trust/能力面）。"""
+        with _mapped():
+            runtime, _attachment = self._resolve_handle(handle)
+            return self._startup_info(runtime)
+
+    def capabilities(self, handle: SessionHandle) -> CapabilitiesInfo:
+        """当前会话能力只读投影（tools/commands/skills/mcp/presets/压缩）。"""
+        with _mapped():
+            runtime, _attachment = self._resolve_handle(handle)
+            return self._capabilities_info(runtime)
+
+    @staticmethod
+    def _runtime_thinking(runtime: Any) -> tuple[bool, str]:
+        """runtime 的 live thinking 投影（F0/PLAN-000422 T1 单一真源）。
+
+        优先 `components.adapter.thinking`（`/thinking` 的实际写入点，与
+        `llm.adapter` 同一实例）；adapter/thinking 不可用才回退启动 args。
+        本层不重算模型配置——模型默认档位只作为命令面/adapter 的解析输入。
+        """
+        from deeparche.product.api.runtime import live_thinking_state
+
+        live = live_thinking_state(getattr(runtime, "components", None))
+        if live is not None:
+            return live
+        args = getattr(runtime, "args", None)
+        return (bool(getattr(args, "thinking", False)),
+                str(getattr(args, "thinking_effort", "") or ""))
+
+    def _restore_info(self, runtime: Any, session_id: str = "") -> SessionRestoreInfo:
+        """把 runtime 的恢复记录（或现场 active 值）投影为稳定 DTO。
+
+        `open`/新会话/未请求恢复（无 `_restore_info` 记录）→
+        `restore_requested=False`、`restore_skipped_reason="open_no_restore"`；
+        `resume` 记录存在 → requested=True，按既有 source/restored 语义映射
+        applied 与 skipped_reason（`no_checkpoint` / `fallback` / 空）。
+        渠道 runtime 与普通 session 走同一投影，不建渠道专用状态。
+        """
+        info = getattr(runtime, "_restore_info", None)
+        if isinstance(info, dict) and (
+                not session_id
+                or str(info.get("session_id") or "") == str(session_id)):
+            source = str(info.get("source") or "none")
+            restored = bool(info.get("restored", False))
+            if restored:
+                skipped_reason = ""
+            elif source == "fallback":
+                skipped_reason = "fallback"
+            else:
+                skipped_reason = "no_checkpoint"
+            return SessionRestoreInfo(
+                source=source,
+                restored=restored,
+                fallback_reason=str(info.get("fallback_reason") or ""),
+                saved_provider=str(info.get("saved_provider") or ""),
+                saved_model=str(info.get("saved_model") or ""),
+                saved_agent=str(info.get("saved_agent") or ""),
+                saved_effort=str(info.get("saved_effort") or ""),
+                active_provider=str(info.get("active_provider") or ""),
+                active_model=str(info.get("active_model") or ""),
+                active_agent=str(info.get("active_agent") or ""),
+                active_effort=str(info.get("active_effort") or ""),
+                restore_requested=True,
+                restore_applied=restored,
+                restore_skipped_reason=skipped_reason)
+        # open / 新会话 / 会话已切走：不冒充恢复结果；只报 checkpoint 与
+        # 当前运行时实际值（saved_* 仅作只读对照，restored=False）。
+        components = getattr(runtime, "components", None)
+        session = getattr(components, "session", None)
+        checkpoint = (getattr(session, "checkpoint", None)
+                      if session is not None else None)
+        checkpoint = checkpoint if isinstance(checkpoint, dict) else {}
+        _thinking, _effort = self._runtime_thinking(runtime)
+        return SessionRestoreInfo(
+            source="none",
+            restored=False,
+            fallback_reason="",
+            saved_provider=str(checkpoint.get("provider") or ""),
+            saved_model=str(checkpoint.get("model") or ""),
+            saved_agent=str(checkpoint.get("agent") or ""),
+            saved_effort=str(checkpoint.get("thinking_effort") or ""),
+            active_provider=str(getattr(runtime, "_active_provider", "")
+                                or getattr(runtime, "_provider", "") or ""),
+            active_model=str(getattr(runtime, "_active_model", "")
+                             or getattr(runtime, "_model", "") or ""),
+            active_agent=str(getattr(runtime, "_active_agent", "") or ""),
+            active_effort=_effort,
+            restore_requested=False,
+            restore_applied=False,
+            restore_skipped_reason="open_no_restore")
+
+    @staticmethod
+    def _live_pricing_source(runtime: Any, spec: Any, model: str) -> str:
+        """启动台 Pricing 投影：与 `/config` 同一现场解析入口。
+
+        OUT-000671 / PLAN-000424 T1：`/sessions resume`（`cmd_resume`）会
+        重建 adapter/pricing，但不保证回写 `runtime._pricing_source`——启动台
+        若读该缓存就会显示启动模型的陈旧来源。这里用 active spec +
+        active model + cost presets 现场 `resolve_pricing`（与 `/config`
+        `cmd_config` 同一函数），不把缓存当唯一来源。
+        spec/model 不完整或解析不可用时沿用既有缓存值/空占位——纯展示投影
+        不崩溃，也不新增第二 pricing 状态。
+        """
+        if spec is not None and model:
+            try:
+                from deeparche.orch.providers import resolve_pricing
+                return str(resolve_pricing(
+                    spec, model, getattr(runtime, "_cost_presets", None))[1]
+                    or "")
+            except Exception:                            # noqa: BLE001
+                pass
+        return str(getattr(runtime, "_pricing_source", "") or "")
+
+    def _startup_info(self, runtime: Any) -> StartupInfo:
+        providers = getattr(runtime, "_providers", None) or {}
+        provider_id = str(
+            getattr(runtime, "_active_provider", "")
+            or getattr(runtime, "_provider", "")
+            or "")
+        spec = providers.get(provider_id) if isinstance(providers, dict) else None
+        model = str(
+            getattr(runtime, "_active_model", "")
+            or getattr(runtime, "_model", "")
+            or "")
+        components = getattr(runtime, "components", None)
+        adapter = getattr(getattr(components, "llm", None), "adapter", None)
+        compaction = getattr(components, "compaction", None)
+        work_dir = str(getattr(runtime, "work_dir", "") or "")
+        status = self._workspace_service.trust_status(work_dir)
+        assembly = getattr(runtime, "assembly", None)
+        start_preset = getattr(assembly, "start_preset", None)
+        sandbox = getattr(runtime, "sandbox", None)
+        max_output = getattr(adapter, "max_output_tokens", None)
+        # F0（PLAN-000422 T1）：thinking 与命令面同一 live 真源，args 只作
+        # 兜底（不再唯一读陈旧 args）。
+        _thinking, _thinking_effort = self._runtime_thinking(runtime)
+        subagent_configs = tuple(sorted(
+            str(name) for name in
+            (getattr(assembly, "subagent_configs", None) or {})))
+        subagent_policy = dict(
+            getattr(assembly, "subagent_policy", None) or {})
+        trust_paths = tuple(
+            ConfigPathInfo(
+                tier=str(cp.tier),
+                label=str(cp.label),
+                name=str(cp.name),
+                path=(str(cp.path) if cp.path is not None else None),
+                exists=bool(cp.exists),
+                root=str(cp.root),
+            )
+            for cp in config_paths(work_dir)
+        ) if work_dir else ()
+        return StartupInfo(
+            session_ref=runtime.session_ref,
+            work_dir=work_dir,
+            provider=provider_id,
+            model=model,
+            protocol=str(getattr(spec, "protocol", "") or ""),
+            endpoint=str(getattr(spec, "base_url", "") or ""),
+            thinking=_thinking,
+            thinking_effort=_thinking_effort,
+            context_window=int(getattr(compaction, "max_tokens", 0) or 0),
+            max_output_tokens=(
+                int(max_output) if isinstance(max_output, int)
+                and not isinstance(max_output, bool) else None),
+            agent=str(
+                getattr(runtime, "_active_agent", "")
+                or getattr(start_preset, "name", "")
+                or ""),
+            sandbox_mode=str(getattr(runtime, "sandbox_mode", "") or ""),
+            sandbox_effective=(type(sandbox).__name__
+                               if sandbox is not None else ""),
+            sandbox_source=str(
+                getattr(runtime, "_sandbox_source", "") or ""),
+            trust_policy=str(getattr(runtime, "trust_policy", "") or ""),
+            trust=WorkspaceTrustInfo(
+                path=str(status.path),
+                trusted=bool(status.trusted),
+                exact=bool(status.exact),
+                active=self._same_path(str(status.path), self.work_dir)),
+            provider_name=str(getattr(spec, "name", "") or ""),
+            model_map=dict(getattr(spec, "model_map", None) or {}),
+            pricing_source=self._live_pricing_source(runtime, spec, model),
+            subagent_configs=subagent_configs,
+            subagent_policy=subagent_policy,
+            trust_paths=trust_paths,
+            snapshot_unavailable_reason=str(
+                getattr(components, "snapshot_unavailable_reason", "") or ""),
+            capabilities=self._capabilities_info(runtime),
+        )
+
+    def _capabilities_info(self, runtime: Any) -> CapabilitiesInfo:
+        components = getattr(runtime, "components", None)
+        tools = getattr(runtime, "tools", None)
+        tool_names = tuple(sorted(
+            str(name) for name in (getattr(tools, "names", ()) or ())))
+        rows: list[CommandInfo] = []
+        list_commands = getattr(tools, "list_commands", None)
+        if callable(list_commands):
+            for spec in (list_commands() or ()):
+                name = str(getattr(spec, "name", "") or "")
+                if name:
+                    rows.append(CommandInfo(
+                        name=name,
+                        help=str(getattr(spec, "help", "") or ""),
+                        grammar=getattr(spec, "grammar", None)))
+        skills = tuple(
+            SkillCapability(
+                name=str(getattr(skill, "name", "") or ""),
+                description=str(getattr(skill, "description", "") or ""))
+            for skill in (getattr(components, "discovered_skills", ()) or ()))
+        mcp_rows: list[McpServerInfo] = []
+        for item in (getattr(components, "mcp_results", ()) or ()):
+            try:
+                name, connected, error = item
+            except (TypeError, ValueError):
+                continue
+            mcp_rows.append(McpServerInfo(
+                name=str(name), connected=bool(connected),
+                error=str(error or "")))
+        presets_map = getattr(runtime, "agent_presets", None) or {}
+        active_agent = str(getattr(runtime, "_active_agent", "") or "")
+        assembly = getattr(runtime, "assembly", None)
+        default_preset = getattr(assembly, "default_preset", None)
+        default_name = str(getattr(default_preset, "name", "") or "")
+        presets = tuple(
+            PresetInfo(
+                name=str(name),
+                description=str(getattr(preset, "description", "") or ""),
+                mode=str(getattr(preset, "mode", "") or ""),
+                active=(str(name) == active_agent),
+                default=(str(name) == default_name))
+            for name, preset in sorted(presets_map.items()))
+        from deeparche.product.orch.agents import agent_options
+        agents = tuple(
+            AgentInfo(name=str(name), description=str(desc or ""))
+            for name, desc in agent_options(presets_map))
+        model_name = str(
+            getattr(runtime, "_active_model", "")
+            or getattr(getattr(getattr(components, "llm", None),
+                               "adapter", None), "model", "")
+            or "")
+        providers_map = getattr(runtime, "_providers", None) or {}
+        active_provider = str(getattr(runtime, "_active_provider", "") or "")
+        active_spec = (providers_map.get(active_provider)
+                       if isinstance(providers_map, dict) else None)
+        from deeparche.orch.model_config import resolve_model_config
+        model_cfg = resolve_model_config(
+            model_name, getattr(runtime, "_toml_config", None) or {}, {},
+            model_map=getattr(active_spec, "model_map", None))
+        efforts = tuple(
+            str(item) for item in (model_cfg.get("thinking_efforts") or ()))
+        provider_rows = tuple(
+            ProviderInfo(
+                name=str(getattr(spec, "id", "") or pid),
+                display=str(getattr(spec, "name", "") or
+                            getattr(spec, "id", "") or pid),
+                default_model=str(getattr(spec, "default_model", "") or ""),
+                models=tuple(
+                    str(m) for m in (getattr(spec, "models", ()) or ())),
+                base_url=str(getattr(spec, "base_url", "") or ""))
+            for pid, spec in
+            (sorted(providers_map.items())
+             if isinstance(providers_map, dict) else ()))
+        media_caps = getattr(getattr(runtime, "loop", None),
+                             "capabilities", None) or {}
+        modalities = tuple(
+            str(item) for item in (media_caps.get("modalities") or ()))
+        compaction = getattr(components, "compaction", None)
+        return CapabilitiesInfo(
+            tools=tool_names,
+            commands=tuple(rows),
+            skills=skills,
+            mcp=tuple(mcp_rows),
+            presets=presets,
+            compaction=CompactionInfo(
+                soft=float(getattr(compaction, "soft_ratio", 0.0) or 0.0),
+                hard=float(getattr(compaction, "hard_ratio", 0.0) or 0.0),
+                force=float(getattr(compaction, "force_ratio", 0.0) or 0.0),
+                tail_tokens=int(
+                    getattr(compaction, "tail_tokens", 0) or 0),
+                tail_turns=int(
+                    getattr(compaction, "tail_turns", 0) or 0),
+                max_tokens=int(
+                    getattr(compaction, "max_tokens", 0) or 0)),
+            user_tools=tuple(
+                str(name)
+                for name in (getattr(components, "user_tools", ()) or ())),
+            agent_options=agents,
+            model_efforts=ModelEffortsInfo(
+                model=model_name, efforts=efforts),
+            providers=provider_rows,
+            media=MediaCapabilities(
+                modalities=modalities,
+                attachment_media=self.attachment_media),
+        )
+
+
+# ============================================================
+# Workspace API
+# ============================================================
+
+class _WorkspaceAPI:
+    """T1 WorkspaceService 的稳定投影（登记/解析/树/信任）。"""
+
+    def __init__(self, service: HarnessService) -> None:
+        self._service = service
+
+    def list(self) -> tuple[WorkspaceInfo, ...]:
+        """已登记工作区（本地 > 用户合并视图——T1 同源）。"""
+        with _mapped():
+            ws = self._service._workspace_service
+            return tuple(self._service._workspace_info(entry.path, entry=entry)
+                         for entry in ws.list())
+
+    def get(self, ref: str) -> WorkspaceInfo:
+        """按引用取工作区（现有目录或已登记；不存在 ⇒ workspace_not_found）。"""
+        with _mapped():
+            return self._service._resolve_workspace(ref)
+
+    def resolve(self, ref: str) -> WorkspaceInfo:
+        """路径精确 > alias > name（歧义可见拒绝）。"""
+        with _mapped():
+            return self._service._resolve_workspace(ref)
+
+    def create(self, path: str | None = None) -> WorkspaceCreateInfo:
+        """登记路径（缺省 = 服务 work_dir；只写登记，不建目录/不建会话）。"""
+        with _mapped():
+            ws = self._service._workspace_service
+            result = ws.create(path or self._service.work_dir)
+            info = self._service._workspace_info(
+                result.entry.path, entry=result.entry)
+            return WorkspaceCreateInfo(
+                path=str(result.path), created=bool(result.created),
+                workspace=info)
+
+    def update(self, ref: str, alias: str) -> WorkspaceInfo:
+        """设置/清除别名（唯一性校验由 T1 单源；冲突 ⇒ workspace_alias_conflict）。"""
+        with _mapped():
+            entry = self._service._entry(ref)
+            ws = self._service._workspace_service
+            updated = ws.update(entry, str(alias or ""))
+            if updated is None:
+                raise HarnessError(
+                    "workspace_not_found", f"工作区未登记：{ref!r}")
+            # set_alias 返回的是**局部条目**（只含 path/alias/source）；
+            # 重新取合并视图，避免把 name/pinned 投影成空值。
+            full = ws.get(updated.path) or updated
+            return self._service._workspace_info(full.path, entry=full)
+
+    def delete(self, ref: str) -> dict:
+        """摘除**用户级**登记（不删目录/会话；本地层声明 ⇒ 可见拒绝）。"""
+        with _mapped():
+            entry = self._service._entry(ref)
+            ws = self._service._workspace_service
+            try:
+                result = ws.delete(entry)
+            except ValueError as exc:
+                raise HarnessError(
+                    "workspace_not_removable", str(exc)) from exc
+            if result is None:
+                raise HarnessError(
+                    "workspace_not_found", f"工作区未登记：{ref!r}")
+            return dict(result)
+
+    def tree(self) -> tuple[WorkspaceTreeInfo, ...]:
+        """登记工作区 + 会话树（现算；不可读会话目录如实标记）。"""
+        with _mapped():
+            ws = self._service._workspace_service
+            rows: list[WorkspaceTreeInfo] = []
+            for row in ws.tree():
+                entry = row.entry
+                sessions = tuple(
+                    _session_info(meta) for meta in row.sessions)
+                info = self._service._workspace_info(
+                    entry.path, entry=entry,
+                    session_count=(len(sessions) if row.readable else None),
+                    readable=bool(row.readable))
+                rows.append(WorkspaceTreeInfo(
+                    workspace=info, sessions=sessions,
+                    readable=bool(row.readable)))
+            return tuple(rows)
+
+    def sessions(self, ref: str, *, view: str = "main",
+                 limit: int = 0) -> tuple[SessionInfo, ...]:
+        """工作区会话元数据（视图过滤；T2 同源 `view_match`）。"""
+        with _mapped():
+            view = _validate_view(view)
+            limit = _nonneg_int(limit, "limit")
+            root = self._service._resolve_workspace(ref).root
+            rows = [meta for meta in self._service._catalog(root).sessions()
+                    if view_match(view, meta)]
+            if limit:
+                rows = rows[:limit]
+            return tuple(_session_info(meta) for meta in rows)
+
+    def trust(self, ref: str | None = None) -> WorkspaceTrustInfo:
+        """路径信任状态（登记 + 精确 work_dir；子目录不继承）。"""
+        with _mapped():
+            path = (self._service._resolve_workspace(ref).root
+                    if ref else self._service.work_dir)
+            status = self._service._workspace_service.trust_status(path)
+            return WorkspaceTrustInfo(
+                path=str(status.path), trusted=bool(status.trusted),
+                exact=bool(status.exact),
+                active=self._service._same_path(
+                    str(status.path), self._service.work_dir))
+
+    def use(self, ref: str, *,
+            handle: SessionHandle | None = None) -> WorkspaceBinding:
+        """切换工作区（`/workspace use` 同一 reload 单源）。
+
+        - 不给 `handle`：只切换 facade 的默认工作区（下一条 `session.create`
+          用它）；仍走 `product/orch/reload.py` 的归一化/信任门禁/幂等/
+          结果契约，不重装配任何已打开 runtime。
+        - 给 `handle`：对该会话 runtime 执行既有 reload 生命周期（重装配 +
+          新会话）；Host registry key/lease 迁到新 session_ref，返回可用于
+          后续 turn 的新句柄。旧句柄随 generation 失效。
+
+        未登记目标 ⇒ `workspace_not_trusted`；目录不存在 ⇒
+        `workspace_path_missing`；重装配失败原样可见。
+        """
+        with _mapped():
+            root = self._service._resolve_workspace(ref).root
+            if handle is None:
+                from deeparche.product.api import reload_workspace as _seq
+
+                service = self._service
+
+                def _rebuild(resolved: str) -> dict:
+                    service._switch_base(resolved)
+                    return {
+                        "rebuilt": ["workspace"],
+                        "not_rebuilt": [{
+                            "item": "session",
+                            "reason": ("facade 未绑定运行中会话；"
+                                       "新会话由 session.create 创建"),
+                        }],
+                    }
+
+                result = _seq(target=root, rebuild=_rebuild,
+                              current=service.work_dir)
+                if not result.get("ok"):
+                    _raise_use_failure(result)
+                return WorkspaceBinding(
+                    workspace=service._workspace_info(
+                        str(result.get("work_dir") or root)),
+                    noop=bool(result.get("noop")),
+                    rebuilt=tuple(result.get("rebuilt") or ()),
+                    not_rebuilt=tuple(result.get("not_rebuilt") or ()),
+                )
+
+            runtime, _attachment = self._service._require_controller(handle)
+            old_root = str(runtime.work_dir)
+            result = runtime.reload_workspace(root)
+            if not isinstance(result, dict) or not result.get("ok"):
+                _raise_use_failure(
+                    result if isinstance(result, dict) else {})
+            new_ref = runtime.session_ref
+            new_sid = str(result.get("session_id") or "")
+            if not new_sid or str(new_ref.session_id) != new_sid:
+                raise HarnessError(
+                    "workspace_use_failed",
+                    "重装配未产生与 runtime 一致的 session id",
+                    details={"session_id": new_sid,
+                             "runtime_session_id": str(new_ref.session_id)})
+            if result.get("noop"):
+                return WorkspaceBinding(
+                    workspace=self._service._workspace_info(
+                        str(result.get("work_dir") or old_root)),
+                    noop=True, session_handle=handle)
+            try:
+                self._service._host.rekey(handle.session_ref, new_ref)
+            except ValueError as exc:
+                raise HarnessError(
+                    "workspace_use_failed", str(exc),
+                    details={"session_id": str(new_ref.session_id)}) from exc
+            if self._service._same_path(old_root, self._service.work_dir):
+                self._service._switch_base(str(result.get("work_dir") or root))
+            attachment = runtime.attach("controller")
+            new_handle = SessionHandle(
+                session_ref=new_ref,
+                attachment=attachment,
+                owner_id=handle.owner_id,
+                lease_id=handle.lease_id,
+                created=False)
+            return WorkspaceBinding(
+                workspace=self._service._workspace_info(
+                    str(result.get("work_dir") or root)),
+                noop=False,
+                rebuilt=tuple(result.get("rebuilt") or ()),
+                not_rebuilt=tuple(result.get("not_rebuilt") or ()),
+                session_handle=new_handle,
+            )
+# ============================================================
+# Session API
+# ============================================================
+
+class _SessionAPI:
+    """T2 目录服务 + T3 Host 生命周期的稳定投影。"""
+
+    def __init__(self, service: HarnessService) -> None:
+        self._service = service
+
+    # ---- 只读目录 ----
+
+    def list(self, workspace_ref: str, *, view: str = "main",
+             limit: int = 0) -> SessionPage:
+        """会话列表（持久化目录；pending session 不在 T4 范围）。"""
+        with _mapped():
+            view = _validate_view(view)
+            limit = _nonneg_int(limit, "limit")
+            root = self._service._resolve_workspace(workspace_ref).root
+            page = self._service._catalog(root).list(view=view, limit=limit)
+            return SessionPage(
+                view=page.view,
+                sessions=tuple(_session_info(meta) for meta in page.sessions),
+                total_known=int(page.total_known))
+
+    def get(self, session_ref: SessionRef) -> SessionDetail:
+        """只读会话详情（不限历史条数）。"""
+        with _mapped():
+            return self._load(session_ref, limit=0)
+
+    def show(self, session_ref: SessionRef, *, limit: int = 20) -> SessionDetail:
+        """只读会话详情 + 历史尾页（limit=0 = 全部）。"""
+        with _mapped():
+            return self._load(session_ref, limit=_nonneg_int(limit, "limit"))
+
+    # ---- 结构写操作（T2） ----
+
+    def rename(self, session_ref: SessionRef, name: str) -> SessionInfo:
+        """设置会话名（完整 id；未命中/前缀/歧义可见拒绝）。"""
+        with _mapped():
+            root, sid = self._ref_parts(session_ref)
+            catalog = self._service._catalog(root)
+            result = catalog.rename(sid, str(name or ""))
+            if result.resolution.error:
+                raise _resolution_error(result.resolution, ref=sid)
+            if not result.renamed:
+                raise HarnessError(
+                    "session_rename_failed",
+                    f"会话改名失败：{sid!r}",
+                    details={"session_id": sid})
+            meta = find_session_meta(catalog.sessions(), sid)
+            if meta is None:
+                raise HarnessError(
+                    "internal_error", "改名后未找到会话元数据",
+                    details={"session_id": sid})
+            return _session_info(meta)
+
+    def copy(self, session_ref: SessionRef, target_ref: str, *,
+             move: bool = False) -> SessionCopyInfo:
+        """复制（缺省）/移动会话到已登记目标工作区（T2 单源）。"""
+        with _mapped():
+            root, sid = self._ref_parts(session_ref)
+            result = self._service._catalog(root).copy(
+                sid, target_ref, move=bool(move))
+            if result.status == "ok":
+                return SessionCopyInfo(
+                    session_id=sid,
+                    target_workspace=str(result.target_display or ""),
+                    target_path=str(result.target_path or ""),
+                    moved=bool(result.moved),
+                    copied=int(result.copied))
+            status = str(result.status)
+            if status == "target_unregistered":
+                raise HarnessError(
+                    "workspace_not_found",
+                    f"目标工作区未登记：{target_ref!r}")
+            if status == "target_missing":
+                raise HarnessError(
+                    "workspace_path_missing",
+                    f"目标工作区目录不存在：{result.target_path!r}")
+            if status == "target_invalid":
+                raise HarnessError(
+                    "workspace_ambiguous", str(result.detail or ""))
+            if status == "ref_error":
+                raise _resolution_error(result.resolution, ref=sid)
+            if status == "exists":
+                raise HarnessError(
+                    "session_exists",
+                    f"目标工作区已有会话：{sid!r}",
+                    details={"session_id": sid,
+                             "target": str(result.target_path or "")})
+            if status == "no_current":
+                raise HarnessError("invalid_argument", "未指定源会话")
+            raise HarnessError(
+                "session_copy_failed",
+                f"会话搬运失败：{status or 'unknown'}",
+                details={"session_id": sid,
+                         "reason": str(result.reason or "")})
+
+    def move(self, session_ref: SessionRef,
+             target_ref: str) -> SessionCopyInfo:
+        """显式移动（= copy(move=True)；存储层校验全过后才删源）。"""
+        return self.copy(session_ref, target_ref, move=True)
+
+    def delete(self, session_ref: SessionRef) -> SessionDeleteInfo:
+        """删除会话及全部产物（不删工作区；运行中会话先 close）。"""
+        with _mapped():
+            root, sid = self._ref_parts(session_ref)
+            catalog = self._service._catalog(root)
+            resolution = catalog.resolve(sid)
+            if resolution.error:
+                raise _resolution_error(resolution, ref=sid)
+            if any(row.get("session_id") == sid
+                   and self._service._same_path(
+                       str(row.get("work_dir") or ""), root)
+                   for row in self._service._host.list_sessions()):
+                raise HarnessError(
+                    "session_busy",
+                    f"会话仍在运行，先 session.close：{sid!r}",
+                    details={"session_id": sid})
+            deleted = catalog.delete(sid)
+            if not deleted:
+                raise HarnessError(
+                    "session_delete_failed",
+                    f"会话删除失败：{sid!r}",
+                    details={"session_id": sid})
+            return SessionDeleteInfo(session_id=sid, deleted=True)
+
+    # ---- 生命周期（T3 Host + 既有 ProductRuntime） ----
+
+    def open(self, session_ref: SessionRef, *,
+             owner_id: str = "") -> SessionHandle:
+        """打开既有会话（不应用产品恢复语义；runtime 配置由调用方控制）。"""
+        with _mapped():
+            return self._service._open_ref(
+                session_ref, restore=False, owner_id=owner_id)
+
+    def resume(self, session_ref: SessionRef, *,
+               owner_id: str = "") -> SessionHandle:
+        """续接既有会话并应用产品恢复语义（与 `/sessions resume` 同源）。"""
+        with _mapped():
+            return self._service._open_ref(
+                session_ref, restore=True, owner_id=owner_id)
+
+    def restore_info(self, handle: SessionHandle) -> SessionRestoreInfo:
+        """最近一次 open/resume 的配置恢复结果（只读；不改变会话状态）。
+
+        `resume` 返回该会话恢复时记录的 saved/active 对比；
+        `open`/新会话/无快照会话 → `source="none"`、`restored=False`。
+        `restore_requested`/`restore_applied`/`restore_skipped_reason`
+        区分 open（`open_no_restore`）、resume 无快照（`no_checkpoint`）、
+        resume 应用（空）与 fallback（`fallback`）；同时给出当前实际
+        active 值（saved 值从 checkpoint 只读投影）。
+        """
+        with _mapped():
+            runtime, _attachment = self._service._resolve_handle(handle)
+            return self._service._restore_info(
+                runtime, str(handle.session_ref.session_id or ""))
+
+    def close(self, handle: SessionHandle) -> None:
+        """关闭会话 runtime（幂等；释放 writer/attachment；数据继续持久化）。"""
+        with _mapped():
+            if not isinstance(handle, SessionHandle):
+                raise HarnessError(
+                    "invalid_argument",
+                    f"需要 SessionHandle，收到 {type(handle).__name__}")
+            self._service._host.release_writer(
+                handle.session_ref, handle.owner_id)
+            self._service._host.close(handle.session_ref)
+
+    # ---- 保存 / 时间线分支（现有 ProductRuntime 单源） ----
+
+    def save(self, handle: SessionHandle) -> None:
+        """按既有统一落盘入口保存当前会话（不复制持久化逻辑）。"""
+        with _mapped():
+            runtime, _attachment = self._service._require_controller(handle)
+            catalog = self._service._catalog(runtime.work_dir)
+            catalog.save(runtime.command_context())
+
+    def revert_plan(self, handle: SessionHandle, *,
+                    event_id: str | None = None,
+                    turn: int | None = None,
+                    checkpoint: str | None = None,
+                    scope: str) -> dict:
+        """生成只读回退计划（事件/轮次/检查点三选一；scope 必填）。"""
+        with _mapped():
+            runtime, attachment = self._service._require_controller(handle)
+            plan = runtime.revert_plan(
+                attachment.attachment_id, event_id=event_id, turn=turn,
+                checkpoint=checkpoint, scope=str(scope))
+            return dict(plan.to_dict())
+
+    def revert_commit(self, handle: SessionHandle, plan_id: str) -> dict:
+        """提交由同会话 revert_plan 生成的计划（view/head 变化可见拒绝）。"""
+        with _mapped():
+            runtime, attachment = self._service._require_controller(handle)
+            return dict(runtime.revert_commit(
+                attachment.attachment_id, str(plan_id)).to_dict())
+
+    def revert_undo(self, handle: SessionHandle,
+                    steps: int | str = 1) -> dict:
+        """撤销已有回退（空栈 no-op；performed=False）。"""
+        with _mapped():
+            runtime, attachment = self._service._require_controller(handle)
+            return dict(runtime.revert_undo(
+                attachment.attachment_id, steps).to_dict())
+
+    def branch_info(self, handle: SessionHandle) -> dict:
+        """当前会话分支/成本/回退栈只读信息。"""
+        with _mapped():
+            runtime, attachment = self._service._resolve_handle(handle)
+            return dict(runtime.branch_info(
+                attachment.attachment_id).to_dict())
+
+    def create(self, workspace_ref: str | None = None, *,
+               owner_id: str = "") -> SessionHandle:
+        """新建 pending 会话（内部生成 ID；首次 turn 才物化）。
+
+        - `workspace_ref` 缺省 = facade 当前工作区；已登记引用或现存路径均可；
+        - 不接受客户端自定义 session_id（本方法没有该参数）；
+        - 返回 controller 句柄，可直接用于 `turn.*`；pending 期间
+          `session.list/get` 看不到（未落盘），`session.close` 也不落盘。
+        """
+        with _mapped():
+            root = (self._service._resolve_workspace(workspace_ref).root
+                    if _text(workspace_ref, "workspace_ref")
+                    else self._service.work_dir)
+            return self._service._open_pending(root, owner_id)
+
+    def fork(self, handle: SessionHandle, *,
+             event_id: str | None = None) -> SessionHandle:
+        """从当前时间线分叉（复用既有 `fork_session`；不复制 branch 逻辑）。
+
+        `event_id` 只接受可见 user turn start；缺省从会话头分叉。
+        成功后同一个 runtime 切到新 session id/generation：Host registry
+        key 与 writer lease 迁到新 ref；旧句柄失效（generation 保护）。
+        """
+        with _mapped():
+            runtime, attachment = self._service._require_controller(handle)
+            event = _text(event_id, "event_id") or None
+            result = runtime.fork_session(
+                attachment.attachment_id, event_id=event)
+            new_ref = getattr(runtime, "session_ref", None)
+            new_sid = str(getattr(result, "new_session_id", "") or "")
+            if (new_ref is None or not new_sid
+                    or str(new_ref.session_id) != new_sid):
+                raise HarnessError(
+                    "fork_failed", "fork 未产生一致的 session id",
+                    details={"session_id": new_sid})
+            try:
+                self._service._host.rekey(handle.session_ref, new_ref)
+            except ValueError as exc:
+                raise HarnessError(
+                    "fork_failed", str(exc),
+                    details={"session_id": new_sid}) from exc
+            attachment_id = str(
+                getattr(result, "new_attachment_id", "") or "")
+            forked = (runtime.get_attachment(attachment_id)
+                      if attachment_id else None)
+            if forked is None:
+                forked = runtime.attach("controller")
+            return SessionHandle(
+                session_ref=new_ref,
+                attachment=forked,
+                owner_id=handle.owner_id,
+                lease_id=handle.lease_id,
+                created=False,
+            )
+
+    # ---- 内部 ----
+
+    def _ref_parts(self, ref: SessionRef) -> tuple[str, str]:
+        if not isinstance(ref, SessionRef):
+            raise HarnessError(
+                "invalid_argument",
+                f"需要 SessionRef，收到 {type(ref).__name__}")
+        root = self._service._canonical_work_dir(ref.work_dir, required=True)
+        sid = _text(ref.session_id, "session_id", required=True)
+        return root, sid
+
+    def _load(self, session_ref: SessionRef, *, limit: int) -> SessionDetail:
+        root, sid = self._ref_parts(session_ref)
+        catalog = self._service._catalog(root)
+        view = (catalog.get(sid) if limit == 0
+                else catalog.show(sid, limit=limit))
+        if view.error:
+            error = str(view.error)
+            if error == "not_found":
+                raise HarnessError(
+                    "session_not_found", f"会话不存在：{sid!r}",
+                    details={"session_id": sid})
+            if error == "corrupt_session":
+                raise HarnessError(
+                    "session_corrupt", f"会话数据损坏：{sid!r}",
+                    details={"session_id": sid,
+                             "detail": str(view.detail)})
+            if error == "unavailable":
+                raise HarnessError(
+                    "session_load_unavailable",
+                    f"会话存储不可用：{sid!r}",
+                    details={"session_id": sid})
+            raise _resolution_error(view.resolution, ref=sid)
+        info = _session_info(view.meta) if view.meta is not None else None
+        return SessionDetail(
+            session_ref=SessionRef(
+                root, sid, int(session_ref.generation or 0)),
+            info=info,
+            checkpoint=dict(view.checkpoint or {}),
+            messages=tuple(view.messages),
+            page=tuple(view.page),
+            limit=int(view.limit),
+        )
+
+
+# ============================================================
+# Turn / Queue
+# ============================================================
+
+class _DriveCallbacks:
+    """queue.create 条目的回调转发槽（只路由，不产生第二条事件时间线）。
+
+    user_text 由既有 `_queue_user_text` 在消费时读 payload 的
+    `on_event/on_approval/emit/notice`；`turn.drive` 在驱动前把调用方
+    回调装到这里，payload 中的代理再把值转给当前 driver。command 只
+    需要 `emit`（既有命令 handler 的输出通道）。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.on_event: Callable[[Any], None] | None = None
+        self.on_approval: Callable[[ApprovalInfo], str] | None = None
+        self.emit: Callable[[str, str], None] | None = None
+        self.notice: Callable[[str, str], None] | None = None
+
+    def attach(
+            self, *,
+            on_event: Callable[[Any], None] | None = None,
+            on_approval: Callable[[ApprovalInfo], str] | None = None,
+            emit: Callable[[str, str], None] | None = None,
+            notice: Callable[[str, str], None] | None = None) -> None:
+        with self._lock:
+            self.on_event = on_event
+            self.on_approval = on_approval
+            self.emit = emit
+            self.notice = notice
+
+    def event(self, event: Any) -> None:
+        with self._lock:
+            callback = self.on_event
+        if callback is not None:
+            callback(event)
+
+    def approval(self, info: ApprovalInfo) -> str:
+        with self._lock:
+            callback = self.on_approval
+        if callback is None:
+            return "deny"       # 无 driver 决策方 = 既有安全拒绝语义
+        return callback(info)
+
+    def emit_line(self, text: str, level: str = "info") -> None:
+        with self._lock:
+            callback = self.emit
+        if callback is not None:
+            callback(text, level)
+
+    def notice_line(self, text: str, level: str = "info") -> None:
+        with self._lock:
+            callback = self.notice
+            if callback is None:
+                callback = self.emit
+        if callback is not None:
+            callback(text, level)
+
+
+class _TurnStream:
+    """回合事件迭代器（事件转发队列不是第二业务 queue）。
+
+    迭代产出既有 `DisplayEvent`；`close()`（含未开始迭代时的显式关闭）
+    会取消当前回合并等待 worker 收口。回合内部异常在正常迭代到结束时
+    以 `HarnessError` 抛出；`close()` 本身不抛异常（对齐 generator 语义）。
+    """
+
+    def __init__(self, service: "HarnessService", runtime: Any,
+                 accepted: TurnAccepted, events: queue.Queue[Any],
+                 box: dict[str, Any], worker: threading.Thread,
+                 lease_token: str,
+                 on_event: Callable[[Any], None] | None) -> None:
+        self._service = service
+        self._runtime = runtime
+        self._accepted = accepted
+        self._events = events
+        self._box = box
+        self._worker = worker
+        self._lease_token = lease_token
+        self._on_event = on_event
+        self._closed = False
+
+    @property
+    def accepted(self) -> TurnAccepted:
+        """入队结果（在返回流对象前已可见；不产任何事件）。"""
+        return self._accepted
+
+    @property
+    def result(self) -> Any:
+        """回合完成后的 TurnResult（未完成/提前关闭 ⇒ None，不猜）。"""
+        return self._box.get("result")
+
+    def __iter__(self) -> "_TurnStream":
+        return self
+
+    def __next__(self) -> Any:
+        if self._closed:
+            raise StopIteration
+        try:
+            while True:
+                item = self._events.get()
+                if item is _DONE:
+                    self._closed = True
+                    self._worker.join()
+                    self._service._release_driver(
+                        self._runtime, self._lease_token)
+                    if "error" in self._box:
+                        _raise_mapped(self._box["error"])
+                    raise StopIteration
+                if self._on_event is not None:
+                    self._on_event(item)
+                return item
+        except StopIteration:
+            raise
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        # 只取消自己持有的 driver 回合；lease 已释放（回合完成）时不碰新 driver。
+        if ("result" not in self._box and "error" not in self._box
+                and self._service._owns_driver(
+                    self._runtime, self._lease_token)):
+            try:
+                self._runtime.cancel()
+            except Exception:                         # noqa: BLE001
+                pass
+        self._worker.join()
+        self._service._release_driver(self._runtime, self._lease_token)
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:                             # noqa: BLE001
+            pass
+
+
+class _TurnDrive:
+    """`turn.drive` 驱动句柄（复用既有 handler/事件流，不建第二 turn/queue）。
+
+    - user_text：`events` 逐条产出既有 `DisplayEvent`；`result` 在事件流
+      结束后为 `TurnResultInfo`；`close()` 取消**本 driver 自己的**回合并
+      释放 lease。
+    - command：同步执行既有命令 handler（无事件）；`result` 为
+      `QueueItemResult`，lease 在返回前已释放（没有可取消的回合）。
+    - 命令改变了会话（`/new`、`/sessions resume|fork`、`/cd`、
+      `/workspace use`）时 `new_handle` 给出可续接句柄（旧句柄失效）。
+    """
+
+    def __init__(self, service: "HarnessService", runtime: Any,
+                 lease_token: str, accepted: QueueAccepted, *,
+                 events: queue.Queue[Any] | None = None,
+                 box: dict[str, Any] | None = None,
+                 worker: threading.Thread | None = None,
+                 on_event: Callable[[Any], None] | None = None,
+                 command_result: QueueItemResult | None = None,
+                 new_handle: SessionHandle | None = None,
+                 closed: bool = False) -> None:
+        self._service = service
+        self._runtime = runtime
+        self._lease_token = lease_token
+        self._accepted = accepted
+        self._events = events
+        self._box = box if box is not None else {}
+        self._worker = worker
+        self._on_event = on_event
+        self._command_result = command_result
+        self._new_handle = new_handle
+        self._closed = closed
+
+    @property
+    def accepted(self) -> QueueAccepted:
+        """驱动受理结果（FIFO 队首校验通过后立即可见）。"""
+        return self._accepted
+
+    @property
+    def handle(self) -> SessionHandle | None:
+        """命令改变会话时的可续接句柄（未改变 = None，旧句柄继续有效）。"""
+        return self._new_handle
+
+    @property
+    def events(self) -> Iterator[Any]:
+        """user_text 的 DisplayEvent 迭代器；command 为空迭代器。"""
+        if self._closed or self._events is None:
+            return iter(())
+        return self
+
+    @property
+    def result(self) -> TurnResultInfo | QueueItemResult | None:
+        """完成后的结果投影；user_text 未完成时为 None。"""
+        if self._command_result is not None:
+            return self._command_result
+        raw = self._box.get("result")
+        if raw is None:
+            return None
+        return _turn_result_info(raw)
+
+    def __iter__(self) -> "_TurnDrive":
+        return self
+
+    def __next__(self) -> Any:
+        if self._closed or self._events is None:
+            raise StopIteration
+        try:
+            while True:
+                item = self._events.get()
+                if item is _DONE:
+                    self._closed = True
+                    if self._worker is not None:
+                        self._worker.join()
+                    self._service._release_driver(
+                        self._runtime, self._lease_token)
+                    if "error" in self._box:
+                        _raise_mapped(self._box["error"])
+                    raise StopIteration
+                if self._on_event is not None:
+                    self._on_event(item)
+                return item
+        except StopIteration:
+            raise
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if ("result" not in self._box and "error" not in self._box
+                and self._service._owns_driver(
+                    self._runtime, self._lease_token)):
+            try:
+                self._runtime.cancel()
+            except Exception:                         # noqa: BLE001
+                pass
+        if self._worker is not None:
+            self._worker.join()
+        self._service._release_driver(self._runtime, self._lease_token)
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:                             # noqa: BLE001
+            pass
+
+
+class _TurnAPI:
+    """现有 InputQueue 的单源投影（submit 入队；run 同步驱动）。"""
+
+    def __init__(self, service: HarnessService) -> None:
+        self._service = service
+
+    def _prepare_attachments(self, runtime: Any, content: str,
+                             attachments: Any, *,
+                             extra_media_parts: list | None = None,
+                             attachment_media: str | None = None
+                             ) -> tuple[Any, TurnInput] | None:
+        """结构化附件 → TurnInput（绑定一次；无附件返回 None）。
+
+        `attachment_media`：回合级覆盖（None = 渠道声明/服务默认）；`auto`
+        在 turn 组装时按当前模型 capabilities 生成 media_parts（路径块保留）。
+        """
+        ids = _attachment_ids(attachments)
+        if not ids:
+            return None
+        session_id = str(getattr(
+            getattr(runtime, "session_ref", None), "session_id", "") or "")
+        if not session_id:
+            raise HarnessError(
+                "internal_error", "runtime 缺少 session_ref.session_id")
+        loop = getattr(getattr(runtime, "components", None), "loop", None)
+        capabilities = getattr(loop, "capabilities", None) or {}
+        mode = (self._service.attachment_media if attachment_media is None
+                else _attachment_media_mode(attachment_media))
+        service = self._service._input_attachments(runtime)
+        turn_input = service.start_turn(
+            session_id, content, ids,
+            extra_media_parts=extra_media_parts,
+            capabilities=capabilities,
+            attachment_media=mode)
+        return service, turn_input
+
+    @staticmethod
+    def _user_payload(content: str,
+                      prepared: tuple[Any, TurnInput] | None) -> dict:
+        """用户输入 payload：模型文本是渲染结果，显示文本保持用户原文。"""
+        payload: dict[str, Any] = {"task": content}
+        if prepared is None:
+            return payload
+        _service, turn_input = prepared
+        payload["task"] = turn_input.model_text
+        if turn_input.model_text != content:
+            payload["text"] = content
+        if turn_input.media_parts:
+            payload["media_parts"] = list(turn_input.media_parts)
+        if turn_input.attachments:
+            payload["attachments"] = [
+                _attachment_row(ref) for ref in turn_input.attachments]
+        return payload
+
+    @staticmethod
+    def _rollback(runtime: Any,
+                  prepared: tuple[Any, TurnInput] | None) -> None:
+        if prepared is None:
+            return
+        service, turn_input = prepared
+        session_id = str(getattr(
+            getattr(runtime, "session_ref", None), "session_id", "") or "")
+        if not session_id or not turn_input.attachments:
+            return
+        try:
+            service.rollback_turn(
+                session_id,
+                [ref.attachment_id for ref in turn_input.attachments])
+        except Exception as exc:                         # noqa: BLE001
+            warnings.warn(
+                f"[harness] 附件绑定回滚失败：{exc}", RuntimeWarning)
+
+    def _enqueue_user_text(
+            self, runtime: Any, attachment_id: str, content: str, *,
+            attachments: Any = None,
+            attachment_media: str | None = None,
+            media_parts: list | None = None,
+            callbacks: "_DriveCallbacks | None" = None,
+            base_payload: Mapping | None = None,
+            on_event: Callable[[Any], None] | None = None,
+            on_approval: Callable[[ApprovalInfo], str] | None = None,
+            emit: Callable[[str, str], None] | None = None,
+            notice: Callable[[str, str], None] | None = None,
+            user_ts: str | None = None,
+            set_ts: bool = False,
+            stream_owned: bool = False,
+            source: str = "api") -> Any:
+        """用户文本入队**单源**（附件→payload→槽→enqueue→rollback）。
+
+        `turn.submit` / `turn.run` / `turn.stream` / `queue.create(user_text)`
+        共用本原语：
+        - `callbacks`（可 drive 槽）：仅 `queue.create` 注册；
+        - 否则用直接回调；`stream_owned=True` 标记条目由 stream 直接消费，
+          不允许后续 `turn.drive` 二次接管（避免静默空事件流）。
+        """
+        prepared = self._prepare_attachments(
+            runtime, content, attachments,
+            extra_media_parts=media_parts,
+            attachment_media=attachment_media)
+        payload: dict[str, Any] = dict(base_payload or {})
+        payload.update(self._user_payload(content, prepared))
+        if prepared is None:
+            payload["media_parts"] = media_parts
+        if callbacks is not None:
+            payload["on_event"] = callbacks.event
+            payload["on_approval"] = callbacks.approval
+            payload["emit"] = callbacks.emit_line
+            payload["notice"] = callbacks.notice_line
+        else:
+            payload["on_event"] = on_event
+            payload["on_approval"] = on_approval
+            payload["emit"] = emit
+            payload["notice"] = notice
+        if stream_owned:
+            payload["_stream_owned"] = True
+        if set_ts and user_ts:
+            payload["ts"] = user_ts
+        try:
+            result = runtime.submit(
+                attachment_id, KIND_USER_TEXT, payload, source=source)
+        except BaseException:
+            self._rollback(runtime, prepared)
+            raise
+        if not result.accepted:
+            self._rollback(runtime, prepared)
+        return result
+
+    def submit(self, handle: SessionHandle, text: str, *,
+               attachments: list[str] | tuple[str, ...] | None = None,
+               attachment_media: str | None = None,
+               media_parts: list | None = None,
+               on_approval: Callable[[ApprovalInfo], str] | None = None,
+               source: str = "api",
+               idempotency_key: str | None = None) -> TurnAccepted:
+        """把用户文本放入当前会话 InputQueue（只入队，不驱动回合）。"""
+        with _mapped():
+            if _text(idempotency_key, "idempotency_key"):
+                self._service._unsupported("turn.idempotency")
+            content = _text(text, "text", required=True)
+            runtime, attachment = self._service._require_controller(handle)
+            result = self._enqueue_user_text(
+                runtime, attachment.attachment_id, content,
+                attachments=attachments,
+                attachment_media=attachment_media,
+                media_parts=media_parts,
+                on_approval=on_approval,
+                source=_text(source, "source", required=True))
+            return TurnAccepted(
+                accepted=bool(result.accepted),
+                item_id=result.item_id,
+                queued=bool(result.queued),
+                ts=str(result.ts or ""),
+                error=str(result.error or ""))
+
+    def stream(self, handle: SessionHandle, text: str, *,
+               attachments: list[str] | tuple[str, ...] | None = None,
+               attachment_media: str | None = None,
+               media_parts: list | None = None,
+               on_event: Callable[[Any], None] | None = None,
+               on_approval: Callable[[ApprovalInfo], str] | None = None,
+               user_ts: str | None = None,
+               emit: Callable[[str, str], None] | None = None,
+               notice: Callable[[str, str], None] | None = None,
+               source: str = "api") -> Iterator[Any]:
+        """流式驱动一个完整回合（DisplayEvent 增量；不建第二 loop/queue）。
+
+        与 `ProductRuntime.run/stream` 同源：用户文本经现有 InputQueue 入队，
+        单消费者 `process_until` 驱动既有 `run_turn`；事件通过既有
+        `on_event` 回调转发后逐条产出。保留：
+
+        - token/display 增量（`TYPE_TEXT` / `TYPE_REASONING` / 工具/压缩等）；
+        - 回合内审批（`on_approval(ApprovalInfo)`——与
+          `ProductRuntime._make_decider` 同一适配；None = 既有默认策略）；
+        - 媒体输入（`media_parts`）与用户消息 ts（`user_ts`，队列打点）；
+        - `attachments`（有序 attachment_id）：所有附件默认只生成结构化
+          文本路径块；`attachment_media="auto"` 时按当前模型能力在 turn
+          组装期生成 media_parts（路径块保留；不支持的 modality 回退路径）；
+        - `notice`（即时展示回调）：节奏提示（`⏱ …`）等**必须立刻可见**的
+          行——运行时在 interval 睡眠**之前**经该回调下发（`emit` 保留为
+          回合边界行，调用方很可能延迟到回合收尾才展示）。
+
+        迭代器提前关闭（break/异常/GC）会取消当前回合并等待 worker 收口；
+        回合内部异常以 `HarnessError` 可见抛出（DisplayEvent 错误事件之外）。
+        """
+        with _mapped():
+            content = _text(text, "text", required=True)
+            runtime, attachment = self._service._require_controller(handle)
+            lease_token = self._service._acquire_driver(runtime, "stream")
+            try:
+                events: queue.Queue[Any] = queue.Queue()
+                accepted = self._enqueue_user_text(
+                    runtime, attachment.attachment_id, content,
+                    attachments=attachments,
+                    attachment_media=attachment_media,
+                    media_parts=media_parts,
+                    on_event=events.put,
+                    on_approval=on_approval,
+                    emit=emit,
+                    notice=notice,
+                    user_ts=user_ts,
+                    set_ts=True,
+                    stream_owned=True,
+                    source=_text(source, "source", required=True))
+                if not accepted.accepted:
+                    raise HarnessError(
+                        "queue_rejected",
+                        str(accepted.error or "输入未被受理"),
+                        details={"error": str(accepted.error or "")})
+                input_queue = getattr(runtime, "input_queue", None)
+                if input_queue is None:
+                    raise HarnessError(
+                        "internal_error",
+                        "runtime 缺少 input_queue（既有契约）")
+
+                def _produce() -> None:
+                    try:
+                        box["result"] = input_queue.process_until(
+                            accepted.item_id,
+                            drain=bool(getattr(runtime, "auto_continue", False)))
+                    except BaseException as exc:          # noqa: BLE001 —— 转发
+                        box["error"] = exc
+                    finally:
+                        events.put(_DONE)
+
+                box: dict[str, Any] = {}
+                worker = threading.Thread(target=_produce, daemon=True)
+                worker.start()
+            except BaseException:
+                self._service._release_driver(runtime, lease_token)
+                raise
+            self._service._set_driver_item(
+                runtime, lease_token, str(accepted.item_id or ""))
+            turn_accepted = TurnAccepted(
+                accepted=bool(accepted.accepted),
+                item_id=accepted.item_id,
+                queued=bool(accepted.queued),
+                ts=str(accepted.ts or ""),
+                error=str(accepted.error or ""))
+        return _TurnStream(
+            self._service, runtime, turn_accepted, events, box, worker,
+            lease_token, on_event)
+
+    def run(self, handle: SessionHandle, text: str, *,
+            attachments: list[str] | tuple[str, ...] | None = None,
+            attachment_media: str | None = None,
+            media_parts: list | None = None,
+            on_event: Callable[[Any], None] | None = None,
+            on_approval: Callable[[ApprovalInfo], str] | None = None,
+            source: str = "api",
+            timeout: float | None = None) -> TurnResultInfo:
+        """同步驱动一个完整回合（= 既有入队 + 单消费者消费；不建第二 loop）。
+
+        `on_event` 原样透传 `ProductRuntime.run(on_event=...)`（既有
+        DisplayEvent 回调单源）；timeout/error/cancelled 语义不变。
+        """
+        with _mapped():
+            content = _text(text, "text", required=True)
+            runtime, attachment = self._service._require_controller(handle)
+            lease_token = self._service._acquire_driver(runtime, "run")
+            try:
+                accepted = self._enqueue_user_text(
+                    runtime, attachment.attachment_id, content,
+                    attachments=attachments,
+                    attachment_media=attachment_media,
+                    media_parts=media_parts,
+                    on_event=on_event,
+                    on_approval=on_approval,
+                    source=_text(source, "source", required=True))
+                if not accepted.accepted:
+                    raise HarnessError(
+                        "queue_rejected",
+                        str(accepted.error or "输入未被受理"),
+                        details={"error": str(accepted.error or "")})
+                queue_obj = getattr(runtime, "input_queue", None)
+                if queue_obj is None:
+                    raise HarnessError(
+                        "internal_error",
+                        "runtime 缺少 input_queue（既有契约）")
+                result = queue_obj.process_until(
+                    accepted.item_id, timeout=timeout,
+                    drain=bool(getattr(runtime, "auto_continue", False)))
+                if result is None:
+                    raise HarnessError(
+                        "turn_timeout", "回合未在指定时间内完成",
+                        details={"item_id": str(accepted.item_id or "")})
+            finally:
+                self._service._release_driver(runtime, lease_token)
+            return _turn_result_info(result)
+
+    def drive(self, handle: SessionHandle, item_id: str, *,
+              on_event: Callable[[Any], None] | None = None,
+              on_approval: Callable[[ApprovalInfo], str] | None = None,
+              emit: Callable[[str, str], None] | None = None,
+              notice: Callable[[str, str], None] | None = None,
+              confirm: Callable[..., bool] | None = None,
+              select: Callable[..., Any] | None = None,
+              render_history: Callable[..., Any] | None = None
+              ) -> _TurnDrive:
+        """驱动**已入队**的业务条目（只允许 FIFO 队首；不 enqueue）。
+
+        - 驱动前经 `InputQueue.claim_head` **原子认领**（队首校验与置
+          in_flight 同一锁）——并发 remove/clear 不得让 drive 消费非目标
+          条目；非队首/在途/不存在 → `queue_not_ready`（不跳队）；
+        - user_text：复用既有事件流（DisplayEvent）与审批适配；
+        - command：复用既有命令 handler（返回 `QueueItemResult`），
+          `confirm/select/render_history` 与 `command.execute` 同源注入；
+        - 同会话第二个 driver（stream/drive/run）→ `turn_busy`；
+        - `accepted.ts` 取目标条目真实受理 ts（不是入队后补的空字符串）；
+        - 无驱动槽（submit 条目）⇒ 可见 warning 后由 drive 直接接管事件，
+          绝不空流静默；`turn.stream` 条目（一次性直接回调）拒绝二次 drive；
+        - `close()` 只取消本 driver 自己的回合。
+        """
+        with _mapped():
+            runtime, _attachment = self._service._require_controller(handle)
+            needle = _text(item_id, "item_id", required=True)
+            lease_token = self._service._acquire_driver(
+                runtime, "drive", needle)
+            try:
+                queue_obj = getattr(runtime, "input_queue", None)
+                if queue_obj is None:
+                    raise HarnessError(
+                        "internal_error",
+                        "runtime 缺少 input_queue（既有契约）")
+                claim = queue_obj.claim_head(needle)
+                if not claim.accepted:
+                    raise HarnessError(
+                        "queue_not_ready", claim.error or "条目不可驱动",
+                        details={"item_id": needle,
+                                 "reason": claim.reason,
+                                 "in_flight": claim.reason == "in_flight"})
+                if claim.kind not in BUSINESS_KINDS:
+                    queue_obj.abandon_claim(claim)
+                    raise HarnessError(
+                        "queue_not_ready",
+                        f"条目类型 {claim.kind!r} 不能驱动",
+                        details={"item_id": needle, "kind": claim.kind})
+                payload = getattr(getattr(claim, "_item", None),
+                                  "payload", {}) or {}
+                slot = self._service._pop_drive_slot(runtime, needle)
+                slot_missing = slot is None
+                accepted = QueueAccepted(
+                    accepted=True, item_id=claim.item_id, queued=True,
+                    ts=claim.ts, error="", kind=claim.kind)
+                if claim.kind == KIND_COMMAND:
+                    if slot is not None:
+                        slot.attach(emit=emit)
+                    # 命令上下文回调与 command.execute **同源注入**。
+                    ctx_kwargs = dict(payload.get("ctx_kwargs") or {})
+                    if emit is not None:
+                        ctx_kwargs["emit"] = emit
+                    if confirm is not None:
+                        ctx_kwargs["confirm"] = confirm
+                    if select is not None:
+                        ctx_kwargs["select"] = select
+                    if render_history is not None:
+                        ctx_kwargs["render_history"] = render_history
+                    payload["ctx_kwargs"] = ctx_kwargs
+                    try:
+                        result, new_handle = self._drive_command(
+                            runtime, queue_obj, claim, handle)
+                    except BaseException:
+                        queue_obj.abandon_claim(claim)
+                        raise
+                    # 命令同步完成：lease 在返回前释放（没有可取消回合）。
+                    self._service._release_driver(runtime, lease_token)
+                    return _TurnDrive(
+                        self._service, runtime, lease_token, accepted,
+                        command_result=result, new_handle=new_handle,
+                        closed=True)
+                if slot_missing:
+                    if payload.get("_stream_owned"):
+                        queue_obj.abandon_claim(claim)
+                        raise HarnessError(
+                            "queue_not_ready",
+                            "该条目由 turn.stream 直接消费——不允许二次 drive",
+                            details={"item_id": needle,
+                                     "reason": "stream_owned"})
+                    message = ("[harness] 队列条目没有驱动回调槽——drive 直接"
+                               "接管事件（不空流静默）")
+                    warnings.warn(message, RuntimeWarning, stacklevel=2)
+                    if emit is not None:
+                        try:
+                            emit(f"⚠ {message}", "warn")
+                        except Exception:                 # noqa: BLE001
+                            pass
+                    slot = _DriveCallbacks()
+                events: queue.Queue[Any] = queue.Queue()
+                slot.attach(
+                    on_event=events.put, on_approval=on_approval,
+                    emit=emit, notice=notice)
+                if slot_missing:
+                    # submit 条目没有槽代理：直接注入 driver 回调（事件完整）。
+                    payload["on_event"] = events.put
+                    if on_approval is not None:
+                        payload["on_approval"] = on_approval
+                    if emit is not None:
+                        payload["emit"] = emit
+                    if notice is not None:
+                        payload["notice"] = notice
+                box: dict[str, Any] = {}
+
+                def _produce() -> None:
+                    try:
+                        box["result"] = queue_obj.process_claimed(
+                            claim,
+                            drain=bool(getattr(runtime, "auto_continue", False)))
+                    except BaseException as exc:          # noqa: BLE001 —— 转发
+                        box["error"] = exc
+                    finally:
+                        events.put(_DONE)
+
+                worker = threading.Thread(target=_produce, daemon=True)
+                try:
+                    worker.start()
+                except BaseException:
+                    queue_obj.abandon_claim(claim)
+                    raise
+            except BaseException:
+                self._service._release_driver(runtime, lease_token)
+                raise
+            return _TurnDrive(
+                self._service, runtime, lease_token, accepted,
+                events=events, box=box, worker=worker, on_event=on_event)
+
+    def _drive_command(self, runtime: Any, queue_obj: Any, claim: Any,
+                       handle: SessionHandle
+                       ) -> tuple[QueueItemResult, SessionHandle | None]:
+        """同步消费已认领的 command 条目（既有 `_queue_command` handler）。
+
+        `queue_obj` 必须是**认领该条目的队列**（会话切换会在命令 handler
+        执行中替换 `runtime.input_queue`——旧 in_flight 仍由旧队列完成）。
+        """
+        before_ref = getattr(runtime, "session_ref", None)
+        try:
+            runtime._last_command_cancelled = False
+        except Exception:                                  # noqa: BLE001
+            pass
+        ok = False
+        error = ""
+        try:
+            ok = bool(queue_obj.process_claimed(claim))
+        except Exception as exc:                          # noqa: BLE001
+            error = f"{type(exc).__name__}: {exc}"
+        after_ref = getattr(runtime, "session_ref", None)
+        changed = (after_ref is not None and before_ref is not None
+                   and after_ref != before_ref)
+        new_handle: SessionHandle | None = None
+        if changed:
+            new_handle = self._service._rekey_after_command(
+                handle, runtime, after_ref)
+        cancelled = bool(
+            getattr(runtime, "_last_command_cancelled", False)) and not error
+        if changed:
+            status = "session_changed"
+        elif cancelled:
+            status = "cancelled"
+        elif ok:
+            status = "completed"
+        else:
+            status = "failed"
+        return QueueItemResult(
+            item_id=claim.item_id, kind=KIND_COMMAND, ok=ok,
+            result=ok if ok else None, error=error,
+            cancelled=cancelled, status=status), new_handle
+
+    def status(self, handle: SessionHandle) -> TurnStatus:
+        """当前会话队列状态（in_flight 不可编辑）。"""
+        with _mapped():
+            runtime, attachment = self._service._resolve_handle(handle)
+            pending = tuple(runtime.queue_pending(
+                attachment.attachment_id))
+            queue = getattr(runtime, "input_queue", None)
+            in_flight = (queue.in_flight_item
+                         if queue is not None else None)
+            return TurnStatus(
+                in_flight=in_flight, pending=pending, depth=len(pending),
+                driver=self._service._driver_status(runtime))
+
+    def user_activity(self, handle: SessionHandle, *,
+                      reason: str = "") -> tuple[str, ...]:
+        """告知续跑来源"用户有新输入/命令"（B7）——委托运行时单源。
+
+        只读/幂等：来源自行决定暂停等自持动作；返回可见提示行（通常 0/1 行）。
+        交互面在发现待处理用户输入/审批时调用（用户优先——不抢跑续跑）。
+        """
+        with _mapped():
+            runtime, _attachment = self._service._require_controller(handle)
+            return tuple(runtime.notify_user_activity(reason=reason))
+
+    def boundary(self, handle: SessionHandle) -> tuple[tuple[str, str], ...]:
+        """空闲期回合边界 drain（幂等；无待收内容即空）。
+
+        复用运行时 `flush_boundary`（`flush_turn_boundary` 单源）——交互面
+        在**下一提示前**调用（旧 CLI `_drain_background_events` 语义）。
+        返回结构化 `(kind, text)` 行供展示层分派。
+        """
+        with _mapped():
+            runtime, _attachment = self._service._require_controller(handle)
+            return tuple(runtime.flush_boundary())
+
+    def cancel(self, handle: SessionHandle) -> None:
+        """取消当前回合/后台任务（与 CLI Ctrl+C 同一回路）。"""
+        with _mapped():
+            runtime, _attachment = self._service._require_controller(handle)
+            runtime.cancel()
+
+
+class _QueueAPI:
+    """InputQueue 业务项的公共 CRUD（唯一队列；in_flight 只读）。
+
+    `create` 只接受业务类型 `user_text` / `command`；`confirm` / `cancel`
+    是控制消息，仍由 turn/approval/cancel 处理，不由渠道创建。
+
+    读取面双形状是**有意的兼容分层**（CONTRACT 同源）：
+
+    - `list`：legacy pending 行（`tuple[dict]`，CLI 现有消费者）——字段
+      item_id/kind/text/source/enqueued_at/ts，不做 DTO 转换；
+    - `list_items`：canonical typed read（`tuple[QueueItemInfo]`）；
+    - `get`：typed read（与 `list_items` 同一 `QueueItemInfo` 形状，
+      额外覆盖 in_flight 条目）。
+    """
+
+    def __init__(self, service: HarnessService) -> None:
+        self._service = service
+
+    @staticmethod
+    def _item_info(row: Mapping, *, in_flight: bool) -> QueueItemInfo:
+        return QueueItemInfo(
+            item_id=str(row.get("item_id") or ""),
+            kind=str(row.get("kind") or ""),
+            text=str(row.get("text") or ""),
+            source=str(row.get("source") or ""),
+            enqueued_at=float(row.get("enqueued_at") or 0.0),
+            ts=str(row.get("ts") or ""),
+            in_flight=bool(in_flight),
+            attachments=tuple(
+                dict(item) for item in (row.get("attachments") or ())),
+            media_parts=tuple(
+                dict(item) for item in (row.get("media_parts") or ())))
+
+    def create(self, handle: SessionHandle, kind: str, payload: Any, *,
+               source: str = "api",
+               attachments: list[str] | tuple[str, ...] | None = None,
+               attachment_media: str | None = None) -> QueueAccepted:
+        """入队一条业务输入（`user_text` / `command`；只走 InputQueue.enqueue）。
+
+        `payload` 是该 kind 的既有 handler 载荷（str 或 dict）：
+        - user_text：`{"task": ...}`（str 视为 task）；可选 `attachments`
+          （有序 attachment_id）与 `attachment_media` 走与 `turn.submit`
+          同一入队原语（含失败回滚）；
+        - command：`{"text": "/命令", "ctx_kwargs": {...}}`（str 视为 text），
+          不接受附件。
+
+        驱动侧回调（on_event/on_approval/emit/notice）由 `turn.drive`
+        在驱动前注入；本方法只登记转发槽（不是第二队列）。
+        队列满 → `accepted=False` + 可见 `error`（既有 max_depth 拒绝语义）。
+        """
+        with _mapped():
+            runtime, attachment = self._service._require_controller(handle)
+            kind_text = str(kind or "").strip()
+            if kind_text not in BUSINESS_KINDS:
+                raise HarnessError(
+                    "queue_kind_forbidden",
+                    "queue.create 只允许 user_text / command；"
+                    "confirm / cancel 是控制消息",
+                    details={"kind": kind_text})
+            if isinstance(payload, Mapping):
+                body = dict(payload)
+            elif isinstance(payload, str):
+                body = {}
+            else:
+                raise HarnessError(
+                    "invalid_argument",
+                    "payload 必须是 dict 或 str，"
+                    f"收到 {type(payload).__name__}")
+            if isinstance(payload, str):
+                body["task" if kind_text == KIND_USER_TEXT else "text"] = payload
+            content = payload_text(body).strip()
+            if not content:
+                raise HarnessError("invalid_argument", "payload 文本不能为空")
+            if kind_text != KIND_USER_TEXT:
+                if attachments is not None or attachment_media is not None:
+                    raise HarnessError(
+                        "invalid_argument",
+                        "command 条目不接受 attachments/attachment_media")
+            source_text = _text(source, "source") or "api"
+            self._service._prune_drive_slots(runtime, attachment)
+            slot = _DriveCallbacks()
+            if kind_text == KIND_USER_TEXT:
+                # 单源：与 turn.submit/run/stream 共用用户文本入队原语。
+                result = self._service.turn._enqueue_user_text(
+                    runtime, attachment.attachment_id, content,
+                    attachments=attachments,
+                    attachment_media=attachment_media,
+                    media_parts=body.get("media_parts"),
+                    callbacks=slot,
+                    base_payload=body,
+                    source=source_text)
+            else:
+                body["text"] = content
+                ctx_kwargs = dict(body.get("ctx_kwargs") or {})
+                # 展示通道由 driver 提供（queue.create 只登记转发槽）；
+                # 避免把渠道侧回调写进持久 payload。
+                ctx_kwargs["emit"] = slot.emit_line
+                body["ctx_kwargs"] = ctx_kwargs
+                result = runtime.submit(
+                    attachment.attachment_id, kind_text, body,
+                    source=source_text)
+            if result.accepted and result.item_id:
+                self._service._register_drive_slot(runtime, result.item_id, slot)
+            return QueueAccepted(
+                accepted=bool(result.accepted),
+                item_id=result.item_id,
+                queued=bool(result.queued),
+                ts=str(result.ts or ""),
+                error=str(result.error or ""),
+                kind=kind_text)
+
+    def get(self, handle: SessionHandle, item_id: str) -> QueueItemInfo | None:
+        """按 id 取队列条目（pending + in_flight；in_flight 只读）。"""
+        with _mapped():
+            runtime, _attachment = self._service._resolve_handle(handle)
+            needle = _text(item_id, "item_id", required=True)
+            queue_obj = getattr(runtime, "input_queue", None)
+            if queue_obj is None:
+                return None
+            row = queue_obj.item_projection(needle)
+            if row is None:
+                return None
+            return self._item_info(
+                row, in_flight=(queue_obj.in_flight == needle))
+
+    def list(self, handle: SessionHandle) -> tuple[dict, ...]:
+        """legacy pending 行（`tuple[dict]`）——CLI 现有消费者保持逐字不变。
+
+        canonical typed read 用 `list_items`；`get` 与 `list_items` 同形状。
+        """
+        with _mapped():
+            runtime, attachment = self._service._resolve_handle(handle)
+            return tuple(runtime.queue_pending(attachment.attachment_id))
+
+    def list_items(self, handle: SessionHandle) -> tuple[QueueItemInfo, ...]:
+        """canonical typed read：pending 条目的 `QueueItemInfo` 投影。
+
+        与 `get` 返回同一 DTO 形状（含 enqueued_at/ts 与 payload 单源的
+        attachments/media_parts 摘要）；in_flight 条目不在 pending 列表
+        （用 `get` 读取在途条目，`in_flight=True` 只读）。
+        """
+        with _mapped():
+            runtime, _attachment = self._service._resolve_handle(handle)
+            queue_obj = getattr(runtime, "input_queue", None)
+            if queue_obj is None:
+                return ()
+            return tuple(
+                self._item_info(row, in_flight=False)
+                for row in queue_obj.list_item_projections())
+
+    def update(self, handle: SessionHandle, item_id: str,
+               text: str) -> bool:
+        with _mapped():
+            runtime, attachment = self._service._resolve_handle(handle)
+            return bool(runtime.queue_update(
+                attachment.attachment_id, str(item_id), str(text)))
+
+    def remove(self, handle: SessionHandle, item_id: str) -> bool:
+        with _mapped():
+            runtime, attachment = self._service._resolve_handle(handle)
+            removed = bool(runtime.queue_remove(
+                attachment.attachment_id, str(item_id)))
+            if removed:
+                self._service._discard_drive_slots(runtime, [str(item_id)])
+            return removed
+
+    def clear(self, handle: SessionHandle) -> int:
+        with _mapped():
+            runtime, attachment = self._service._resolve_handle(handle)
+            before = [
+                str(row.get("item_id") or "")
+                for row in runtime.queue_pending(attachment.attachment_id)]
+            cleared = int(runtime.queue_clear(attachment.attachment_id))
+            if cleared:
+                self._service._discard_drive_slots(runtime, before)
+            return cleared
+
+
+class _MediaAPI:
+    """媒体构建公共面（复用 `orch.service.media` / `orch.model_config` 单源）。
+
+    CLI/渠道经此入口构建媒体（E4 迁移落地后不直连
+    `deeparche.orch.service.media` / `deeparche.orch.model_config`）：
+
+    - `capabilities(model, config=...)`：模型级配置 → 模态能力投影
+      （`resolve_model_config` + `media_capabilities` 同一单源）；
+    - `build(images=..., audio=..., video=..., capabilities=...)`：
+      复用既有 `build_media_parts`，按能力门控——多模态模型编码；
+      纯文本/不支持的 modality 返回**路径引用块**（不伪造编码），
+      输入错误进入 `errors`（不吞）。
+    """
+
+    def __init__(self, service: HarnessService) -> None:
+        self._service = service
+
+    def capabilities(self, model: str = "", *, config: dict | None = None,
+                     model_map: Any = None) -> MediaCapabilities:
+        """模型配置 → 媒体能力投影（与运行时装配同一解析单源）。
+
+        `resolve_model_config`（wire model + `[models.*]`）与
+        `resolve_media_exts`（`[tools.media]`）复用装配路径的既有实现；
+        只读投影、不读第二配置源、不写盘。`config=None` = 无配置（内置默认）。
+        """
+        with _mapped():
+            from deeparche.orch.model_config import resolve_model_config
+            from deeparche.orch.service.media import media_capabilities
+            from deeparche.product.orch.config_compose import resolve_media_exts
+
+            if config is not None and not isinstance(config, Mapping):
+                raise HarnessError(
+                    "invalid_argument",
+                    "config 必须是 dict/Mapping 或 None，"
+                    f"收到 {type(config).__name__}")
+            if model_map is not None and not isinstance(model_map, Mapping):
+                raise HarnessError(
+                    "invalid_argument",
+                    "model_map 必须是 dict/Mapping 或 None，"
+                    f"收到 {type(model_map).__name__}")
+            toml = dict(config or {})
+            mapping = dict(model_map) if model_map else None
+            model_cfg = resolve_model_config(
+                str(model or ""), toml, {}, model_map=mapping)
+            caps = media_capabilities(
+                model_cfg, resolve_media_exts(toml.get("tools")))
+            return MediaCapabilities(
+                modalities=tuple(
+                    str(item) for item in (caps.get("modalities") or ())),
+                attachment_media=self._service.attachment_media)
+
+    def build(self, *, images: Any = None, audio: Any = None,
+              video: Any = None,
+              capabilities: Any = None) -> MediaBuildInfo:
+        """附件参数 → 媒体 Part（复用既有 `build_media_parts` 单源）。
+
+        `capabilities` 接受 `MediaCapabilities` / dict / None（None = 纯文本：
+        所有文件走路径引用块）。返回 `MediaBuildInfo`；不支持/失败可见，
+        不伪造 Part。
+        """
+        with _mapped():
+            from types import SimpleNamespace
+
+            from deeparche.orch.service.media import build_media_parts
+
+            args = SimpleNamespace(
+                image=_media_paths(images, "images"),
+                audio=_media_paths(audio, "audio"),
+                video=_media_paths(video, "video"))
+            caps = _media_capabilities_dict(capabilities)
+            parts, errors = build_media_parts(args, capabilities=caps)
+            return MediaBuildInfo(
+                parts=tuple(parts),
+                errors=tuple(str(item) for item in errors),
+                modalities=tuple(
+                    str(item) for item in (caps.get("modalities") or ())))
+
+
+# ============================================================
+# Event / Attachment / Approval
+# ============================================================
+
+class _EventAPI:
+    """EventLog 派生只读视图（snapshot/since/history；无第二内容源）。"""
+
+    def __init__(self, service: HarnessService) -> None:
+        self._service = service
+
+    def snapshot(self, handle: SessionHandle) -> Any:
+        with _mapped():
+            runtime, attachment = self._service._resolve_handle(handle)
+            return runtime.session_snapshot(attachment.attachment_id)
+
+    def since(self, handle: SessionHandle, cursor: int,
+              limit: int | None = None) -> Any:
+        with _mapped():
+            if isinstance(cursor, bool) or not isinstance(cursor, int) \
+                    or cursor < 0:
+                raise HarnessError(
+                    "invalid_argument", "cursor 必须是非负整数")
+            runtime, attachment = self._service._resolve_handle(handle)
+            if limit is None:
+                return runtime.events_since(
+                    attachment.attachment_id, cursor)
+            return runtime.events_since(
+                attachment.attachment_id, cursor, limit=int(limit))
+
+    def history(self, handle: SessionHandle, *,
+                cursor: int | None = None,
+                direction: str = "before",
+                limit: int | None = None) -> Any:
+        with _mapped():
+            runtime, attachment = self._service._resolve_handle(handle)
+            return runtime.history_page(
+                attachment.attachment_id, cursor=cursor,
+                direction=str(direction), limit=limit)
+
+    def targets(self, handle: SessionHandle, *, limit: int = 100,
+                before_seq: int | None = None) -> dict:
+        """fork/revert event 目标分页（完整事件时间线；纯只读）。
+
+        `limit<=0` = 全部（CLI 不截断）；`before_seq` 是更旧一页的 seq 游标。
+        实现只转发 runtime 单源（不复制事件/可见性逻辑）。
+        """
+        with _mapped():
+            if isinstance(limit, bool) or not isinstance(limit, int):
+                raise HarnessError(
+                    "invalid_argument",
+                    f"limit 必须是整数，收到 {type(limit).__name__}")
+            if before_seq is not None:
+                before_seq = _nonneg_int(before_seq, "before_seq")
+            runtime, _attachment = self._service._resolve_handle(handle)
+            return runtime.event_targets(
+                limit=limit, before_seq=before_seq)
+
+    def stream(self, handle: SessionHandle, cursor: int = 0, *,
+               limit: int | None = None,
+               max_batches: int | None = None,
+               idle_timeout: float = 0.0,
+               poll_interval: float = 0.2) -> Iterator[Any]:
+        """增量事件迭代（EventLog/`events_since` 单源；无第二事件总线）。
+
+        - 每个元素是 `EventBatch`（与 `since` 同一契约），cursor 单调前进；
+        - `limit` 是每批上限（沿用 `events_since` 的 1..2000 校验）；
+        - 默认**有限**：取完当前可用事件即停；`idle_timeout>0` 时在空批后
+          最多等待该秒数再结束（轻量轮询，不是网络长连接）；
+        - `max_batches` 限制总批数；返回的生成器支持 `close()` 提前终止；
+        - 参数/session 状态在调用时即刻校验（失败可见），不在首次 next
+          才发现。
+        """
+        with _mapped():
+            if isinstance(cursor, bool) or not isinstance(cursor, int) \
+                    or cursor < 0:
+                raise HarnessError(
+                    "invalid_argument", "cursor 必须是非负整数")
+            if limit is not None:
+                limit = _nonneg_int(limit, "limit")
+                if limit < 1:
+                    raise HarnessError(
+                        "invalid_argument", "limit 必须是正整数")
+            if max_batches is not None:
+                max_batches = _nonneg_int(max_batches, "max_batches")
+            if (isinstance(idle_timeout, bool)
+                    or not isinstance(idle_timeout, (int, float))
+                    or idle_timeout < 0):
+                raise HarnessError(
+                    "invalid_argument", "idle_timeout 必须是非负数")
+            if (isinstance(poll_interval, bool)
+                    or not isinstance(poll_interval, (int, float))
+                    or poll_interval <= 0):
+                raise HarnessError(
+                    "invalid_argument", "poll_interval 必须为正数")
+            self._service._resolve_handle(handle)
+        return self._stream(handle, cursor, limit, max_batches,
+                            float(idle_timeout), float(poll_interval))
+
+    def _stream(self, handle: SessionHandle, cursor: int,
+                limit: int | None, max_batches: int | None,
+                idle_timeout: float,
+                poll_interval: float) -> Iterator[Any]:
+        current = int(cursor)
+        batches = 0
+        idle_deadline: float | None = None
+        while True:
+            if max_batches is not None and batches >= max_batches:
+                return
+            with _mapped():
+                runtime, attachment = self._service._resolve_handle(handle)
+                batch = (runtime.events_since(
+                             attachment.attachment_id, current)
+                         if limit is None else
+                         runtime.events_since(
+                             attachment.attachment_id, current,
+                             limit=int(limit)))
+            if batch.events:
+                yield batch
+                batches += 1
+                current = int(batch.next_cursor)
+                idle_deadline = None
+                continue
+            if idle_timeout <= 0:
+                return
+            now = time.monotonic()
+            if idle_deadline is None:
+                idle_deadline = now + idle_timeout
+            if now >= idle_deadline:
+                return
+            time.sleep(min(poll_interval, idle_deadline - now))
+
+
+class _InputAPI:
+    """对话输入附件（InputAttachmentService 单源；不是文件管理器）。
+
+    - `attach` 只写 `<work_dir>/.deeparche/uploads/<session>/<attachment>/`；
+    - `storage` 只读；`cleanup` 默认 dry_run、`confirm=True` 才执行；
+    - bound 附件不可 drop/cleanup；`session.delete` 不触碰附件。
+    """
+
+    def __init__(self, service: HarnessService) -> None:
+        self._service = service
+
+    def attach(self, handle: SessionHandle, filename: str,
+               media_type: str = "", content: Any = b"") -> InputAttachmentRef:
+        """流式落盘一个附件并返回结构化 ref（当前会话 controller 才可写）。"""
+        with _mapped():
+            runtime, _attachment = self._service._require_controller(handle)
+            session_id = str(runtime.session_ref.session_id)
+            svc = self._service._input_attachments(runtime)
+            return svc.attach(session_id, filename, media_type, content)
+
+    def drop(self, handle: SessionHandle, attachment_id: str) -> bool:
+        """删除 ready/unbound 附件（bound ⇒ `attachment_already_bound`）。"""
+        with _mapped():
+            runtime, _attachment = self._service._require_controller(handle)
+            svc = self._service._input_attachments(runtime)
+            return bool(svc.drop(
+                str(runtime.session_ref.session_id), str(attachment_id)))
+
+    def storage(self, handle: SessionHandle) -> InputStorageInfo:
+        """会话附件存储统计（只读；observer 句柄亦可）。"""
+        with _mapped():
+            runtime, _attachment = self._service._resolve_handle(handle)
+            svc = self._service._input_attachments(runtime)
+            return svc.storage(str(runtime.session_ref.session_id))
+
+    def cleanup(self, handle: SessionHandle, *, scope: str = "unbound",
+                older_than: float | None = None, dry_run: bool = True,
+                confirm: bool = False) -> CleanupInfo:
+        """显式清理未绑定附件（默认 dry_run；`confirm=True` 才删除）。"""
+        with _mapped():
+            runtime, _attachment = self._service._require_controller(handle)
+            svc = self._service._input_attachments(runtime)
+            return svc.cleanup(
+                str(runtime.session_ref.session_id), scope=str(scope),
+                older_than=older_than, dry_run=bool(dry_run),
+                confirm=bool(confirm))
+
+
+class _AttachmentAPI:
+    """现有 attachment 能力（controller 只能由 writer lease 路径创建）。"""
+
+    def __init__(self, service: HarnessService) -> None:
+        self._service = service
+
+    def attach(self, handle: SessionHandle, role: str = "observer",
+               after_seq: int = 0) -> Attachment:
+        """创建 observer attachment（controller 由 session.open/resume 持有）。"""
+        with _mapped():
+            if str(role) != "observer":
+                raise HarnessError(
+                    "invalid_argument",
+                    "controller 只能由 session.open/resume 的 writer lease "
+                    "创建；已有 controller 请用 transfer_controller")
+            runtime, _attachment = self._service._resolve_handle(handle)
+            return runtime.attach(
+                role="observer",
+                after_seq=_nonneg_int(after_seq, "after_seq"))
+
+    def get(self, handle: SessionHandle, attachment_id: str) -> Attachment:
+        with _mapped():
+            runtime, _attachment = self._service._resolve_handle(handle)
+            found = runtime.get_attachment(str(attachment_id))
+            if found is None:
+                raise HarnessError(
+                    "attachment_not_found",
+                    f"attachment 不存在：{attachment_id!r}")
+            return found
+
+    def detach(self, handle: SessionHandle, attachment_id: str) -> None:
+        """移除 attachment（若移除 handle 的 controller，该句柄停止可写）。"""
+        with _mapped():
+            runtime, _attachment = self._service._resolve_handle(handle)
+            runtime.detach(str(attachment_id))
+
+    def transfer_controller(self, handle: SessionHandle,
+                            to_attachment_id: str, *,
+                            keep_as_observer: bool = False) -> SessionHandle:
+        """转移 controller 并返回更新后的句柄（owner/lease 不变）。"""
+        with _mapped():
+            runtime, attachment = self._service._require_controller(handle)
+            updated = runtime.transfer_controller(
+                attachment.attachment_id, str(to_attachment_id),
+                keep_as_observer=bool(keep_as_observer))
+            return SessionHandle(
+                session_ref=handle.session_ref,
+                attachment=updated,
+                owner_id=handle.owner_id,
+                lease_id=handle.lease_id,
+                created=False)
+
+    def list(self, *_args: Any, **_kwargs: Any) -> None:
+        """[范围外] ProductRuntime 无公开 attachment 列举面。"""
+        self._service._unsupported("attachment.list")
+
+    def storage(self, *_args: Any, **_kwargs: Any) -> None:
+        """[范围外] 对话输入附件存储归 T6。"""
+        self._service._unsupported("attachment.storage")
+
+    def cleanup(self, *_args: Any, **_kwargs: Any) -> None:
+        """[范围外] 对话输入附件清理归 T6（默认不自动清理）。"""
+        self._service._unsupported("attachment.cleanup")
+
+
+class _ApprovalAPI:
+    """审批待决/作答（与 `/pending` `/decide` 同一单源）。
+
+    E2c 补齐请求方侧 transport（E4 迁移后 CLI/渠道不再直连 orch 审批业务）：
+
+    - `publish(spec)`：经 `approval_pending.build_request/publish_request`
+      发布到既有 `FileApprovalBus`（不暴露 bus 类）；
+    - `wait(ticket, agent_id="", audit=True)`：经 `resolve_decision`
+      （注册点优先 → 总线同步桥）取决策，并按既有 `audit_decision` /
+      `audit_approver_for` 单源落审（`audit=False` 仅用于已有
+      ApprovalPort/terminal 审计 owner 的路径，防止双审计）；
+    - `list/get/decide` 保持既有语义（`decide` 的终态审计仍由
+      `ScopedApprovalPending` 唯一 terminal 写者完成）。
+    """
+
+    def __init__(self, service: HarnessService) -> None:
+        self._service = service
+
+    def _audit(self, work_dir: Any, tool_name: Any, decision: Any, *,
+               summary: Any = "", approver: Any = "user",
+               session_id: Any = "", request_id: Any = "",
+               actor: Any = "") -> str:
+        """审批决策审计单源（`audit_decision`；不新增审计格式）。"""
+        from deeparche.product.orch.approval_pending import audit_decision
+        return audit_decision(
+            str(work_dir or self._service.work_dir),
+            str(tool_name or ""), str(decision or ""),
+            summary=str(summary or ""),
+            approver=str(approver or "user"),
+            session_id=str(session_id or ""),
+            request_id=str(request_id or ""),
+            actor=str(actor or ""))
+
+    def publish(self, spec: ApprovalRequestSpec) -> ApprovalTicketInfo:
+        """发布待批请求（工具审批必须复用确认身份的 request_id/args_hash）。"""
+        with _mapped():
+            if not isinstance(spec, ApprovalRequestSpec):
+                raise HarnessError(
+                    "invalid_argument", "spec 必须是 ApprovalRequestSpec")
+            from deeparche.product.orch.approval_api import DECISIONS, DENY
+            from deeparche.product.orch.approval_pending import (
+                build_request,
+                publish_request,
+            )
+
+            timeout_s = spec.timeout_s
+            if timeout_s is not None:
+                if (isinstance(timeout_s, bool)
+                        or not isinstance(timeout_s, (int, float))):
+                    raise HarnessError(
+                        "invalid_argument",
+                        f"timeout_s 必须是数字或 None，收到 "
+                        f"{type(timeout_s).__name__}")
+                if timeout_s < 0:
+                    raise HarnessError(
+                        "invalid_argument", "timeout_s 不能为负")
+            default = str(spec.default_on_timeout or DENY)
+            if default not in DECISIONS:
+                raise HarnessError(
+                    "invalid_argument",
+                    f"default_on_timeout 必须是 {DECISIONS} 之一，"
+                    f"收到 {default!r}")
+            req = build_request(
+                kind=spec.kind,
+                tool_name=spec.tool_name,
+                args_display=spec.args_display,
+                risk=spec.risk,
+                system_reason=spec.system_reason,
+                model_reason=spec.model_reason,
+                source=spec.source or "main",
+                work_dir=self._service.work_dir,
+                session_id=spec.session_id,
+                call_id=spec.call_id,
+                request_id=spec.request_id,
+                args_hash=spec.args_hash,
+                timeout_s=timeout_s,
+                default_on_timeout=default)
+            publish_request(req)
+            return ApprovalTicketInfo(
+                request_id=req.request_id,
+                kind=req.kind,
+                tool_name=req.tool_name,
+                session_id=req.session_id,
+                call_id=req.call_id,
+                args_hash=req.args_hash,
+                requester=req.requester,
+                created_at=req.created_at,
+                timeout_s=req.timeout_s,
+                default_on_timeout=req.default_on_timeout)
+
+    def wait(self, ticket: ApprovalTicketInfo, *, agent_id: str = "",
+             audit: bool = True) -> ApprovalDecisionInfo:
+        """等待决策（超时/取消保真）；`audit=True` 时内部完成业务审计。
+
+        `audit=False` 用于调用方已有 ApprovalPort/terminal 审计 owner 的
+        路径（旧 `_bus_approve(audit_here=False)` 同义），避免同一决策
+        落两条审计。
+        """
+        with _mapped():
+            if not isinstance(ticket, ApprovalTicketInfo):
+                raise HarnessError(
+                    "invalid_argument", "ticket 必须是 ApprovalTicketInfo")
+            request_id = _text(
+                ticket.request_id, "ticket.request_id", required=True)
+            from deeparche.product.orch.approval_api import (
+                FileApprovalBus,
+                KIND_COMMAND,
+            )
+            from deeparche.product.orch.approval_pending import (
+                normalize_decision,
+                wait_request,
+            )
+            from deeparche.product.orch.approval_relay import audit_approver_for
+
+            req = FileApprovalBus(self._service.work_dir).get(request_id)
+            if req is None:
+                raise HarnessError(
+                    "approval_not_found", f"未找到待批：{request_id!r}",
+                    details={"request_id": request_id})
+            dec = wait_request(req, agent_id=_text(agent_id, "agent_id"))
+            mapped = str(normalize_decision(dec) or "")
+            if audit:
+                summary = (req.system_reason if req.kind == KIND_COMMAND
+                           else req.args_display) or ""
+                self._audit(
+                    self._service.work_dir, req.tool_name or "", mapped,
+                    summary=summary, approver=audit_approver_for(dec),
+                    session_id=req.session_id, request_id=request_id,
+                    actor=str(getattr(dec, "decider", "") or ""))
+            return ApprovalDecisionInfo(
+                request_id=request_id,
+                decision=mapped,
+                raw_decision=str(getattr(dec, "decision", "") or ""),
+                decider=str(getattr(dec, "decider", "") or ""),
+                note=str(getattr(dec, "note", "") or ""),
+                decided_at=float(getattr(dec, "decided_at", 0.0) or 0.0),
+                session_id=str(
+                    getattr(dec, "session_id", "") or req.session_id))
+
+    def audit_local(self, *, work_dir: str | None = None, tool_name: str = "",
+                    decision: str = "", summary: str = "",
+                    approver: str = "user", session_id: str = "",
+                    request_id: str = "") -> str:
+        """本地（TTY）确认决策审计——复用 `audit_decision` 单源。
+
+        本地确认不发布审批总线（无 request/ticket）；本入口只落业务审计，
+        字段与旧 CLI 直连 `audit_decision` 完全一致（approver 默认 `user`，
+        `what` 记命令名/工具名，摘要 = 面板问句/参数）。CLI 不得再直连
+        `approval_pending.audit_decision`。
+        """
+        with _mapped():
+            return self._audit(
+                work_dir, tool_name, decision, summary=summary,
+                approver=approver, session_id=session_id,
+                request_id=request_id)
+
+    def list(self, handle: SessionHandle) -> tuple[dict, ...]:
+        with _mapped():
+            runtime, attachment = self._service._resolve_handle(handle)
+            return tuple(runtime.approvals(attachment.attachment_id))
+
+    def get(self, handle: SessionHandle, request_id: str) -> dict:
+        with _mapped():
+            runtime, attachment = self._service._resolve_handle(handle)
+            for row in runtime.approvals(attachment.attachment_id):
+                if str(row.get("request_id") or "") == str(request_id):
+                    return dict(row)
+            raise HarnessError(
+                "approval_not_found",
+                f"未找到待批：{request_id!r}",
+                details={"request_id": str(request_id)})
+
+    def decide(self, handle: SessionHandle, request_id: str, word: str, *,
+               agent_id: str = "") -> dict:
+        with _mapped():
+            runtime, attachment = self._service._require_controller(handle)
+            return dict(runtime.decide_approval(
+                attachment.attachment_id, str(request_id), str(word),
+                agent_id=str(agent_id or "")))
+
+
+# ============================================================
+# Agents / Config / Cost / Input history
+# ============================================================
+
+class _AgentsAPI:
+    """智能体预设的 live 只读投影（每次调用重扫——与命令面同一单源）。
+
+    与 `capabilities().agent_options` 的区别：caps 是**快照**（命令边界后
+    刷新）；本面每次调用都执行 `discover_agent_options`（settings +
+    discovery + options 单源），供 CLI 补全恢复「每次按键反映磁盘上
+    新增/改名/删除预设」的旧语义。
+
+    `toml_config` 是调用方的**当前会话配置快照**：传入时应用
+    `[agents].directories / directories_mode`；未传入时为空配置
+    （只走默认锚定）。本面不重新 load deeparche.toml——修改目录设置
+    本身仍需重启/重装配后生效。
+    """
+
+    def __init__(self, service: HarnessService) -> None:
+        self._service = service
+
+    def options(self, *, work_dir: str | None = None,
+                toml_config: dict | None = None) -> tuple[AgentInfo, ...]:
+        """agent 候选 `(name, description)` 的稳定 DTO 投影（live 重扫）。"""
+        with _mapped():
+            from deeparche.product.orch.agents import discover_agent_options
+            root = str(work_dir or self._service.work_dir)
+            return tuple(
+                AgentInfo(name=str(name), description=str(desc or ""))
+                for name, desc in discover_agent_options(
+                    root, toml_config or {}))
+
+
+class _ConfigAPI:
+    """运行中会话的配置读写（委托 ProductRuntime/ConfigManager 单源）。"""
+
+    def __init__(self, service: HarnessService) -> None:
+        self._service = service
+
+    def source(self, handle: SessionHandle) -> dict:
+        with _mapped():
+            return dict(self._service._runtime(handle).config_source())
+
+    def get(self, handle: SessionHandle, key: str, *,
+            target: str = "deeparche") -> dict:
+        with _mapped():
+            return dict(self._service._runtime(handle).config_get(
+                str(key), target=str(target)))
+
+    def list(self, handle: SessionHandle, section: str = "", *,
+             target: str = "deeparche") -> dict:
+        with _mapped():
+            return dict(self._service._runtime(handle).config_list(
+                str(section), target=str(target)))
+
+    def sections(self, handle: SessionHandle, *,
+                 target: str = "deeparche") -> tuple[str, ...]:
+        with _mapped():
+            return tuple(self._service._runtime(handle).config_sections(
+                target=str(target)))
+
+    def keys(self, handle: SessionHandle, *,
+             target: str = "deeparche") -> tuple[str, ...]:
+        with _mapped():
+            return tuple(self._service._runtime(handle).config_keys(
+                target=str(target)))
+
+    def set(self, handle: SessionHandle, key: str, value: Any, *,
+            target: str = "deeparche") -> dict:
+        with _mapped():
+            return dict(self._service._runtime(handle).config_set(
+                str(key), value, target=str(target)))
+
+    def unset(self, handle: SessionHandle, key: str, *,
+              target: str = "deeparche") -> dict:
+        with _mapped():
+            return dict(self._service._runtime(handle).config_unset(
+                str(key), target=str(target)))
+
+    def backups(self, handle: SessionHandle, *,
+                target: str = "deeparche") -> tuple[dict, ...]:
+        with _mapped():
+            return tuple(self._service._runtime(handle).config_backups(
+                target=str(target)))
+
+    def restore(self, handle: SessionHandle, name: str, *,
+                target: str = "deeparche") -> dict:
+        with _mapped():
+            return dict(self._service._runtime(handle).config_restore(
+                str(name), target=str(target)))
+
+
+class _CostAPI:
+    """成本摘要/报告（事件投影单源；不建第二账本）。"""
+
+    def __init__(self, service: HarnessService) -> None:
+        self._service = service
+
+    def summary(self, handle: SessionHandle,
+                context_window: int | None = None) -> str:
+        with _mapped():
+            return str(self._service._runtime(handle).cost_summary(
+                context_window=context_window))
+
+    def full(self, handle: SessionHandle,
+             context_window: int | None = None) -> str:
+        with _mapped():
+            return str(self._service._runtime(handle).cost_full(
+                context_window=context_window))
+
+    def report(self, handle: SessionHandle) -> dict:
+        with _mapped():
+            return dict(
+                self._service._runtime(handle).cost_report().to_dict())
+
+    def steps(self, handle: SessionHandle, *,
+              turn_id: str | None = None,
+              before_step_id: str | None = None,
+              limit: int = 50, owner: str = "main",
+              event_id: str | None = None,
+              step_id: str | None = None) -> dict:
+        """step 成本只读投影（与 `ProductRuntime.cost_steps` 同源同结果）。
+
+        `event_id`/`step_id` 走当前 Context 热窗口单事件查询；`turn_id`/
+        无 event 参数保持完整事件页。
+        """
+        with _mapped():
+            return dict(self._service._runtime(handle).cost_steps(
+                limit=limit, turn_id=turn_id,
+                before_step_id=before_step_id, owner=owner,
+                event_id=event_id, step_id=step_id))
+
+
+class _InputHistoryAPI:
+    """工作区输入历史（不进入 EventLog/模型上下文；API 不暴露文件路径）。"""
+
+    def __init__(self, service: HarnessService) -> None:
+        self._service = service
+
+    def list(self, handle: SessionHandle, *,
+             limit: int | None = None) -> tuple[str, ...]:
+        with _mapped():
+            return tuple(self._service._runtime(handle).input_history(
+                limit=limit))
+
+    def record(self, handle: SessionHandle, text: str) -> None:
+        with _mapped():
+            self._service._runtime(handle).record_input_history(str(text))
+
+    def clear(self, handle: SessionHandle) -> None:
+        with _mapped():
+            self._service._runtime(handle).clear_input_history()

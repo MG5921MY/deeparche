@@ -212,16 +212,23 @@ def test_grep_case_default_exact_and_smart():
 
 def test_grep_status_line_reports_filter_and_cap():
     """元信息行回显过滤与上限（含 no_ignore 绕过状态）——"没搜到"≠"不存在"。"""
+    default_frag = ("过滤=默认｜ignore/hidden/skip_dirs/skip_files 生效｜"
+                    "结果可能不完整｜关闭过滤可能显著增加结果｜可 retry no_ignore=true")
+    no_ignore_frag = "过滤=no_ignore｜ignore/hidden 已绕过｜skip_dirs/skip_files 仍生效"
     with tempfile.TemporaryDirectory() as t:
         (Path(t) / "a.txt").write_text("x\n", encoding="utf-8")
         reg = _reg(t)
         st = reg.execute("file_grep", {"path": ".", "pattern": "x"})
-        assert "过滤=默认(ignore+SKIP_DIRS)" in st, st
+        assert default_frag in st, st
         assert "上限=1000" in st and "命中=1" in st, st
+        assert "过滤=默认(ignore+SKIP_DIRS)" not in st, st
         bypass = reg.execute("file_grep", {"path": ".", "pattern": "x",
                                            "no_ignore": True})
-        assert "过滤=已绕过(no_ignore)" in bypass, bypass
-        print("✅ grep：元信息行（过滤/上限/命中）")
+        assert no_ignore_frag in bypass, bypass
+        assert "可能显著增加" not in bypass, bypass
+        empty = reg.execute("file_grep", {"path": ".", "pattern": "absent"})
+        assert "No matches found" in empty and default_frag in empty, empty
+        print("✅ grep：元信息行（过滤/上限/命中；空结果同口径）")
 
 
 def test_grep_column_and_summary_modes():
@@ -234,17 +241,20 @@ def test_grep_column_and_summary_modes():
         assert "a.txt:1:4:xx hit yy" in hit, hit            # 列号 = 起始位置 + 1
         files = reg.execute("file_grep", {"path": ".", "pattern": "hit",
                                           "files_only": True})
+        default_frag = ("过滤=默认｜ignore/hidden/skip_dirs/skip_files 生效｜"
+                        "结果可能不完整｜关闭过滤可能显著增加结果｜可 retry no_ignore=true")
         assert "只列文件" in files and "a.txt" in files and "b.txt" in files, files
-        assert "大小写=精确" in files and "过滤=默认(ignore+SKIP_DIRS)" in files, files
+        assert "大小写=精确" in files and default_frag in files, files
         assert "命中=" in files and "上限=" in files and "offset=0" in files, files
         counts = reg.execute("file_grep", {"path": ".", "pattern": "hit",
                                            "count_only": True})
         assert "b.txt:2" in counts and "只报计数" in counts, counts
-        assert "大小写=精确" in counts and "过滤=默认(ignore+SKIP_DIRS)" in counts, counts
+        assert "大小写=精确" in counts and default_frag in counts, counts
         bypass = reg.execute("file_grep", {"path": ".", "pattern": "HIT",
                                            "files_only": True, "no_ignore": True,
                                            "case": "smart"})
-        assert "过滤=已绕过(no_ignore)" in bypass, bypass
+        assert ("过滤=no_ignore｜ignore/hidden 已绕过｜"
+                "skip_dirs/skip_files 仍生效") in bypass, bypass
         assert "大小写=智能(按敏感)" in bypass, bypass
         print("✅ grep：列号 + files_only/count_only（含大小写/过滤/命中/offset 状态）")
 
@@ -273,9 +283,13 @@ def test_glob_no_ignore():
         reg = _reg(ws)
         default = reg.execute("file_glob", {"pattern": "**/*.py"})
         assert "ok.py" in default and "skipme" not in default, default
+        assert "过滤=默认｜" in default, default
         forced = reg.execute("file_glob", {"pattern": "**/*.py", "no_ignore": True})
         assert "skipme/x.py" in forced.replace("\\", "/"), forced
-        print("✅ glob：no_ignore 显式绕过")
+        assert ("过滤=no_ignore｜ignore/hidden 已绕过｜"
+                "skip_dirs/skip_files 仍生效") in forced, forced
+        assert "可能显著增加" not in forced, forced
+        print("✅ glob：no_ignore 显式绕过 + 过滤状态单行")
 
 
 def test_hidden_skipped_by_default():

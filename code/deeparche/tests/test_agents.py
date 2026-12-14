@@ -24,6 +24,7 @@ from deeparche.product.orch.agents import (
     AgentCatalog,
     AgentPreset,
     agent_options,
+    discover_agent_options,
     discover_presets,
     load_preset,
     preset_to_subagent_config,
@@ -101,6 +102,134 @@ def test_discover_replace_omits_default_anchors():
         assert discover_presets(
             str(root), extra_dirs=[], include_defaults=False) == {}
     print("✅ agents replace 只扫显式目录；extend 保持锚定")
+
+
+def test_discover_agent_options_default_extend_live():
+    """live helper：默认锚定 / [agents].directories extend / 每次重扫目录。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        anchor = root / ".deeparche" / "agents"
+        _make_preset_dir(anchor, "live_anchor",
+                         '[agent]\ndescription = "锚定 live"\nmode = "all"\n')
+        _make_preset_dir(root / "extra", "live_extra",
+                         '[agent]\ndescription = "声明 live"\nmode = "all"\n')
+
+        default_names = [n for n, _ in discover_agent_options(str(root))]
+        assert "live_anchor" in default_names, default_names
+        assert "live_extra" not in default_names, \
+            "未声明目录不得进入候选（扫描根 = 默认锚定 + 显式配置）"
+
+        extend_cfg = {"agents": {"directories": ["extra"]}}
+        opts = discover_agent_options(str(root), extend_cfg)
+        names = [n for n, _ in opts]
+        assert "live_anchor" in names and "live_extra" in names, names
+        assert dict(opts)["live_extra"] == "声明 live", opts
+
+        # 每次调用重新发现：新增/删除立即反映（无缓存）
+        _make_preset_dir(root / "extra", "live_added",
+                         '[agent]\ndescription = "新增"\nmode = "all"\n')
+        assert "live_added" in [
+            n for n, _ in discover_agent_options(str(root), extend_cfg)]
+        import shutil
+        shutil.rmtree(anchor / "live_anchor")
+        assert "live_anchor" not in [
+            n for n, _ in discover_agent_options(str(root), extend_cfg)]
+    print("✅ discover_agent_options：默认锚定 + extend 声明 + 每次重扫（live）")
+
+
+def test_discover_agent_options_replace_omits_default_anchors():
+    """replace 模式只扫显式目录：默认锚定/内置一律不追加。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _make_preset_dir(root / ".deeparche" / "agents", "live_default_anchor",
+                         '[agent]\ndescription = "默认"\nmode = "all"\n')
+        _make_preset_dir(root / "only", "live_replace_only",
+                         '[agent]\ndescription = "仅声明"\nmode = "all"\n')
+        cfg = {"agents": {
+            "directories": ["only"],
+            "directories_mode": "replace",
+        }}
+        opts = discover_agent_options(str(root), cfg)
+        assert [n for n, _ in opts] == ["live_replace_only"], opts
+    print("✅ discover_agent_options：replace 只扫显式目录（默认锚点不追加）")
+
+
+def test_discover_agent_options_dedup_and_no_code_synthesis():
+    """候选构造仍走 agent_options 单源：同名去重、不合成 code。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _make_preset_dir(root / "extra", "live_dup",
+                         '[agent]\ndescription = "先声明"\nmode = "all"\n')
+        _make_preset_dir(root / "extra2", "live_dup",
+                         '[agent]\ndescription = "后声明"\nmode = "all"\n')
+        cfg = {"agents": {"directories": ["extra", "extra", "extra2"]}}
+        opts = discover_agent_options(str(root), cfg)
+        names = [n for n, _ in opts]
+        assert names.count("live_dup") == 1, names
+        assert dict(opts)["live_dup"] == "先声明", opts
+
+        replace_cfg = {"agents": {
+            "directories": ["extra"],
+            "directories_mode": "replace",
+        }}
+        names_r = [n for n, _ in discover_agent_options(str(root), replace_cfg)]
+        assert "code" not in names_r, \
+            f"settings 路径不得合成 code: {names_r}"
+        assert "code" in [
+            n for n, _ in discover_agent_options(str(root))], \
+            "默认锚定应包含内置 code（与手工 agent_options 语义一致）"
+    print("✅ discover_agent_options：同名去重 / replace 无 code 合成")
+
+
+def test_discover_agent_options_does_not_touch_catalog():
+    """helper 是纯发现：不 refresh AgentCatalog、不写盘；快照与 live 可分歧。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        anchor = root / ".deeparche" / "agents"
+        _make_preset_dir(anchor, "live_snap_before",
+                         '[agent]\ndescription = "快照前"\nmode = "all"\n')
+        catalog = AgentCatalog.discover(str(root))
+        snapshot_before = catalog.snapshot
+        before_names = set(catalog)
+        assert "live_snap_before" in before_names
+
+        _make_preset_dir(anchor, "live_snap_after",
+                         '[agent]\ndescription = "快照后"\nmode = "all"\n')
+        files_before_call = sorted(
+            str(p.relative_to(root)) for p in root.rglob("*"))
+        names = [n for n, _ in discover_agent_options(str(root))]
+        files_after_call = sorted(
+            str(p.relative_to(root)) for p in root.rglob("*"))
+
+        assert "live_snap_after" in names, "live 发现应看到新增预设"
+        assert "live_snap_after" not in catalog, \
+            "helper 不得 refresh AgentCatalog 快照"
+        assert catalog.snapshot is snapshot_before, "快照对象不得被替换"
+        assert set(catalog) == before_names
+        assert files_after_call == files_before_call, \
+            f"helper 不得写盘: {set(files_after_call) - set(files_before_call)}"
+    print("✅ discover_agent_options：不改 AgentCatalog 快照 / 不写盘")
+
+
+def test_discover_agent_options_config_errors_visible():
+    """非法 [agents] 配置沿用 ConfigComposeError（不吞成空候选）。"""
+    from deeparche.product.orch.config_compose import ConfigComposeError
+
+    with tempfile.TemporaryDirectory() as tmp:
+        bad_configs = (
+            {"agents": {"directories": "not-a-list"}},
+            {"agents": {"directories": ["x"], "directories_mode": "weird"}},
+            {"agents": {"inline": {}}},
+            {"agents": "not-a-table"},
+        )
+        for cfg in bad_configs:
+            try:
+                discover_agent_options(tmp, cfg)
+            except ConfigComposeError:
+                pass
+            else:
+                raise AssertionError(f"非法 [agents] 配置必须 fail-visible: {cfg}")
+    print("✅ discover_agent_options：非法 [agents] 配置 fail-visible（不吞）")
 
 
 def test_agent_catalog_refresh_is_atomic_replacement():
@@ -210,17 +339,32 @@ def test_agent_options_dedupes_code():
 
 
 def test_agent_menu_uses_shared_helper():
-    """REPL 与 /agent 命令不得各自构造候选；只允许共享 agent_options。"""
+    """REPL 与 /agent 命令不得各自构造候选；来源单一（E4/E4b）。"""
     import inspect
     from deeparche.product.cli import repl
     from deeparche.product.orch.actions import agent as agent_actions
 
-    for module in (repl, agent_actions):
-        source = inspect.getsource(module)
-        assert "agent_options(" in source, module.__name__
-        assert "code（内置默认）" not in source, module.__name__
-        assert '["code", *' not in source, f"{module.__name__} 不得前置合成 code"
-    print("✅ REPL / actions.agent 共用 agent_options（无第二套 fallback / 无 code 前置）")
+    repl_src = inspect.getsource(repl)
+    action_src = inspect.getsource(agent_actions)
+    # 命令面仍用 agent_options 单源；CLI 侧读 harness agents.options
+    # （E4b：live 重扫公共面——不直连 discover_presets/agent_options 业务模块，
+    # 也不再从 caps 快照取候选）。
+    assert "agent_options(" in action_src, agent_actions.__name__
+    assert "agent_options" in repl_src, repl.__name__
+    assert "service.agents.options" in repl_src, \
+        "CLI 补全必须走 harness agents.options（live 公共投影）"
+    assert 'getattr(env, "toml_config", {})' in repl_src, \
+        "CLI getter 必须透传当前会话 toml_config（[agents] 目录设置）"
+    assert "discover_agent_options" not in repl_src, \
+        "repl 不得自拼 discover（harness 单源）"
+    assert "caps.agent_options" not in repl_src, \
+        "CLI 补全不得退回 caps.agent_options 快照"
+    assert "discover_presets" not in repl_src, "repl 不得直连预设扫描"
+    for source in (repl_src, action_src):
+        assert "code（内置默认）" not in source
+        assert '["code", *' not in source, "不得前置合成 code"
+    print("✅ REPL(harness live) / actions.agent 共用单源"
+          "（无第二套 fallback / 无 code 前置）")
 
 
 def test_agent_unmatched_list_matches_agent_options():
@@ -739,6 +883,11 @@ def test_policy_denied_package_skips_commands():
 if __name__ == "__main__":
     test_discover_anchored_and_extra()
     test_discover_replace_omits_default_anchors()
+    test_discover_agent_options_default_extend_live()
+    test_discover_agent_options_replace_omits_default_anchors()
+    test_discover_agent_options_dedup_and_no_code_synthesis()
+    test_discover_agent_options_does_not_touch_catalog()
+    test_discover_agent_options_config_errors_visible()
     test_agent_catalog_refresh_is_atomic_replacement()
     test_discover_and_load()
     test_agent_options_dedupes_code()

@@ -24,27 +24,60 @@ _clip_cache: dict[str, str] = {}
 _clip_warned = False
 
 
-def _media_capabilities(model_cfg: dict, media_exts: frozenset | None = None) -> dict:
-    """模型级配置 + 媒体启用范围 → 媒体能力集（api/media.py——CLI/TUI 共用）。"""
-    from deeparche.orch.service.media import media_capabilities
-    return media_capabilities(model_cfg, media_exts)
+def _media_service(service: Any = None, work_dir: str | None = None) -> Any:
+    """媒体构建服务（生产注入 active HarnessService；独立调用自建）。"""
+    if service is not None:
+        return service
+    from deeparche.product.harness import HarnessService
+    return HarnessService(work_dir or os.getcwd())
 
-def _build_media_parts(args, capabilities: dict | None = None) -> list:
-    """CLI 附件参数 → 媒体 Part 列表（api/media.py——输入错误显式退出）。
 
-    2026-08-05：构建逻辑提升 api（CLI/TUI 共用）——CLI 保持错误即退出语义。
-    2026-08-17（A3）：capabilities 透传——纯文本模型不编码（路径引用）。
+def build_turn_media_parts(control: Any, args: Any, *,
+                           paste_parts: Any = ()) -> Any:
+    """turn 进入时的媒体解析（REPL 与 `--task` 共用的唯一入口）。
+
+    能力取 `control.capabilities().media`（当前 runtime 模型能力投影），
+    经 `control.service.media.build` 复用既有能力门控单源；不读 `env.startup`
+    或启动时缓存。返回 `MediaBuildInfo`（`parts` 已合并粘贴媒体；`errors`
+    由调用方显示——不静默回退旧缓存）。
     """
-    from deeparche.orch.service.media import build_media_parts
+    from deeparche.product.harness import MediaBuildInfo
 
-    parts, errors = build_media_parts(args, capabilities=capabilities)
-    if errors:
-        for err in errors:
+    caps = getattr(control.capabilities(), "media", None)
+    info = control.service.media.build(
+        images=getattr(args, "image", None),
+        audio=getattr(args, "audio", None),
+        video=getattr(args, "video", None),
+        capabilities=caps)
+    return MediaBuildInfo(
+        parts=tuple(info.parts) + tuple(paste_parts or ()),
+        errors=tuple(info.errors or ()),
+        modalities=tuple(getattr(info, "modalities", ()) or ()))
+
+
+def _build_media_parts(args, capabilities: Any = None, *,
+                       service: Any = None,
+                       work_dir: str | None = None) -> list:
+    """CLI 附件参数 → 媒体 Part 列表（输入错误显式退出）。
+
+    构建与能力门控全部经 `harness.media.build`（复用
+    `orch.service.media.build_media_parts` 单源）——CLI 保持错误即退出语义。
+    启动阶段以 `capabilities=None` 只校验文件存在/格式（不编码、不按模型
+    门控）；turn 形式由 `build_turn_media_parts` 按当前模型能力解析。
+    """
+    svc = _media_service(service, work_dir)
+    info = svc.media.build(
+        images=getattr(args, "image", None),
+        audio=getattr(args, "audio", None),
+        video=getattr(args, "video", None),
+        capabilities=capabilities)
+    if info.errors:
+        for err in info.errors:
             print(f"{RED}[错误] {err}{RESET}")
         print(f"{DIM}  附件未附加（修复后重新启动）{RESET}")
         # 用户输入错误 = user_error 退出码（与命令面 exit 2 单一口径）。
         sys.exit(2)
-    return parts
+    return list(info.parts)
 
 def _maybe_hint_media_path(user_input: str) -> None:
     """输入中含媒体文件路径时轻量提示（不自动注入——避免误判路径）。

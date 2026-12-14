@@ -65,8 +65,7 @@ def main() -> None:
 
     # Level 2 示例（注释保留——按需启用）：
     #
-    # agent = Agent(on_confirm=lambda name, args, risk, sys_reason, model_reason:
-    #               "approve")            # 审批回调（缺省 = 拒绝）
+    # agent = Agent(on_approval=lambda info: "approve")  # 审批回调（缺省 = 拒绝）
     # for ev in agent.stream("继续讲讲 builtin 工具层"):   # 流式事件（api DisplayEvent）
     #     if ev.type == "text":
     #         print(ev.delta, end="", flush=True)

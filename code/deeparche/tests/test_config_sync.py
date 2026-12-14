@@ -18,7 +18,10 @@ code_dir = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(code_dir))
 from deeparche.core.environment import NO_WINDOW_FLAGS
 from deeparche.tests._test_bootstrap import (  # 任务E单源
-    scoped_user_config, scratch_path, setup_stdout)
+    install_completer_test_registry, scoped_user_config, scratch_path,
+    setup_stdout)
+
+install_completer_test_registry()
 
 
 def _read_api_src() -> str:
@@ -85,8 +88,12 @@ def test_thinking_effort_readpoints():
     # repl 只做委派（此前两处各自解析，且 repl 把回写后的 args 当显式覆盖——语义漂移）。
     assert '"thinking_effort"' in helpers_src or "thinking_effort" in helpers_src, \
         "思考档位读取点应在 actions/helpers（单源）"
-    assert "_current_model_efforts as _shared" in repl_src, \
-        "repl 应委派到 helpers 单源（不得自建第二份解析）"
+    # E4（2026-12-09）：repl 不再直连 orch 档位解析——改由 harness caps
+    # (`model_efforts`)；helpers 仍是命令面/运行时的档位单源。
+    assert "_current_model_efforts" not in repl_src, \
+        "repl 不得再直连 orch 档位解析（应读 harness caps.model_efforts）"
+    assert "model_efforts" in repl_src, \
+        "repl 档位读取点应迁到 harness caps.model_efforts"
     assert '/thinking 应更新 args' in src or 'ctx.thinking_effort = current' in api_src
     # 2026-09-14（恢复单源）：/sessions resume 与 --task 共用 restore_llm_settings——
     # 思考档位读取点在单源原语内（此前两处各自实现，多份 get 断言）
@@ -156,10 +163,12 @@ def test_provider_config_readpoints():
         "内部属性契约保留（None = 未显式——配置链解析）"
     assert "flatten" not in src and "flatten" not in runtime_src, \
         "展示层/服务面不应再使用 flatten_config"
-    # 会话配置统一入口 + 显式覆盖（CLI 与服务面同源）
+    # 会话配置统一入口（CLI 与服务面同源）
     assert "resolve_session_config(toml_config)" in src, "CLI 应经统一解析入口"
-    assert "SessionOverrides(" in src and "overrides=session_overrides" in src, \
-        "CLI 应以显式覆盖对象交装配合并"
+    # T5：CLI 不再自建装配/覆盖对象——配置链由 Harness 会话生命周期解析。
+    assert "assemble_session(" not in src, \
+        "CLI 不得再直接装配（Harness session.create 单源）"
+    assert "CliControl(" in src, "CLI 应经 Harness 控制面"
     assert "session_overrides" in runtime_src, "服务面应提供显式覆盖通道"
     # /provider 切换后 provider 同步（completer current_id 依赖——
     # 2026-08-05 显式契约：ctx.provider 字段——不再直接操作 args）
@@ -434,12 +443,7 @@ def test_inject_messages_wiring_guard():
         ("product/orch/turn_boundary.py", "take_notices", 1),
         ("product/orch/continuation.py", "request_continuation", 1),
         ("product/orch/app.py", "register_subagent_tool", 1),
-        # —— 面侧：CLI（REPL + --task/--exec）/ 服务面 / goal 工具包 ——
-        ("product/cli/repl.py", "flush_turn_boundary", 1),
-        ("product/cli/repl.py", "next_turn_input", 1),
-        ("product/cli/tasks.py", "flush_turn_boundary", 1),
-        # CLI task 的唯一共享适配调用点（`_run_task`）
-        ("product/cli/tasks.py", "_flush_turn_boundary", 1),
+        # —— 面侧：服务面/运行时的**唯一**回合边界接线 ——
         ("product/api/runtime.py", "flush_turn_boundary", 1),
         ("product/api/runtime.py", "next_turn_input", 1),
         # goal 块由 `goal_projection.reconcile` 唯一写入（不再在命令/续跑来源
@@ -472,6 +476,14 @@ def test_inject_messages_wiring_guard():
                 problems.append(
                     f"{rel}:{node.lineno}: `{callee}(...)` 未传 "
                     f"`inject_messages=` —— 该注入点的文案配置**静默不生效**")
+
+    # T5：CLI 不再自建回合边界接线（单一所有权在运行时 turn 路径）。
+    for rel in ("product/cli/repl.py", "product/cli/tasks.py"):
+        text = (pkg / rel).read_text(encoding="utf-8")
+        for callee in ("flush_turn_boundary", "next_turn_input",
+                       "_flush_turn_boundary"):
+            assert callee not in text, (
+                f"{rel} 不得再自建 `{callee}`（与运行时单源重复）")
 
     # 路径单一：读取点全仓唯一
     readers: set[str] = set()
@@ -948,6 +960,37 @@ def test_cleanup_config_surface():
     assert "cleanup=cfg.cleanup" in boot, (
         "bootstrap.py 未把 BuildConfig.cleanup 传给 ContextManager ⇒ 静默无效")
     print("✅ [context.cleanup]（配置生效 / 非法值可见报错 / 可发现 / 已透传）")
+
+
+def test_cleanup_reasoning_config_defaults_and_replace():
+    """PLAN-000429 T2：manual 默认三类 / auto 仍 media / 显式 list 替换。"""
+    from deeparche.product.orch.config import resolve_session_config
+
+    default = resolve_session_config(None)
+    assert default.cleanup_manual_categories == (
+        "media", "tool_results", "reasoning"), default
+    assert default.cleanup_auto_categories == ("media",), default
+
+    explicit = resolve_session_config({"context": {"cleanup": {
+        "manual_categories": ["reasoning"],
+        "auto_categories": ["reasoning"],
+    }}})
+    # 显式 list = 替换默认，不与默认并集。
+    assert explicit.cleanup_manual_categories == ("reasoning",), explicit
+    assert explicit.cleanup_auto_categories == ("reasoning",), explicit
+
+    # 空 list 是明确值（不是回退默认）。
+    empty = resolve_session_config({"context": {"cleanup": {
+        "manual_categories": []}}})
+    assert empty.cleanup_manual_categories == (), empty
+
+    pkg = Path(code_dir) / "deeparche"
+    toml = (pkg / "examples" / "config" / "deeparche.example.toml").read_text(
+        encoding="utf-8")
+    assert ('manual_categories = ["media", "tool_results", "reasoning"]'
+            in toml)
+    assert "替换" in toml and "auto_categories" in toml
+    print("✅ cleanup manual 默认三类 / auto 默认 media / 显式 list 替换")
 
 
 def test_snapshot_example_defaults():

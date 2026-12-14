@@ -104,6 +104,31 @@ def normalize_messages(messages: list[dict]) -> list[dict]:
     return messages
 
 
+def _saved_model_available(saved_model: str, spec: Any,
+                           toml_config: dict | None) -> bool:
+    """保存模型是否可在目标供应商解析（PLAN-000418 R2——恢复前校验）。
+
+    与 `/model` 选择共用同一组解析源：供应商 `models` 精确匹配 →
+    `model_map` 的 wire ID → `[models]` 别名/名称（`resolve_model_ref`）。
+    供应商未限定 `models` 列表时，显式模型名按 `select_model` 直传语义接受。
+    """
+    from deeparche.orch.model_config import resolve_model_ref
+
+    models = tuple(getattr(spec, "models", ()) or ())
+    if not models:
+        return True
+    if saved_model in models:
+        return True
+    if saved_model in dict(getattr(spec, "model_map", None) or {}):
+        return True
+    try:
+        return resolve_model_ref(
+            saved_model, (toml_config or {}).get("models") or {},
+            models) is not None
+    except ValueError:
+        return False
+
+
 def restore_llm_settings(*, components: Any, providers: dict, toml_config: dict,
                          cost_presets: Any, checkpoint: dict,
                          provider: str = "", model: str = "",
@@ -124,8 +149,9 @@ def restore_llm_settings(*, components: Any, providers: dict, toml_config: dict,
 
     Returns:
         `ModelState`（`product/orch/model_state`）——六项派生状态 + `restored`
-        标记。调用方用 `write_command_state` 回写命令面真源（审计 F3/F4），
-        不要自己逐字段抄。
+        标记 + `fallback_reason`（快照存在但 provider/key/model 不可用时的
+        可见原因；旧会话无快照为空串）。调用方用 `write_command_state` 回写
+        命令面真源（审计 F3/F4），不要自己逐字段抄。
     """
     from deeparche.llm.adapter import ThinkingConfig
     from deeparche.orch.providers import resolve_api_key
@@ -135,19 +161,43 @@ def restore_llm_settings(*, components: Any, providers: dict, toml_config: dict,
     saved_provider = checkpoint.get("provider")
     saved_model = checkpoint.get("model")
     spec = (providers or {}).get(saved_provider) if saved_provider else None
-    restored = bool(spec is not None and saved_model and resolve_api_key(spec))
+    key_ok = bool(spec is not None and resolve_api_key(spec))
+    # R2（PLAN-000418）：saved model 必须在目标供应商可解析——否则
+    # resolve_model_config 会静默走默认/通配，restored=true 后把未知模型
+    # 当成功恢复。不可用 => 可见 fallback，active 保持启动模型。
+    model_ok = bool(
+        saved_model and spec is not None
+        and _saved_model_available(str(saved_model), spec, toml_config))
+    # 失败可见性（PLAN-000418 T3/T4）：快照存在但不可用时给出原因；
+    # 旧会话无快照 = 空串（source="none"，不是 fallback）。
+    fallback_reason = ""
+    if saved_provider and not saved_model:
+        fallback_reason = (
+            f"配置快照缺少模型（provider={saved_provider!r}）")
+    elif saved_model and not saved_provider:
+        fallback_reason = (
+            f"配置快照缺少供应商（model={saved_model!r}）")
+    elif saved_provider and saved_model and spec is None:
+        fallback_reason = f"配置快照的供应商 {saved_provider!r} 不可用"
+    elif saved_provider and saved_model and not key_ok:
+        fallback_reason = f"配置快照的供应商 {saved_provider!r} 凭证不可用"
+    elif saved_provider and saved_model and not model_ok:
+        fallback_reason = "保存模型不可用"
+    restored = bool(saved_provider and saved_model and key_ok and model_ok)
     explicit_effort = checkpoint.get("thinking_effort")
 
     if restored:
         # 目标 = 保存的模型；H1–H3 由 apply_to_components 单点负责（含媒体能力）
         st = resolve_model_state(saved_model, toml_config, spec=spec,
-                                 explicit_effort=explicit_effort, restored=True)
+                                 explicit_effort=explicit_effort, restored=True,
+                                 fallback_reason="")
         apply_to_components(components, st, presets=cost_presets,
                             media_exts=media_exts)
     else:
         # 未保存 provider/model ⇒ 按启动模型解析（同一入口，返回同样完整）；
         # 启动 adapter 已在位，只把「档位」同步进去（避免 ctx 与 adapter 各说一套）
-        st = resolve_model_state(model, toml_config, explicit_effort=explicit_effort)
+        st = resolve_model_state(model, toml_config, explicit_effort=explicit_effort,
+                                 fallback_reason=fallback_reason)
         adapter = getattr(components, "adapter", None)
         if adapter is not None:
             adapter.thinking = ThinkingConfig(enabled=st.thinking, effort=st.effort)
@@ -181,8 +231,14 @@ def build_restore_plan(loaded: dict, *, session_id: str = "",
             （事件是唯一真源；崩溃补丁走显式 `recover_window()`）
     """
     transcript = list(loaded.get("transcript") or [])
+    from deeparche.core.tool_timing import project_tool_timings
     from deeparche.product.orch.transcript_view import messages_from_transcript
-    base_messages = messages_from_transcript(transcript)
+    tool_timings = {
+        t.call_id: t.duration_ms
+        for t in project_tool_timings(list(loaded.get("events") or []))
+    }
+    base_messages = messages_from_transcript(
+        transcript, tool_timings=tool_timings)
     checkpoint = dict(loaded.get("checkpoint") or {})
     messages = normalize_messages(base_messages)
     agent_name = checkpoint.get("agent")

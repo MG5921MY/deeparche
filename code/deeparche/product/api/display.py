@@ -3,8 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import TypedDict
 
 from deeparche.product.orch.approval_api import ApprovalView
+
+
+class ToolTimingView(TypedDict):
+    """统一工具执行耗时（API 展示面；sys_tool_timing 派生）。"""
+
+    call_id: str
+    tool_name: str
+    duration_ms: int
+    read_only: bool
 
 
 class AttachmentError(RuntimeError):
@@ -45,6 +55,29 @@ class Attachment:
     role: str = "observer"          # controller | observer
     lease_id: str | None = None
     cursor: int = 0
+
+
+@dataclass(frozen=True)
+class ApprovalInfo:
+    """工具审批确认的公共身份与展示字段（on_approval 单参契约）。
+
+    身份字段（`request_id`/`session_id`/`call_id`/`args_hash`/`source`）直接
+    来自确认事件（与 loop ticket 同一份），展示字段（`tool_name`/`args_display`/
+    `risk_line`/`model_reason`/`system_reason`）只用于面板/总线；`status` 对
+    实时确认是 `"requested"`。调用方不得把展示字符串当身份反查。
+    """
+
+    request_id: str = ""
+    session_id: str = ""
+    call_id: str = ""
+    args_hash: str = ""
+    source: str = ""
+    tool_name: str = ""
+    args_display: str = ""
+    risk_line: str = ""
+    model_reason: str = ""
+    system_reason: str = ""
+    status: str = ""
 
 
 @dataclass(frozen=True)
@@ -102,12 +135,13 @@ class HistoryPage:
     after_cursor: int | None
     has_more: bool
     records: list[dict] = field(default_factory=list)
+    tool_timings: list[ToolTimingView] = field(default_factory=list)
     view_epoch: int = 0
 
 
 __all__ = [
-    "Attachment", "AttachmentError", "AttachConflict",
+    "ApprovalInfo", "Attachment", "AttachmentError", "AttachConflict",
     "EventBatch", "EventEnvelope", "HistoryPage", "PermissionDenied",
     "SessionNotOpen", "SessionRef", "Snapshot", "StaleGeneration",
-    "ApprovalView",
+    "ToolTimingView", "ApprovalView",
 ]

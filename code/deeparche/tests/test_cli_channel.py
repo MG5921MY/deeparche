@@ -4,14 +4,17 @@
 覆盖：
 - ChannelRegistry enabled 渠道 → argparse choices / --help
 - `--channel cli` 默认值
-- 非 CLI 渠道使用 ProductRuntime 作为唯一 API host
+- 非 CLI 渠道经 HarnessService + SessionHandle 启动（process 注入 runtime）
+- channel tools 由 process 安装/卸载/回滚（Display 无工具 API）
 - 未知/禁用/缺 entry/任务参数 fail-visible
 - 非 CLI host 不调用 legacy assemble/ChannelHost
+- product.host / product.process 依赖边界
 """
 
 import contextlib
 import inspect
 import io
+import os
 import sys
 import tempfile
 import threading
@@ -29,11 +32,17 @@ from deeparche.product.channels import (  # noqa: E402
     ChannelLaunchError,
     build_channel_registry,
 )
-from deeparche.product.host import (  # noqa: E402
+from deeparche.product.process import (  # noqa: E402
     ChannelHostLifecycle,
     ChannelHostOptions,
     ChannelInterruptSupervisor,
     launch_host,
+)
+from deeparche.product.harness import (  # noqa: E402
+    Attachment,
+    HarnessService,
+    SessionHandle,
+    SessionRef,
 )
 from deeparche.product.cli.main import main  # noqa: E402
 
@@ -57,6 +66,64 @@ class _RecordingDisplay:
 
     def stop(self) -> None:
         self.stop_calls += 1
+
+
+class _HarnessRuntime:
+    """假 ProductRuntime：满足 HarnessHost pending 会话最小契约。"""
+
+    instances: list["_HarnessRuntime"] = []
+    fail_install = False
+    slow_close: threading.Event | None = None
+
+    def __init__(self, **kwargs) -> None:
+        self.kwargs = dict(kwargs)
+        self.calls: list[dict] = []
+        self.closed = False
+        self.work_dir = str(kwargs.get("work_dir") or "")
+        self.generation = 1
+        session_id = str(kwargs.get("session_id") or "")
+        if not session_id:
+            session_id = f"fake-session-{len(self.instances) + 1}"
+        self._ref = SessionRef(self.work_dir, session_id, 1)
+        self._attachments: list[Attachment] = []
+        _HarnessRuntime.instances.append(self)
+
+    @property
+    def session_ref(self) -> SessionRef:
+        return self._ref
+
+    def attach(self, role: str = "controller") -> Attachment:
+        attachment = Attachment(
+            attachment_id=f"att-{len(self._attachments) + 1}",
+            session_ref=self._ref, role=role, lease_id="")
+        self._attachments.append(attachment)
+        return attachment
+
+    def detach_all(self) -> None:
+        self._attachments.clear()
+
+    def install_channel_tools(self, name, root_path, config=None):
+        self.calls.append({
+            "action": "install", "name": str(name),
+            "root_path": str(root_path), "config": dict(config or {})})
+        if _HarnessRuntime.fail_install:
+            raise RuntimeError("install boom")
+        return ["channel_probe"]
+
+    def uninstall_channel_tools(self, name):
+        self.calls.append({"action": "uninstall", "name": str(name)})
+
+    def close(self) -> None:
+        if _HarnessRuntime.slow_close is not None:
+            _HarnessRuntime.slow_close.wait(10)
+        self.closed = True
+        self.calls.append({"action": "close"})
+
+
+def _reset_runtime_cls() -> None:
+    _HarnessRuntime.instances.clear()
+    _HarnessRuntime.fail_install = False
+    _HarnessRuntime.slow_close = None
 
 
 def _disabled_pack(work: Path) -> None:
@@ -206,45 +273,57 @@ def test_console_guard_warns_once():
     print("✅ console guard：设置失败只 warning 一次")
 
 
-def test_non_cli_uses_product_runtime_host():
-    """非 CLI 渠道：ProductRuntime 是唯一 API host；host 主线程收口。"""
-    descriptor = SimpleNamespace(name="demo", enabled=True)
-    registry = _registry(descriptor)
-    runtime = mock.MagicMock()
-    # UI shutdown 立即请求宿主停止（避免 host.wait 阻塞）
-    display = _RecordingDisplay(auto_stop="ui")
-    launcher = mock.MagicMock()
-    launcher.activate.return_value = display
-    options = _options()
-    out = io.StringIO()
-    with mock.patch("deeparche.product.api.ProductRuntime",
-                    return_value=runtime) as runtime_cls, \
-            mock.patch("deeparche.product.channels.ChannelLauncher",
-                       return_value=launcher) as launcher_cls, \
-            mock.patch("deeparche.product.host.lifecycle."
-                       "ChannelInterruptSupervisor.install"), \
-            mock.patch("deeparche.product.host.lifecycle."
-                       "ChannelInterruptSupervisor.uninstall") as uninstall, \
-            contextlib.redirect_stdout(out):
-        rc = launch_host(options, registry=registry)
+def test_non_cli_uses_harness_host():
+    """非 CLI 渠道：process 经 HarnessService + SessionHandle 启动；host 收口。"""
+    _reset_runtime_cls()
+    with tempfile.TemporaryDirectory() as tools_tmp:
+        descriptor = SimpleNamespace(
+            name="demo", enabled=True, tools="tools",
+            tools_root=Path(tools_tmp))
+        registry = _registry(descriptor)
+        # UI shutdown 立即请求宿主停止（避免 host.wait 阻塞）
+        display = _RecordingDisplay(auto_stop="ui")
+        launcher = mock.MagicMock()
+        launcher.activate.return_value = display
+        options = _options()
+        out = io.StringIO()
+        with mock.patch("deeparche.product.api.ProductRuntime",
+                        _HarnessRuntime), \
+                mock.patch("deeparche.product.channels.ChannelLauncher",
+                           return_value=launcher) as launcher_cls, \
+                mock.patch("deeparche.product.process.lifecycle."
+                           "ChannelInterruptSupervisor.install"), \
+                mock.patch("deeparche.product.process.lifecycle."
+                           "ChannelInterruptSupervisor.uninstall") as uninstall, \
+                contextlib.redirect_stdout(out):
+            rc = launch_host(options, registry=registry)
     assert rc == 0
-    runtime_cls.assert_called_once()
-    kwargs = runtime_cls.call_args.kwargs
-    assert kwargs["work_dir"] == "/tmp/work"
+    assert len(_HarnessRuntime.instances) == 1
+    runtime = _HarnessRuntime.instances[0]
+    kwargs = runtime.kwargs
+    assert kwargs["work_dir"] == os.path.realpath("/tmp/work")
     assert kwargs["load_env"] is False
     assert kwargs["trust_policy"] == "explicit"
-    launcher_cls.assert_called_once_with(runtime, registry)
-    launcher.activate.assert_called_once()
-    assert launcher.activate.call_args.args[0] == "demo"
-    assert launcher.activate.call_args.kwargs["approval_presenter"] == "local"
+    kwargs = launcher_cls.call_args.args
+    assert isinstance(kwargs[0], HarnessService), "process 必须传 harness 公共面"
+    assert kwargs[1] is registry
+    activate = launcher.activate.call_args
+    assert activate.args[0] == "demo"
+    assert activate.kwargs["approval_presenter"] == "local"
+    handle = activate.kwargs["session"]
+    assert isinstance(handle, SessionHandle)
+    assert handle.session_ref.session_id == runtime.session_ref.session_id
     assert display.host_stop is not None, "host 必须注册 stop 请求入口"
     assert display.wait_called is False, "host 不再依赖 display.wait()"
     assert display.stop_calls == 0, "host 主线程不得直接调用 display.stop"
     launcher.stop.assert_called_once_with(display)
-    runtime.close.assert_called_once()
+    assert runtime.closed is True
+    assert [call["action"] for call in runtime.calls] == [
+        "install", "uninstall", "close"]
+    assert runtime.calls[0]["name"] == "demo"
     assert uninstall.called
     assert "stopped reason=ui" in out.getvalue(), out.getvalue()
-    print("✅ 非 CLI 渠道：ProductRuntime host + host.request_stop 收口")
+    print("✅ 非 CLI 渠道：process 经 harness + 句柄启动；建/卸/关顺序保持")
 
 
 def test_channel_host_ctrl_c_handler():
@@ -252,8 +331,8 @@ def test_channel_host_ctrl_c_handler():
     if sys.platform != "win32":
         print("⏭️ 非 win32，跳过控制台 handler 测试")
         return
+    _reset_runtime_cls()
     descriptor = SimpleNamespace(name="demo", enabled=True)
-    runtime = mock.MagicMock()
     launcher = mock.MagicMock()
     display = _RecordingDisplay()
     launcher.activate.return_value = display
@@ -272,7 +351,7 @@ def test_channel_host_ctrl_c_handler():
         return 1
 
     with mock.patch("deeparche.product.api.ProductRuntime",
-                    return_value=runtime), \
+                    _HarnessRuntime), \
             mock.patch("deeparche.product.channels.ChannelLauncher",
                        return_value=launcher), \
             mock.patch("ctypes.windll.kernel32.SetConsoleCtrlHandler",
@@ -290,19 +369,17 @@ def test_channel_host_ctrl_c_handler():
     assert "stopped reason=terminal" in text, text
     assert display.wait_called is False
     launcher.stop.assert_called_once_with(display)
-    runtime.close.assert_called_once()
+    assert _HarnessRuntime.instances[0].closed is True
     print("✅ 渠道 Ctrl+C handler：首次 request / 第二次 force / host 单次 stop")
 
 
 def test_host_runtime_close_is_bounded():
     """channel_host finally：runtime.close 在 daemon 线程，最多等 3s。"""
+    _reset_runtime_cls()
     descriptor = SimpleNamespace(name="demo", enabled=True)
     registry = _registry(descriptor)
     release = threading.Event()
-
-    class _SlowRuntime:
-        def close(self):
-            release.wait(10)
+    _HarnessRuntime.slow_close = release
 
     display = _RecordingDisplay(auto_stop="ui")
     launcher = mock.MagicMock()
@@ -311,12 +388,12 @@ def test_host_runtime_close_is_bounded():
     started = time.monotonic()
     try:
         with mock.patch("deeparche.product.api.ProductRuntime",
-                        return_value=_SlowRuntime()), \
+                        _HarnessRuntime), \
                 mock.patch("deeparche.product.channels.ChannelLauncher",
                            return_value=launcher), \
-                mock.patch("deeparche.product.host.lifecycle."
+                mock.patch("deeparche.product.process.lifecycle."
                            "ChannelInterruptSupervisor.install"), \
-                mock.patch("deeparche.product.host.lifecycle."
+                mock.patch("deeparche.product.process.lifecycle."
                            "ChannelInterruptSupervisor.uninstall"), \
                 contextlib.redirect_stderr(err):
             rc = launch_host(_options(), registry=registry)
@@ -332,32 +409,76 @@ def test_host_runtime_close_is_bounded():
 
 def test_non_cli_fail_visible():
     """未知/禁用/缺 entry 全部 fail-visible，且不伪造 runtime。"""
-    with mock.patch("deeparche.product.api.ProductRuntime") as runtime_cls:
+    _reset_runtime_cls()
+    with mock.patch("deeparche.product.api.ProductRuntime",
+                    _HarnessRuntime):
         rc = launch_host(
             _options(),
             registry=_registry(SimpleNamespace(name="demo", enabled=False)))
         assert rc == 2
-        runtime_cls.assert_not_called()
+        assert _HarnessRuntime.instances == []
 
         rc = launch_host(
             _options(channel="missing"),
             registry=_registry(SimpleNamespace(name="demo", enabled=True)))
         assert rc == 2
-        runtime_cls.assert_not_called()
+        assert _HarnessRuntime.instances == []
 
-    runtime = mock.MagicMock()
     launcher = mock.MagicMock()
     launcher.activate.side_effect = ChannelLaunchError("缺少 entry 工厂")
     with mock.patch("deeparche.product.api.ProductRuntime",
-                    return_value=runtime), \
+                    _HarnessRuntime), \
             mock.patch("deeparche.product.channels.ChannelLauncher",
                        return_value=launcher):
         rc = launch_host(
             _options(),
             registry=_registry(SimpleNamespace(name="demo", enabled=True)))
     assert rc == 1
-    runtime.close.assert_called_once()
+    assert _HarnessRuntime.instances[0].closed is True
     print("✅ 未知/禁用/缺 entry fail-visible")
+
+
+def test_channel_tools_process_owned():
+    """渠道工具安装失败回滚关闭；Display 启动失败先卸载再关闭。"""
+    _reset_runtime_cls()
+    with tempfile.TemporaryDirectory() as tools_tmp:
+        descriptor = SimpleNamespace(
+            name="demo", enabled=True, tools="tools",
+            tools_root=Path(tools_tmp))
+        registry = _registry(descriptor)
+
+        _HarnessRuntime.fail_install = True
+        launcher = mock.MagicMock()
+        with mock.patch("deeparche.product.api.ProductRuntime",
+                        _HarnessRuntime), \
+                mock.patch("deeparche.product.channels.ChannelLauncher",
+                           return_value=launcher), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            rc = launch_host(_options(), registry=registry)
+        assert rc == 1
+        runtime = _HarnessRuntime.instances[0]
+        assert runtime.closed is True, "工具安装失败必须关闭半成品 runtime"
+        assert [call["action"] for call in runtime.calls] == [
+            "install", "close"]
+        launcher.activate.assert_not_called()
+
+        _reset_runtime_cls()
+        launcher = mock.MagicMock()
+        launcher.activate.side_effect = ChannelLaunchError("Display 启动失败")
+        with mock.patch("deeparche.product.api.ProductRuntime",
+                        _HarnessRuntime), \
+                mock.patch("deeparche.product.channels.ChannelLauncher",
+                           return_value=launcher), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            rc = launch_host(_options(), registry=registry)
+        assert rc == 1
+        runtime = _HarnessRuntime.instances[0]
+        assert runtime.closed is True
+        assert [call["action"] for call in runtime.calls] == [
+            "install", "uninstall", "close"]
+    print("✅ channel tools process 所有权（安装失败回滚/启动失败卸载）")
 
 
 def test_no_arg_and_explicit_cli_stay_legacy():
@@ -380,7 +501,7 @@ def test_no_arg_and_explicit_cli_stay_legacy():
                     "deeparche.product.cli.main._startup_trust_gate",
                     return_value=SimpleNamespace(allowed=True, paths=())), \
                     mock.patch(
-                        "deeparche.product.cli.main._do_assemble",
+                        "deeparche.product.cli.main._start_session",
                         side_effect=_assemble), \
                     mock.patch("deeparche.product.api.ProductRuntime") as runtime_cls, \
                     mock.patch("deeparche.product.channels.ChannelLauncher") as launcher_cls:
@@ -401,18 +522,38 @@ def test_no_arg_and_explicit_cli_stay_legacy():
     print("✅ 无参/--channel cli 保持 legacy，不构造 ProductRuntime/Launcher")
 
 
-def test_host_import_boundaries():
-    """product/host 不 import cli；api/channels 不 import host。"""
+def test_host_process_import_boundaries():
+    """host/process 依赖边界：host 只留运行时宿主；process 不依赖 cli/host。"""
     pkg = Path(__file__).parent.parent / "product"
-    host_text = "\n".join(
-        p.read_text(encoding="utf-8") for p in (pkg / "host").glob("*.py"))
+
+    def _pkg_text(sub: str) -> str:
+        return "\n".join(
+            p.read_text(encoding="utf-8") for p in (pkg / sub).glob("*.py"))
+
+    host_text = _pkg_text("host")
     assert "deeparche.product.cli" not in host_text, "host 不得 import CLI"
+    assert "deeparche.product.process" not in host_text, \
+        "host 不得 import process（低层运行时宿主只被 harness 使用）"
+
+    process_text = _pkg_text("process")
+    assert "deeparche.product.cli" not in process_text, \
+        "process 不得 import CLI"
+    assert "deeparche.product.host" not in process_text, \
+        "process 不得 import host（host 只被 harness 使用）"
+
     for sub in ("api", "channels"):
         for py in (pkg / sub).rglob("*.py"):
             text = py.read_text(encoding="utf-8")
             assert "deeparche.product.host" not in text, \
                 f"{py} 不得 import product.host"
-    print("✅ host 边界：host ↛ cli；api/channels ↛ host")
+            assert "deeparche.product.process" not in text, \
+                f"{py} 不得 import product.process"
+
+    harness_text = _pkg_text("harness")
+    assert "deeparche.product.process" not in harness_text, \
+        "harness 不得 import process（process 依赖 harness）"
+    print("✅ host/process 边界：process ↛ cli/host；"
+          "api/channels ↛ host/process；harness ↛ process")
 
 
 def test_non_cli_host_has_no_legacy_path():
@@ -433,12 +574,13 @@ if __name__ == "__main__":
         test_channel_directories_from_config,
         test_host_lifecycle_first_stop_idempotent,
         test_console_guard_warns_once,
-        test_non_cli_uses_product_runtime_host,
+        test_non_cli_uses_harness_host,
         test_channel_host_ctrl_c_handler,
         test_host_runtime_close_is_bounded,
         test_non_cli_fail_visible,
+        test_channel_tools_process_owned,
         test_no_arg_and_explicit_cli_stay_legacy,
-        test_host_import_boundaries,
+        test_host_process_import_boundaries,
         test_non_cli_host_has_no_legacy_path,
     ]
     failed = 0

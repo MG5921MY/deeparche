@@ -1,5 +1,5 @@
 """
-内核级快速搭建示例 —— 5 分钟搭一个 Agent Harness（不用编排层）
+内核级快速搭建示例 —— 5 分钟搭一个 AgentLoop（不用编排层）
 
 适用场景：
 - 你需要完全控制每个组件（教学 / 测试 / 研究）
@@ -25,6 +25,9 @@ quickstart_core_kb.py——本示例偏"组件逐个讲"，那个偏"一条可�
 # 运行前提：uv sync（项目根）——脚本直接使用已安装的 deeparche 包
 import os
 import sys
+import tempfile
+import time
+from pathlib import Path
 
 try:
     sys.stdout.reconfigure(errors="replace")
@@ -195,8 +198,8 @@ class LoggingHook(AgentHook):
 # ============================================================
 # 6. 记忆 —— 文件式（两级目录，模型用现有文件工具读写）
 # ============================================================
-def make_memory_dir() -> str:
-    """准备记忆目录（对齐 MiMo-Code data/memory 文件方式）。
+def make_memory_dir(root: str | None = None) -> str:
+    """准备记忆目录（显式根目录——平台示例零约定）。
 
     两级结构：
     - project/          项目全局记忆：跨会话稳定的项目事实与约定
@@ -204,10 +207,13 @@ def make_memory_dir() -> str:
 
     模型用现有工具维护：file_write 创建、file_edit 更新、
     file_read 读取、shell ls 列出；变更时收到轻量提醒（内容不注入）。
+
+    Args:
+        root: 记忆根目录。缺省 = 临时目录（示例安全默认：不触碰任何
+            `.deeparche` 约定）；生产把需要持久化的目录显式传入即可。
     """
-    from pathlib import Path
-    import time
-    mem_dir = Path(".deeparche/memory")
+    mem_dir = Path(root) if root else Path(
+        tempfile.mkdtemp(prefix="kernel_memory_"))
     project_dir = mem_dir / "project"
     today_dir = mem_dir / "timeline" / time.strftime("%Y-%m-%d")
     project_dir.mkdir(parents=True, exist_ok=True)
@@ -259,7 +265,7 @@ def build_harness(llm, tools, context, checker, hooks, compaction, loop_messages
     - Doom loop 防护（连续相同工具调用 3 次警告 / 5 次强制停止）
     - confirm 审批（safety 返回 confirm 时发出 confirm_request 事件）
     - 反馈消息可配置（messages 参数覆盖默认，见 DEFAULT_LOOP_MESSAGES）
-    记忆不在此传入——记忆 = 目录（.deeparche/memory/：project/ + timeline/日期/），
+    记忆不在此传入——记忆 = 目录（本例显式传入临时目录：project/ + timeline/日期/），
     模型用现有文件工具（file_read/file_edit/shell）主动读写（零注入、零缓存影响）。
     """
     return AgentLoop(
@@ -313,8 +319,9 @@ class MockLLM:
     AgentLoop 统一转发为对外事件 "reasoning"。
     """
 
-    def __init__(self):
+    def __init__(self, memory_dir: str):
         self._turn = 0
+        self._prefs = str(Path(memory_dir) / "project" / "preferences.md")
 
     def stream(self, messages, tools=None, capabilities=None):
         self._turn += 1
@@ -323,7 +330,7 @@ class MockLLM:
             yield SE(type="reasoning", delta="用户偏好应写入记忆文件")
             yield SE(type="tool_call", tool_call={
                 "id": "c1", "name": "file_edit",
-                "arguments": {"path": ".deeparche/memory/project/preferences.md",
+                "arguments": {"path": self._prefs,
                               "old_string": "- 回答使用简体中文",
                               "new_string": "- 回答使用简体中文\n- 用户偏好：简洁的回答"}})
             yield SE(type="done")
@@ -331,7 +338,7 @@ class MockLLM:
             # 演示记忆读取：回答前读记忆文件（模型自己用关键词/文件工具）
             yield SE(type="reasoning", delta="读取记忆文件")
             yield SE(type="tool_call", tool_call={
-                "id": "c2", "name": "file_read", "arguments": {"path": ".deeparche/memory/project/preferences.md"}})
+                "id": "c2", "name": "file_read", "arguments": {"path": self._prefs}})
             yield SE(type="done")
         elif self._turn == 3:
             # 用计算工具
@@ -348,12 +355,12 @@ class MockLLM:
 
 def main() -> None:
     # 有真实 Key → 真实 LLM；否则 → Mock 演示（链路完全一致）
-    llm = make_llm() if os.environ.get("API_KEY") else MockLLM()
+    memory_dir = make_memory_dir()  # 显式临时目录（平台示例零 .deeparche 约定）
+    llm = make_llm() if os.environ.get("API_KEY") else MockLLM(memory_dir)
     tools = make_tools()
     context = make_context()
     checker = make_checker(require_approval=False)
     hooks = [LoggingHook()]
-    make_memory_dir()  # 准备记忆文件（md，模型用现有文件工具维护）——返回值本示例不用
     compaction = make_compaction(llm) if os.environ.get("API_KEY") else CompactionPolicy(max_tokens=100000, tail_tokens=16384)
 
     # 提示词可配置：自定义 loop 反馈消息（默认见 DEFAULT_LOOP_MESSAGES）
@@ -366,56 +373,21 @@ def main() -> None:
     # 运行（流式消费演示全部事件：记忆写入 → 记忆读取 → 计算 → 收敛）
     consume_stream(loop, "帮我计算 1+2（先记住我的偏好）")
 
-    # 记忆文件（人类可读、跨会话持久）
-    print("\n--- 记忆目录（跨会话，人类可读，两级结构） ---")
-    print(open(".deeparche/memory/project/preferences.md", encoding="utf-8").read().strip())
+    # 记忆文件（人类可读；本示例为临时目录——持久化由调用方显式指定根）
+    print("\n--- 记忆目录（人类可读，两级结构） ---")
+    print((Path(memory_dir) / "project" / "preferences.md")
+          .read_text(encoding="utf-8").strip())
 
     # 简单调用方式：run() 直接返回最终文本
     print("\n--- run() 简单调用 ---")
     print(loop.run("再算 100+200"))
 
     # ============================================================
-    # 多 Agent 编排示例（2026-08-03——编排层 API：子代理/异步）
-    # 用途：开发者友好演示——不修改任何源码即可使用全部编排能力
-    # 2026-08-05 补充：生产路径用 assemble_session（[agents] 配置自动
-    # 实例化子代理管理器——见 product/quickstart_api.py / product/quickstart_subagent.py）；此处保留
-    # 手动接线——展示"组件如何连接"的内核视角
+    # 多 Agent 编排（产品层——见 product/quickstart_subagent.py）
+    # 子代理装配属于产品层约定；平台组保持 core/llm/orch/builtin 零约定，
+    # 不在本示例展开。
     # ============================================================
-    print("\n--- 多 Agent 编排（orch 层 API） ---")
-
-    # ① 子代理类型（平台层：SubAgentConfig——名称/描述/执行模式；零约定）
-    #    注：智能体预设（.deeparche/agents——mode/tool_policy 等）是产品层
-    #    概念——见 product 组示例（quickstart_subagent.py）
-    # ② 子代理调度（复用父 loop——继承 llm/安全/压缩；独立上下文）
-    #    异步执行容器（工具后台 + 子代理后台统一——主 agent 完成前等待注入）
-    from deeparche.core.background import BackgroundRunner
-    from deeparche.orch.subagent import (
-        SubAgentConfig,
-        SubAgentDeps,
-        SubAgentManager,
-        SubAgentPolicy,
-    )
-    from deeparche.builtin.subagent_tool import register_subagent_tool
-    from deeparche.product.api import ProductSessionAssembler
-    runner = BackgroundRunner()
-    loop.background_runner = runner
-    # R4-2 2026-09-18：构造收口为 Deps/Policy 两对象
-    manager = SubAgentManager(
-        SubAgentDeps(assembler=ProductSessionAssembler(),
-                     parent_loop=loop, parent_registry=tools,
-                     background_runner=runner),
-        SubAgentPolicy(configs={
-            "research": SubAgentConfig(name="research", description="检索类")}))
-    register_subagent_tool(tools, manager)  # subagent 工具模型可见
-    result = manager.run_subagent("总结 deeparche 的 core 层职责（可用 file_read/file_grep）", "research")
-    print(f"  子代理结果: status={result.status} | 输出 {len(result.output)} 字")
-
-    # ③ 异步执行（后台子代理——立即返回 task_id，完成自动注入）
-    task_id = manager.run_subagent_background("读取当前目录文件清单", "research")
-    print(f"  后台子代理已启动: {task_id}（完成自动注入——run_stream 结束前等待）")
-    completed = runner.wait_all()  # 主 agent 结束语义：等待后台任务（用户可 Ctrl+C 取消）
-    for line in completed:
-        print(f"  [后台完成] {line[:60]}...")
+    print("\n--- 多 Agent 编排：见 dev/product/quickstart_subagent.py ---")
 
 
 if __name__ == "__main__":

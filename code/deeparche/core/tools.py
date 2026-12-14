@@ -637,6 +637,17 @@ def _resolve_run_mode(fn: Callable[..., str] | None, meta: dict[str, Any]
     return mode, entry
 
 
+def _report_execution_ms(timing: Callable[[int], None] | None,
+                         started: float) -> None:
+    """上报唯一执行边界耗时（毫秒）——计时回调失败不得影响工具结果。"""
+    if timing is None:
+        return
+    try:
+        timing(max(0, int((time.perf_counter() - started) * 1000)))
+    except Exception:  # noqa: BLE001 —— 展示/审计元数据不阻断执行
+        pass
+
+
 @dataclass
 class CommandDef:
     """用户命令（REPL /xxx 触发——展示层调用——用户免审批）。
@@ -1236,12 +1247,15 @@ class ToolRegistry:
             coerced[k] = v
         return coerced
 
-    def execute(self, name: str, arguments: dict[str, Any]) -> str:
+    def execute(self, name: str, arguments: dict[str, Any], *,
+                timing: Callable[[int], None] | None = None) -> str:
         """执行工具。
 
         Args:
             name: 工具名称
             arguments: 工具参数
+            timing: 实际 handler/process host 执行耗时回调（毫秒；
+                仅执行边界内调用——不含 grant/lease/排队/审批等待）
 
         Returns:
             工具执行结果（字符串）
@@ -1307,14 +1321,23 @@ class ToolRegistry:
                     raise ToolError(
                         "process 工具无 ToolHost（装配缺失；拒绝降级 inline）",
                         code=TOOL_CRASH)
-                _res = host.run(tool.process_entry or "", arguments,
-                                grant=grant, lease=lease)
+                _t0 = time.perf_counter()
+                try:
+                    _res = host.run(tool.process_entry or "", arguments,
+                                    grant=grant, lease=lease)
+                finally:
+                    _report_execution_ms(timing, _t0)
                 if _res.error_code:
                     raise ToolError(_res.text, code=_res.error_code,
                                     outcome=_res.outcome)
                 result = {"text": _res.text, "outcome": _res.outcome}
             else:
-                result = tool.fn(**self._coerce_args(tool, arguments))
+                _kwargs = self._coerce_args(tool, arguments)
+                _t0 = time.perf_counter()
+                try:
+                    result = tool.fn(**_kwargs)
+                finally:
+                    _report_execution_ms(timing, _t0)
             if lease is not None and not lease.active:
                 raise ToolError("工具调用结果已丢弃（租约已关闭）",
                                 code=TOOL_CANCELLED)
@@ -1345,6 +1368,7 @@ class ToolRegistry:
         cancel_check: Callable[[], bool] | None = None,
         lifecycle: Callable[..., None] | None = None,
         turn_token: Any | None = None,
+        timing: Callable[[str, str, int, bool], None] | None = None,
     ) -> list[tuple[str, str, str, bool] | dict]:
         """并行执行多个工具调用。
 
@@ -1366,6 +1390,9 @@ class ToolRegistry:
                 （Popen→内核杀进程树 / callable→调用）——未完成调用补
                 TOOL_CANCELLED 结果（tool_call↔tool_result 配对完整——
                 模型上下文一致——防误判真实失败）
+            timing: 工具执行耗时回调（call_id, tool_name, duration_ms,
+                read_only）——仅在工具 handler/process host 实际执行后调用；
+                未执行（未知工具/取消未启动）不调用
 
         Returns:
             结果列表，每个元素为 (call_id, name, result, is_error) 元组
@@ -1384,7 +1411,17 @@ class ToolRegistry:
                 # 无 tick/取消需求：单调用直接执行（避免线程池开销——原设计）
                 c = calls[0]
                 try:
-                    result = self.execute(c["name"], c["arguments"])
+                    per_call = None
+                    if timing is not None:
+                        _tool = self.get(c["name"])
+                        _ro = bool(getattr(_tool, "read_only", False))
+                        _cid, _name = c["id"], c["name"]
+
+                        def per_call(ms, _cid=_cid, _name=_name, _ro=_ro):
+                            timing(_cid, _name, ms, _ro)
+
+                    result = self.execute(c["name"], c["arguments"],
+                                          timing=per_call)
                     return [(c["id"], c["name"], result, False)]
                 except ToolError as exc:
                     # C1（2026-08-26）：哨兵异常 → 结构化字典结果（码走旁路）
@@ -1435,9 +1472,17 @@ class ToolRegistry:
                         or getattr(_tool, "background", False)
                         or getattr(_tool, "cancel_factory", None) is not None))
                     _executor = slow_pool if _slow else pool
+                    per_call = None
+                    if timing is not None:
+                        _ro = bool(getattr(_tool, "read_only", False))
+                        _cid, _name = c["id"], c["name"]
+
+                        def per_call(ms, _cid=_cid, _name=_name, _ro=_ro):
+                            timing(_cid, _name, ms, _ro)
+
                     future = _executor.submit(
                         self._execute_in_batch, c["name"],
-                        c["arguments"], grant, lease, turn_token)
+                        c["arguments"], grant, lease, turn_token, per_call)
                     future_to_call[future] = c
                     future_to_grant[future] = grant
                     future_to_lease[future] = lease
@@ -1561,7 +1606,8 @@ class ToolRegistry:
 
     def _execute_in_batch(self, name: str, arguments: dict[str, Any],
                           grant: CallGrant, lease: Any,
-                          turn_token: Any | None = None) -> str:
+                          turn_token: Any | None = None,
+                          timing: Callable[[int], None] | None = None) -> str:
         """批次执行包装：工具线程内绑定 grant+lease+turn token。
 
         资源注册集 = lease.cancellables（唯一来源；不再另建批次 set）。
@@ -1572,7 +1618,7 @@ class ToolRegistry:
         lease_token = _lease_var.set(lease)
         ttoken = _turn_token_var.set(turn_token)
         try:
-            return self.execute(name, arguments)
+            return self.execute(name, arguments, timing=timing)
         finally:
             _turn_token_var.reset(ttoken)
             lease.worker_finished()

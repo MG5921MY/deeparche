@@ -5,8 +5,8 @@
 Record<string, Info>；mimo 分 client slash（UI 本地）/ server slash（核心）
 两级）。deeparche 等价划分：
 - **业务命令**（本模块装配——实现已下沉 orch/actions.py）：/agent
-  /revert /sessions /save /provider /model /thinking /checkpoint
-  /fork 等——动作语义与渲染无关
+  /sessions revert /sessions /save /provider /model /thinking /checkpoint
+  /sessions fork 等——动作语义与渲染无关
 - **能力命令**（builtin 各模块注册——2026-08-25 分离注册重建）：/tools
   /skills /persistent /mcp /subagent-cancel——随工具合一注册（CommandDef）
 - **展示本地命令**（cli/tui 各自保留）：纯 UI 操作——/quit /clear
@@ -50,6 +50,8 @@ from collections.abc import Callable
 from typing import Any
 
 from deeparche.core.tools import CommandDef, ToolRegistry
+# 清理能力全集单源（core CATEGORIES）——/cleanup 语法 choices 不另写字面量
+from deeparche.core.request_cleanup import CATEGORIES as CLEANUP_CATEGORIES
 
 # 2026-08-26（编排能力回归编排）：命令实现/上下文/反馈级别下沉
 # orch/actions.py——本模块 re-export（依赖方向 api → orch）
@@ -70,7 +72,6 @@ from deeparche.product.orch.actions import (
     cmd_cost,
     cmd_cost_display,
     cmd_diff,
-    cmd_fork,
     # /help（P2 2026-09-25——注册表单源：CLI/--exec/服务面同源）
     cmd_help,
     cmd_max_turns,
@@ -78,7 +79,6 @@ from deeparche.product.orch.actions import (
     cmd_name,
     cmd_new,
     cmd_provider,
-    cmd_revert,
     cmd_verbose,
     # 业务命令实现（公共名——actions 单源）
     cmd_save,
@@ -107,7 +107,7 @@ def _grammars() -> dict[str, object]:
         "/save": G(), "/cost": G(), "/compact": G(),
         "/checkpoint": G(positionals=(A("none", name="label",
                                         free_text=True),)),
-        "/checkpoints": G(), "/fork": G(), "/new": G(), "/diff": G(),
+        "/checkpoints": G(), "/new": G(), "/diff": G(),
         "/pwd": G(), "/cd": G(positionals=(A("paths", name="path",
                                                free_text=True, required=True),)),
         "/cancel": G(), "/tools": G(), "/notices": G(),
@@ -140,6 +140,52 @@ def _grammars() -> dict[str, object]:
                                  F("--move"))),
                 "delete": G(positionals=(A("sessions", name="session",
                                             required=True),)),
+                "fork": G(
+                    subs={"event": G(positionals=(A(
+                        "event_ids", name="event_id", required=True),))}),
+                # scope-first（2026-12-07 PLAN-000402）：scope 是操作模式，
+                # 必须先显式给出；旧 `event <id> <scope>` 顺序不再解析。
+                "revert": G(
+                    subs={
+                        "status": G(),
+                        "undo": G(positionals=(A("revert_undo", name="n"),)),
+                        "context": G(
+                            subs={
+                                "event": G(positionals=(A(
+                                    "event_ids", name="event_id",
+                                    required=True),)),
+                                "turn": G(positionals=(A(
+                                    "revert_turn_counts", name="n",
+                                    required=True),)),
+                                "checkpoint": G(positionals=(A(
+                                    "checkpoint_labels", name="label",
+                                    required=True),)),
+                            }, label_source="revert_args"),
+                        "both": G(
+                            subs={
+                                "event": G(positionals=(A(
+                                    "event_ids", name="event_id",
+                                    required=True),)),
+                                "turn": G(positionals=(A(
+                                    "revert_turn_counts", name="n",
+                                    required=True),)),
+                                "checkpoint": G(positionals=(A(
+                                    "checkpoint_labels", name="label",
+                                    required=True),)),
+                            }, label_source="revert_args"),
+                        "files": G(
+                            subs={
+                                "event": G(positionals=(A(
+                                    "event_ids", name="event_id",
+                                    required=True),)),
+                                "turn": G(positionals=(A(
+                                    "revert_turn_counts", name="n",
+                                    required=True),)),
+                                "checkpoint": G(positionals=(A(
+                                    "checkpoint_labels", name="label",
+                                    required=True),)),
+                            }, label_source="revert_args"),
+                    }, label_source="revert_scopes"),
             }, label_source="sessions_args"),
         "/verbose": G(positionals=(A("onoff_status",),)),
         "/cost-display": G(positionals=(A("onoff_status",),)),
@@ -151,11 +197,11 @@ def _grammars() -> dict[str, object]:
                                      exclusive_with_positionals=True),)),
                 "preview": G(positionals=(A(
                     "cleanup_categories", required=True,
-                    choices=("media", "tool_results", "all")),
+                    choices=(*CLEANUP_CATEGORIES, "all")),
                     A("cleanup_scopes", required=True))),
                 "apply": G(positionals=(A(
                     "cleanup_categories", required=True,
-                    choices=("media", "tool_results", "all")),
+                    choices=(*CLEANUP_CATEGORIES, "all")),
                     A("cleanup_scopes", required=True))),
                 "restore": G(positionals=(A("cleanup_ops", required=True),)),
             }, label_source="cleanup_args"),
@@ -217,14 +263,6 @@ def _grammars() -> dict[str, object]:
         "/thinking": G(positionals=(A("thinking_args"),)),
         "/provider": G(positionals=(A("providers"),)),
         "/model": G(positionals=(A("models"),)),
-        "/revert": G(
-            subs={
-                "both": G(positionals=(A("checkpoints", name="target"),)),
-                "context": G(positionals=(A("checkpoints", name="target"),)),
-                "files": G(positionals=(A("checkpoints", name="target"),)),
-                "undo": G(positionals=(A("revert_undo", name="n"),)),
-                "status": G(),
-            }, label_source="revert_modes"),
         "/sandbox": G(
             subs={"status": G(),
                   "mode": G(positionals=(A("sandbox_modes", required=True,
@@ -393,7 +431,14 @@ def register_commands(registry: ToolRegistry) -> None:
         "会话：list [main|subagent|all] [--limit N] [--tree|--flat] [--ids] | "
         "resume <main|subagent|all> [<完整id>] [--detach|--promote] | "
         "show <完整id> [--limit N] | rename <完整id> <名称> | "
-        "copy [<完整id>] --to <工作区> [--move] | delete <完整id>",
+        "copy [<完整id>] --to <工作区> [--move] | delete <完整id> | "
+        "fork [event <user_event_id>] | "
+        "revert status | undo [n|all] | "
+        "revert <context|both|files> event <user_event_id> | "
+        "revert <context|both|files> turn <n> | "
+        "revert <context|both|files> checkpoint <label>"
+        "（event=user turn start；checkpoint=保存点；"
+        "n 常用 1/2/3/4/5；all=全部；scope 必填且在最前）",
         cmd_sessions, grammar=grammars["/sessions"]))
     registry.add_command(CommandDef("/cost", "显示成本统计", cmd_cost, grammar=grammars["/cost"]))
     # 2026-10-17（本地命令收编）：`/verbose` 与 `/cost-display` 自 CLI REPL
@@ -422,15 +467,18 @@ def register_commands(registry: ToolRegistry) -> None:
         "名称可任意，含空格请加引号）",
         cmd_name, grammar=grammars["/name"]))
     registry.add_command(CommandDef("/compact", "立即压缩上下文", cmd_compact, grammar=grammars["/compact"]))
-    # PLAN-000073：请求投影历史清理（固定位置子命令；op-id 第一版手动复制）。
-    # help 必须逐字含固定候选值（check_command_completion.py 守卫）：
-    # status/preview/apply/restore · media/tool_results/all ·
-    # before_current/older_than:12
+    # PLAN-000073 / PLAN-000429：请求投影历史清理（固定位置子命令；
+    # op-id 第一版手动复制）。help 必须逐字含固定候选值
+    # （check_command_completion.py 守卫）：status/preview/apply/restore ·
+    # media/tool_results/all · before_current/older_than:12；
+    # reasoning 是能力类别，是否可执行以 [context.cleanup].manual_categories 为准。
     registry.add_command(CommandDef(
         "/cleanup",
         "上下文清理：status [--ids] | preview <media|tool_results|all> "
         "<before_current|older_than:N（示例 older_than:12）> | apply ... | "
-        "restore <op-id>（只改模型请求投影，不改 EventLog 原文）",
+        "restore <op-id>（只改模型请求投影，不改 EventLog 原文；"
+        "能力含 reasoning，可用类别以 [context.cleanup].manual_categories "
+        "为准，all = 当前手动类别）",
         cmd_cleanup,
         grammar=grammars["/cleanup"]))
     registry.add_command(CommandDef(
@@ -445,7 +493,6 @@ def register_commands(registry: ToolRegistry) -> None:
         grammar=grammars["/config"]))
     registry.add_command(CommandDef("/checkpoint", "记录代码检查点（git 快照仓库）", cmd_checkpoint, grammar=grammars["/checkpoint"]))
     registry.add_command(CommandDef("/checkpoints", "列出全部检查点", cmd_checkpoints, grammar=grammars["/checkpoints"]))
-    registry.add_command(CommandDef("/fork", "从当前会话分叉出新会话", cmd_fork, grammar=grammars["/fork"]))
     registry.add_command(CommandDef("/new", "开始新对话（原会话保留，上下文重置）", cmd_new, grammar=grammars["/new"]))
     registry.add_command(CommandDef("/diff", "查看最近变更 diff（git unified diff）", cmd_diff, grammar=grammars["/diff"]))
     # 2026-09-29：审批模式（完全权限 / reviewer 模型自动 / 人工）——CLI 与
@@ -491,13 +538,6 @@ def register_commands(registry: ToolRegistry) -> None:
     registry.add_command(CommandDef("/thinking", "切换思考深度（无参循环/带参指定）", cmd_thinking, grammar=grammars["/thinking"]))
     registry.add_command(CommandDef("/provider", "切换供应商", cmd_provider, grammar=grammars["/provider"]))
     registry.add_command(CommandDef("/model", "切换模型", cmd_model, grammar=grammars["/model"]))
-    registry.add_command(CommandDef(
-        "/revert",
-        "回退分层：status（只读栈/用法）| both [n|检查点]（文件+上下文，默认 1）"
-        "| context [n|检查点]（仅上下文，文件保持现状）"
-        "| files [n|检查点]（仅文件，上下文保持现状）"
-        "| undo [n]（按栈条目 scope 撤销，默认 1）；根 /revert 无参只显示状态/用法",
-        cmd_revert, grammar=grammars["/revert"]))
     # help 的模式清单从取值集**派生**（单源 = core.sandbox.SANDBOX_MODES——
     # OUT-000240 收口；此前补全词表手写 3 项、实际 5 项，漂移过）。
     from deeparche.core.sandbox import SANDBOX_MODES
@@ -513,7 +553,7 @@ def register_commands(registry: ToolRegistry) -> None:
     # `[tools.policy]` 排除该包时，工具消失但命令仍可用。
     register_reload_command(registry)
     # 对话结束命令标记（REPL 命令处理后打印成本状态——2026-08-17）：
-    # 仅 /new /fork（不重放渲染——单行当前状态；resume/revert
-    # 的逐轮 cost 已随 _replay_history 渲染内嵌——无需标记）
-    for _h in (cmd_new, cmd_fork):
-        _h._needs_post_cost = True
+    # /new 由 handler 标记；/sessions fork 成功时经 ctx._needs_post_cost
+    # 标记（同一 /sessions handler 不整体标记——resume/sessions revert 的逐轮 cost
+    # 已随 _replay_history 渲染内嵌）。
+    cmd_new._needs_post_cost = True

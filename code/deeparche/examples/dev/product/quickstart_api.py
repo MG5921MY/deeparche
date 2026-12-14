@@ -135,7 +135,9 @@ def render_event(ev) -> None:
     elif t == "tool_call":
         print(f"\n[工具] {ev.tool_name}({ev.tool_arguments})")
     elif t == "tool_result":
-        print(f"       └ {ev.tool_status} | {ev.elapsed:.1f}s")
+        _ms = ev.duration_ms
+        _dur = f" | {_ms}ms" if _ms is not None else ""
+        print(f"       └ {ev.tool_status}{_dur}")
     elif t == "confirm_request":
         print(f"\n[审批] {ev.tool_name}")
     elif t in ("warn", "error"):

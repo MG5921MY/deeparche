@@ -9,11 +9,12 @@
   - `HISTORY.md` = 唯一配置历史时间线（只读查阅；不复制、不用于当前配置）。
 - **`dev/`（开发示例）**：教学 quickstart，按**平台/产品**两组组织——
   - **`platform/`（零约定）**：直接使用平台的通用能力（core/llm/orch/builtin）——
-    所有路径/策略显式传入，不读取任何 `.deeparche` 约定。用这组示例学习
-    "如何用平台构建你自己的 harness"。
+    所有路径/策略显式传入，不读取任何 `.deeparche` 约定、不 import 产品层。
+    用这组示例学习"如何用平台构建你自己的 AgentLoop/编排"。
   - **`product/`（吃约定）**：我们的 CLI/harness 层（`deeparche.product`）——
-    配置两级发现、会话落盘、命令注册、子代理接线等约定在此注入。
-    用这组示例学习"第一个消费者如何组合平台"。
+    配置两级发现、会话落盘、命令注册、子代理接线等约定在此注入；
+    渠道/宿主公共 PyAPI 是 `deeparche.product.harness`（HarnessService/
+    SessionRef）。用这组示例学习"第一个消费者如何组合平台"。
 
 ## config/ —— 用户可用配置示例（复制即用）
 
@@ -43,6 +44,7 @@
 | `dev/platform/quickstart_tool_simple.py` | 平台 | 零依赖自定义工具：装饰器/命令式双路径 + 用户包 `register` entry 契约 | `python code/deeparche/examples/dev/platform/quickstart_tool_simple.py` |
 | `dev/product/quickstart_agent.py` | 产品 | `deeparche.Agent` 门面 5 行跑起来（与 CLI 同构装配与回合编排；按实际 provider key 判断，无 key 退出） | `python code/deeparche/examples/dev/product/quickstart_agent.py` |
 | `dev/product/quickstart_headless.py` | 产品 | **无头前端（非 CLI）**：ProductRuntime 服务面——零 ANSI/prompt_toolkit，多前端同构范式 | `python code/deeparche/examples/dev/product/quickstart_headless.py` |
+| `dev/product/quickstart_harness.py` | 产品 | **渠道/宿主控制器**：`product.harness` 公共面——HarnessService/SessionRef 生命周期（create/open/resume）+ turn.run/on_event + command.execute + session.close（无 Key Mock-safe，临时工作区） | `python code/deeparche/examples/dev/product/quickstart_harness.py` |
 | `dev/product/quickstart_api.py` | 产品 | **自定义前端（手工装配）**：公共面装配 + SessionRuntime 回合/事件 + product.api 命令桥（含自定义命令）——深度定制范式（无配置时 Mock；有配置无实际 key 明确退出） | `python code/deeparche/examples/dev/product/quickstart_api.py` |
 | `dev/product/quickstart_resume.py` | 产品 | 两段式续接最小配方：保存 → `SessionRuntime.open(session_id)` → 继续对话（含成本恢复；恢复原语内部使用 `rebuild_context_for_resume`） | `python code/deeparche/examples/dev/product/quickstart_resume.py` |
 | `dev/product/quickstart_subagent.py` | 产品 | 配置驱动子代理：同步/后台执行 + 审批恒上浮 + 生命周期管理工具集；无 provider/key 明确退出 | `python code/deeparche/examples/dev/product/quickstart_subagent.py` |
@@ -59,8 +61,12 @@
 - 配置：`deeparche config init`（在生效配置层生成 `deeparche.toml` +
   `permissions.toml`——模板即 `config/` 资产（含字段参考））；设置供应商 API Key 环境变量
 - 示例在工作目录下运行（产品组配置发现基于 `os.getcwd()`——建议在项目根或配置目录运行）
-- `dev/platform/` 组示例不依赖 `.deeparche/deeparche.toml`（显式传参；无 Key 的 Mock-safe 示例不联网）
-- `quickstart_orchestrator.py` 无 `API_KEY` 时 Mock；`quickstart_api.py` 无配置时 Mock，有配置但无实际 provider key 时明确退出；`quickstart_agent.py` / `quickstart_subagent.py` 需真实配置/API Key
+- `dev/platform/` 组示例零约定：不依赖 `.deeparche/deeparche.toml`、不 import 产品层
+  （显式传参；无 Key 的 Mock-safe 示例不联网）
+- `quickstart_orchestrator.py` 无 `API_KEY` 时 Mock；`quickstart_headless.py` /
+  `quickstart_harness.py` 无 Key 时 Mock（临时工作区，不读真实 `.deeparche`）；
+  `quickstart_api.py` 无配置时 Mock，有配置但无实际 provider key 时明确退出；
+  `quickstart_agent.py` / `quickstart_subagent.py` 需真实配置/API Key
 
 ## 平台/产品速查
 
@@ -72,15 +78,21 @@
   builtin 通用工具（文件/shell/任务/抓取/代码地图/MCP/Skills——目录显式）
 
 产品（吃约定——第一个消费者）:
-  product.api   服务契约（ProductRuntime/命令装配——**第三方用这一层**）
-  product.orch  产品编排（config/assembly/agents/actions/approval/checkpoint/
-                revert——**内部**，第三方经 product 公共面）
-  product.cli   展示（prompt_toolkit + ANSI——唯一受支持展示层）
-  product.tools 工具接线（内部——第三方经 product.register_product_tools）
+  product.api       服务契约（ProductRuntime/命令装配——**服务/前端用这一层**）
+  product.harness   **唯一渠道/CLI 公共 PyAPI**（HarnessService/SessionRef）
+  product.host      低层运行时宿主（**内部**）
+  product.process   进程组合根/auth/channel tools（**内部**）
+  product.channels  渠道适配（渠道开发契约）
+  product.orch      产品编排（config/assembly/agents/actions/approval/checkpoint/
+                    revert——**内部**，第三方经 product 公共面）
+  product.cli       展示（prompt_toolkit + ANSI——唯一受支持展示层）
+  product.tools     工具接线（内部——第三方经 product.register_product_tools）
 
-公共面 = `deeparche.product` 与 `deeparche.product.api` 的再导出集合
-（分级见 code/deeparche/CONTRACT.md；
-  产品示例只用公共面；平台示例直接使用 core/llm/orch/builtin）。
+公共面 = `deeparche.product`（服务/嵌入面：装配/配置/工具/Agent）
+       + `deeparche.product.api`（ProductRuntime 服务契约）
+       + `deeparche.product.harness`（渠道/CLI 控制面：HarnessService/SessionRef）
+（分级见 code/deeparche/CONTRACT.md §产品·harness；
+  产品示例只用公共面；平台示例直接使用 core/llm/orch/builtin，不 import 产品层）。
 ```
 
 完整架构说明见 `code/deeparche/ARCHITECTURE.md`；

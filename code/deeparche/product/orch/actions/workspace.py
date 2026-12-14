@@ -1,5 +1,9 @@
 """工作区域命令——`/workspace`（2026-09-29 三端同源接线；2026-10-02 存储重设计）。
 
+2026-12-07 T1（PLAN-000406 §15.3）：业务抽到
+`product/orch/workspace_service.py::WorkspaceService`——本 handler 只做
+tokenize / grammar 错误 / 调服务 / 渲染；不再自行完成 add/remove/alias 业务。
+
 用户实测：**CLI 缺"把当前路径加入工作区（去重添加）"**——WebUI 侧栏能看到工作区，
 CLI 却只能靠改注册文件。本命令是唯一入口：注册表一条 `CommandDef` →
 CLI 交互 · CLI `--exec "/workspace add ."` 全部同源到达；与列表/信任判定
@@ -38,45 +42,11 @@ from deeparche.product.orch.actions.base import (
     CommandContext,
 )
 from deeparche.core.command_grammar import CommandResult, has_unclosed_quote, tokenize
-
-
-def _entries(work_dir: str):
-    """登记条目单源（惰性导入——命令未用时零开销）。"""
-    from deeparche.product.orch.workspaces import entries_for
-    return entries_for(str(work_dir or os.getcwd()))
-
-
-def _path_candidate(ref: str, work_dir: str) -> str:
-    """把输入路径按 ctx.work_dir 锚定（绝对路径不组合）。"""
-    from deeparche.product.orch.workspaces import normalize_path
-
-    text = str(ref or "").strip()
-    if text and not os.path.isabs(text):
-        text = os.path.join(str(work_dir or os.getcwd()), text)
-    return normalize_path(text or str(work_dir or os.getcwd()))
-
-
-def _resolve(ref: str, work_dir: str):
-    """统一解析入口（相对 work_dir > alias/name）——与 sessions copy 同源。"""
-    from deeparche.product.orch.workspaces import resolve_workspace_ref
-    return resolve_workspace_ref(ref, work_dir=work_dir)
-
-
-def _current_entry(ctx: CommandContext):
-    """当前 work_dir 的**精确**登记工作区（子目录不继承）。"""
-    from deeparche.product.orch.workspaces import match_workspace
-    return match_workspace(str(ctx.work_dir or os.getcwd()))
-
-
-def _current_mark(entry, effective) -> str:
-    """平铺列表里的当前标记（只有精确根可标记）。"""
-    if effective is None:
-        return ""
-    from deeparche.product.orch.workspaces import normalize_path
-    if os.path.normcase(normalize_path(entry.path)) != os.path.normcase(
-            normalize_path(effective.path)):
-        return ""
-    return " ← 当前"
+from deeparche.product.orch.workspace_service import (
+    WorkspaceAliasConflict,
+    WorkspacePathMissing,
+    WorkspaceService,
+)
 
 
 def _switch_work_dir(ctx: CommandContext, target: str) -> CommandResult:
@@ -86,21 +56,25 @@ def _switch_work_dir(ctx: CommandContext, target: str) -> CommandResult:
     return switch_and_report(ctx, target)
 
 
+def _current_mark(service: WorkspaceService, entry) -> str:
+    """平铺列表里的当前标记（只有精确根可标记——由服务信任状态派生）。"""
+    return " ← 当前" if service.trust_status(entry.path).active else ""
+
+
 def _tree(ctx: CommandContext, limit: int) -> CommandResult:
     """/workspace tree —— 按工作区展示会话树（现算 SessionMeta——零机写状态）。"""
-    from deeparche.product.orch.paths import local_path
-    from deeparche.product.orch.session_store import make_session_store
+    from deeparche.product.orch.actions.helpers import (
+        fmt_message_count, fmt_session_time)
 
-    rows = _entries(ctx.work_dir)
+    service = WorkspaceService(ctx.work_dir)
+    rows = service.tree()
     if not rows:
         ctx.emit("（未登记工作区）——用 `/workspace add [路径]` 登记"
                  "（缺省 = 当前目录）", L_DIM)
         return CommandResult.ok_result()
-    effective, _exact = _current_entry(ctx)
-    # 置顶优先（手写声明字段），其余保持登记序
-    rows = sorted(rows, key=lambda e: (not e.pinned, str(e.path)))
-    for e in rows:
-        mark = _current_mark(e, effective)
+    for row in rows:
+        e = row.entry
+        mark = _current_mark(service, e)
         pinned = " [置顶]" if e.pinned else ""
         alias = f"（{e.alias}）" if e.alias else ""
         if not os.path.isdir(e.path):
@@ -108,22 +82,18 @@ def _tree(ctx: CommandContext, limit: int) -> CommandResult:
             continue
         ctx.emit(f"{e.display}{alias}  {e.path}{pinned}{mark}",
                  L_INFO if mark else L_DIM)
-        try:
-            sessions = make_session_store(local_path(e.path, "sessions")).list_sessions()
-        except Exception:  # noqa: BLE001 —— 会话目录损坏不阻断其它工作区
+        if not row.readable:
             ctx.emit("    （会话目录不可读）", L_DIM)
             continue
-        if not sessions:
+        if not row.sessions:
             ctx.emit("    （无会话）", L_DIM)
             continue
-        for s in sessions[: max(1, limit)]:
-            from deeparche.product.orch.actions.helpers import (
-                fmt_message_count, fmt_session_time)
+        for s in row.sessions[: max(1, limit)]:
             name = f"（{s.name}）" if s.name else ""
             ctx.emit(f"    {s.session_id}{name}  {fmt_session_time(s.last_active)}"
                      f"  {fmt_message_count(s)} 条", L_DIM)
-        if len(sessions) > max(1, limit):
-            ctx.emit(f"    … 还有 {len(sessions) - max(1, limit)} 个", L_DIM)
+        if len(row.sessions) > max(1, limit):
+            ctx.emit(f"    … 还有 {len(row.sessions) - max(1, limit)} 个", L_DIM)
     return CommandResult.ok_result()
 
 
@@ -152,7 +122,8 @@ def cmd_workspace(ctx: CommandContext, arg: str) -> CommandResult:
         if rest and rest != ["--ids"]:
             ctx.emit("用法：/workspace list [--ids]（不接受尾随参数）", L_ERR)
             return CommandResult.user_error("unexpected_argument", "")
-        rows = _entries(ctx.work_dir)
+        service = WorkspaceService(ctx.work_dir)
+        rows = service.list()
         if "--ids" in rest:
             for e in rows:
                 ctx.emit(e.path, L_INFO)
@@ -161,11 +132,10 @@ def cmd_workspace(ctx: CommandContext, arg: str) -> CommandResult:
             ctx.emit("（未登记工作区）——用 `/workspace add [路径]` 登记"
                      "（缺省 = 当前目录）", L_DIM)
             return CommandResult.ok_result()
-        effective, _exact = _current_entry(ctx)
         ctx.emit(f"工作区 {len(rows)} 个（声明：deeparche.toml [workspace] "
                  "两级——本地 > 用户）", L_DIM)
         for e in rows:
-            mark = _current_mark(e, effective)
+            mark = _current_mark(service, e)
             flags = []
             if e.pinned:
                 flags.append("置顶")
@@ -179,27 +149,26 @@ def cmd_workspace(ctx: CommandContext, arg: str) -> CommandResult:
         return CommandResult.ok_result()
 
     if action == "add":
-        from deeparche.product.orch.workspaces import add_workspace, normalize_path
+        service = WorkspaceService(ctx.work_dir)
         target = rest_path or (ctx.work_dir or os.getcwd())
-        path = _path_candidate(target, ctx.work_dir)
-        if not os.path.isdir(path):
-            ctx.emit(f"目录不存在：{path}", L_ERR)
+        try:
+            result = service.create(target)
+        except WorkspacePathMissing as exc:
+            ctx.emit(str(exc), L_ERR)
             return CommandResult.user_error("not_found", "")
-        known = _entries(ctx.work_dir)
-        if any(normalize_path(e.path) == normalize_path(path) for e in known):
-            ctx.emit(f"已登记（去重）：{path}", L_DIM)
+        if not result.created:
+            ctx.emit(f"已登记（去重）：{result.path}", L_DIM)
             return CommandResult.ok_result()
-        entry = add_workspace(path)
-        ctx.emit(f"已登记工作区：{entry.path}", L_OK)
+        ctx.emit(f"已登记工作区：{result.entry.path}", L_OK)
         return CommandResult.ok_result()
 
     if action == "remove":
-        from deeparche.product.orch.workspaces import remove_workspace
+        service = WorkspaceService(ctx.work_dir)
         if not rest_path:
             ctx.emit("用法：/workspace remove <路径 | 名称 | 别名>", L_ERR)
             return CommandResult.user_error("missing_value", "")
         try:
-            ws = _resolve(rest_path, ctx.work_dir)
+            ws = service.resolve(rest_path)
         except ValueError as exc:
             ctx.emit(f"  {exc}", L_ERR)
             return CommandResult.user_error("invalid_argument", "")
@@ -208,7 +177,7 @@ def cmd_workspace(ctx: CommandContext, arg: str) -> CommandResult:
                      L_ERR)
             return CommandResult.user_error("not_found", "")
         try:
-            result = remove_workspace(ws.path)
+            result = service.delete(ws)
         except ValueError as exc:
             # 可见拒绝（条目由其它层声明——指向声明文件；不静默改他人文件）
             ctx.emit(f"  {exc}", L_ERR)
@@ -221,12 +190,12 @@ def cmd_workspace(ctx: CommandContext, arg: str) -> CommandResult:
         return CommandResult.ok_result()
 
     if action == "use":
-        from deeparche.product.orch.config import resolve_work_dir
+        service = WorkspaceService(ctx.work_dir)
         if not rest:
             ctx.emit("用法：/workspace use <路径 | 名称 | 别名>", L_ERR)
             return CommandResult.user_error("missing_value", "")
         try:
-            ws = _resolve(rest_path, ctx.work_dir)
+            ws = service.resolve(rest_path)
         except ValueError as exc:
             ctx.emit(f"  {exc}", L_ERR)
             return CommandResult.user_error("invalid_argument", "")
@@ -243,7 +212,7 @@ def cmd_workspace(ctx: CommandContext, arg: str) -> CommandResult:
         return _switch_work_dir(ctx, path)
 
     if action == "rename":
-        from deeparche.product.orch.workspaces import alias_key, set_alias
+        service = WorkspaceService(ctx.work_dir)
         if len(rest) < 2:
             ctx.emit('用法：/workspace rename <路径|名称|别名> <新别名>'
                      '（含空格用引号：/workspace rename x "我的 项目"；空别名 = 清除）',
@@ -253,7 +222,7 @@ def cmd_workspace(ctx: CommandContext, arg: str) -> CommandResult:
             ctx.emit("路径/别名含空格时必须加引号——本次未改动", L_ERR)
             return CommandResult.user_error("unexpected_argument", "")
         try:
-            ws = _resolve(rest[0], ctx.work_dir)
+            ws = service.resolve(rest[0])
         except ValueError as exc:
             ctx.emit(f"  {exc}", L_ERR)
             return CommandResult.user_error("invalid_argument", "")
@@ -262,17 +231,12 @@ def cmd_workspace(ctx: CommandContext, arg: str) -> CommandResult:
                      L_ERR)
             return CommandResult.user_error("not_found", "")
         alias = rest[1]
-        key = alias_key(alias)
-        if key:
-            conflicts = [e.path for e in _entries(ctx.work_dir)
-                         if e.alias and alias_key(e.alias) == key
-                         and e.path != ws.path]
-            if conflicts:
-                ctx.emit(f"重名被拒：别名 {alias!r} 已被占用 —— "
-                         f"{'; '.join(conflicts)}", L_ERR)
-                return CommandResult.user_error("conflict", "")
         try:
-            entry = set_alias(ws.path, alias, work_dir=ctx.work_dir)
+            service.update(ws, alias)
+        except WorkspaceAliasConflict as exc:
+            ctx.emit(f"重名被拒：别名 {exc.alias!r} 已被占用 —— "
+                     f"{'; '.join(str(x) for x in exc.conflicts)}", L_ERR)
+            return CommandResult.user_error("conflict", "")
         except ValueError as exc:
             ctx.emit(f"  {exc}", L_ERR)
             return CommandResult.user_error("invalid_argument", "")

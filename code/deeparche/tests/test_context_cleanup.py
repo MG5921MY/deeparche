@@ -60,6 +60,16 @@ def _ctx(*, enabled: bool = True, auto_mode: str = "on_413",
     ))
 
 
+def _ctx_with_manual(manual: tuple[str, ...], *,
+                     enabled: bool = True) -> ContextManager:
+    return ContextManager("SYS", cleanup=CleanupSettings(
+        enabled=enabled,
+        manual_categories=manual,
+        auto_mode="on_413",
+        auto_categories=("media",),
+    ))
+
+
 def test_cleanup_settings_and_plan_shape():
     s = CleanupSettings(enabled=True, manual_categories=("media", "media"),
                         auto_categories=("tool_results",))
@@ -555,6 +565,237 @@ def test_boundary_active_plans_with_reset_revert_and_target_stub():
     assert [p.op_id for p in active_plans_from_events(resolved)] == \
         [baseline.op_id]
     print("✅ 边界 active plan：reset 裁剪 / revert 目标解析 / 无目标保守清空")
+
+
+def test_reasoning_cleanup_categories_and_defaults():
+    from deeparche.core.request_cleanup import CATEGORIES
+
+    assert CATEGORIES == ("media", "tool_results", "reasoning")
+    default = CleanupSettings()
+    assert default.manual_categories == (
+        "media", "tool_results", "reasoning")
+    assert default.auto_categories == ("media",)
+    # 显式 list = 替换默认（不是并集）。
+    explicit = CleanupSettings(manual_categories=("reasoning",))
+    assert explicit.manual_categories == ("reasoning",)
+    target = CleanupTarget.from_dict({
+        "event_id": "e1", "part_index": 1, "category": "reasoning",
+        "reason": "manual", "original_bytes": 12, "placeholder": "",
+    })
+    assert target.category == "reasoning"
+    assert target.placeholder == ""
+    print("✅ reasoning 类别 / manual 默认三类 / auto 默认 media")
+
+
+def test_reasoning_cleanup_removes_whole_part_only():
+    ctx = _ctx()
+    ctx.add_user("u1")
+    ctx.add_assistant(Turn(role="assistant", parts=[
+        Part(type="reasoning", text="old-think-1",
+             thinking_signature="SIG-OLD-1"),
+        Part(type="reasoning", text="", thinking_signature="SIG-OLD-2"),
+        Part(type="tool_call", tool_call_id="c1", tool_name="shell",
+             tool_arguments={"cmd": "echo hi"}),
+    ]))
+    ctx.add_tool_result("c1", "shell", "tool-fact")
+    ctx.add_assistant(Turn(role="assistant", parts=[
+        Part(type="text", text="final-answer"),
+    ]))
+    _deliver(ctx)
+    ctx.add_user("current")
+    ctx.add_assistant(Turn(role="assistant", parts=[
+        Part(type="reasoning", text="current-think",
+             thinking_signature="SIG-CURRENT"),
+        Part(type="text", text="current-answer"),
+    ]))
+    before_turns = [
+        (t.role, [(p.type, p.text, p.thinking_signature) for p in t.parts])
+        for t in ctx.turns
+    ]
+    before_events = [e.to_dict() for e in ctx.events]
+
+    plan = ctx.cleanup_plan(
+        categories=("reasoning",), scope="before_current")
+    assert len(plan.targets) == 2, plan.targets
+    assert all(t.category == "reasoning" for t in plan.targets)
+    assert all(t.placeholder == "" for t in plan.targets)
+    assert plan.after_bytes < plan.before_bytes
+    ctx.apply_cleanup_plan(plan)
+
+    view = ctx.build_request(mark_sent=False)
+    hist = next(m for m in view.messages
+                if m.get("role") == "assistant" and m.get("tool_calls"))
+    assert not hist.get("reasoning_content"), hist
+    assert hist["tool_calls"][0]["id"] == "c1"
+    assert any(m.get("role") == "tool" and m.get("content") == "tool-fact"
+               for m in view.messages)
+    assert any(m.get("role") == "assistant"
+               and m.get("content") == "final-answer"
+               for m in view.messages)
+    # 签名旁路只保留当前回合：历史 reasoning 不残留空签名/半块。
+    assert [b.signature for att in view.reasoning for b in att.blocks] == \
+        ["SIG-CURRENT"]
+    current = next(m for m in view.messages
+                   if m.get("role") == "assistant"
+                   and m.get("content") == "current-answer")
+    assert current.get("reasoning_content") == "current-think"
+
+    # 原文/EventLog 不变
+    after_turns = [
+        (t.role, [(p.type, p.text, p.thinking_signature) for p in t.parts])
+        for t in ctx.turns
+    ]
+    assert after_turns == before_turns
+    assert [e.to_dict() for e in ctx.events][:len(before_events)] == \
+        before_events
+    assert any(e.kind == KIND_CLEANUP for e in ctx.events)
+
+    # 事件重放：reasoning 目标可反序列化，投影语义不变。
+    rebuilt = ContextManager.from_events(
+        "SYS", [e.to_dict() for e in ctx.events],
+        cleanup=ctx.cleanup_settings)
+    rview = rebuilt.build_request(mark_sent=False)
+    assert [b.signature for att in rview.reasoning for b in att.blocks] == \
+        ["SIG-CURRENT"]
+    assert not next(m for m in rview.messages
+                    if m.get("role") == "assistant"
+                    and m.get("tool_calls")).get("reasoning_content")
+    print("✅ reasoning 整块删除 + 文本/工具事实保留 + 原文/事件不变")
+
+
+def test_cleanup_selector_manual_whitelist_and_all():
+    """PLAN-000429 T2：显式类别受 manual 白名单；all = 当前 manual。"""
+    ctx = _ctx_with_manual(("media", "reasoning"))
+    ctx.add_user("u1", [_media()])
+    ctx.add_assistant(Turn(role="assistant", parts=[
+        Part(type="reasoning", text="old-think", thinking_signature="SIG-1"),
+        Part(type="tool_call", tool_call_id="c1", tool_name="shell",
+             tool_arguments={"cmd": "echo hi"}),
+    ]))
+    ctx.add_tool_result("c1", "shell", "tool-fact")
+    ctx.add_assistant(Turn(role="assistant", parts=[
+        Part(type="text", text="final"),
+    ]))
+    _deliver(ctx)
+    ctx.add_user("current")
+    out: list[tuple[str, str]] = []
+    cctx = CommandContext(
+        context=ctx, emit=lambda text, level="info": out.append((level, text)))
+
+    # 显式 reasoning 在白名单内 → 可预览
+    cmd_cleanup(cctx, "preview reasoning before_current")
+    assert any("预览" in text for _level, text in out), out
+    out.clear()
+    # 显式 tool_results 不在白名单 → 可见拒绝（不按能力全集放行）
+    cmd_cleanup(cctx, "preview tool_results before_current")
+    assert out and out[-1][0] == "err", out
+    assert any("未在 manual_categories 中启用" in text
+               for _level, text in out), out
+    out.clear()
+    # all = 当前 manual_categories（media+reasoning），不含 tool_results
+    cmd_cleanup(cctx, "preview all before_current")
+    assert any("预览" in text for _level, text in out), out
+    joined = "\n".join(text for _level, text in out)
+    assert "| media |" in joined and "| reasoning |" in joined, joined
+    assert "tool_results" not in joined, joined
+    assert not any(e.kind == KIND_CLEANUP for e in ctx.events), \
+        "preview 不得写事件"
+
+    # apply all → 事件 categories 严格等于当前 manual_categories
+    out.clear()
+    cmd_cleanup(cctx, "apply all before_current")
+    assert sum(1 for e in ctx.events if e.kind == KIND_CLEANUP) == 1
+    active = ctx.cleanup_status()["active"]
+    assert active and active[0]["categories"] == ["media", "reasoning"], active
+    print("✅ /cleanup 白名单 + all=当前 manual（未启用类别不放行）")
+
+
+def test_cleanup_selector_reasoning_rejected_when_not_enabled():
+    """manual 排除 reasoning → 直接 reasoning 可见拒绝（不是能力缺失）。"""
+    ctx = _ctx_with_manual(("media",))
+    ctx.add_user("u1")
+    ctx.add_assistant(Turn(role="assistant", parts=[
+        Part(type="reasoning", text="old-think", thinking_signature="SIG-1"),
+        Part(type="text", text="final"),
+    ]))
+    _deliver(ctx)
+    ctx.add_user("current")
+    out: list[tuple[str, str]] = []
+    cctx = CommandContext(
+        context=ctx, emit=lambda text, level="info": out.append((level, text)))
+    cmd_cleanup(cctx, "preview reasoning before_current")
+    assert out and out[-1][0] == "err", out
+    assert any("reasoning" in text and "未在 manual_categories 中启用" in text
+               for _level, text in out), out
+    assert not any(e.kind == KIND_CLEANUP for e in ctx.events)
+    print("✅ manual 排除 reasoning → 可见拒绝")
+
+
+def test_cleanup_selector_empty_manual_is_explicit():
+    """manual_categories=[] → all 为空；status/USAGE 明确“未启用手动类别”。"""
+    ctx = _ctx_with_manual(())
+    ctx.add_user("u1", [_media()])
+    ctx.add_assistant(Turn(role="assistant",
+                           parts=[Part(type="text", text="a1")]))
+    _deliver(ctx)
+    ctx.add_user("current")
+    out: list[tuple[str, str]] = []
+    cctx = CommandContext(
+        context=ctx, emit=lambda text, level="info": out.append((level, text)))
+
+    cmd_cleanup(cctx, "preview all before_current")
+    assert out and out[-1][0] == "err", out
+    assert any("未启用手动类别" in text for _level, text in out), out
+    assert not any(e.kind == KIND_CLEANUP for e in ctx.events)
+    out.clear()
+    cmd_cleanup(cctx, "status")
+    assert any("未启用手动类别" in text for _level, text in out), out
+    out.clear()
+    cmd_cleanup(cctx, "preview media before_current")
+    assert out and out[-1][0] == "err", out
+    assert any("未在 manual_categories 中启用" in text
+               for _level, text in out), out
+    print("✅ manual_categories=[] → 明确未启用手动类别")
+
+
+def test_cleanup_usage_lists_manual_categories_dynamically():
+    """USAGE 按当前 manual_categories 动态生成（非静态 capability 全集）。"""
+    ctx = _ctx_with_manual(("reasoning",))
+    out: list[tuple[str, str]] = []
+    cctx = CommandContext(
+        context=ctx, emit=lambda text, level="info": out.append((level, text)))
+    cmd_cleanup(cctx, "preview")
+    assert out and out[-1][0] == "err", out
+    usage = "\n".join(text for _level, text in out)
+    assert "<reasoning|all>" in usage, usage
+    assert "media" not in usage, usage
+
+    empty = _ctx_with_manual(())
+    out2: list[tuple[str, str]] = []
+    cctx2 = CommandContext(
+        context=empty, emit=lambda text, level="info": out2.append((level, text)))
+    cmd_cleanup(cctx2, "apply")
+    usage2 = "\n".join(text for _level, text in out2)
+    assert "未启用手动类别" in usage2, usage2
+    print("✅ USAGE 动态显示 manual_categories（空列表显式提示）")
+
+
+def test_cleanup_command_grammar_accepts_reasoning():
+    """注册表 grammar 不把 reasoning 拦在 handler 之前（真实命令面）。"""
+    from deeparche.core.command_grammar import parse
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.product.api.commands import register_commands
+
+    reg = ToolRegistry()
+    register_commands(reg)
+    grammar = reg.find_command("/cleanup").grammar
+    parsed = parse(grammar, "/cleanup preview reasoning before_current")
+    assert not parsed.errors, parsed.errors
+    parsed_apply = parse(grammar, "/cleanup apply all older_than:12")
+    assert not parsed_apply.errors, parsed_apply.errors
+    bad = parse(grammar, "/cleanup preview nope before_current")
+    assert bad.errors and bad.errors[0].code == "invalid_choice", bad.errors
+    print("✅ /cleanup grammar 接受 reasoning，未知类别仍可见拒绝")
 
 
 if __name__ == "__main__":

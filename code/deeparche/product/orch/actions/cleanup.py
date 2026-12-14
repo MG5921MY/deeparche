@@ -1,20 +1,29 @@
-"""/cleanup —— 请求投影历史清理（PLAN-000073）。
+"""/cleanup —— 请求投影历史清理（PLAN-000073 / PLAN-000429）。
 
 固定位置语法（当前命令面没有通用 flag parser——REPORT-000050）：
 
     /cleanup status
     /cleanup preview media before_current
     /cleanup preview tool_results older_than:12
-    /cleanup apply  media before_current
-    /cleanup apply  tool_results older_than:12
+    /cleanup preview reasoning older_than:12
+    /cleanup apply  all before_current        # all = 当前 manual_categories
     /cleanup restore <op-id>
 
 `preview` 不写事件；`apply` 落 `sys_context_cleanup`；`restore` 落
 `sys_context_restore`。op-id 第一版手动复制（不做分支感知补全）。
+
+selector 语义（PLAN-000429）：
+- 能力全集 = core `CATEGORIES`（media/tool_results/reasoning）；
+- `manual_categories` 是手动执行白名单（默认三类；显式 list = 替换默认）；
+- 显式类别不在 `manual_categories` 中 → 可见拒绝；
+- `all` = 当前 `manual_categories`，不是能力全集；
+- `manual_categories=[]` → 明确“未启用手动类别”。
 """
 
 from __future__ import annotations
 
+from deeparche.core.command_grammar import CommandResult, has_unclosed_quote, tokenize
+from deeparche.core.request_cleanup import CATEGORIES
 from deeparche.product.orch.actions.base import (
     L_DIM,
     L_ERR,
@@ -23,25 +32,39 @@ from deeparche.product.orch.actions.base import (
     L_WARN,
     CommandContext,
 )
-from deeparche.core.command_grammar import CommandResult, has_unclosed_quote, tokenize
-
-_USAGE = (
-    "用法：/cleanup status | "
-    "preview <media|tool_results|all> <before_current|older_than:N> | "
-    "apply <media|tool_results|all> <before_current|older_than:N> | "
-    "restore <op-id>"
-)
-
-_CATEGORIES = {"media", "tool_results"}
 
 
-def _parse_categories(token: str) -> tuple[str, ...]:
+def _manual_categories(ctx: CommandContext) -> tuple[str, ...]:
+    """当前手动白名单（无 cleanup settings 时为空——由调用方可见报错）。"""
+    context = getattr(ctx, "context", None)
+    settings = getattr(context, "cleanup_settings", None)
+    if settings is None:
+        return ()
+    return tuple(settings.manual_categories)
+
+
+def _usage(ctx: CommandContext) -> str:
+    """USAGE 按当前 `manual_categories` 动态显示（PLAN-000429）。"""
+    manual = _manual_categories(ctx)
+    if manual:
+        cats = "<" + "|".join((*manual, "all")) + ">"
+        body = (f"preview {cats} <before_current|older_than:N> | "
+                f"apply {cats} <before_current|older_than:N>")
+    else:
+        body = ("preview/apply 未启用（[context.cleanup].manual_categories "
+                "为空——未启用手动类别）")
+    return f"用法：/cleanup status | {body} | restore <op-id>"
+
+
+def _parse_categories(ctx: CommandContext,
+                      token: str) -> tuple[str, ...]:
+    """解析类别；`all` 展开为**当前** manual_categories（不并集能力全集）。"""
     text = str(token or "").strip().lower()
     if text == "all":
-        return ("media", "tool_results")
-    if text not in _CATEGORIES:
+        return _manual_categories(ctx)
+    if text not in CATEGORIES:
         raise ValueError(
-            f"未知清理类别：{token!r}（只能是 media / tool_results / all）")
+            f"未知清理类别：{token!r}（只能是 {' / '.join(CATEGORIES)} / all）")
     return (text,)
 
 
@@ -78,7 +101,8 @@ def _emit_status(ctx: CommandContext, *, ids_only: bool = False) -> CommandResul
     ctx.emit(
         "  清理开关: " + ("enabled" if status.get("enabled") else "disabled")
         + "（[context.cleanup].enabled）", L_INFO)
-    _manual = ", ".join(status.get("manual_categories") or []) or "（空）"
+    _manual = (", ".join(status.get("manual_categories") or [])
+               or "（未启用手动类别）")
     ctx.emit("  手动类别: " + _manual, L_DIM)
     ctx.emit(
         "  自动模式: " + str(status.get("auto_mode"))
@@ -160,14 +184,14 @@ def cmd_cleanup(ctx: CommandContext, arg: str) -> CommandResult:
     if not parts or parts[0].lower() == "status":
         extra = parts[1:] if parts else []
         if any(v != "--ids" for v in extra):
-            ctx.emit(_USAGE, L_ERR)
+            ctx.emit(_usage(ctx), L_ERR)
             return CommandResult.user_error("unexpected_argument", "")
         return _emit_status(ctx, ids_only=("--ids" in extra))
 
     sub = parts[0].lower()
     if sub == "restore":
         if len(parts) != 2:
-            ctx.emit(_USAGE, L_ERR)
+            ctx.emit(_usage(ctx), L_ERR)
             return CommandResult.user_error("missing_value", "")
         context = getattr(ctx, "context", None)
         if context is None or not hasattr(context, "cleanup_restore"):
@@ -182,18 +206,23 @@ def cmd_cleanup(ctx: CommandContext, arg: str) -> CommandResult:
         return CommandResult.ok_result()
 
     if sub not in ("preview", "apply"):
-        ctx.emit(_USAGE, L_ERR)
+        ctx.emit(_usage(ctx), L_ERR)
         return CommandResult.user_error("unknown_subcommand", "")
     if len(parts) != 3:
-        ctx.emit(_USAGE, L_ERR)
+        ctx.emit(_usage(ctx), L_ERR)
         return CommandResult.user_error("missing_value", "")
     try:
-        categories = _parse_categories(parts[1])
+        categories = _parse_categories(ctx, parts[1])
         scope, older = _parse_scope(parts[2])
     except ValueError as exc:
         ctx.emit(f"  {exc}", L_ERR)
         return CommandResult.user_error("invalid_argument", "")
     if not _manual_allowed(ctx, categories):
+        return CommandResult.user_error("disallowed", "")
+    if not categories:
+        ctx.emit(
+            "  [context.cleanup].manual_categories 为空——未启用手动类别；"
+            "显式配置类别后才能执行 /cleanup", L_ERR)
         return CommandResult.user_error("disallowed", "")
     context = getattr(ctx, "context", None)
     if context is None or not hasattr(context, "cleanup_plan"):

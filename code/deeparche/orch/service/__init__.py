@@ -16,6 +16,7 @@ from deeparche.orch.service.events import (
     TYPE_ERROR,
     TYPE_REASONING,
     TYPE_REASONING_END,
+    TYPE_STEP_READY,
     TYPE_TEXT,
     TYPE_TOOL_CALL,
     TYPE_TOOL_RESULT,
@@ -40,6 +41,7 @@ __all__ = [
     "TYPE_ERROR",
     "TYPE_WARN",
     "TYPE_TOOL_RESULT_REWRITE",
+    "TYPE_STEP_READY",
     # stream
     "StreamSession",
     # log（实现单源 orch/log.py）

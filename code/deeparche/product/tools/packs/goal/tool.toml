@@ -15,6 +15,6 @@ prefix = false
 tools = ["goal_set", "goal_status", "goal_update", "goal_pause", "goal_resume", "goal_done", "tools_audit"]
 commands = ["/goal"]
 config_requires = []
-description = "会话级目标状态机：建立/查看/暂停/唤醒/结项/修改目标，并**自动执行治理闸门**（轮次上限、成本上限、连续无进展 ⇒ 越界即暂停）。预算是用户经 /goal 命令给的上限，模型不能自行放宽；唤醒同样由用户驱动；用户可 `/goal lock` 锁定目标——此后模型不得修改/变更/关闭（暂停与推进不受限）。状态属本会话（/sessions resume 恢复、/fork 复制、/new 无目标）。"
+description = "会话级目标状态机：建立/查看/暂停/唤醒/结项/修改目标，并**自动执行治理闸门**（轮次上限、成本上限、连续无进展 ⇒ 越界即暂停）。预算是用户经 /goal 命令给的上限，模型不能自行放宽；唤醒同样由用户驱动；用户可 `/goal lock` 锁定目标——此后模型不得修改/变更/关闭（暂停与推进不受限）。状态属本会话（/sessions resume 恢复、/sessions fork 复制、/new 无目标）。"
 entry = "entry.py:register"
 enabled = true

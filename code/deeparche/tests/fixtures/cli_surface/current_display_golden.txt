@@ -1,0 +1,103 @@
+## density=quiet width=160 color=False
+DeepArche 0.50.7 · session <SESSION_ID> · compatible
+
+## density=normal width=160 color=False
+DeepArche 0.50.7                                                                                                               session <SESSION_ID> · compatible
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+RUNTIME
+  Model        current_fake/current-fake-model
+  Capabilities text · image · ctx 262144 · out 8192
+  Effective requestmax_tokens=8192 · thinking=high
+  Endpoint     https://fake.invalid/v1
+  Thinking     on (high)                          Pricing  精确（deepseek）
+  Agent        code · 编程 Agent 主提示词——适用于代码开发、调试、重构、脚本编写、工程交付场景 Prompt   system
+  Subagents    builder, code                      Limits   conc ≤∞ · total ≤∞
+  Approval     auto → bus（非 TTY，走跨主体总线）（来源=default）
+  Protocol     compatible                         Verbose  off
+
+SANDBOX
+  Mode         passthrough
+
+WORKSPACE
+  Path         <WORKDIR>
+
+CONFIG
+  Priority     local > user · highest existing wins
+  local        active   <WORKDIR>\.deeparche
+  user         inactive <HOME>\.deeparche
+  Trusted      local config ✓ · permission — · .env ✓
+               user  config ✓ · permission — · .env —
+
+CAPABILITIES
+  Tools        50 registered · /tools
+  Skills       0 discovered · /skills
+  Commands     45 · /help
+
+CACHE
+  System       prefix byte-stable
+  Compaction   soft 0.5 · hard 0.8 · force 0.9 · tail 0 · turns 2
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Enter submit · Esc+Enter newline · Shift+Enter (WT CSI-u) · paste image auto-injected
+/help commands · /q quit
+
+## density=verbose width=160 color=False
+DeepArche 0.50.7                                                                                                               session <SESSION_ID> · compatible
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+RUNTIME
+  Model        current_fake/current-fake-model
+  Capabilities text · image · ctx 262144 · out 8192
+  Effective requestmax_tokens=8192 · thinking=high
+  Endpoint     https://fake.invalid/v1
+  Thinking     on (high)                          Pricing  精确（deepseek）
+  Agent        code · 编程 Agent 主提示词——适用于代码开发、调试、重构、脚本编写、工程交付场景 Prompt   system
+  Subagents    builder, code                      Limits   conc ≤∞ · total ≤∞
+  Approval     auto → bus（非 TTY，走跨主体总线）（来源=default）
+  Protocol     compatible                         Verbose  off
+
+SANDBOX
+  Mode         passthrough
+
+WORKSPACE
+  Path         <WORKDIR>
+
+CONFIG
+  Priority     local > user · highest existing wins
+  local        active   <WORKDIR>\.deeparche
+  user         inactive <HOME>\.deeparche
+  Trusted      local config ✓ · permission — · .env ✓
+               user  config ✓ · permission — · .env —
+
+CAPABILITIES
+  Tools        50 registered · /tools
+  Skills       0 discovered · /skills
+  Commands     45 · /help
+
+TOOLS
+  code_index            config_info           feishu_send           feishu_send_media     feishu_targets        file_edit             file_glob
+  file_grep             file_read             file_write            goal_done             goal_pause            goal_resume           goal_set
+  goal_status           goal_update           hot_reload            mcp_changes           mcp_list              mcp_restart           model_info
+  persistent_add        persistent_list       persistent_remove     process_output        process_start         process_status        process_stop
+  recall                repo_map              shell_execute         shell_manual          skill_changes         skill_count           skill_get
+  skill_list            skill_search          subagent              subagent_cancel       subagent_cancel_all   subagent_list         subagent_session
+  subagent_status       subagent_steer        subagent_wait         todo                  tools_audit           webfetch              webfetch_mutate
+  workspace_scaffold
+
+COMMANDS
+  /agent             /approval          /auth              /cancel            /cd                /checkpoint        /checkpoints       /cleanup
+  /clear             /code_index        /compact           /config            /cost              /cost-display      /decide            /diff
+  /display           /exit              /feishu            /goal              /help              /max-turns         /mcp               /model
+  /name              /new               /notices           /pending           /persistent        /provider          /pwd               /q
+  /quit              /reload            /sandbox           /save              /sessions          /skills            /subagent-cancel   /t
+  /thinking          /todo              /tools             /verbose           /workspace
+
+CACHE
+  System       prefix byte-stable
+  Compaction   soft 0.5 · hard 0.8 · force 0.9 · tail 0 · turns 2
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Enter submit · Esc+Enter newline · Shift+Enter (WT CSI-u) · paste image auto-injected
+/help commands · /q quit
+

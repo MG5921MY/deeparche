@@ -30,6 +30,7 @@ NO_JUDGE_FIELDS: dict[str, str] = {
     "spec": "供应商对象，用户面持有者（H5），组件层无镜像",
     "sampling": "传给 rebuild_llm 的入参，无组件层镜像",
     "restored": "过程标记（是否按保存模型重建），非状态",
+    "fallback_reason": "恢复失败可见原因（会话快照诊断文本），非组件派生状态",
     "notes": "可见提示文本，非状态",
 }
 

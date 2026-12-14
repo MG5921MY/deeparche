@@ -15,7 +15,6 @@
       "/cost-display",
       "/decide",
       "/diff",
-      "/fork",
       "/help",
       "/max-turns",
       "/model",
@@ -26,7 +25,6 @@
       "/provider",
       "/pwd",
       "/reload",
-      "/revert",
       "/sandbox",
       "/save",
       "/sessions",
@@ -101,10 +99,6 @@
       "layer": "package",
       "source": "product:feishu_notify"
     },
-    "/fork": {
-      "layer": "always_on",
-      "source": "product:commands"
-    },
     "/goal": {
       "layer": "package",
       "source": "product:goal"
@@ -154,10 +148,6 @@
       "source": "product:commands"
     },
     "/reload": {
-      "layer": "always_on",
-      "source": "product:commands"
-    },
-    "/revert": {
       "layer": "always_on",
       "source": "product:commands"
     },
@@ -307,7 +297,6 @@
         "/decide",
         "/diff",
         "/feishu",
-        "/fork",
         "/goal",
         "/help",
         "/max-turns",
@@ -320,7 +309,6 @@
         "/provider",
         "/pwd",
         "/reload",
-        "/revert",
         "/sandbox",
         "/save",
         "/sessions",
@@ -415,7 +403,6 @@
         "/decide",
         "/diff",
         "/feishu",
-        "/fork",
         "/goal",
         "/help",
         "/max-turns",
@@ -429,7 +416,6 @@
         "/provider",
         "/pwd",
         "/reload",
-        "/revert",
         "/sandbox",
         "/save",
         "/sessions",
@@ -522,7 +508,6 @@
         "/decide",
         "/diff",
         "/feishu",
-        "/fork",
         "/goal",
         "/help",
         "/max-turns",
@@ -536,7 +521,6 @@
         "/provider",
         "/pwd",
         "/reload",
-        "/revert",
         "/sandbox",
         "/save",
         "/sessions",
@@ -629,7 +613,6 @@
         "/decide",
         "/diff",
         "/feishu",
-        "/fork",
         "/goal",
         "/help",
         "/max-turns",
@@ -642,7 +625,6 @@
         "/provider",
         "/pwd",
         "/reload",
-        "/revert",
         "/sandbox",
         "/save",
         "/sessions",
@@ -740,7 +722,6 @@
         "/decide",
         "/diff",
         "/feishu",
-        "/fork",
         "/goal",
         "/help",
         "/max-turns",
@@ -754,7 +735,6 @@
         "/provider",
         "/pwd",
         "/reload",
-        "/revert",
         "/sandbox",
         "/save",
         "/sessions",

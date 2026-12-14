@@ -38,7 +38,8 @@ _ALLOWED_PROJECT_ARGS = {
     "current_events(ctx)": None,          # 任意生产文件：当前 Context 窗口
     "_ctx.events": {"orch/runtime.py"},   # 平台 runtime：当前 Context
     "evs": {"orch/session.py"},           # _load_unbounded：显式 UNBOUNDED
-    "events": {"product/orch/revert.py"}, # 无 journal 的当前 Context 内存路径
+    "events": {"product/orch/revert.py",
+               "product/orch/session_branch.py"},  # 当前 Context 内存/新分支路径
 }
 
 

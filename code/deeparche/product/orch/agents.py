@@ -587,6 +587,36 @@ def agent_options(presets: dict[str, AgentPreset]) -> list[tuple[str, str]]:
     return options
 
 
+def discover_agent_options(work_dir: str,
+                           toml_config: dict | None = None
+                           ) -> list[tuple[str, str]]:
+    """live 发现 /agent 候选（settings + discovery + options 单源）。
+
+    每次调用重新扫描已配置目录（目录内 agent 文件增删/改名即时反映）；
+    不读 AgentCatalog 运行期快照 / caps，不 refresh、不写盘、不改 active。
+    `[agents].directories` 只作扫描根（当前会话配置快照）：修改它本身
+    需重启/重装配后生效——本函数不重新 load deeparche.toml。
+
+    Args:
+        work_dir: 工作目录（默认锚定/相对声明目录的解析基准）
+        toml_config: 当前会话配置快照（None = 空配置——只走默认锚定）
+
+    Returns:
+        agent_options 同构候选（name, description）
+    """
+    from deeparche.product.orch.config_compose import (
+        resolve_agent_directory_settings,
+    )
+
+    settings = resolve_agent_directory_settings(toml_config or {})
+    presets = discover_presets(
+        work_dir,
+        extra_dirs=list(settings.values),
+        include_defaults=settings.include_defaults,
+    )
+    return agent_options(presets)
+
+
 def preset_to_subagent_config(preset: AgentPreset):
     """预设 → 子代理配置（D16：**仅 mode="all" 可作子代理**）。
 

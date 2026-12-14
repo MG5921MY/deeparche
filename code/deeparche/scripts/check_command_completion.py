@@ -132,9 +132,10 @@ def build_command_registry(wd: str) -> tuple[ToolRegistry, list[str]]:
 
 
 #: 真实默认命令面（F24A：全局 /tools /notices + 40；P2b：/reload always-on ⇒ 42；
-#: 2026-12-01 `/revert-undo` 并入 `/revert undo` ⇒ 42；
-#: 删除 `/agent-new` ⇒ 41）
-DEFAULT_COMMANDS = 41
+#: 2026-12-01 `/sessions revert-undo` 并入 `/sessions revert undo` ⇒ 42；
+#: 删除 `/agent-new` ⇒ 41；
+#: 2026-12-06 PLAN-000399 `/fork` `/revert` 并入 `/sessions` ⇒ 39）
+DEFAULT_COMMANDS = 39
 
 
 def _build_completer(reg: ToolRegistry) -> DeepArcheCompleter:
@@ -203,6 +204,7 @@ def _mock_view(reg: ToolRegistry) -> CompletionView:
         "agents": [("build", "内置")],
         "efforts": ["low", "high"],
         "checkpoint": {"points": [{"label": "v1"}], "revert_stack": [1, 2]},
+        "event_ids": [("evt-check0001", "evt-chec user hi", "seq 1 · user")],
         "subagent_tasks": ["bg-1"],
         "display_modes": ["compact", "normal", "verbose"],
         "mcp_servers": [{"name": "mock-server", "tools": 1}],
@@ -310,24 +312,36 @@ def main(argv: list[str]) -> int:
                                     LOCAL_SPECS.values())
         return [value for value, _label, _footer in result.rows]
 
-    # `/revert` 层级补全：固定顺序 + target 数字在 labels 前 + 旧 flag 零候选。
+    # `/sessions revert|fork` 补全：scope-first 顺序 + 轮数/标签/undo/event。
     for text, expected_order in (
-            ("/revert ", ["both", "context", "files", "undo", "status"]),
-            ("/revert both ", ["1", "2", "3", "4", "5", "v1"]),
-            ("/revert context ", ["1", "2", "3", "4", "5", "v1"]),
-            ("/revert files ", ["1", "2", "3", "4", "5", "v1"]),
-            ("/revert undo ", ["1", "2"]),
-            ("/revert status ", []),
+            ("/sessions revert ",
+             ["status", "undo", "context", "both", "files"]),
+            ("/sessions revert context ",
+             ["event", "turn", "checkpoint"]),
+            ("/sessions revert both ", ["event", "turn", "checkpoint"]),
+            ("/sessions revert files ", ["event", "turn", "checkpoint"]),
+            ("/sessions revert context turn ", ["1", "2", "3", "4", "5"]),
+            ("/sessions revert both turn ", ["1", "2", "3", "4", "5"]),
+            ("/sessions revert files checkpoint ", ["v1"]),
+            ("/sessions revert context event ", ["evt-check0001"]),
+            ("/sessions revert undo ", ["1", "2", "all"]),
+            ("/sessions revert status ", []),
+            ("/sessions fork ", ["event"]),
+            ("/sessions fork event ", ["evt-check0001"]),
     ):
         got = _completion_values(text)
         if got != expected_order:
             problems.append(
-                f"[revert 顺序] {text!r} → {got}，期望 {expected_order}")
-    for text in ("/revert --", "/revert --context-only ",
-                 "/revert --files-only ", "/revert both --"):
+                f"[sessions revert 顺序] {text!r} → {got}，"
+                f"期望 {expected_order}")
+    # 旧顺序（目标在 scope 前）不再有候选（零兼容）。
+    for text in ("/revert ", "/revert both 1", "/sessions revert --",
+                 "/sessions revert event ", "/sessions revert turn 1 ",
+                 "/sessions revert checkpoint "):
         got = _completion_values(text)
-        if any(v.startswith("--") for v in got):
-            problems.append(f"[revert 旧 flag] {text!r} → {got}（应为零候选）")
+        if got:
+            problems.append(
+                f"[revert 旧语法] {text!r} → {got}（应为零候选）")
 
     # F24A：checker 必须覆盖真实默认命令面，而不是业务命令子集。
     default_names = {name for name, _s, _n in rows}

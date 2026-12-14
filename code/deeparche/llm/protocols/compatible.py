@@ -101,8 +101,9 @@ def _chat_compatible(adapter, messages, tools, capabilities=None,
     return content, tool_calls, usage, reasoning, finish_reason
 
 def _stream_compatible(adapter, messages, tools, capabilities=None, response_format=None,
-                       *, timeout: float | None = None):
-    client = adapter._stream_client(timeout)
+                       *, timeout: float | None = None,
+                       max_retries: int | None = None):
+    client = adapter._stream_client(timeout, max_retries=max_retries)
     # R2 2026-09-16：请求 kwargs 经公共构建（与 _chat_compatible 同源——
     # 差异仅 stream=True + stream_options）
     kwargs = adapter._kwargs_compatible(messages, tools, capabilities,
@@ -181,9 +182,10 @@ class CompatibleStrategy:
 
     @staticmethod
     def stream(adapter, messages, tools=None, capabilities=None, response_format=None,
-               *, reasoning=(), timeout=None):
+               *, reasoning=(), timeout=None, max_retries=None):
         return _stream_compatible(adapter, messages, tools, capabilities,
-                                  response_format, timeout=timeout)
+                                  response_format, timeout=timeout,
+                                  max_retries=max_retries)
 
     @staticmethod
     def text_block(adapter, text):

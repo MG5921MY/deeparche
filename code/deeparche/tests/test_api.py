@@ -30,6 +30,7 @@ from deeparche.orch.service import (
     TYPE_ERROR,
     TYPE_REASONING,
     TYPE_REASONING_END,
+    TYPE_STEP_READY,
     TYPE_TEXT,
     TYPE_TOOL_CALL,
     TYPE_TOOL_RESULT,
@@ -48,12 +49,35 @@ def test_display_event_protocol():
     assert ev.type == TYPE_TEXT and ev.delta == "你好" and ev.first_chunk is True
     # 类型常量齐备
     for t in (TYPE_REASONING, TYPE_TEXT, TYPE_TOOL_CALL, TYPE_TOOL_RESULT,
-              TYPE_DONE, TYPE_ERROR):
+              TYPE_DONE, TYPE_ERROR, TYPE_STEP_READY):
         assert isinstance(t, str) and t
     # extra 预留扩展
     ev2 = DisplayEvent(type=TYPE_DONE, content="x", extra={"finish_reason": "length"})
     assert ev2.extra["finish_reason"] == "length"
     print("✅ DisplayEvent 协议（类型常量 + 字段 + extra）")
+
+
+def test_stream_step_ready_display_event():
+    """G1-G6：step_ready 转换 → DisplayEvent（不返回 []；无 cost/pricing）。"""
+    usage = Usage(input_tokens=7, output_tokens=3, calls=1)
+    loop = FakeLoop([
+        StreamEvent(type="step_ready", usage=usage, extra={
+            "step_id": "evt-1:0", "step_index": 0,
+            "assistant_event_id": "evt-1", "turn_id": None}),
+        StreamEvent(type="done", content="ok", usage=usage),
+    ])
+    ss = StreamSession(loop, "hi")
+    evs = list(ss)
+    steps = [e for e in evs if e.type == TYPE_STEP_READY]
+    assert len(steps) == 1, [e.type for e in evs]
+    ev = steps[0]
+    assert ev.step_id == "evt-1:0" and ev.step_index == 0
+    assert ev.assistant_event_id == "evt-1"
+    assert ev.turn_id is None
+    assert ev.usage is usage
+    assert ev.cost is None, "step_ready 不得携带成本投影"
+    assert evs[-1].type == TYPE_DONE
+    print("✅ step_ready → DisplayEvent（引用字段 + 单次 usage；无 cost）")
 
 
 # ============================================================
@@ -120,13 +144,14 @@ def test_stream_reasoning_to_text():
 
 
 def test_stream_tool_flow():
-    """tool_call/tool_result：reasoning_end + 消息收集 + elapsed 计时。"""
+    """tool_call/tool_result：reasoning_end + 消息收集 + 统一 duration_ms。"""
     loop = FakeLoop([
         StreamEvent(type="reasoning", delta="想"),
         StreamEvent(type="tool_call", tool_name="file_read",
                     tool_arguments={"path": "a.py"}, tool_call_id="t1"),
         StreamEvent(type="tool_result", tool_name="file_read",
-                    tool_call_id="t1", tool_result="内容", tool_status="ok"),
+                    tool_call_id="t1", tool_result="内容", tool_status="ok",
+                    duration_ms=12),
     ])
     ss = StreamSession(loop, "hi")
     evs = list(ss)
@@ -135,7 +160,8 @@ def test_stream_tool_flow():
     assert evs[2].type == TYPE_TOOL_CALL
     assert evs[2].tool_call_id == "t1"
     assert evs[3].type == TYPE_TOOL_RESULT
-    assert evs[3].tool_status == "ok" and evs[3].elapsed >= 0
+    assert evs[3].tool_status == "ok" and evs[3].duration_ms == 12
+    assert not hasattr(evs[3], "elapsed"), "不得保留旧端到端 elapsed"
     # 消息收集（tool 消息 + assistant tool_call 带 reasoning）
     entries = ss.log.to_list()
     assert entries[0]["role"] == "assistant" and entries[0]["tool_calls"]
@@ -467,22 +493,27 @@ def test_command_registry():
     # 2026-11-30 S4：独立 /resume 命令移除（/sessions 唯一命名空间）⇒ 32
     # 2026-12-01：/revert-undo 并入 /revert undo ⇒ 31；删除 /agent-new ⇒ 30
     # 2026-12-02 P4：/reload 收编为全局 always-on 业务命令 ⇒ 31
-    assert len(names) == 31, f"业务命令应 31 个（实际 {len(names)}）"
-    for n in ("/help", "/approval", "/workspace", "/agent", "/revert",
+    # 2026-12-06 PLAN-000399：/fork /revert 并入 /sessions 命名空间 ⇒ 29
+    assert len(names) == 29, f"业务命令应 29 个（实际 {len(names)}）"
+    for n in ("/help", "/approval", "/workspace", "/agent",
               "/sessions", "/save", "/provider", "/model", "/thinking",
-              "/checkpoint", "/checkpoints", "/fork",
+              "/checkpoint", "/checkpoints",
               "/diff", "/cost", "/max-turns", "/name",
               "/compact", "/config", "/reload"):
         assert n in names, f"缺命令 {n}"
     assert "/persistent" not in names, "迁出命令不应在 api 业务命令"
     assert "/subagent-cancel" not in names, "迁出命令不应在 api 业务命令"
     assert "/resume" not in names, "独立 /resume 命令已移除（/sessions 唯一命名空间）"
-    assert "/revert-undo" not in names, "旧 /revert-undo 已移除（/revert undo）"
+    assert "/fork" not in names, "旧 /fork 已移除（/sessions fork）"
+    assert "/revert" not in names, "旧 /revert 已移除（/sessions revert）"
+    assert "/revert-undo" not in names, "旧 /revert-undo 已移除（/sessions revert undo）"
     assert "/agent-new" not in names, "旧 /agent-new 已移除（入口 /agent builder）"
     assert reg.find_command("/agent-new") is None, "旧命令必须 unknown_command"
     # 查找（参数剥离 + 大小写不敏感）
-    assert reg.find_command("/revert undo 2").name == "/revert"
-    assert reg.find_command("/revert both 1").name == "/revert"
+    assert reg.find_command("/sessions revert undo 2").name == "/sessions"
+    assert reg.find_command("/sessions revert both turn 1").name == "/sessions"
+    assert reg.find_command("/fork") is None
+    assert reg.find_command("/revert") is None
     assert reg.find_command("/不存在") is None
     # 幂等替换（重复注册不抛错——新定义生效——防重复装配/热重载）
     from deeparche.core.tools import CommandDef
@@ -909,6 +940,7 @@ def test_command_new_confirm_on_history():
 if __name__ == "__main__":
     tests = [
         test_display_event_protocol,
+        test_stream_step_ready_display_event,
         test_session_log_structure,
         test_stream_reasoning_to_text,
         test_stream_tool_flow,

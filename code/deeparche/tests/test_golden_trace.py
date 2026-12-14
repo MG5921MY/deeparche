@@ -340,7 +340,9 @@ def test_g4_thinking_signature_sidecar():
 
 
 _EXPECTED = {
-    "G1": {"events": "c752687e17082245be1627428c8d23eba78778f14ec016473ae0c28128bca4da",
+    # G1/G3 events 哈希随 2026-12-13 step_ready 事件扩展更新（assistant
+    # durable 后新增引用事件）；messages/render 逐字节不变。
+    "G1": {"events": "6c39f800808bf22fca8cea6ba9c8827e1407b48c39fbed68a8c12d2491965a6a",
            "messages": "93129445967fa64a445c2ee883dd5fc8ca6d3f51002ddca9a6db5c7217a74cf0",
            "render": "bbbbd0542f35bd193ab45fde9c1ec2edb40f7c0aa98ef53cd77308ef48eb393d"},
     "G2": {"result": "26c1520e343b045412dd0e4fbc6e0dcad2dcaaed4bc5289bf91a8db8d57be08f",
@@ -351,7 +353,7 @@ _EXPECTED = {
     "G4": {"messages": "b3d9cedc82f875caa884d214fe2441050c84682cb08299c6c76f23f092fc0718",
            "reasoning": "d94d7fc506dd90d6f6a9c90d8a94b7abbfb9d3681afcce30c02321ae8d8fa49b",
            "claude_wire": "af6e25904a226aa96cec6d1aaa5fc57fd9b0897b25cfc2a7e4167a5e17970593"},
-    "G3": {"events": "f1bbaa91cfa593d97f7fbec598e8c9d0990258095dfcf3c051236964064a3f0d",
+    "G3": {"events": "82ef04b5425b8d57a80ce169f6fef9ee723c807c28352347baa1ca6b47772fdd",
            "messages": "f2fc7ba163b7649336178daa576f37ae066f11d8f914d7d899d2be291c1ef841",
            "render": "3692c57324a2dba1d557ad725b316726611e2f949433d1778517a58c59440de0"},
 }

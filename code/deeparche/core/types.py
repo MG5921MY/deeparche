@@ -125,6 +125,9 @@ class StreamEvent:
     tool_arguments: dict | None = None
     tool_result: str | None = None
     tool_status: str | None = None  # "ok" | "error"
+    # 统一工具执行耗时（执行边界唯一测量——毫秒；未实际执行 = None）。
+    # 展示/审计旁路：不进入模型消息字节。
+    duration_ms: int | None = None
     # 结构化工具错误码（2026-08-14 dsh 借鉴 ①——core/errors.py 单源四码）：
     # 机器路由旁路——不进模型消息字节（缓存红线）；消费方 = 展示层标签 /
     # 落库审计。tool_result 事件专用。

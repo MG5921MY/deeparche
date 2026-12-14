@@ -7,7 +7,8 @@ deeparche.product —— 产品层（第一个产品：我们的 harness/CLI）�
 - 平台零约定、不得反向依赖本包（守卫见 scripts/check_dependencies.py）。
 
 子域：product/orch（产品编排）→ product/api（产品服务契约）→
-product/host（进程组合根）→ product/cli（展示）。
+product/host（低层运行时宿主）→ product/process（进程组合根）→
+product/cli（展示）。
 
 公共面（第三方经本包或顶层 `deeparche` 均可取得）：
 - 配置：load_config / RuntimeConfig / user_config_dir / find_user_config /

@@ -1,4 +1,4 @@
-"""单会话输入队列（批4 2026-09-22——产品/服务面；不进 core 六件事）。
+"""当前会话输入队列（批4 2026-09-22——产品/服务面；PLAN-000417：会话拥有队列，切换关闭旧队列/新会话新空队列；不进 core 六件事）。
 
 定位：**人类/前端输入的唯一业务入口**（路径单一）。队列只做"通道 + 串行策略"
 ——业务动作由消费方注入的 handlers 执行（**禁止**队列内复制业务/装配/审批）。
@@ -54,6 +54,50 @@ def payload_text(payload: dict | None) -> str:
     """
     payload = payload or {}
     return str(payload.get("text") or payload.get("task") or "")
+
+
+#: payload 单源投影辅助（`QueueItemInfo` 附件/媒体摘要）。
+def _payload_value(row: Any, key: str) -> Any:
+    if isinstance(row, dict):
+        return row.get(key)
+    return getattr(row, key, None)
+
+
+def attachment_summaries(payload: dict | None) -> tuple[dict, ...]:
+    """payload `attachments` → 只读摘要（不暴露 workspace 路径/内部对象）。"""
+    raw = (payload or {}).get("attachments")
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    out: list[dict] = []
+    for row in raw:
+        attachment_id = str(_payload_value(row, "attachment_id") or "")
+        if not attachment_id:
+            continue
+        size = _payload_value(row, "size_bytes")
+        out.append({
+            "attachment_id": attachment_id,
+            "display_name": str(_payload_value(row, "display_name") or ""),
+            "media_type": str(_payload_value(row, "media_type") or ""),
+            "size_bytes": (int(size) if isinstance(size, int)
+                           and not isinstance(size, bool) else 0),
+            "status": str(_payload_value(row, "status") or ""),
+        })
+    return tuple(out)
+
+
+def media_part_summaries(payload: dict | None) -> tuple[dict, ...]:
+    """payload `media_parts` → 只读摘要（type/mime；不含 base64/路径）。"""
+    raw = (payload or {}).get("media_parts")
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    out: list[dict] = []
+    for part in raw:
+        out.append({
+            "type": str(_payload_value(part, "type") or ""),
+            "mime_type": str(_payload_value(part, "mime_type") or ""),
+        })
+    return tuple(out)
+
 _COMPLETED_KEEP = 64  # 完成条目保留数（process_until 查询窗口——有界）
 
 
@@ -109,8 +153,50 @@ class _Item:
     payload: dict
     source: str
     enqueued_at: float = field(default_factory=time.time)
+    ts: str = ""
     result: Any = None
     error: str | None = None
+
+@dataclass
+class ClaimResult:
+    """指定队首条目的原子认领结果（`InputQueue.claim_head`）。
+
+    accepted=True：条目已从 pending 原子弹出并置 in_flight（**同一 `_lock`**）；
+    调用方必须且只能经 `process_claimed` 完成它（finally 清 in_flight/写
+    completed/审计/释放单消费者锁）。accepted=False：`reason` ∈
+    {"in_flight", "not_head", "missing", "consumer_busy"}——队列未被消费
+    （**不消费任何其他条目**）。
+    """
+
+    accepted: bool
+    item_id: str = ""
+    kind: str = ""
+    text: str = ""
+    source: str = ""
+    enqueued_at: float = 0.0
+    ts: str = ""
+    reason: str = ""
+    error: str = ""
+    _item: "_Item | None" = field(default=None, repr=False, compare=False)
+    _done: bool = field(default=False, repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class ItemResult:
+    """`process_item` 结果（原子认领 + 执行；不消费非目标条目）。
+
+    accepted=False：未受理（reason/error 可见）；accepted=True 且 error=""
+    = handler 正常完成；accepted=True 且 error 非空 = handler 抛错（已记录）。
+    """
+
+    accepted: bool
+    item_id: str = ""
+    kind: str = ""
+    ts: str = ""
+    result: Any = None
+    error: str = ""
+    reason: str = ""
+
 class InputQueue:
     """单会话输入队列（线程安全——业务 FIFO + 控制即时派发）。
 
@@ -136,6 +222,8 @@ class InputQueue:
         self._completed: deque = deque(maxlen=_COMPLETED_KEEP)
         self._inflight: _Item | None = None
         self._seq = 0
+        # 关闭 = 会话所有权已转移：pending 丢弃、in_flight 仍由执行层完成。
+        self._closed = False
 
     # ------------------------------------------------------------------
     # 入队（唯一业务入口）
@@ -165,11 +253,23 @@ class InputQueue:
         payload = dict(payload or {})
         source = str(source).strip()
 
+        with self._lock:
+            if self._closed:
+                return EnqueueResult(
+                    False, "输入队列已关闭（会话已切换——输入不进入旧会话）")
+
         # 0.26.1（S1b 语义修正）：user_text 入队即打 ts（**发送/入队时刻**——
         # 用户消息 ts 单源）。调用方可预置（展示面事件需先于消费取值）；
         # **已有一律不覆盖**（setdefault——与 stamp_message 同纪律）。
         if kind == KIND_USER_TEXT:
             payload.setdefault("ts", utc_now_iso())
+        # R2（PLAN-000416 §12）：条目自身保留受理时刻 ts——user_text 用 payload
+        # 单源（已有值不覆盖）；command 不注入 payload，但条目同样有真实 ts
+        # （queue.get/list_items/drive.accepted 不得用空字符串冒充）。
+        if kind == KIND_USER_TEXT:
+            item_ts = str(payload.get("ts") or "") or utc_now_iso()
+        else:
+            item_ts = utc_now_iso()
 
         if kind in CONTROL_KINDS:
             # 控制消息：即时派发（进行中回合的延续——不入队；避免死锁）
@@ -185,7 +285,7 @@ class InputQueue:
                            "完成（FIFO 排队策略；超限拒绝不静默丢弃）")
             self._seq += 1
             item = _Item(item_id=f"in-{self._seq}", kind=kind,
-                         payload=payload, source=source)
+                         payload=payload, source=source, ts=item_ts)
             self._pending.append(item)
             depth = len(self._pending)
         self._emit("enqueue", {"kind": kind, "source": source,
@@ -210,6 +310,8 @@ class InputQueue:
             item: _Item | None = None
             while item is None:
                 with self._lock:
+                    if self._closed:
+                        return False
                     if self._pending:
                         item = self._pending.popleft()
                         self._inflight = item
@@ -287,6 +389,8 @@ class InputQueue:
                     if item.item_id == item_id:
                         found = item
                         break
+                closed = self._closed
+                flying = self._inflight
             if found is not None:
                 if drain:
                     # 把队列里**已入队的后续条目**跑完（续跑回合真正执行；
@@ -294,10 +398,158 @@ class InputQueue:
                     while self.process_next():
                         pass
                 return found.result
+            if closed and (flying is None or flying.item_id != item_id):
+                # 队列已关闭且目标既不在 completed 也不在 in_flight：
+                # 条目已被会话切换丢弃——不再空等（可见 None）。
+                return None
             if deadline is not None and time.time() >= deadline:
                 return None
             if not self.process_next(block=True, timeout=0.05):
                 time.sleep(0.01)
+
+    # ------------------------------------------------------------------
+    # 原子认领（turn.drive 单源——队首校验 + 置 in_flight 同一 `_lock`）
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _claim_reject(item_id: str, reason: str, error: str) -> ClaimResult:
+        return ClaimResult(False, item_id=item_id, reason=reason, error=error)
+
+    def claim_head(self, item_id: str) -> ClaimResult:
+        """原子认领 pending FIFO 队首（不消费任何非目标条目）。
+
+        在**同一把 `_lock`** 内验证"pending 队首 == item_id 且无 in_flight"，
+        通过即弹出并置 `_inflight`——从校验到在途标记之间不允许其他消费者
+        插入（`_process_lock` 非阻塞取得；已有消费者 → consumer_busy）。
+
+        Returns:
+            ClaimResult（accepted/reason/item_id/kind/ts/...）。
+            非队首/不存在/在途/消费者忙 → accepted=False + 结构化 reason；
+            pending 队列保持原状（**不消费其他条目**）。
+        """
+        needle = str(item_id or "")
+        # 先看 in_flight（另一个消费者可能在 handler 内持锁）：稳定报告
+        # "in_flight"，而不是笼统的 consumer_busy。
+        with self._lock:
+            flying = self._inflight
+        if flying is not None:
+            return self._claim_reject(
+                needle, "in_flight",
+                f"输入条目已在消费：{flying.item_id}")
+        if not self._process_lock.acquire(blocking=False):
+            return self._claim_reject(
+                needle, "consumer_busy",
+                "输入队列已有消费者在运行（单消费者——不并发消费）")
+        reject: ClaimResult | None = None
+        item: _Item | None = None
+        try:
+            with self._lock:
+                if self._closed:
+                    reject = self._claim_reject(
+                        needle, "closed",
+                        "输入队列已关闭（会话已切换）")
+                elif self._inflight is not None:
+                    reject = self._claim_reject(
+                        needle, "in_flight",
+                        f"输入条目已在消费：{self._inflight.item_id}")
+                elif not self._pending:
+                    reject = self._claim_reject(
+                        needle, "missing", "输入队列为空")
+                elif self._pending[0].item_id != needle:
+                    reject = self._claim_reject(
+                        needle, "not_head",
+                        f"只能消费 FIFO 队首（当前队首："
+                        f"{self._pending[0].item_id}）")
+                else:
+                    item = self._pending.popleft()
+                    self._inflight = item
+        except BaseException:
+            self._process_lock.release()
+            raise
+        if reject is not None or item is None:
+            self._process_lock.release()
+            return reject or self._claim_reject(
+                needle, "missing", "输入队列为空")
+        return ClaimResult(
+            True, item_id=item.item_id, kind=item.kind,
+            text=payload_text(item.payload), source=item.source,
+            enqueued_at=item.enqueued_at, ts=item.ts, _item=item)
+
+    def process_claimed(self, claim: ClaimResult, *,
+                        drain: bool = False) -> Any:
+        """执行**已原子认领**的条目（只由 `claim_head` 持有者调用）。
+
+        handler 在锁外执行（既有业务零复制）；finally 统一清 in_flight、
+        写 completed、发 consumed 审计并释放单消费者锁。`drain=True` 与
+        `process_until(drain=True)` 同语义（目标完成后继续消费到队空）。
+        """
+        item = claim._item
+        if not claim.accepted or item is None or claim._done:
+            raise ValueError("process_claimed 需要未完成的已认领结果")
+        claim._done = True
+        try:
+            # W-UI4a：消费开始审计（弹出即发）——展示层据此把「排队中」转
+            # 「执行中」；R2：携带条目真实 ts（不再用空字符串占位）。
+            self._emit("start", {
+                "kind": item.kind, "source": item.source,
+                "item_id": item.item_id,
+                "text": payload_text(item.payload),
+                "ts": item.ts})
+            handler = self._handlers.get(item.kind)
+            item.result = handler(item.payload) if handler else None
+        except Exception as exc:
+            item.error = f"{type(exc).__name__}: {exc}"
+            raise            # 既有异常语义保持（handler 各自处理策略）
+        finally:
+            with self._lock:
+                if self._inflight is item:
+                    self._inflight = None
+                self._completed.append(item)
+            self._emit("consumed", {"kind": item.kind,
+                                    "source": item.source,
+                                    "item_id": item.item_id,
+                                    "error": item.error})
+            self._process_lock.release()
+        if drain:
+            while self.process_next():
+                pass
+        return item.result
+
+    def abandon_claim(self, claim: ClaimResult) -> None:
+        """把**未执行**的认领条目归还队首（认领方 setup 失败时用；幂等）。
+
+        已执行（`process_claimed` 进入过）的认领不做任何事——完成语义单调。
+        """
+        item = claim._item
+        if not claim.accepted or item is None or claim._done:
+            return
+        claim._done = True
+        with self._lock:
+            if self._inflight is item:
+                self._inflight = None
+            self._pending.appendleft(item)
+        self._process_lock.release()
+
+    def process_item(self, item_id: str, *, drain: bool = False) -> ItemResult:
+        """原子消费指定 FIFO 队首条目（`claim_head` + `process_claimed` 单源）。
+
+        非队首/不存在/在途/消费者忙 → accepted=False + 结构化 reason，
+        **不消费其他条目**；handler 异常 → accepted=True + error（已记录）。
+        """
+        claim = self.claim_head(item_id)
+        if not claim.accepted:
+            return ItemResult(
+                False, item_id=str(item_id or ""),
+                error=claim.error, reason=claim.reason)
+        try:
+            value = self.process_claimed(claim, drain=drain)
+        except Exception as exc:
+            return ItemResult(
+                True, item_id=claim.item_id, kind=claim.kind, ts=claim.ts,
+                result=None, error=f"{type(exc).__name__}: {exc}")
+        return ItemResult(
+            True, item_id=claim.item_id, kind=claim.kind, ts=claim.ts,
+            result=value)
 
     # ------------------------------------------------------------------
     # 队列观测 / 待处理管理（W-UI4a 2026-09-26——仅 pending 业务项）
@@ -315,24 +567,26 @@ class InputQueue:
         """待消费业务条目快照（控制消息**不在列表**——即时派发不入队）。
 
         Returns:
-            [{item_id, kind, text, source, enqueued_at}, ...]（FIFO 顺序）
+            [{item_id, kind, text, source, enqueued_at, ts}, ...]（FIFO 顺序）
         """
         with self._lock:
             return [{"item_id": it.item_id, "kind": it.kind,
                      "text": payload_text(it.payload),
-                     "source": it.source, "enqueued_at": it.enqueued_at}
+                     "source": it.source, "enqueued_at": it.enqueued_at,
+                     "ts": it.ts}
                     for it in self._pending]
 
     @property
     def in_flight_item(self) -> dict | None:
-        """在途业务条目（展示面——含文本；None = 空闲）。"""
+        """在途业务条目（展示面——含文本与入队 ts；None = 空闲）。"""
         with self._lock:
             it = self._inflight
             if it is None:
                 return None
             return {"item_id": it.item_id, "kind": it.kind,
                     "text": payload_text(it.payload),
-                    "source": it.source, "enqueued_at": it.enqueued_at}
+                    "source": it.source, "enqueued_at": it.enqueued_at,
+                    "ts": it.ts}
 
     def update_text(self, item_id: str, text: str) -> bool:
         """改待消费业务条目文本（**仅 pending**；in_flight/未找到/空文本 → False）。
@@ -350,6 +604,10 @@ class InputQueue:
             for it in self._pending:
                 if it.item_id == item_id and it.kind in BUSINESS_KINDS:
                     it.payload["text"] = text
+                    # user_text 的既有 handler 读 `task`（payload_text 读
+                    # `text`）：两键同步，编辑才真正作用于待执行回合。
+                    if it.kind == KIND_USER_TEXT:
+                        it.payload["task"] = text
                     hit = it
                     break
         if hit is None:
@@ -387,6 +645,69 @@ class InputQueue:
             self._emit("queue_remove", {"item_id": it.item_id,
                                         "kind": it.kind})
         return len(removed)
+
+    def close(self, *, drop_pending: bool = True) -> int:
+        """关闭队列（会话所有权转移；幂等）。
+
+        语义（PLAN-000417 T1）：`pending` 属于旧会话——默认丢弃（不迁移）；
+        `in_flight` 条目已出队并进入执行层，**不取消、不等待**，由当前
+        执行路径自然完成。关闭后新的业务入队可见拒绝。
+
+        Returns:
+            本次丢弃的 pending 条目数（重复 close = 0）。
+        """
+        with self._lock:
+            if self._closed:
+                return 0
+            self._closed = True
+            removed = list(self._pending) if drop_pending else []
+            if drop_pending:
+                self._pending.clear()
+        for it in removed:
+            self._emit("queue_remove", {"item_id": it.item_id,
+                                        "kind": it.kind})
+        return len(removed)
+
+    @property
+    def closed(self) -> bool:
+        """队列是否已关闭（会话已切换）。"""
+        with self._lock:
+            return self._closed
+
+    # ------------------------------------------------------------------
+    # 只读投影（QueueItemInfo 单源：payload → attachments/media_parts 摘要）
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _item_projection(item: _Item) -> dict:
+        return {
+            "item_id": item.item_id,
+            "kind": item.kind,
+            "text": payload_text(item.payload),
+            "source": item.source,
+            "enqueued_at": item.enqueued_at,
+            "ts": item.ts,
+            "attachments": attachment_summaries(item.payload),
+            "media_parts": media_part_summaries(item.payload),
+        }
+
+    def list_item_projections(self) -> list[dict]:
+        """pending 条目的 canonical 只读投影（含附件/媒体摘要）。"""
+        with self._lock:
+            items = list(self._pending)
+        return [self._item_projection(it) for it in items]
+
+    def item_projection(self, item_id: str) -> dict | None:
+        """按 id 取条目投影（pending + in_flight；未找到 = None）。"""
+        needle = str(item_id or "")
+        with self._lock:
+            if self._inflight is not None \
+                    and self._inflight.item_id == needle:
+                return self._item_projection(self._inflight)
+            for it in self._pending:
+                if it.item_id == needle:
+                    return self._item_projection(it)
+        return None
 
     @property
     def depth(self) -> int:

@@ -66,6 +66,51 @@ SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "bu
 # 内置默认跳过的敏感文件（密钥/凭证——搜索不应把密钥内容带进模型上下文）
 SKIP_FILES = {".env", ".env.local", ".env.production"}
 
+# 过滤状态单源（DEC-000135——file_glob/file_grep 共用同一口径）：
+# 单行末尾状态，不主动换行、不扩成多行 warning；资源增长提醒只在默认过滤
+# 开启时出现，no_ignore 只陈述已绕过/仍生效的过滤器。
+_FILTER_STATUS_DEFAULT = (
+    "过滤=默认｜ignore/hidden/skip_dirs/skip_files 生效｜结果可能不完整"
+    "｜关闭过滤可能显著增加结果｜可 retry no_ignore=true")
+_FILTER_STATUS_DEFAULT_EMPTY = (
+    "过滤=默认｜ignore/hidden/skip_dirs/skip_files 生效｜目标可能被过滤"
+    "｜关闭过滤可能显著增加结果｜可 retry no_ignore=true")
+_FILTER_STATUS_NO_IGNORE = (
+    "过滤=no_ignore｜ignore/hidden 已绕过｜skip_dirs/skip_files 仍生效")
+
+
+def _filter_status(no_ignore: bool, *, empty: bool = False) -> str:
+    """过滤状态片段（单源：file_glob/file_grep 共用）。"""
+    if no_ignore:
+        return _FILTER_STATUS_NO_IGNORE
+    return _FILTER_STATUS_DEFAULT_EMPTY if empty else _FILTER_STATUS_DEFAULT
+
+
+def _expand_braces(pattern: str) -> list[str]:
+    """花括号展开（{a,b,c} → 多个模式——file_glob/file_grep 单源共用）。
+
+    2026-08-19 C16：此前 replace 成括号/竖线的 hack 使 {ts,tsx} 变成字面量
+    永不匹配——现为真展开——支持多个花括号组与嵌套。未闭合/无花括号保持
+    原样（无展开即单元素返回）。
+    """
+    out = [pattern]
+    while True:
+        new: list[str] = []
+        expanded = False
+        for p in out:
+            m = re.search(r"\{([^{}]*)\}", p)
+            if not m:
+                new.append(p)
+                continue
+            expanded = True
+            prefix, suffix = p[:m.start()], p[m.end():]
+            for alt in m.group(1).split(","):
+                new.append(prefix + alt + suffix)
+        out = new
+        if not expanded:
+            break
+    return out
+
 # 工作区“发现扫描”统一默认（repo_map / code_index 共用；file_read/recall 不套用）
 SCAN_SKIP_DIRS = frozenset(SKIP_DIRS | {".mypy_cache", ".pytest_cache"})
 SCAN_IGNORE_FILES = (".gitignore",)
@@ -930,28 +975,6 @@ def register_file_tools(
         except Exception as exc:
             raise ToolError(str(exc)) from exc
 
-        def _expand_braces(pattern: str) -> list[str]:
-            """花括号展开（{a,b,c} → 多个模式——2026-08-19 C16 修复：
-            此前 replace 成括号/竖线的 hack 使 {ts,tsx} 变成字面量永不
-            匹配——现为真展开——支持多个花括号组与嵌套）。"""
-            out = [pattern]
-            while True:
-                new: list[str] = []
-                expanded = False
-                for p in out:
-                    m = re.search(r"\{([^{}]*)\}", p)
-                    if not m:
-                        new.append(p)
-                        continue
-                    expanded = True
-                    prefix, suffix = p[:m.start()], p[m.end():]
-                    for alt in m.group(1).split(","):
-                        new.append(prefix + alt + suffix)
-                out = new
-                if not expanded:
-                    break
-            return out
-
         def _split_top_level(s: str) -> list[str]:
             """按最外层逗号分隔（跳过花括号组内的逗号——{a,b} 组内逗号
             不拆——2026-08-19 C16 修复：此前直接 split(",") 把 {ts,tsx}
@@ -1094,8 +1117,7 @@ def register_file_tools(
         # 普通结果与汇总视图（files_only/count_only）共用同一口径。
         case_state = ("精确" if not smart
                       else ("智能(忽略大小写)" if ignore_case else "智能(按敏感)"))
-        filter_state = ("已绕过(no_ignore)" if no_ignore
-                        else "默认(ignore+SKIP_DIRS)")
+        filter_state = _filter_status(no_ignore)
         # 汇总视图（files_only / count_only——**省 token 的形态**：按页聚合）
         if files_only or count_only:
             counts: dict[str, int] = {}
@@ -1110,7 +1132,7 @@ def register_file_tools(
             return (("\n".join(lines_out) if lines_out else "No matches found")
                     + cont
                     + f"\n[搜索 {mode}｜大小写={case_state}"
-                      f"｜过滤={filter_state}｜上限={cap_state0}"
+                      f"｜{filter_state}｜上限={cap_state0}"
                       f"｜命中={hit_state0}｜offset={page_offset}]")
         out_lines: list[str] = []
         prev_rel: str | None = None
@@ -1132,21 +1154,24 @@ def register_file_tools(
                       "——非 UTF-8 文本可在 [tools.file] text_encodings 声明其编码后重搜)")
         cap_state = str(result_cap) if result_cap else "不限"
         hit_state = f"{len(page)}" + ("+" if more else "")
-        status_line = (f"\n[搜索 大小写={case_state}｜过滤={filter_state}｜"
+        status_line = (f"\n[搜索 大小写={case_state}｜{filter_state}｜"
                        f"上限={cap_state}｜命中={hit_state}"
                        f"｜offset={page_offset}]")
         if not out_lines:
             return "No matches found" + cont + notes + status_line
         output = "\n".join(out_lines) + cont
         output += notes + status_line
+        # 状态行在末尾：head_tail 保留尾部，避免大结果/低预算时反馈被截掉
         return store_preview(output, "file_grep", dump_dir,
-                             lim.result_budget, work_dir)
+                             lim.result_budget, work_dir,
+                             preview_mode="head_tail")
 
     @registry.register(
         name="file_glob",
         description=(
-            "文件名模式匹配（内置 glob）。支持 **/*.py、src/**/*.ts 等模式；"
-            f"返回匹配文件路径（**稳定排序**），默认上限 {lim.glob_max_results} 条"
+            "文件名模式匹配（内置 glob）。支持 **/*.py、src/**/*.ts、*.{ts,tsx} "
+            "等模式（{a,b} 花括号展开；不支持逗号分隔多模式——逗号是合法"
+            f"文件名字符）；返回匹配文件路径（**稳定排序**），默认上限 {lim.glob_max_results} 条"
             "（max_results；0=不限）。默认遵守工作区 ignore 文件并跳过 "
             ".git/node_modules 等目录；需要连同被忽略的文件一起找时传 no_ignore=true"
             "（同时不跳过隐藏项；skip_dirs 仍由配置决定）。"
@@ -1154,7 +1179,7 @@ def register_file_tools(
         parameters={
             "type": "object",
             "properties": {
-                "pattern": {"type": "string", "description": "glob 模式（如 **/*.py）"},
+                "pattern": {"type": "string", "description": "glob 模式（如 **/*.py、*.{ts,tsx}）"},
                 "path": {"type": "string", "description": "搜索目录（默认工作目录）"},
                 "max_results": {"type": "integer",
                                 "description": f"结果上限（默认 {lim.glob_max_results}；0=不限）"},
@@ -1178,6 +1203,8 @@ def register_file_tools(
 
         设计原理：
         - path 默认工作目录；绝对模式（如 C:/x/**/*.py）自动拆分目录+模式
+        - 花括号先展开（{a,b}——与 file_grep include/exclude 共用 helper），
+          再逐模式拆分/匹配；重叠模式命中同一路径时去重后再排序分页
         - 跳过 .git/node_modules 等目录
         - 结果上限 max_results（默认 500；0=不限）；超预算落盘（全量可回读）
 
@@ -1194,50 +1221,13 @@ def register_file_tools(
         # 此前 scan_cap 截断后再排序，页间无法保证无重无漏；全量收集后
         # total 可如实给出（glob 结果集有界，不用部分结果伪造稳定页）。
         page_offset = max(0, int(offset or 0))
+        # T2（PLAN-000427）：先展开花括号，再按**每个展开模式**走原有
+        # 绝对/相对拆分 + Path.glob——绝对 brace pattern 因此同样可用；
+        # 不引入逗号分隔 pattern（逗号可以是合法文件名）。
+        patterns = _expand_braces(pattern)
         try:
             # 绝对模式拆分（对齐 opencode glob split：目录 + 相对模式）
             search_dir = path if path != "." else "."
-            full_dir = _normalize_path(work_dir, search_dir)
-            if os.path.isabs(pattern):
-                # 2026-08-13（第二轮复审【既有·P2】）：拆分到**首个通配符段**
-                # ——此前 Path(pattern).parent 会把 `**` 吸收进目录
-                # （C:\ws\**\*.py → parent=C:\ws\**——不存在的目录——绝对
-                # pattern + ** 组合从不工作）。修正：找首个通配符段。
-                # 2026-08-13（第三小修批次【P3】）：仅 `*`/`?` 触发拆分——
-                # `[` 是 Windows 合法目录名字符（如 data[1]）——按 `[` 拆分
-                # 会被误读为 glob 字符类（dir=data + pattern=[1]\*.py——
-                # 目录查询失效）；字符类目录段本就不支持（原 p.parent 拆分
-                # 同样字面处理）——不引入新能力，只修回归。
-                wildcard_idx = -1
-                for _i, _ch in enumerate(pattern):
-                    if _ch in "*?":
-                        wildcard_idx = _i
-                        break
-                if wildcard_idx >= 0:
-                    dir_part = pattern[:wildcard_idx].rstrip("\\/")
-                    pat_part = pattern[wildcard_idx:]
-                    abs_dir = os.path.realpath(dir_part)
-                    work_real = os.path.realpath(work_dir)
-                    if abs_dir != work_real and not abs_dir.startswith(work_real + os.sep):
-                        # C2：越界拒绝 = 框架级失败（SANDBOX_BLOCKED 语义）
-                        raise ToolError(
-                            f"pattern 目录超出工作区（拒绝搜索）: {dir_part}",
-                            code=SANDBOX_BLOCKED)
-                    full_dir = _normalize_path(work_dir, dir_part)
-                    pattern = pat_part
-                else:
-                    # 无通配符——纯绝对路径（单文件）
-                    _p = Path(pattern)
-                    abs_dir = os.path.realpath(str(_p.parent))
-                    work_real = os.path.realpath(work_dir)
-                    if abs_dir != work_real and not abs_dir.startswith(work_real + os.sep):
-                        raise ToolError(
-                            f"pattern 目录超出工作区（拒绝搜索）: {_p.parent}",
-                            code=SANDBOX_BLOCKED)
-                    full_dir = _normalize_path(work_dir, str(_p.parent))
-                    pattern = _p.name
-            root = Path(full_dir)
-            matches = []
             # 2026-08-13（复审遗漏 1）：相对 pattern 的 `..` 段可逃逸工作区
             # （如 ../../secret.txt——Python Path.glob 支持 .. 段）——绝对
             # pattern 守卫已堵绝对路径，此处对**每个匹配结果**做 realpath
@@ -1245,29 +1235,75 @@ def register_file_tools(
             work_real = os.path.realpath(work_dir)
             # 规则集在循环外构造一次（只读判定，循环内复用——不改变过滤语义）。
             rules = IgnoreRules.empty() if no_ignore else ignore_rules
-            for p in root.glob(pattern):
-                abs_p = os.path.realpath(str(p))
-                if abs_p != work_real and not abs_p.startswith(work_real + os.sep):
-                    continue  # 越界（相对逃逸）——拒绝
-                # skip_dirs 只看**工作区相对路径**的段（2026-10-03 修复）：旧实现
-                # 对绝对路径 `p.parts` 判定 ⇒ 工作区**祖先段**名命中 skip_dirs
-                # （如 `.../build/app`）时**全部结果被跳过**——实测 `**/*.py`
-                # 返回 "No files found" 而同目录 `file_grep` 正常（同一语义两处
-                # 实现不一致）。此处同时统一 `rel` 为相对 work_dir（原计算以
-                # 字符串前缀比较，work_dir 非字面前缀时退化）。
-                rel = safe_relpath(abs_p, work_real).replace("\\", "/")
-                # 隐藏文件/目录默认跳过（对齐 rg）；`no_ignore=true` 或用户显式
-                # replace 接管过滤时放开。环防护：glob 结果集受 max_results 上界约束
-                hidden = ((skip_hidden and not no_ignore)
-                          and any(part.startswith(".") for part in rel.split("/")))
-                if (p.is_file() and p.name not in skip_files and not rules.is_ignored(rel)
-                        and not hidden
-                        and not any(part in skip_dirs for part in rel.split("/"))):
-                    # D11（2026-10-09）：输出改**相对 work_dir**——本函数上文 `:997` 已算出 `rel`
-                    # 且只用于过滤，而输出却用 `str(p)`（绝对路径）⇒ 同函数两个口径；
-                    # `file_grep` 一直返回相对路径（`_t1probe/big.txt:5:1:…`）⇒ 两工具口径不一致。
-                    # 统一为相对路径：脚本化解析一致，且不把本机路径写进会话/日志。
-                    matches.append(rel)
+            matches: list[str] = []
+            # 重叠 brace（*.{py,py} / {src,src}/**/*.py）会命中同一 realpath：
+            # 去重后再排序分页（页间无重、total 不虚高）。
+            seen_matches: set[str] = set()
+            for expanded in patterns:
+                full_dir = _normalize_path(work_dir, search_dir)
+                pattern_part = expanded
+                if os.path.isabs(pattern_part):
+                    # 2026-08-13（第二轮复审【既有·P2】）：拆分到**首个通配符段**
+                    # ——此前 Path(pattern).parent 会把 `**` 吸收进目录
+                    # （C:\ws\**\*.py → parent=C:\ws\**——不存在的目录——绝对
+                    # pattern + ** 组合从不工作）。修正：找首个通配符段。
+                    # 2026-08-13（第三小修批次【P3】）：仅 `*`/`?` 触发拆分——
+                    # `[` 是 Windows 合法目录名字符（如 data[1]）——按 `[` 拆分
+                    # 会被误读为 glob 字符类（dir=data + pattern=[1]\*.py——
+                    # 目录查询失效）；字符类目录段本就不支持（原 p.parent 拆分
+                    # 同样字面处理）——不引入新能力，只修回归。
+                    wildcard_idx = -1
+                    for _i, _ch in enumerate(pattern_part):
+                        if _ch in "*?":
+                            wildcard_idx = _i
+                            break
+                    if wildcard_idx >= 0:
+                        dir_part = pattern_part[:wildcard_idx].rstrip("\\/")
+                        pat_part = pattern_part[wildcard_idx:]
+                        abs_dir = os.path.realpath(dir_part)
+                        if abs_dir != work_real and not abs_dir.startswith(work_real + os.sep):
+                            # C2：越界拒绝 = 框架级失败（SANDBOX_BLOCKED 语义）
+                            raise ToolError(
+                                f"pattern 目录超出工作区（拒绝搜索）: {dir_part}",
+                                code=SANDBOX_BLOCKED)
+                        full_dir = _normalize_path(work_dir, dir_part)
+                        pattern_part = pat_part
+                    else:
+                        # 无通配符——纯绝对路径（单文件）
+                        _p = Path(pattern_part)
+                        abs_dir = os.path.realpath(str(_p.parent))
+                        if abs_dir != work_real and not abs_dir.startswith(work_real + os.sep):
+                            raise ToolError(
+                                f"pattern 目录超出工作区（拒绝搜索）: {_p.parent}",
+                                code=SANDBOX_BLOCKED)
+                        full_dir = _normalize_path(work_dir, str(_p.parent))
+                        pattern_part = _p.name
+                root = Path(full_dir)
+                for p in root.glob(pattern_part):
+                    abs_p = os.path.realpath(str(p))
+                    if abs_p != work_real and not abs_p.startswith(work_real + os.sep):
+                        continue  # 越界（相对逃逸）——拒绝
+                    # skip_dirs 只看**工作区相对路径**的段（2026-10-03 修复）：旧实现
+                    # 对绝对路径 `p.parts` 判定 ⇒ 工作区**祖先段**名命中 skip_dirs
+                    # （如 `.../build/app`）时**全部结果被跳过**——实测 `**/*.py`
+                    # 返回 "No files found" 而同目录 `file_grep` 正常（同一语义两处
+                    # 实现不一致）。此处同时统一 `rel` 为相对 work_dir（原计算以
+                    # 字符串前缀比较，work_dir 非字面前缀时退化）。
+                    rel = safe_relpath(abs_p, work_real).replace("\\", "/")
+                    # 隐藏文件/目录默认跳过（对齐 rg）；`no_ignore=true` 或用户显式
+                    # replace 接管过滤时放开。环防护：glob 结果集受 max_results 上界约束
+                    hidden = ((skip_hidden and not no_ignore)
+                              and any(part.startswith(".") for part in rel.split("/")))
+                    if (p.is_file() and p.name not in skip_files and not rules.is_ignored(rel)
+                            and not hidden
+                            and not any(part in skip_dirs for part in rel.split("/"))):
+                        # D11（2026-10-09）：输出改**相对 work_dir**——本函数上文已算出 `rel`
+                        # 且只用于过滤，而输出却用 `str(p)`（绝对路径）⇒ 同函数两个口径；
+                        # `file_grep` 一直返回相对路径（`_t1probe/big.txt:5:1:…`）⇒ 两工具口径不一致。
+                        # 统一为相对路径：脚本化解析一致，且不把本机路径写进会话/日志。
+                        if abs_p not in seen_matches:
+                            seen_matches.add(abs_p)
+                            matches.append(rel)
         except ToolError:
             raise
         except Exception as exc:
@@ -1278,17 +1314,20 @@ def register_file_tools(
                 if result_cap else matches[page_offset:])
         if not page:
             # D12（2026-10-09）：空态文案中文化（与同批工具一致）。
-            # D2：**仅空结果**追加过滤状态/绕过提示；非空仍为纯路径列表。
+            # DEC-000135：空结果保留“未找到文件”前缀 + 同一过滤状态（含 retry）；
+            # offset 超界保留原提示，并附当前过滤状态。
             if matches:
-                return f"未找到文件（offset={page_offset} 超出结果）"
-            if no_ignore:
-                return "未找到文件"
-            return ("未找到文件（当前遵守 ignore/SKIP_DIRS/hidden 过滤；"
-                    "如目标可能被忽略，可 retry no_ignore=true）")
+                return (f"未找到文件（offset={page_offset} 超出结果） "
+                        f"[{_filter_status(no_ignore)}]")
+            return f"未找到文件 [{_filter_status(no_ignore, empty=True)}]"
         more = len(matches) > page_offset + len(page)
         output = "\n".join(page)
         if more:
             output += (f"\n... (本页已满——继续：offset={page_offset + len(page)}；"
                        f"共 {total} 项；或提高 max_results/缩小模式）")
+        # DEC-000135：所有非空结果末尾统一一行过滤状态（不再只给空结果提示）。
+        output += f"\n[{_filter_status(no_ignore)}]"
+        # 状态行在末尾：head_tail 保留尾部，避免大结果/低预算时反馈被截掉
         return store_preview(output, "file_glob", dump_dir,
-                             lim.result_budget, work_dir)
+                             lim.result_budget, work_dir,
+                             preview_mode="head_tail")

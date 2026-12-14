@@ -618,19 +618,19 @@ def test_channel_c_summarizer_wiring():
         # 主供应商回退（mock 未配 [model_calls.summarize].provider）
         assert result.model_calls.effective_provider("summarize") == "mock", \
             result.model_calls.effective_provider("summarize")
-        # 0.43：产品默认 summarize Spec **有意复用** core 标签契约
+        # 0.43：产品默认 summarize Spec **有意复用** core 标签契约；
+        # PLAN-000428 C1：隔离式 + text 输出（无主会话前缀/无 JSON 契约）。
         from deeparche.core.compaction import SUMMARY_SYSTEM_PROMPT
         spec = result.model_calls.spec("summarize")
+        assert spec.output_mode == "text", spec.output_mode
+        assert spec.session_prefixed is False, spec.session_prefixed
         assert SUMMARY_SYSTEM_PROMPT.strip() in spec.prompt, \
-            "产品注入式 summarize prompt 必须复用 core 标签契约"
-        assert SUMMARY_SYSTEM_PROMPT.strip() in spec.prompt_isolated, \
-            "产品隔离式 summarize prompt 必须复用 core 标签契约"
+            "产品 summarize prompt 必须复用 core 标签契约"
         assert "[GOAL]" in spec.prompt and "[TODO]" in spec.prompt
-        assert '{{"summary": "…"}}' in spec.prompt
-        assert '{{"summary": "…"}}' in spec.prompt_isolated
+        assert '{"summary"' not in spec.prompt, "C1：摘要不再强制 JSON"
+        assert "只输出 JSON" not in spec.prompt
         assert "{guidance}" in spec.prompt
-        assert "{turns}" in spec.prompt_isolated
-        assert "{turns}" not in spec.prompt
+        assert "{turns}" in spec.prompt
         # 全局 [prompts] 未知键 → 装配期 fail-visible（不静默忽略）
         cfg2 = make_config(work)
         cfg2.prompts_cfg = {"summary_prompt": "未知全局键"}
@@ -733,8 +733,8 @@ def test_d2_inject_messages_config_end_to_end():
         texts = result.background_runner.wait_all()
         assert texts == [f"D2-BG[{bg_id}] ok-result"], texts
 
-        # ③ 面侧（`--task`/`--exec` 路径）：回合边界刷新的技能通知文案
-        from deeparche.product.cli.tasks import _flush_turn_boundary
+        # ③ 面侧（运行时回合边界——CLI/--task 经 Harness turn.stream 同源）
+        from deeparche.product.orch.turn_boundary import flush_turn_boundary
 
         class FakeSkillMgr:
             """最小技能管理器替身（`take_pending` 产出一条变更 → 触发通知）。"""
@@ -751,11 +751,11 @@ def test_d2_inject_messages_config_end_to_end():
         components = dataclasses.replace(result.components,
                                         skill_manager=FakeSkillMgr())
         messages_log: list[dict] = []
-        # 调用面与 `tasks.py` 的真实调用点同形（含注入表透传）
-        lines = _flush_turn_boundary(
-            components, result.context, messages_log,
-            SimpleNamespace(work_dir=work), None,
+        # 与 runtime `_queue_user_text` 的真实调用点同形（含注入表透传）
+        lines = flush_turn_boundary(
             background_runner=result.background_runner,
+            context=result.context, messages_log=messages_log,
+            components=components, work_dir=work, subagent_mgr=None,
             inject_messages=getattr(components, "inject_messages", None))
         assert any("D2-SK +1（probe）" in text for _kind, text in lines), lines
     finally:

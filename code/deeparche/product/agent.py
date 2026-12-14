@@ -5,9 +5,9 @@
   回合/成本全在运行时单源（CLI 是另一个消费者；多展示层请直接用
   `ProductRuntime`，见 examples/dev/product/quickstart_headless.py）。
 - **分层**：Level 1 教学（构造 + run/stream / 5 行起步）；Level 2 生产嵌入
-  （hooks / on_confirm / register_tools / cost / session 续接）；Level 3
+  （hooks / on_approval / register_tools / cost / session 续接）；Level 3
   直接使用 ProductRuntime / assemble_session / build_agent 全量面。
-- **安全默认**：审批无 on_confirm 回调 → 拒绝（非交互不静默放行）。
+- **安全默认**：审批无 on_approval 回调 → 拒绝（非交互不静默放行）。
 
 教学示例（需 deeparche.toml + API Key）：
 
@@ -39,9 +39,8 @@ class Agent:
         session_id: 续接既有会话（None = 新建）
         hooks: AgentHook 列表（观测/注入——可选）
         register_tools: 工具注册回调 (registry) -> None（None = 内置工具全集）
-        on_confirm: 审批回调 (tool_name, args_display, risk, system_reason,
-            model_reason) -> "approve" | "deny" | "remember"
-            （None = 拒绝——安全默认）
+        on_approval: 审批回调 `ApprovalInfo -> "approve" | "deny" |
+            "remember"`（None = 拒绝——安全默认）
         sandbox_mode: 沙箱模式（"auto"/"subprocess"/"passthrough"/"docker"；
             None = 读配置 [sandbox].mode——2026-09-14 修复：默认 None，
             此前默认 "subprocess" 会静默覆盖用户配置）
@@ -53,7 +52,7 @@ class Agent:
                  api_key: str | None = None, work_dir: str | None = None,
                  session_id: str | None = None, hooks: list | None = None,
                  register_tools: Callable[[Any], None] | None = None,
-                 on_confirm: Callable[..., str] | None = None,
+                 on_approval: Callable[..., str] | None = None,
                  sandbox_mode: str | None = None,
                  llm: Any = None,
                  load_env: bool = True) -> None:
@@ -62,7 +61,7 @@ class Agent:
         self._runtime = ProductRuntime(
             provider=provider, model=model, api_key=api_key, work_dir=work_dir,
             session_id=session_id, hooks=hooks, register_tools=register_tools,
-            on_confirm=on_confirm, sandbox_mode=sandbox_mode, llm=llm,
+            on_approval=on_approval, sandbox_mode=sandbox_mode, llm=llm,
             load_env=load_env)
 
     # ---- 引用透传（既有门面访问面——测试/示例/第三方依赖） --------------

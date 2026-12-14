@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from deeparche.core.command_grammar import CommandResult
 
+import copy
 import os
 import warnings
 from dataclasses import dataclass
@@ -144,6 +145,8 @@ class CommandContext:
     # 命令请求驱动一轮运行（2026-08-15）：命令处理后 REPL 读取本字段——
     # 非 None 即以此消息代替本次输入执行一轮；消费后置回 None
     request_run: str | None = None
+    #: 命令是否由用户显式取消（确认/选择被拒）——`ok=True` 不等于换了会话。
+    cancelled: bool = False
 
     # ---- 模型/参数显式契约（2026-08-05 审计收敛——替代命令直接访问
     # ctx.args.*（隐式 duck-typing——TUI 等第三展示因 args 形状不匹配崩溃）。
@@ -637,6 +640,10 @@ def materialize_pending_session(
     if context is not None and callable(getattr(context, "ensure_epoch", None)):
         context.ensure_epoch(system, [])
     ctx.pending_session = False
+    # PLAN-000418 T1：既有首次 materialize/save 路径补写 active 配置快照
+    # （provider/model/agent；thinking_effort 仅由 /thinking 显式写）。
+    from deeparche.product.orch.model_state import snapshot_session_config
+    snapshot_session_config(ctx)
     try:
         save_session(
             ctx, name=name, messages=messages, system_prompt=system_prompt,
@@ -653,7 +660,10 @@ def save_session(ctx: CommandContext, *, session_id: str | None = None,
                  system_prompt: str | None = None,
                  cost_data: dict | None = None,
                  checkpoint: dict | None = None,
-                 system_spec: dict | None = None) -> None:
+                 system_spec: dict | None = None,
+                 fork: dict | None = None,
+                 created_at: float | None = None,
+                 usage_ledger: dict | None = None) -> None:
     """统一落盘入口（actions 层单源——2026-09-10 Phase 1 收敛）。
 
     此前 8 处直接 ctx.session_mgr.save——部分只传 name（system_prompt/
@@ -663,6 +673,9 @@ def save_session(ctx: CommandContext, *, session_id: str | None = None,
 
     2026-12-05：pending 新会话先经 `materialize_pending_session` 建立事件
     真源与索引；非 pending 缺 journal 仍 fail-visible（不新增 writer/兜底）。
+    2026-12-12：`usage_ledger` 显式值 = fork 复制/裁切后的父 ledger；
+    仅在 fork 物理复制时使用，避免从新 Context 事件重建而丢失
+    `step_usages`/`elapsed` 等既有记录字段（默认 None = 既有导出语义）。
     """
     if getattr(ctx, "pending_session", False):
         materialize_pending_session(
@@ -687,9 +700,14 @@ def save_session(ctx: CommandContext, *, session_id: str | None = None,
             _checkpoint["persistent"] = _lister()
     if isinstance(_checkpoint, dict) and _events:
         # P4 2026-10-22：事件 journal 是唯一内容真源——索引只保留 usage_ledger
-        _exporter = getattr(_context, "export_usage", None)
-        if callable(_exporter):
-            _checkpoint["usage_ledger"] = _exporter()
+        if usage_ledger is not None:
+            # fork 物理复制：原样保留复制/裁切后的父 ledger（含 step_usages/
+            # elapsed）；不得用新 Context 的投影重建覆盖。
+            _checkpoint["usage_ledger"] = copy.deepcopy(usage_ledger)
+        else:
+            _exporter = getattr(_context, "export_usage", None)
+            if callable(_exporter):
+                _checkpoint["usage_ledger"] = _exporter()
     # 阶段 B：有事件 journal 时，默认不再把 messages 写进 manifest；
     # 显式传入 messages（/new 空会话等）保持调用方语义。
     _messages = ([] if (_event_journal is not None and messages is None)
@@ -727,7 +745,9 @@ def save_session(ctx: CommandContext, *, session_id: str | None = None,
                        if cost_data is None else cost_data),
             checkpoint=_checkpoint,
             message_count=_count,
-            count_is_estimate=_count_is_estimate)
+            count_is_estimate=_count_is_estimate,
+            fork=fork,
+            created_at=created_at)
         return
     # P4 复核（选项 A）：无事件能力的存储不落索引——平台不再提供 save
     # 兜底（第三方后端必须实现事件日志 + save_index）。

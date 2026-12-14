@@ -49,7 +49,7 @@ def reload_workspace(*, target: str, rebuild: Callable[[str], dict],
         - `rebuilt`: 本次**实际重建**的生命周期项（`workspace` / `session` /
           `commands` / `channel_tools` / `tool_view` / `hot_reload`）；
         - `not_rebuilt`: `[{item, reason}]`（未重建项与原因——不猜）；
-        - `preserved`: 保留的活绑定（如 `on_confirm` = `live`）；
+        - `preserved`: 保留的活绑定（如 `on_approval` = `live`）；
         - `queue`: 面填充 `cleared` / `preserved`（本序列不接触队列）。
         失败：`{ok: False, error, work_dir, hint}`——
         `error` 取值 `not_a_dir`（目录不存在）/ `untrusted`（未登记为工作区）；

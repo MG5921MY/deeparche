@@ -651,6 +651,41 @@ def test_events_since_defaults_are_api_constants_not_display():
     print("✅ events_since 默认 500 / 上限 2000（API 常量，不读 display）")
 
 
+def test_snapshot_history_expose_tool_timings():
+    """PLAN-000401：snapshot.state / history_page 暴露同源 tool_timings。"""
+    root = _root()
+    ctx = ContextManager("SYS")
+    journal = EventJournal(root, "s1")
+    ctx.attach_event_journal(journal)
+    ctx.ensure_epoch("SYS", [])
+    ctx.add_user("u")
+    ctx.add_assistant(Turn(role="assistant", parts=[Part(
+        type="tool_call", tool_call_id="c1", tool_name="echo",
+        tool_arguments={})]))
+    ctx.append_control("sys_tool_timing", {
+        "call_id": "c1", "tool_name": "echo",
+        "duration_ms": 21, "read_only": True,
+    }, critical=False)
+    ctx.add_tool_result("c1", "echo", "r")
+    ctx.flush_event_journal()
+    journal.close()
+
+    expected = [{"call_id": "c1", "tool_name": "echo",
+                 "duration_ms": 21, "read_only": True}]
+
+    svc, aid = _service(root, "s1", page_events=20)
+    snap = svc.session_snapshot(aid)
+    assert snap.state["tool_timings"] == expected, snap.state
+    page = svc.history_page(aid, limit=20)
+    assert page.tool_timings == expected, page.tool_timings
+
+    # 重启回放：同一 EventLog 重新打开（只读）仍暴露同一投影。
+    svc2, aid2 = _service(root, "s1", page_events=20)
+    assert svc2.session_snapshot(aid2).state["tool_timings"] == expected
+    assert svc2.history_page(aid2, limit=20).tool_timings == expected
+    print("✅ snapshot.state.tool_timings / history_page.tool_timings 同源")
+
+
 if __name__ == "__main__":
     setup_stdout()
     tests = [
@@ -668,6 +703,7 @@ if __name__ == "__main__":
         test_history_page_missing_attachment,
         test_transcript_window_rejects_invalid_page_or_cache,
         test_events_since_defaults_are_api_constants_not_display,
+        test_snapshot_history_expose_tool_timings,
     ]
     failed = 0
     for fn in tests:

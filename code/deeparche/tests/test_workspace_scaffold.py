@@ -163,7 +163,8 @@ def test_generated_config_is_loadable_and_callback_arity_matches():
         # ③ 两个入口可编译（语法/契约级）
         for name in ("main_agent.py", "main_orch.py"):
             ast.parse((target / name).read_text(encoding="utf-8"))
-        # ④ 审批回调**形参数 == 运行时契约实参个数**（五参——陈旧单参会被静默兜成 deny）
+        # ④ 审批回调**形参数 == 运行时契约实参个数**（ApprovalInfo 单参——
+        #    陈旧五参会被静默兜成 deny）
         tmpl = ast.parse((target / "main_agent.py").read_text(encoding="utf-8"))
         arity = next((len(n.args.args) for n in ast.walk(tmpl)
                       if isinstance(n, ast.FunctionDef) and n.name == "_auto_approve"),
@@ -173,8 +174,8 @@ def test_generated_config_is_loadable_and_callback_arity_matches():
                          if isinstance(n, ast.Call)
                          and getattr(n.func, "id", None) == "cb"), None)
         assert arity is not None, "模板应提供具名审批回调（_auto_approve）"
-        assert arity == cb_arity == 5, (arity, cb_arity)
-        print("✅ 生成物：配置可加载（来源层）+ 入口可编译 + 回调五参与运行时一致")
+        assert arity == cb_arity == 1, (arity, cb_arity)
+        print("✅ 生成物：配置可加载（来源层）+ 入口可编译 + 回调单参与运行时一致")
 
 
 def test_existing_refused_then_overwrite():

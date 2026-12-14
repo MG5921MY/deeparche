@@ -131,6 +131,8 @@ class TimelineIndex:
         self._nodes: list[TimelineNode] = []
         self._order_by_id: dict[str, int] = {}
         self._seq_by_id: dict[str, int] = {}
+        self._hidden_ids: set[str] = set()
+        self._view_epoch = 0
         self._cut: int | None = None
         self._cut_at: int | None = None
         self._order = 0
@@ -158,10 +160,15 @@ class TimelineIndex:
                 index._seq_by_id[eid] = seq
             body = payload if isinstance(payload, Mapping) else {}
             if kind == KIND_RESET:
+                index._view_epoch += 1
+                index._hidden_ids.update(
+                    n.event_id for n in index._nodes
+                    if not n.control and n.event_id)
                 index._nodes = [n for n in index._nodes if n.control]
                 index._cut = index._cut_at = None
                 continue
             if kind in (KIND_REVERT, KIND_BRANCH):
+                index._view_epoch += 1
                 target = body.get("target_event_id")
                 if target is None:
                     index._cut, index._cut_at = -1, order
@@ -246,6 +253,9 @@ class TimelineIndex:
                 "target_seq": prev.seq if prev is not None else 0,
                 "branch_head_event_id": head.event_id if head is not None else None,
                 "branch_head_seq": head.seq if head is not None else 0,
+                # selected user turn start（与 cut boundary 分开存储）
+                "user_event_id": rec.event_id,
+                "user_seq": rec.seq,
             })
             head = prev
         return out
@@ -288,6 +298,52 @@ class TimelineIndex:
         return sum(1 for n in self._nodes
                    if not n.control and n.seq > int(seq)
                    and self._visible(n))
+
+    @property
+    def view_epoch(self) -> int:
+        """reset/branch 次数（与展示 `DisplayPageBase.view_epoch` 同口径）。"""
+        return self._view_epoch
+
+    def node(self, event_id: str | None) -> TimelineNode | None:
+        """event_id → 可见节点（非记录/未知返回 None）。"""
+        if not event_id:
+            return None
+        return next((n for n in self._nodes if n.event_id == str(event_id)),
+                    None)
+
+    def knows_event(self, event_id: str | None) -> bool:
+        """event_id 是否出现在本时间线（含 reset/分支隐藏的非控制记录）。"""
+        return bool(event_id) and str(event_id) in self._order_by_id
+
+    def is_visible_node(self, node: TimelineNode) -> bool:
+        return self._visible(node)
+
+    def is_visible_event(self, event_id: str | None) -> bool:
+        """任意 event_id 的可见性（不可见 = reset 移除 / 分支切点之后）。"""
+        if not event_id:
+            return False
+        eid = str(event_id)
+        if eid in self._hidden_ids:
+            return False
+        order = self._order_by_id.get(eid)
+        if order is None:
+            return False
+        return not (self._cut is not None and self._cut_at is not None
+                    and self._cut < order <= self._cut_at)
+
+    def previous_visible(self, event_id: str) -> TimelineNode | None:
+        """目标事件**之前**最近一条可见记录（cut-before 的保留边界）。"""
+        records = self.records()
+        idx = next((i for i, r in enumerate(records)
+                    if r.event_id == str(event_id)), None)
+        if idx is None:
+            return None
+        return records[idx - 1] if idx > 0 else None
+
+    def head(self) -> TimelineNode | None:
+        """当前视图最后一条记录（含控制记录）。"""
+        records = self.records()
+        return records[-1] if records else None
 
 
 def record_turn_snapshot(checkpoint: dict, components, last_seq: int) -> None:
@@ -550,6 +606,22 @@ def revert_turns(events: Iterable[Any] | TimelineIndex, checkpoint: dict,
     return steps, all_files, final
 
 
+def revert_target(checkpoint: dict, components, *,
+                  target_event_id: str | None, target_seq: int,
+                  head_event_id: str | None, head_seq: int,
+                  scope: str = "both", restore_hash: str | None = None,
+                  messages: int = 0, journal=None,
+                  segment_events: Iterable[Any] | None = None) -> RevertStep:
+    """执行一次显式事件边界回退（文件 + 压栈；SessionBranchService 单源）。"""
+    repo = components.checkpoint if components is not None else None
+    return _apply_step(
+        checkpoint, repo,
+        target_event_id=target_event_id, target_seq=int(target_seq),
+        head_event_id=head_event_id, head_seq=int(head_seq),
+        events=segment_events, journal=journal, scope=scope,
+        restore_hash=restore_hash, messages=int(messages))
+
+
 def revert_checkpoint(events: Iterable[Any] | TimelineIndex, checkpoint: dict,
                       components, label: str, *, scope: str = "both",
                       segment_events: Iterable[Any] | None = None,
@@ -647,5 +719,6 @@ __all__ = [
     "nearest_snapshot", "restorable_snapshot", "segment_files",
     "read_seq_range", "seq_map",
     "resolve_turn_targets", "resolve_checkpoint_target",
-    "revert_turns", "revert_checkpoint", "undo", "undo_head", "finalize",
+    "revert_turns", "revert_checkpoint", "revert_target",
+    "undo", "undo_head", "finalize",
 ]

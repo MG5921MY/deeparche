@@ -23,6 +23,7 @@ system/tools_description（红线零影响）。
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -30,6 +31,7 @@ import time
 import warnings
 
 from deeparche.core.types import CANCELLED_MARKER, Usage
+from deeparche.orch.messages import utc_now_iso
 from deeparche.orch.session_journal import ensure_session_journal
 
 
@@ -90,7 +92,7 @@ def prepare_turn(*, messages_log: list[dict], checkpoint: dict, context: Any,
     if revert_finalize is None:
         return 0
     if revert_finalize(checkpoint):
-        emit("  （回滚已永久生效：/revert undo 不再可用）", "dim")
+        emit("  （回滚已永久生效：/sessions revert undo 不再可用）", "dim")
     return 0
 
 
@@ -267,8 +269,8 @@ class TurnResult:
     # "llm_error" | "recycle_exhausted" | "recycle_disabled" |
     # "recycle_no_payload" | "hook_abort" | None（正常/用户取消）
     abort_reason: str | None = None
-    # 展示元信息（2026-10-21 回合头合并）：protocol/elapsed/completed_at；
-    # 空 dict = 消费实现未提供（测试/旧调用）——展示层回退消息 duration_ms
+    # 展示元信息：runtime 填 user_ts/completed_at/duration_ms/generation_ms；
+    # 空 dict = 非 run_turn 来源（测试/直接构造）——展示层不得用 wall 猜。
     display_meta: dict = field(default_factory=dict)
     # OUT-389：事件投影 DTO（旧事件无 step_pricing 时 cost.entries 为空）。
     usage: Any = None
@@ -340,7 +342,6 @@ def _run_turn_impl(*, loop: Any, user_input: str,
     if not user_ts:
         # 0.26.1（S1b 语义修正）：缺省 = 本函数收到时刻（队列路径已在入队
         # 时刻由 payload 提供——run_turn 不得等到 finalize 才生成）
-        from deeparche.orch.messages import utc_now_iso
         user_ts = utc_now_iso()
     # 回合前：软回退永久化（对齐 Kilo——发新消息使 revert 永久）
     dropped = prepare_turn(messages_log=messages_log, checkpoint=checkpoint,
@@ -360,6 +361,9 @@ def _run_turn_impl(*, loop: Any, user_input: str,
     # 会收缩，列表下标不再稳定；seq 单调且与 EventLog 同坐标。
     _turn_start_seq = (int(context.events[-1].seq)
                        if context is not None and context.events else 0)
+    # T1（2026-12-10）：成本条目绑定真实 assistant 事件——记录本轮开始前的
+    # structured_turns 长度，回合末只绑定**本轮新建**的 TurnCost。
+    _cost_turns_before = len(getattr(cost_tracker, "structured_turns", ()) or ())
     # 流式消费（展示层回调——渲染/审批交互/执行窗口）。
     # messages_log 传 None：StreamSession 只收集 tool 消息，不写第二内容源。
     try:
@@ -395,6 +399,33 @@ def _run_turn_impl(*, loop: Any, user_input: str,
             except Exception as exc:                         # noqa: BLE001
                 warnings.warn(f"[turn-meta] user 元数据落盘失败: {exc}",
                               RuntimeWarning, stacklevel=2)
+    # T1（2026-12-10）：assistant 终止事件 durable 后把真实 event_id 绑定到
+    # 本轮新建的 TurnCost（entries.event_id/turn_id；step_index 保留）。
+    # 只在本轮确有新记录且事件存在时绑定；abort 无 assistant 事件 = 保持
+    # None（诚实，不猜测到上一轮事件）。
+    _assistant_eid = None
+    _assistant_generation_ms = None
+    if context is not None:
+        for _ev in reversed(context.events):
+            if int(_ev.seq) <= _turn_start_seq:
+                break
+            _turn = (_ev.payload.get("turn") or {}) if _ev.kind == "turn" else {}
+            if _turn.get("role") == "assistant":
+                _assistant_eid = _ev.event_id
+                # TG1（PLAN-000423）：generation_ms 与事件 usage.elapsed 同源
+                # （durable turn 级生成耗时；0 = 未记录，不猜测）。
+                _usage_raw = _ev.payload.get("usage")
+                if isinstance(_usage_raw, Mapping):
+                    _elapsed = _usage_raw.get("elapsed")
+                    if isinstance(_elapsed, (int, float)):
+                        _assistant_generation_ms = int(
+                            round(float(_elapsed) * 1000))
+                break
+    _completed_at = utc_now_iso() if _assistant_eid else None
+    if _assistant_eid and cost_tracker is not None:
+        _binder = getattr(cost_tracker, "bind_last_turn", None)
+        if callable(_binder):
+            _binder(_assistant_eid, created_after=_cost_turns_before)
     # 回合后：消息入库 + 快照 + 标题 + 保存
     # 错误终止原因（崩溃回收——内核在 abort done 前写入 loop；回合开始已
     # 复位）：与用户取消分离，供展示层给出恢复指引
@@ -414,22 +445,20 @@ def _run_turn_impl(*, loop: Any, user_input: str,
         insert_at=None,
         user_stored=True)
     # B4/C6：assistant UI 元数据（stopped/duration）走 sys_turn_meta。
+    # TG1（PLAN-000423）：generation_ms = assistant usage.elapsed（生成耗时，
+    # 仅模型生成阶段）；duration_ms 保持 wall 语义（回合总耗时）——不混用。
     if context is not None:
-        _assistant_eid = None
-        for _ev in reversed(context.events):
-            if int(_ev.seq) <= _turn_start_seq:
-                continue
-            _turn = (_ev.payload.get("turn") or {}) if _ev.kind == "turn" else {}
-            if _turn.get("role") == "assistant":
-                _assistant_eid = _ev.event_id
-                break
         if _assistant_eid:
             try:
-                context.append_control("sys_turn_meta", {
+                _meta = {
                     "target_event_id": _assistant_eid,
                     "stopped": bool(cancelled),
                     "duration_ms": _duration_ms,
-                }, critical=True)
+                    "completed_at": _completed_at,
+                }
+                if _assistant_generation_ms is not None:
+                    _meta["generation_ms"] = _assistant_generation_ms
+                context.append_control("sys_turn_meta", _meta, critical=True)
             except Exception as exc:                         # noqa: BLE001
                 warnings.warn(f"[turn-meta] assistant 元数据落盘失败: {exc}",
                               RuntimeWarning, stacklevel=2)
@@ -447,11 +476,19 @@ def _run_turn_impl(*, loop: Any, user_input: str,
             warnings.warn(
                 f"[after_turn] 回合后置语义失败（已跳过）: "
                 f"{type(exc).__name__}: {exc}", RuntimeWarning, stacklevel=2)
+    _display_meta = (dict(display_meta)
+                     if isinstance(display_meta, Mapping) else {})
+    _display_meta["user_ts"] = user_ts
+    _display_meta["duration_ms"] = _duration_ms
+    if _completed_at:
+        _display_meta["completed_at"] = _completed_at
+    if _assistant_generation_ms is not None:
+        _display_meta["generation_ms"] = _assistant_generation_ms
     usage, cost = _latest_turn_cost(context)
     return TurnResult(final_content=content, reasoning_text=reasoning_text,
                       tool_msgs=tool_msgs, cancelled=cancelled,
                       dropped=dropped, abort_reason=abort_reason,
-                      display_meta=display_meta, usage=usage, cost=cost)
+                      display_meta=_display_meta, usage=usage, cost=cost)
 
 
 def run_turn(*args: Any, **kwargs: Any) -> TurnResult:

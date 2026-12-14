@@ -9,6 +9,11 @@
 | `reviewer` | 模型自动审批（仅"未命中规则的 ask"交给 reviewer 判定） | `[approval].enabled = true` + reviewer enabled |
 | `manual` | 人工审批（未命中规则的 ask 交给用户确认） | `[approval].enabled = true` + reviewer disabled |
 
+**边界（DEC-000129）**：以上模式与 `[approval].enabled` 只控制**工具权限审批**；
+命令确认（`/sessions delete`、`/sessions revert`、`/new`、`/agent` 等）不因
+`full` / `enabled=false` 关闭——仍按 presenter 路由（非 TTY auto -> bus，可由
+`/decide` 作答）。`full` 不等于所有确认自动 allow。
+
 设计要点（为什么是"覆盖表"而不是"替换 checker"）：
 
 - **会话级覆盖，按 work_dir 生效**：CLI 一个进程一个会话；服务面一个进程多会话——
@@ -54,7 +59,7 @@ _ALIASES = {
 }
 
 _MODE_LABEL = {
-    MODE_FULL: "完全权限（不审批）",
+    MODE_FULL: "完全权限（工具审批关闭）",
     MODE_REVIEWER: "reviewer（模型自动审批）",
     MODE_MANUAL: "人工审批",
 }
@@ -80,7 +85,8 @@ def normalize(arg: str) -> str:
     if mode not in MODES:
         raise ValueError(
             f"未知审批模式 {arg!r}——可选：{' | '.join(MODES)}"
-            f"（{MODE_FULL}=不审批 · {MODE_REVIEWER}=模型自动 · {MODE_MANUAL}=人工）"
+            f"（{MODE_FULL}=工具审批关闭 · {MODE_REVIEWER}=模型自动 · "
+            f"{MODE_MANUAL}=人工）"
             f"，或 status 查看 / config 恢复配置语义")
     return mode
 
@@ -367,7 +373,8 @@ def describe(work_dir: str | os.PathLike[str], *,
         f"          {st['reviewer_file']}（[model_calls.reviewer] enabled）",
         f"工作区：{os.path.realpath(str(work_dir or '.'))}",
         f"可选：{' | '.join(MODES)} ｜ status ｜ reset"
-        + "（full 不审批 · reviewer 模型自动 · manual 人工）",
+        + "（full=工具审批关闭（命令确认不变） · reviewer 模型自动 · "
+        + "manual 人工）",
         "提示：`/approval mode <模式>` 会**写入上面两个工作区文件**"
         + "（配置来源层；读写同址 ⇒ 重启后仍然生效）；`mode reset` 恢复配置语义。",
     ])

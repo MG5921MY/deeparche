@@ -12,12 +12,18 @@ DeepArche 模块化架构的依赖检查器。
 平台纯度守卫（S1 2026-09-12——ratchet 白名单，配合"平台/产品分层重构"）：
 - 平台层（core/llm/orch/builtin）零 `.deeparche` 字面量（约定只属于产品层）；
 - 平台层不得 import `deeparche.product`；
-- 产品子域方向：product/orch ↛ product.api/product.cli/product.host；
-  product/api ↛ product.cli/product.host；product/channels ↛ product.host。
+- 产品子域方向：product/orch ↛ product.api/product.cli/product.host/product.process；
+  product/api ↛ product.cli/product.host/product.process；
+  product/channels ↛ product.api/product.host/product.process（渠道只经 harness）；
+  product/harness ↛ product.process；
+  product/host 只允许 product.api（低层 owner/display，不得 harness/orch/
+  channels/cli/process/tools/manifest/agents/assets）；
+  product/process ↛ product.cli/product.host。
 现状违规以 `purity_whitelist.json` 冻结（每条必须与实测一致）；随重构搬迁
 逐条缩小，清空即边界达成。
 """
 
+import ast
 import json
 import re
 import sys
@@ -71,6 +77,8 @@ PRODUCT_PLATFORM_ALLOWED = (
     # 重试逻辑只能在 core（orch/builtin 共同可见的唯一层）⇒ 扩契约。
     "deeparche.core.approval",   # M1.2c：审批端口协议（产品 service 实现）
     "deeparche.core.atomic",
+    # 2026-12-07：输入历史跨进程锁复用 core OS 锁原语（session 租约同源）。
+    "deeparche.core.file_lock",
     "deeparche.core.background",
     # S3 2026-09-24：产品摘要适配器实现 Summarizer 协议（SystemModelSummarizer
     # ——压缩摘要单源；CONTRACT.md 已列 Summarizer 为稳定面）
@@ -101,6 +109,10 @@ PRODUCT_PLATFORM_ALLOWED = (
     "deeparche.core.sandbox",
     "deeparche.core.state",   # 工具状态存储协议（product/tools/_state 实现它）
     "deeparche.core.tools",
+    # PLAN-000401：工具执行耗时纯投影（EventLog → ToolTiming）；产品展示面
+    # （transcript_view / Snapshot / history_page）读取同源 timing，不新增
+    # 第二测量源。
+    "deeparche.core.tool_timing",
     "deeparche.core.types",
     "deeparche.llm.adapter",
     "deeparche.llm.fallback",  # 批 A 2026-09-18：产品装配注入 FallbackLLM 链
@@ -181,6 +193,37 @@ EXAMPLES_FORBIDDEN_PRODUCT = (
     "deeparche.product.tools",
     "deeparche.product.agent",
 )
+
+
+def _ast_product_imports(text: str) -> list[str]:
+    """AST 提取 `deeparche.product...` import 目标（忽略注释/文档字符串）。"""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+    found: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module \
+                and node.module.startswith("deeparche.product"):
+            found.append(node.module)
+        elif isinstance(node, ast.Import):
+            found.extend(alias.name for alias in node.names
+                         if alias.name.startswith("deeparche.product"))
+    return found
+
+
+def _ast_references_name(text: str, name: str) -> bool:
+    """AST 检查代码是否 import/引用符号（docstring/注释中的说明不算依赖）。"""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return name in text
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == name:
+            return True
+        if isinstance(node, ast.alias) and node.name == name:
+            return True
+    return False
 
 
 def extract_imports(file_path: Path) -> list[str]:
@@ -268,8 +311,12 @@ def check_platform_purity(root_dir: Path,
       **等于**白名单值——不在白名单=违规；少于白名单=过期条目（同样失败）。
     - 平台层不得 import `deeparche.product`（同白名单计数机制）。
     - 产品子域方向（product 存在时生效）：product/orch ↛ product.api /
-      product.cli / product.host；product/api ↛ product.cli / product.host；
-      product/channels ↛ product.host。
+      product.cli / product.host / product.process；product/api ↛ product.cli /
+      product.host / product.process；product/channels ↛ product.api /
+      product.host / product.process（渠道只经 harness）；product/harness ↛
+      product.process；product/host 只允许 product.api（低层 owner/display）；
+      product/process ↛ product.cli / product.host。host 出现
+      `ProductRuntime` 或 `product.api.runtime/commands` 同样失败（低层守卫）。
     """
     wl = whitelist if whitelist is not None else load_purity_whitelist()
     lit_wl: dict = wl.get("deeparche_literals", {})
@@ -330,9 +377,16 @@ def check_platform_purity(root_dir: Path,
     product_dir = root_dir / "product"
     if product_dir.exists():
         for sub, forbidden in (
-                ("orch", ("api", "cli", "host")),
-                ("api", ("cli", "host")),
-                ("channels", ("host",))):
+                ("orch", ("api", "cli", "host", "process")),
+                ("api", ("cli", "host", "process")),
+                ("channels", ("api", "host", "process")),
+                ("harness", ("process",)),
+                # host 只依赖低层 api（D6：harness -> host -> api）；
+                # 其余产品子包一律禁止，且下方额外拦截 api.runtime/commands
+                # 与 ProductRuntime 符号。
+                ("host", ("agents", "assets", "channels", "cli", "harness",
+                          "manifest", "orch", "process", "tools")),
+                ("process", ("cli", "host"))):
             sub_dir = product_dir / sub
             if not sub_dir.exists():
                 continue
@@ -343,14 +397,30 @@ def check_platform_purity(root_dir: Path,
                     text = py_file.read_text(encoding="utf-8")
                 except Exception:
                     continue
+                rel = py_file.relative_to(root_dir).as_posix()
+                imports = _ast_product_imports(text)
                 for target in forbidden:
-                    if re.search(
-                            rf"(?:from|import)\s+deeparche\.product\.{target}\b",
-                            text):
-                        rel = py_file.relative_to(root_dir).as_posix()
+                    prefix = f"deeparche.product.{target}"
+                    if any(module == prefix or module.startswith(prefix + ".")
+                           for module in imports):
                         problems.append(
                             f"  ❌ [产品子域方向] {rel}: 不得 import "
                             f"product.{target}")
+                if sub == "host":
+                    lower_api = ("deeparche.product.api.runtime",
+                                 "deeparche.product.api.commands")
+                    if any(module.startswith(lower_api)
+                           for module in imports) \
+                            or _ast_references_name(text, "ProductRuntime"):
+                        problems.append(
+                            f"  ❌ [host 低层守卫] {rel}: host 只允许 "
+                            f"product.api.display/owner，不得 runtime/commands "
+                            f"或 ProductRuntime")
+                if sub == "channels" and _ast_references_name(
+                        text, "ProductRuntime"):
+                    problems.append(
+                        f"  ❌ [channels 守卫] {rel}: channels 不得 import/"
+                        f"引用 ProductRuntime（只经 harness 公共面）")
 
     return len(problems) == 0, problems
 

@@ -5,6 +5,10 @@ W2 2026-09-24 有意扩展：loop 每次 LLM 调用（done.usage 时点）**额�
 orch StreamSession 消费为 WAL cost 记录，不产出 DisplayEvent）。本文件
 锚定已随该扩展更新（usage 插入位置见各用例）。
 
+G1-G3 2026-12-13 有意扩展：assistant 事件 durable 后**额外**产出
+`step_ready`（引用 event_id/step_index + 单次 usage；无成本计算），
+对应序列已同步更新。
+
 目的：run_stream 是 645 行单生成器，拆分前先用事件序列快照锁定行为——
 拆分必须逐字节保持以下序列不变（纯移动重构的行为等价验收基线）。
 
@@ -77,7 +81,7 @@ def test_s1_text_only():
     events = list(loop.run_stream("hi"))
     seq = _types(events)
     assert seq == [("text", "你好"), ("usage", None),
-                   ("done", None)], f"S1 序列漂移: {seq}"
+                   ("step_ready", None), ("done", None)], f"S1 序列漂移: {seq}"
     assert events[-1].content == "你好"
     assert events[-1].usage.output_tokens == 2
     # 上下文入库：user + assistant(text)
@@ -98,7 +102,7 @@ def test_s2_reasoning_then_text():
     seq = _types(events)
     assert seq == [("reasoning", "想"), ("reasoning", "考"),
                    ("text", "答案"), ("usage", None),
-                   ("done", None)], f"S2 序列漂移: {seq}"
+                   ("step_ready", None), ("done", None)], f"S2 序列漂移: {seq}"
     assert ctx.turns[-1].has_reasoning
     # Part.text 属性不适用 reasoning？实测：reasoning 增量 join("") 成单一 Part
     assert ctx.turns[-1].reasoning_text == "想考"
@@ -127,8 +131,9 @@ def test_s3_tool_roundtrip_usage_accumulate():
     events = list(loop.run_stream("use tool"))
     kinds = [(e.type, e.tool_status) for e in events]
     assert kinds == [("tool_call", None), ("usage", None),
-                     ("tool_result", "ok"), ("text", None),
-                     ("usage", None), ("done", None)], \
+                     ("step_ready", None), ("tool_result", "ok"),
+                     ("text", None), ("usage", None),
+                     ("step_ready", None), ("done", None)], \
         f"S3 序列漂移: {kinds}"
     tr = next(e for e in events if e.type == "tool_result")
     assert tr.tool_result.startswith("E:")
@@ -269,9 +274,10 @@ def test_s6_compaction_event_pair_and_notice():
     # 通道（模型不可见）⇒ loop **不再**发 `text(notice)` 事件（此前它并入
     # assistant 正文 ⇒ 模型可见 + 改文案会动缓存 + 重放与卡片重复）。
     assert kinds[:2] == ["compaction", "compaction"], kinds
-    assert kinds[2:5] == ["tool_call", "usage", "tool_result"], kinds
-    assert kinds[5:7] == ["compaction", "compaction"], f"S6 两对事件: {kinds}"
-    assert kinds[7] == "text" and events[7].delta == "二", kinds
+    assert kinds[2:6] == ["tool_call", "usage", "step_ready",
+                          "tool_result"], kinds
+    assert kinds[6:8] == ["compaction", "compaction"], f"S6 两对事件: {kinds}"
+    assert kinds[8] == "text" and events[8].delta == "二", kinds
     assert kinds[-1] == "done"
     # api_input 回写实计 input（压缩全实计化 A1）
     assert fc.api_input == 20000

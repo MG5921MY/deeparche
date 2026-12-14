@@ -54,6 +54,22 @@ def _long_turns(n: int = 30) -> list[Turn]:
     return turns
 
 
+def _summary8(*, goal: str = "验证 C3 输出契约",
+              next_step: str = "继续验证") -> str:
+    """C3 checkpoint 契约：8 段 heading + 标签条目（成功路径固定夹具）。"""
+    return (
+        f"## Goal\n- [GOAL] {goal}\n"
+        "## Constraints & Preferences\n- [约束] 质量优先；不设 4K 固定上限\n"
+        "## Completed Work\n- [已执行] 摘要请求已隔离\n"
+        f"## Current State\n- [下一步] {next_step}\n"
+        "## Blockers\n- (none)\n"
+        "## Key Decisions\n- [决策] 采用 8 段 + 标签骨架\n"
+        "## Pending User Asks\n- (none)\n"
+        "## Critical Context & Files\n"
+        "- [文件] code/deeparche/core/compaction.py\n"
+    )
+
+
 class _FixedSummarizer(Summarizer):
     """测试默认摘要器：成功路径不再依赖 mechanical 回退。"""
 
@@ -1453,8 +1469,126 @@ def test_compaction_marker_carries_view_anchor():
     print("✅ 标记携带视图锚点（tail_count + pinned；无坐标字段；轮次进行中不中止）")
 
 
+def test_fold_input_tool_calls_all_results_and_no_tail():
+    """PLAN-000428 C2：tool_calls/多 result 进入摘要输入；tail/reasoning 不进。"""
+    turns = [
+        _turn("user", "EARLY-GOAL 保留这个目标"),
+        Turn(role="assistant", parts=[
+            Part(type="reasoning", text="REASON-MUST-NOT-ENTER",
+                 thinking_signature="SIG-SECRET"),
+            Part(type="tool_call", tool_call_id="c1", tool_name="file_read",
+                 tool_arguments={"path": "src/a.py"}),
+            Part(type="tool_call", tool_call_id="c2", tool_name="shell",
+                 tool_arguments={"command": "pytest -q"}),
+        ]),
+        Turn(role="tool", parts=[
+            Part(type="tool_result", tool_call_id="c1", tool_name="file_read",
+                 tool_result="RESULT-ONE file_read 事实"),
+            Part(type="tool_result", tool_call_id="c2", tool_name="shell",
+                 tool_result="RESULT-TWO shell 事实"),
+        ]),
+        _turn("assistant", "最终回答"),
+        _turn("user", "历史问题 A"),
+        _turn("assistant", "历史回答 A"),
+        _turn("user", "TAIL-MARKER 最近尾巴"),
+        _turn("assistant", "TAIL-ANSWER 最近回答"),
+    ]
+    rec = _RecordingSummarizer()
+    policy = _policy(max_tokens=4096, tail_turns=1,
+                     pinned_user_policy="none", summarizer=rec)
+    result, why = policy.compact_now(turns)
+    assert result is not None, why
+    blob = json.dumps(rec.messages, ensure_ascii=False)
+    # tool_calls 真正进入输入（name + 参数 + id）
+    assert "file_read" in blob and "src/a.py" in blob and "c1" in blob, blob
+    assert "shell" in blob and "pytest -q" in blob and "c2" in blob, blob
+    # 一个 tool 轮里的多个 tool_result 全部保留（不是只取第一个）
+    assert "RESULT-ONE" in blob and "RESULT-TWO" in blob, blob
+    # reasoning / 最近 tail 不进入摘要输入
+    assert "REASON-MUST-NOT-ENTER" not in blob and "SIG-SECRET" not in blob, blob
+    assert "TAIL-MARKER" not in blob and "TAIL-ANSWER" not in blob, blob
+    print("✅ 摘要输入含 tool_calls/全部 tool result；无 reasoning/recent tail")
+
+
+def test_previous_summary_merged_single_active_marker():
+    """PLAN-000428 C2 previous summary A：旧摘要进新摘要；视图只留新 marker。"""
+    class _SecondSummary(_RecordingSummarizer):
+        def summarize(self, messages, instructions="", **kwargs):
+            self.messages = list(messages)
+            return "第二摘要"
+
+    turns = _long_turns(10)
+    first_policy = _policy(max_tokens=4096, tail_turns=2,
+                           pinned_user_policy="none")
+    first, why = first_policy.compact_now(turns)
+    assert first is not None, why
+    assert any(t.kind == COMPACTION_KIND for t in first)
+    # 第二次压缩的输入 = 第一次结果（含旧 marker）+ 新历史
+    second_turns = list(first) + _long_turns(6)
+    rec = _SecondSummary()
+    second_policy = _policy(max_tokens=4096, tail_turns=2,
+                            pinned_user_policy="none", summarizer=rec)
+    second, why = second_policy.compact_now(second_turns)
+    assert second is not None, why
+    assert rec.messages and rec.messages[0].get("role") == "user", \
+        rec.messages[:1]
+    assert rec.messages[0].get("previous_summary") is True, rec.messages[:1]
+    assert "测试摘要" in rec.messages[0].get("content", ""), rec.messages[0]
+    markers = [t for t in second if t.kind == COMPACTION_KIND]
+    assert len(markers) == 1, markers
+    assert markers[0].text == "第二摘要", markers[0].text
+    # 旧 marker 仍在输入列表（旧 Turn/事件不被删除/重写）
+    assert any(t.kind == COMPACTION_KIND and t.text == "测试摘要"
+               for t in second_turns)
+    print("✅ previous summary A（旧摘要进输入；活动视图只留新 marker）")
+
+
+def test_previous_summary_event_preserved_and_replay():
+    """C2 A：两次压缩后旧 sys_compaction 事件仍在；活动视图只有新摘要。"""
+    from deeparche.core.context import KIND_COMPACTION, ContextManager
+
+    class _Fixed(Summarizer):
+        def __init__(self, text):
+            self._text = text
+
+        def summarize(self, messages, instructions="", **kwargs):
+            return self._text
+
+    ctx = ContextManager("SYS")
+    ctx.ensure_epoch("SYS", [])
+    for i in range(4):
+        ctx.add_user(f"u{i}")
+        ctx.add_assistant(Turn(role="assistant", parts=[
+            Part(type="text", text=f"a{i}")]))
+    p1 = _policy(max_tokens=100000, tail_turns=2, pinned_user_policy="none",
+                 summarizer=_Fixed("S1"))
+    first, why = p1.compact_now(ctx.turns)
+    assert first is not None, why
+    ctx.apply_compaction(p1.last_compaction)
+
+    for i in range(4, 8):
+        ctx.add_user(f"u{i}")
+        ctx.add_assistant(Turn(role="assistant", parts=[
+            Part(type="text", text=f"a{i}")]))
+    p2 = _policy(max_tokens=100000, tail_turns=2, pinned_user_policy="none",
+                 summarizer=_Fixed("S2"))
+    second, why = p2.compact_now(ctx.turns)
+    assert second is not None, why
+    ctx.apply_compaction(p2.last_compaction)
+
+    events = [e for e in ctx.events if e.kind == KIND_COMPACTION]
+    assert len(events) == 2, [e.kind for e in ctx.events]
+    markers = [t.text for t in ctx.turns if t.kind == COMPACTION_KIND]
+    assert markers == ["S2"], markers
+    replay = ContextManager.from_events(
+        "SYS", [e.to_dict() for e in ctx.events])
+    replayed = [t.text for t in replay.turns if t.kind == COMPACTION_KIND]
+    assert replayed == ["S2"], replayed
+    print("✅ 旧 sys_compaction 事件保留（2 条）；活动视图/回放只有新摘要")
+
+
 def test_summary_prompt_tag_contract():
-    """0.43（PLAN-000004）：摘要提示词使用标签，且 GOAL/TODO 只是摘要标签。"""
+    """PLAN-000428 C2：8 段 Markdown 骨架 + 标签作为条目内语义。"""
     prompt = SUMMARY_SYSTEM_PROMPT
     required = (
         "[GOAL]", "[TODO]", "[用户要求]", "[约束]", "[事实]", "[决策]",
@@ -1464,12 +1598,24 @@ def test_summary_prompt_tag_contract():
     )
     missing = [tag for tag in required if tag not in prompt]
     assert not missing, f"摘要提示词缺少标签: {missing}"
+    sections = (
+        "## Goal", "## Constraints & Preferences", "## Completed Work",
+        "## Current State", "## Blockers", "## Key Decisions",
+        "## Pending User Asks", "## Critical Context & Files",
+    )
+    positions = []
+    for heading in sections:
+        assert heading in prompt, f"摘要提示词缺少 8 段骨架: {heading!r}"
+        positions.append(prompt.index(heading))
+    assert positions == sorted(positions), "8 段顺序必须固定"
     for phrase in ("不是 goal/todo 工具", "空标签", "省略", "不得虚构",
-                   "原始路径", "错误码", "命令原文"):
+                   "原始路径", "错误码", "命令原文", "(none)",
+                   "摘要语言与对话主要语言一致"):
         assert phrase in prompt, f"摘要提示词缺少约束: {phrase!r}"
-    for old in ("## Goal", "## Decisions & rationale", "## Pending & next step"):
+    for old in ("## Objective", "## Details",
+                "## Decisions & rationale", "## Pending & next step"):
         assert old not in prompt, f"旧英文标题未清除: {old!r}"
-    print("✅ 摘要标签契约（GOAL/TODO 是标签；空标签省略；证据字段保留）")
+    print("✅ 摘要 8 段骨架 + 标签条目语义（GOAL/TODO 是标签；空段 (none)）")
 
 
 def test_llm_summarizer_uses_tag_prompt():
@@ -1480,7 +1626,7 @@ def test_llm_summarizer_uses_tag_prompt():
 
         def stream(self, messages, tools=None, capabilities=None, **kwargs):
             self.messages = messages
-            yield StreamEvent(type="text", delta="[GOAL] 目标\n[下一步] 继续")
+            yield StreamEvent(type="text", delta=_summary8(goal="目标", next_step="继续"))
             yield StreamEvent(type="done", finish_reason="stop")
 
     llm = _FakeLLM()
@@ -1491,6 +1637,49 @@ def test_llm_summarizer_uses_tag_prompt():
     assert llm.messages[0]["content"] == SUMMARY_SYSTEM_PROMPT
     assert "[GOAL]" in llm.messages[0]["content"]
     print("✅ LLMSummarizer 使用标签模板作为 system")
+
+
+def test_llm_summarizer_validates_output_contract():
+    """C3：core LLMSummarizer 同样校验 8 段/截断/toolCall（fail-closed）。"""
+    import warnings
+
+    class _FakeLLM:
+        def __init__(self, text: str = "", *, finish: str = "stop",
+                     tool_call: dict | None = None):
+            self._text = text
+            self._finish = finish
+            self._tool_call = tool_call
+
+        def stream(self, messages, tools=None, capabilities=None, **kwargs):
+            if self._text:
+                yield StreamEvent(type="text", delta=self._text)
+            if self._tool_call:
+                yield StreamEvent(type="tool_call",
+                                  tool_call=self._tool_call)
+            yield StreamEvent(type="done", finish_reason=self._finish)
+
+    good = _summary8()
+    out = LLMSummarizer(_FakeLLM(good), no_response_timeout_s=180).summarize(
+        [{"role": "user", "content": "早期内容"}])
+    assert out == good.strip(), out
+
+    missing = good.replace("## Blockers\n- (none)\n", "")
+    bad_cases = [
+        ("missing-heading", _FakeLLM(missing)),
+        ("finish-length", _FakeLLM(good, finish="length")),
+        ("toolcall", _FakeLLM(
+            good, tool_call={"id": "c1", "name": "x", "arguments": {}})),
+    ]
+    for name, llm in bad_cases:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            out = LLMSummarizer(
+                llm, no_response_timeout_s=180).summarize(
+                    [{"role": "user", "content": "早期内容"}])
+        assert out is None, name
+        assert any("checkpoint" in str(w.message) for w in caught), \
+            [str(w.message) for w in caught]
+    print("✅ LLMSummarizer 输出契约验证（8 段/截断/toolCall → fail-closed）")
 
 
 def test_llm_summarizer_no_response_falls_back():
@@ -1519,7 +1708,7 @@ def test_injected_flag_uses_capability_not_session_acceptance():
     """0.43.1 P2-2：接受 session 但忽略（LLMSummarizer）不得报 injected=true。"""
     class _FakeLLM:
         def stream(self, messages, tools=None, capabilities=None, **kwargs):
-            yield StreamEvent(type="text", delta="[GOAL] x")
+            yield StreamEvent(type="text", delta=_summary8(goal="x"))
             yield StreamEvent(type="done", finish_reason="stop")
 
     class _SessionSummarizer(Summarizer):
@@ -1563,7 +1752,7 @@ def test_event_context_wired_to_llm_summarizer():
 
     class _FakeLLM:
         def stream(self, messages, tools=None, capabilities=None, **kwargs):
-            yield StreamEvent(type="text", delta="[GOAL] x")
+            yield StreamEvent(type="text", delta=_summary8(goal="x"))
             yield StreamEvent(type="done", finish_reason="stop")
 
     ctx = _EventCtx()
@@ -1748,6 +1937,124 @@ def test_compaction_window_schema_and_missing_refs():
     print("✅ compaction 单事件 schema + 引用缺失/旧 schema 可见失败")
 
 
+def test_summary_only_cleanup_removes_reasoning_in_memory():
+    """PLAN-000429 T3：summary 输入在 foldable 内存副本中移除 reasoning。
+
+    边界：
+    - summary 输入无 reasoning（含空文本 + signature 的整块）；
+    - tool call/result 事实保留；
+    - 原 turns / EventLog 不变，无 sys_context_cleanup；
+    - 不读取用户 [context.cleanup] 配置（manual 未启用 reasoning 也照常清）；
+    - 媒体只留路径/标记，不进入 base64，不重复占位。
+    """
+    from deeparche.core.context import ContextManager
+    from deeparche.core.request_cleanup import CleanupSettings
+
+    ctx = ContextManager(
+        "SYS",
+        cleanup=CleanupSettings(
+            enabled=True,
+            manual_categories=("media",),   # 用户 /cleanup 不允许 reasoning
+            auto_categories=(),
+            auto_mode="off",
+        ),
+    )
+    ctx.add_user("历史问题 1")
+    ctx.add_assistant(Turn(role="assistant", parts=[
+        Part(type="reasoning", text="", thinking_signature="SIG-EMPTY"),
+        Part(type="reasoning", text="REASON-1", thinking_signature="SIG-1"),
+        Part(type="text", text="最终答案 1"),
+    ]))
+    ctx.add_user("历史问题 2", [
+        Part(type="media", media_base64="aGVsbG8=",
+             mime_type="image/png", media_path="x.png")])
+    ctx.add_assistant(Turn(role="assistant", parts=[
+        Part(type="reasoning", text="REASON-2", thinking_signature="SIG-2"),
+        Part(type="tool_call", tool_call_id="c1", tool_name="file_read",
+             tool_arguments={"path": "x.py"}),
+    ]))
+    ctx.add_tool_result("c1", "file_read", "TOOL-FACT: 42")
+    ctx.add_user("历史问题 3")
+    ctx.add_assistant(Turn(role="assistant", parts=[
+        Part(type="reasoning", text="REASON-TAIL", thinking_signature="SIG-3"),
+        Part(type="text", text="中间答案 3"),
+    ]))
+    ctx.add_user("当前问题")
+
+    before_events = [(e.event_id, e.kind) for e in ctx.events]
+    before_turns = [t.to_dict() for t in ctx.turns]
+    before_msgs = ctx.build_messages(mark_sent=False)
+
+    rec = _RecordingSummarizer()
+    policy = _policy(max_tokens=4096, tail_turns=2,
+                     pinned_user_policy="none", summarizer=rec)
+    result, reason = policy.compact_now(ctx.turns)
+    assert result is not None, f"存在可折叠历史时应生成摘要（{reason}）"
+
+    # A/D：摘要输入无 reasoning，且用户 manual 配置不由 summary 读取。
+    blob = json.dumps(rec.messages, ensure_ascii=False)
+    assert "REASON-" not in blob, blob
+    assert "SIG-" not in blob, blob
+    assert "summary-only:" not in blob, "内存身份不得进入摘要输入"
+
+    # F：工具事实/最终文本仍存在。
+    assert "TOOL-FACT: 42" in blob, blob
+    assert "file_read" in blob and "c1" in blob, blob
+    assert "最终答案 1" in blob, blob
+
+    # E：媒体不编码；只出现一次路径标记，不产生 cleanup media 占位。
+    assert "aGVsbG8=" not in blob, "媒体 base64 不得进入摘要"
+    assert blob.count("[Attached image/png: x.png]") == 1, blob
+    assert "media omitted" not in blob, blob
+
+    # B/C：原 turns / EventLog / 请求投影不变，且不写 cleanup 事件。
+    assert [t.to_dict() for t in ctx.turns] == before_turns
+    assert [(e.event_id, e.kind) for e in ctx.events] == before_events
+    assert ctx.build_messages(mark_sent=False) == before_msgs
+    assert all(e.kind != "sys_context_cleanup" for e in ctx.events)
+    reasoning = [p.text for t in ctx.turns for p in t.parts
+                 if p.type == "reasoning"]
+    assert "REASON-1" in reasoning and "REASON-2" in reasoning
+    assert any(p.thinking_signature == "SIG-EMPTY"
+               for t in ctx.turns for p in t.parts)
+
+    # 结果仍是正常压缩视图（摘要轮 + tail 原文），不是改活动上下文。
+    assert any(t.kind == COMPACTION_KIND for t in result)
+    assert any((t.text or "") == "当前问题" for t in result)
+    print("✅ summary-only cleanup（reasoning 内存移除/事实保留/无事件）")
+
+
+def test_summary_only_cleanup_eventless_turn_copy():
+    """summary-only cleanup 对无 event_id 的 foldable 轮次同样只改副本。
+
+    通过公共 CompactionPolicy 入口验证（不依赖生产私有符号）：手工
+    fixture 无 event_id，摘要输入仍不得含 reasoning，原轮次保留原文。
+    """
+    turns = [
+        _turn("user", "u1"),
+        Turn(role="assistant", parts=[
+            Part(type="reasoning", text="EVENTLESS-R",
+                 thinking_signature="SIG"),
+            Part(type="text", text="a1"),
+        ]),
+        _turn("user", "u2"),
+        _turn("assistant", "a2"),
+        _turn("user", "u3"),
+        _turn("assistant", "a3"),
+    ]
+    rec = _RecordingSummarizer()
+    policy = _policy(max_tokens=4096, tail_turns=2,
+                     pinned_user_policy="none", summarizer=rec)
+    result, reason = policy.compact_now(turns)
+    assert result is not None, f"存在可折叠历史时应生成摘要（{reason}）"
+    blob = json.dumps(rec.messages, ensure_ascii=False)
+    assert "EVENTLESS-R" not in blob and "SIG" not in blob, blob
+    assert "a1" in blob, blob
+    assert any(p.type == "reasoning"
+               for t in turns for p in t.parts), "原轮次必须保留 reasoning"
+    print("✅ summary-only cleanup（无 event_id 的副本仍可清 reasoning）")
+
+
 def test_cleanup_overlay_survives_compaction_pin():
     """PLAN-000073：cleanup 只作用于请求投影；压缩 pinned 轮仍显示占位。"""
     from deeparche.core.context import ContextManager
@@ -1819,8 +2126,12 @@ if __name__ == "__main__":
         test_tail_rounds_ignore_compaction_marker,
         test_tail_break_keeps_region_for_heavy_turns,
         test_compaction_marker_carries_view_anchor,
+        test_fold_input_tool_calls_all_results_and_no_tail,
+        test_previous_summary_merged_single_active_marker,
+        test_previous_summary_event_preserved_and_replay,
         test_summary_prompt_tag_contract,
         test_llm_summarizer_uses_tag_prompt,
+        test_llm_summarizer_validates_output_contract,
         test_llm_summarizer_no_response_falls_back,
         test_injected_flag_uses_capability_not_session_acceptance,
         test_event_context_wired_to_llm_summarizer,
@@ -1829,6 +2140,8 @@ if __name__ == "__main__":
         test_compaction_event_observability,
         test_compaction_window_schema_and_missing_refs,
         test_summary_prompt_is_outside_main_context,
+        test_summary_only_cleanup_removes_reasoning_in_memory,
+        test_summary_only_cleanup_eventless_turn_copy,
         test_cleanup_overlay_survives_compaction_pin,
     ]
     failed = 0

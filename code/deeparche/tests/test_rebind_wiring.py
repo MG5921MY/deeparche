@@ -41,25 +41,19 @@ def _src(*parts: str) -> str:
     return (_PKG.joinpath(*parts)).read_text(encoding="utf-8")
 
 
-def test_l1_l2_cli_injects_into_command_ctx_only():
-    """L1/L2：CLI 把钩子注入 `command_ctx`，且**不得**注入 `context`（防 D1 回潮）。
-
-    只认**非注释行**——否则"把注入行注释掉"也能骗过本锁（红证已验证该鉴别力）。
-    """
+def test_l1_l2_cli_delegates_to_harness_command_context():
+    """L1/L2（T5）：CLI 经 Harness 执行命令；钩子由运行时命令上下文唯一注入。"""
     src = _src("product", "cli", "main.py")
     code_lines = [ln for ln in src.splitlines() if not ln.strip().startswith("#")]
     for hook in ("reload_workspace", "rebind_sandbox"):
-        assert any(f"command_ctx.{hook} = " in ln for ln in code_lines), \
-            f"CLI 未把 {hook} 注入 command_ctx（命令读的就是它）——接线缺失"
-    # D1 回潮守卫：钩子赋给 `context`（ContextManager）⇒ 命令永远读不到（死代码）
-    for hook in ("reload_workspace", "rebind_sandbox", "rebind_work_dir"):
+        assert not any(f"command_ctx.{hook} = " in ln for ln in code_lines), \
+            f"CLI 不得自建 {hook} 注入（Harness runtime.command_context 单源）"
         assert not any(f"context.{hook} = " in ln for ln in code_lines), \
-            f"CLI 又把 {hook} 赋给 `context` 了（注错对象——命令读 command_ctx）"
-    # 2026-11-07 OUT-000146：序列入口走 API 薄包装，不再直连 orch.reload
-    assert "from deeparche.product.api import reload_workspace as _seq" in src, \
-        "CLI reload 必须经 product.api.reload_workspace"
+            f"CLI 又把 {hook} 赋给 `context` 了（注错对象——死代码）"
+    assert "from deeparche.product.harness" in src, "CLI 必须经 Harness 控制面"
+    assert "CliControl(" in src, "CLI 必须经 Harness 控制面"
     assert "product.orch.reload" not in src, "CLI 不得直接 import product.orch.reload"
-    print("✅ L1/L2 CLI：钩子注入 command_ctx；reload 经 API 薄包装（未回潮）")
+    print("✅ L1/L2 CLI：经 Harness 命令面；不再自建能力钩子注入（未回潮）")
 
 
 def test_l3_l4_service_face_injects_and_implements():
@@ -113,7 +107,7 @@ def test_l6_no_legacy_name():
 
 if __name__ == "__main__":
     setup_stdout()
-    tests = [test_l1_l2_cli_injects_into_command_ctx_only,
+    tests = [test_l1_l2_cli_delegates_to_harness_command_context,
              test_l3_l4_service_face_injects_and_implements,
              test_l5_commands_registered,
              test_l6_no_legacy_name]

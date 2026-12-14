@@ -12,11 +12,12 @@
 - F1 活引用槽 `ctx_ref["command_ctx"]` 必须写回（否则会话级工具状态降级）；
 - F2 旧热重载必须 `stop()`（否则泄漏线程 + 继续刷新已死注册表）；
 - F3 `_ACTIVE_SUBAGENT_MGR` 必须指向新 manager（否则退出清理杀旧实例）；
-- F4 `cached_media_parts` 必须按**新模型能力**重建。
+- F4 turn 媒体入口按**当前模型能力**解析（不再持有启动时缓存）。
 
-F1–F4 都在 CLI `main()` 内的闭包里（需要 prompt_toolkit 输入栈才能跑到）⇒ 用
-**结构锁**（源码判据）保证"这四件事仍在同一处被做"。这是本项目既有做法
-（`test_rebind_wiring.py` 同样用源码锁守卫注入点）。
+F1–F3 都在 CLI `main()` 内的闭包里（需要 prompt_toolkit 输入栈才能跑到）⇒ 用
+**结构锁**（源码判据）保证"这三件事仍在同一处被做"；F4 由 turn 媒体入口
+（`repl.py` / `tasks.py` / `media.py` / `main.py`）源码锁守卫。这是本项目既有
+做法（`test_rebind_wiring.py` 同样用源码锁守卫注入点）。
 """
 
 import sys
@@ -229,118 +230,46 @@ def test_agent_hot_reload_only_tools_not_identity():
     print("✅ E3 tools 源重载 active agent-scoped tools；identity 不变")
 
 
-def test_rebind_after_reload_does_all_four_things():
-    """F1–F4/F6 **行为验证**：直接调 `_rebind_after_reload`，逐项断言。
+def test_reload_rebind_owned_by_runtime():
+    """T5：hot reload / rebind 归运行时单源；CLI 不再持有平行重绑实现。"""
+    cli_src = _src("product", "cli", "main.py")
+    assert "_rebind_after_reload" not in cli_src, \
+        "CLI 不得保留平行 reload rebind（运行时命令上下文单源）"
+    assert "hot_reload_ref" not in cli_src, \
+        "CLI 不得再持有 hot_reload_ref（CommandContext 由运行时构造）"
+    runtime_src = _src("product", "api", "runtime.py")
+    assert "command_context_from" in runtime_src, \
+        "运行时必须经唯一 command_context 构造"
+    assert "hot_reload_manager" in _src("product", "tools", "hot_reload_tool.py")
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.product.api.commands import register_commands
+    reg = ToolRegistry()
+    register_commands(reg)
+    assert reg.find_command("/reload") is not None, "/reload 必须在册"
+    print("✅ hot reload / rebind 归运行时单源（CLI 无平行重绑）")
 
-    （此前是源码结构锁——闭包需要 prompt_toolkit 输入栈；把后处理抽成模块级
-    函数后即可用 fake env/ctx 做真断言，见 `main.py::_rebind_after_reload`。）
-    """
-    import warnings
-    from types import SimpleNamespace
 
-    from deeparche.product.cli import main as cli_main
-    from deeparche.product.orch import turn_boundary as tb
-
-    class _OldHr:
-        def __init__(self):
-            self.stopped = False
-
-        def stop(self):
-            self.stopped = True
-
-    class _FakeMgr:
-        """最小 manager：tick 只需能收集 pending（空）+ 报活跃列表。"""
-
-        def __init__(self):
-            self.collect_calls = 0
-
-        def collect_pending_approvals(self):
-            self.collect_calls += 1
-            return []
-
-        def list_active(self):
-            return []
-
-    old_hr = _OldHr()
-    old_components = SimpleNamespace(hot_reload_manager=old_hr)
-    new_mgr = _FakeMgr()
-
-    class _Completer:
-        def __init__(self):
-            self.calls = []
-
-        def rebind(self, **kwargs):
-            self.calls.append(kwargs)
-
-    completer = _Completer()
-    runner = SimpleNamespace(tick=None, drain_results=lambda: [])
-    env = SimpleNamespace(args=SimpleNamespace(), subagent_mgr=new_mgr,
-                          cached_media_parts=["stale"],
-                          session_mgr="sm-new", providers={"p": 1},
-                          work_dir="wd-new", completer=completer)
-    command_ctx = SimpleNamespace(
-        loop=SimpleNamespace(capabilities={"modalities": ("text",)}),
-        background_runner=runner,
-        reload_workspace=None, rebind_sandbox=None, sandbox_mode="")
-    live_ctx_ref = {"command_ctx": None, "rebuild_sandbox": "hook-sb",
-                    "sandbox_mode": "docker"}
-    built = {}
-
-    def _fake_builder(args, capabilities=None):
-        built["capabilities"] = capabilities
-        return ["fresh"]
-
-    old_global = cli_main._ACTIVE_SUBAGENT_MGR
-    try:
-        cli_main._rebind_after_reload(
-            env=env, command_ctx=command_ctx, old_components=old_components,
-            live_ctx_ref=live_ctx_ref, reload_hook="hook-rw",
-            media_builder=_fake_builder)
-        # F1 活引用槽写回
-        assert live_ctx_ref["command_ctx"] is command_ctx, "F1 活槽未写回"
-        # F2 旧热重载停掉
-        assert old_hr.stopped, "F2 旧热重载未 stop"
-        # F3 全局 manager 跟随
-        assert cli_main._ACTIVE_SUBAGENT_MGR is new_mgr, "F3 全局 manager 未跟随"
-        # F4 媒体缓存按新能力重建
-        assert env.cached_media_parts == ["fresh"], "F4 媒体缓存未重建"
-        assert built["capabilities"] == {"modalities": ("text",)}, built
-        # 能力钩子重注入
-        assert command_ctx.reload_workspace == "hook-rw"
-        assert command_ctx.rebind_sandbox == "hook-sb"
-        assert command_ctx.sandbox_mode == "docker"
-        assert completer.calls and completer.calls[-1] == {
-            "session_mgr": "sm-new", "providers": {"p": 1},
-            "work_dir": "wd-new"}, completer.calls
-        # F6 子代理审批 tick 重接线（新 runner.tick 指向新 manager）
-        assert callable(runner.tick), "F6 重绑后 tick 不可调用"
-
-        # 防御：tick 缺失 ⇒ 可见告警、不抛 NoneType（守住回归边界）
-        for key in ("subagent_tick", "subagent_tick_missing"):
-            tb._WARNED.discard(key)
-        bare = SimpleNamespace(tick=None, drain_results=lambda: [])
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            tb.flush_turn_boundary(background_runner=bare,
-                                   subagent_mgr=new_mgr)
-        assert any("未接线" in str(w.message) for w in caught), \
-            [str(w.message) for w in caught]
-        assert new_mgr.collect_calls == 0, "tick 缺失时不得声称已推进"
-
-        # 工作区切换（重绑）后的下一 boundary：走新 manager 的 tick，无告警。
-        before = new_mgr.collect_calls
-        with warnings.catch_warnings(record=True) as caught2:
-            warnings.simplefilter("always")
-            tb.flush_turn_boundary(background_runner=runner,
-                                   subagent_mgr=new_mgr)
-        assert new_mgr.collect_calls == before + 1, \
-            "重绑后 boundary 未调用 tick（新 manager 未推进）"
-        assert not [w for w in caught2
-                    if "子代理审批推进" in str(w.message)], \
-            [str(w.message) for w in caught2]
-    finally:
-        cli_main._ACTIVE_SUBAGENT_MGR = old_global
-    print("✅ F1–F4/F6 行为验证通过（单点重绑函数 + boundary tick 回归）")
+def test_f4_turn_media_uses_current_capabilities():
+    """F4：turn 媒体按当前模型能力解析；CLI 不再持有启动缓存。"""
+    repl_src = _src("product", "cli", "repl.py")
+    tasks_src = _src("product", "cli", "tasks.py")
+    media_src = _src("product", "cli", "media.py")
+    main_src = _src("product", "cli", "main.py")
+    for name, source in (("repl.py", repl_src), ("tasks.py", tasks_src),
+                         ("media.py", media_src)):
+        assert "cached_media_parts" not in source, \
+            f"{name} 不得再持有 turn 媒体启动缓存"
+    assert "build_turn_media_parts" in repl_src, \
+        "REPL 必须经唯一 turn 媒体入口"
+    assert "build_turn_media_parts" in tasks_src, \
+        "--task 必须经唯一 turn 媒体入口"
+    assert "control.capabilities()" in media_src, \
+        "turn 媒体能力必须取当前 runtime 投影"
+    assert "service.media.build" in media_src, \
+        "turn 媒体必须复用 harness 单源构建"
+    assert "_build_media_parts(args, capabilities=None" in main_src, \
+        "启动只做输入校验（不按启动模型编码/缓存）"
+    print("✅ F4 turn 媒体按当前 caps 解析（无启动缓存）")
 
 
 if __name__ == "__main__":
@@ -348,5 +277,6 @@ if __name__ == "__main__":
     test_hooks_not_hot_reload_source()
     test_agent_refresh_does_not_touch_identity()
     test_agent_hot_reload_only_tools_not_identity()
-    test_rebind_after_reload_does_all_four_things()
+    test_reload_rebind_owned_by_runtime()
+    test_f4_turn_media_uses_current_capabilities()
     print("\nE/F 两族完整性守卫全部通过 ✅")

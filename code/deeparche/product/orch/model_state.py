@@ -56,13 +56,17 @@ class ModelState:
     spec: Any = None
     sampling: Any = None
     restored: bool = False
+    #: 恢复失败时的**可见原因**（restored=False 且会话确有快照时非空；
+    #: 旧会话无快照 / 正常恢复 = 空串）。调用方据此显式 fallback，不静默冒充。
+    fallback_reason: str = ""
     #: 解析期收集的**可见提示**（如档位不在可用列表被忽略），由调用方决定打印方式
     notes: tuple[str, ...] = field(default_factory=tuple)
 
 
 def resolve_model_state(model: str, toml_config: dict | None, *, spec: Any = None,
                         explicit_effort: Any = None, sampling: Any = None,
-                        restored: bool = False) -> ModelState:
+                        restored: bool = False,
+                        fallback_reason: str = "") -> ModelState:
     """解析目标模型的派生状态（**纯函数，无副作用**）。
 
     Args:
@@ -101,7 +105,56 @@ def resolve_model_state(model: str, toml_config: dict | None, *, spec: Any = Non
         spec=spec,
         sampling=cfg["sampling"] if sampling is None else sampling,
         restored=restored,
+        fallback_reason=fallback_reason,
         notes=tuple(notes),
+    )
+
+
+def snapshot_active_config(checkpoint: Any, *, provider: str = "",
+                           model: str = "", agent: str = "") -> None:
+    """首次落盘时补写**会话 active 配置快照**（只补缺失字段——单点）。
+
+    语义（PLAN-000418 T1 / ASSESSMENT-000058）：
+
+    - 进入 checkpoint 的只有 `provider` / `model` / `agent`；
+    - `thinking_effort` 是**用户显式选择**字段（只有 `/thinking` 写它），
+      本 helper **不写默认档位**；
+    - `agent_type` 是结构类型（primary/subagent，由生命周期维护）——
+      本 helper 不覆盖；
+    - `max_output_tokens` / `context_window` / `active_spec` / `model_ref` /
+      API key / base_url / system_spec identity 都是派生或运行时对象，
+      不持久化为会话 active 配置。
+
+    只在已有值缺失时写入：`/provider` `/model` `/agent` 的显式切换
+    （persist=True 先写 checkpoint）不被覆盖。空值不写空快照。
+    """
+    if not isinstance(checkpoint, dict):
+        return
+    _p = str(provider or "")
+    _m = str(model or "")
+    _a = str(agent or "")
+    if _p and not checkpoint.get("provider"):
+        checkpoint["provider"] = _p
+    if _m and not checkpoint.get("model"):
+        checkpoint["model"] = _m
+    if _a and not checkpoint.get("agent"):
+        checkpoint["agent"] = _a
+
+
+def snapshot_session_config(ctx: Any) -> None:
+    """命令面包装：从 `CommandContext` 取当前有效配置写入会话快照。
+
+    唯一调用点 = 产品层首次 materialize/save（`save_session` → pending 会话）。
+    非 pending 的后续保存不补写（不改变既有会话的配置快照）。
+    """
+    session = getattr(ctx, "session", None)
+    checkpoint = getattr(session, "checkpoint", None)
+    preset = getattr(ctx, "start_preset", None)
+    snapshot_active_config(
+        checkpoint,
+        provider=str(getattr(ctx, "provider", "") or ""),
+        model=str(getattr(ctx, "model", "") or ""),
+        agent=str(getattr(preset, "name", "") or ""),
     )
 
 

@@ -1,14 +1,15 @@
 """
-SystemModelCall 输出解析（**强制 JSON**——批 S1 2026-09-23）。
+SystemModelCall JSON 输出解析（`output_mode="json"`——批 S1 2026-09-23）。
 
-契约（S0 决策 #5）：通道 C 的输出**强制 JSON**（对齐工具调用结构化风格——
-可测/可校验/少歧义）。
+契约（S0 决策 #5）：通道 C 的 **json 模式**输出强制 JSON（对齐工具调用结构化
+风格——可测/可校验/少歧义）。`output_mode="text"` 的 Spec（压缩摘要）**不经过**
+本模块——文本直接作为结果返回。
 
 解析规则（单源——`parse_json_output`）：
 1. 从模型输出中**提取 JSON 对象**（容忍 ```json 围栏 / 前后缀说明文字）；
 2. 解析失败 / 非对象 / 必填键缺失 / 取值非法 → **`None`**（调用方按 Spec
    `fallback` 走保守路径——**绝不猜测**）；
-3. 不做「自然语言兜底」——JSON 是本通道的硬契约（S0 定稿）。
+3. 不做「自然语言兜底」——JSON 是 json 模式的硬契约（S0 定稿）。
 
 各 kind 的键约束：
 - `decision`：`{"decision": "allow"|"deny"|"ask", "reason": str(可选)}`

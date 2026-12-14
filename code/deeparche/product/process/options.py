@@ -1,4 +1,4 @@
-"""渠道宿主启动选项（中性值对象——不依赖 argparse/CLI 命名空间）。
+"""渠道宿主启动选项（product.process 中性值对象——不依赖 argparse/CLI 命名空间）。
 
 组合根只认这里的值：provider/model/sandbox/agent/channel/
 approval_presenter 与工作目录；CLI 适配层负责把 argparse 转成本对象。

@@ -16,7 +16,8 @@
 - `providers`     ：已注册供应商 id（`providers` 映射 / toml `[providers]`）
 - `agents`        ：智能体预设名 + 描述（`agents` 对，含内置默认）
 - `checkpoints`   ：会话检查点 labels + 常用轮数（`checkpoint`）
-- `revert_undo`   ：可撤销次数 = 撤销栈深（`checkpoint`）
+- `revert_undo`   ：可撤销次数 = 撤销栈深（`checkpoint`；有栈时追加 `all`）
+- `event_ids`     ：可见 user turn start event_id（CLI/API 从当前 loop/context 派生）
 - `subagent_tasks`：活跃后台子任务 id（`subagent_tasks`）
 - `display_modes`：固定词表（可被调用方覆盖）
 - `*_args`（approval/thinking/sandbox/workspace/config/goal/mcp/persistent/
@@ -33,13 +34,14 @@ from __future__ import annotations
 
 from typing import Any
 
+from deeparche.core.request_cleanup import CATEGORIES as CLEANUP_CATEGORIES
 from deeparche.core.sandbox import SANDBOX_MODE_DESCRIPTIONS, SANDBOX_MODES
 
 #: 0.46：prompt_mode 已删除（身份固定 system）——不再有该候选源。
 
 SOURCES = ("none", "sessions", "models", "providers", "agents",
            "checkpoints", "revert_undo", "subagent_tasks",
-           "display_modes",
+           "display_modes", "event_ids",
            "approval_args", "approval_mode_args", "approval_presenter_args",
            "thinking_args", "sandbox_args", "sandbox_modes",
            "workspace_args", "config_args", "goal_args", "code_index_args",
@@ -49,9 +51,10 @@ SOURCES = ("none", "sessions", "models", "providers", "agents",
            # 子菜单补齐（2026-10-17）：原先「设计有/应设计但无候选」的位置
            "approval_ids", "skill_names", "command_names", "transcript_args",
            "max_turns_args", "onoff_status", "skills_args",
-           "todo_args", "todo_ids", "todo_statuses",
-           # `/revert` 的显式模式（2026-12-01 层级命令——旧 flag 已删除）
-           "revert_modes",
+            "todo_args", "todo_ids", "todo_statuses",
+            # `/sessions fork|revert` 的显式词表（2026-12-06 时间线分支）
+            "revert_scopes", "revert_args", "revert_turn_counts",
+            "checkpoint_labels",
            # `/cleanup`（PLAN-000073）——固定位置子命令
            "cleanup_args", "cleanup_categories", "cleanup_scopes",
            # `/feishu`（PLAN-000084 Task 2/3）——固定子命令 + 子命令感知
@@ -82,6 +85,13 @@ AUTH_COMMAND_HELP = (
 
 #: `/sessions list|resume` 的**位置视图**（第一位置必须是视图；无默认 main）。
 SESSION_VIEWS: tuple[str, ...] = ("main", "subagent", "all")
+
+#: `/cleanup` 类别候选 footer（值域单源 = core CATEGORIES；新增类别回退通用说明）。
+_CLEANUP_CATEGORY_FOOTERS: dict[str, str] = {
+    "media": "历史 image/audio/video 媒体",
+    "tool_results": "历史工具结果文本",
+    "reasoning": "历史 reasoning 内容",
+}
 
 #: **固定词表源**（无需外部数据——`resolve_args` 直接给全量候选）。'
 #: 不变式（由守卫断言）：键 ⊆ `SOURCES`（`tests/test_command_args.py`）；
@@ -199,6 +209,12 @@ STATIC_ARGS: dict[str, tuple[tuple[str, str, str], ...]] = {
          "跨工作区复制会话"),
         ("delete", "delete <完整会话id>",
          "删除会话及其全部产物"),
+        ("fork", "fork [event <user_event_id>]",
+         "从当前时间线分叉新会话（event 仅接受 user turn start）"),
+        ("revert", "revert status | undo [n|all] | "
+                   "<context|both|files> event <user_event_id> | turn <n> | "
+                   "checkpoint <label>",
+         "回退到 user turn/检查点（scope 必填且在最前）；undo 撤销"),
     ),
     # **第二位**用的固定词表（2026-10-12 位次泛化）：`/decide <id> allow|deny|remember`
     # 的第二参数位。
@@ -233,20 +249,31 @@ STATIC_ARGS: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("changes", "changes", "最近的增删改记录（按名称聚合）"),
         ("show", "show <名称>", "查看该技能的完整内容与资源清单"),
     ),
-    # `/revert` 的显式子命令（2026-12-01 用户裁定）——**顺序即补全顺序**：
-    # both（文件+上下文）→ context（仅上下文）→ files（仅文件）→ undo（撤销）
-    # → status（查看栈）。旧 `--context-only` / `--files-only` 已删除，不做 alias。
-    "revert_modes": (
-        ("both", "both（文件+上下文）",
-         "回退文件与上下文（目标缺省 1 轮）"),
-        ("context", "context（仅上下文）",
-         "只回退上下文——文件保持现状"),
-        ("files", "files（仅文件）",
-         "只恢复文件——上下文保持现状（旧记忆风险）"),
-        ("undo", "undo（撤销）",
-         "按栈条目 scope 撤销最近 N 次回退"),
+    # `/sessions revert` 的标签词表（2026-12-07 PLAN-000402 scope-first）——
+    # scope 子节点（context/both/files）下的 event/turn/checkpoint 展示文案。
+    # 旧 `/revert` 层级已删除，不做 alias。
+    "revert_args": (
         ("status", "status（查看栈）",
          "只读显示回退栈，不改变任何状态"),
+        ("event", "event <user_event_id>（按 user turn 切点）",
+         "回退到 user turn start（该轮及其后隐藏）"),
+        ("turn", "turn <n>（最近 n 个用户回合）",
+         "回退最近 n 个用户回合"),
+        ("checkpoint", "checkpoint <label>（按检查点）",
+         "回退到检查点"),
+        ("undo", "undo [n|all]（撤销回退）", "按栈条目 scope 撤销"),
+    ),
+    "revert_scopes": (
+        ("context", "context（仅上下文）", "只回退上下文——文件保持现状"),
+        ("both", "both（文件+上下文）", "回退文件与上下文"),
+        ("files", "files（仅文件）", "只恢复文件——上下文保持现状"),
+    ),
+    "revert_turn_counts": (
+        ("1", "1 轮", "回退最近 1 个用户回合"),
+        ("2", "2 轮", "回退最近 2 个用户回合"),
+        ("3", "3 轮", "回退最近 3 个用户回合"),
+        ("4", "4 轮", "回退最近 4 个用户回合"),
+        ("5", "5 轮", "回退最近 5 个用户回合"),
     ),
     "todo_args": (
         ("list", "list [状态]", "列出任务（可按状态过滤）"),
@@ -268,10 +295,14 @@ STATIC_ARGS: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("apply", "apply", "执行清理并落 cleanup 事件"),
         ("restore", "restore", "恢复指定 op-id（落 restore 事件）"),
     ),
-    "cleanup_categories": (
-        ("media", "media", "历史 image/audio/video 媒体"),
-        ("tool_results", "tool_results", "历史工具结果文本"),
-        ("all", "all", "media + tool_results"),
+    # `/cleanup` 类别候选 = 能力全集（core CATEGORIES 单源）+ `all`。
+    # Tab 只提示能力全集；手动执行仍由 [context.cleanup].manual_categories
+    # 白名单拒绝（补全层不读取第二份配置）。
+    "cleanup_categories": tuple(
+        (c, c, _CLEANUP_CATEGORY_FOOTERS.get(c, "清理类别"))
+        for c in CLEANUP_CATEGORIES
+    ) + (
+        ("all", "all", "当前 manual_categories（手动启用类别）"),
     ),
     "cleanup_scopes": (
         ("before_current", "before_current", "当前用户回合之前的历史"),
@@ -338,6 +369,7 @@ def resolve_args(source: str, *, session_mgr: Any = None,
                  efforts: list | None = None,
                  checkpoint: dict | None = None,
                  subagent_tasks: list | None = None,
+                 event_ids: list | None = None,
                  display_modes: list | None = None,
                  mcp_servers: list | None = None,
                  workspaces: list | None = None,
@@ -425,8 +457,8 @@ def resolve_args(source: str, *, session_mgr: Any = None,
         return [(str(n), str(n), str(d or "智能体预设")[:40])
                 for n, d in (agents or []) if str(n or "").strip()]
     if source == "checkpoints":
-        # `/revert <模式> <target>`：**轮数 1..5 在前**，检查点 labels 在后
-        # （按 `points` 顺序）；footer 标明“轮数/检查点”。
+        # `/sessions revert <scope> turn <n>` 的轮数词表：1..5 在前，
+        # 检查点 labels 在后（按 `points` 顺序）；footer 标明“轮数/检查点”。
         out: list[tuple[str, str, str]] = []
         for n in range(1, 6):
             out.append((str(n), str(n), "轮数（回退 N 轮）"))
@@ -435,10 +467,24 @@ def resolve_args(source: str, *, session_mgr: Any = None,
             if label:
                 out.append((label, label, "检查点（回退到该标签）"))
         return out
+    if source == "checkpoint_labels":
+        out: list[tuple[str, str, str]] = []
+        for point in (checkpoint or {}).get("points", []) or []:
+            label = str((point or {}).get("label", "") or "")
+            if label:
+                out.append((label, label, "检查点标签"))
+        return out
+    if source == "event_ids":
+        # 可见 user turn start（唯一回滚/分叉标记）；数据由 CLI/API 从当前
+        # loop/context 派生，本层只透传。
+        return list(event_ids or [])
     if source == "revert_undo":
         stack = (checkpoint or {}).get("revert_stack", []) or []
-        return [(str(n), str(n), f"撤销最近 {n} 次回退")
-                for n in range(1, min(len(stack), 10) + 1)]
+        out = [(str(n), str(n), f"撤销最近 {n} 次回退")
+               for n in range(1, min(len(stack), 10) + 1)]
+        if stack:
+            out.append(("all", "all", "撤销当前栈内全部回退"))
+        return out
     if source == "subagent_tasks":
         return [(str(t), str(t), "活跃后台子代理任务")
                 for t in (subagent_tasks or []) if str(t or "").strip()]

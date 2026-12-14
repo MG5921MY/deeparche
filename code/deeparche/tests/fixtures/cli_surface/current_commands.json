@@ -1,0 +1,3047 @@
+{
+  "_meta": {
+    "capture_script": "code/deeparche/tests/migration/capture_current_cli.py",
+    "deterministic": true,
+    "freeze_task": "OUT-000639 / REPORT-000640",
+    "frozen_at": "2026-12-09",
+    "interpreter_python": "3.12.9",
+    "legacy_reference": "code/deeparche/tests/fixtures/legacy_cli（历史参考；不覆盖）",
+    "normalized": [
+      "ansi",
+      "<SCRATCH>",
+      "<SCRATCH_ROOT>",
+      "<SCRATCH_NAME>",
+      "<SCRATCH_ROOT_NAME>",
+      "<WORK_RUNTIME>",
+      "<WORKDIR>",
+      "<HOME>",
+      "<TMP>",
+      "<CODE>",
+      "<REPO>",
+      "<SESSION_ID>",
+      "<ATTACHMENT_ID>",
+      "<TS>",
+      "<ELAPSED>",
+      "<EVENT_ID>",
+      "<LEASE_ID>",
+      "<GENERATION>",
+      "tok/s removed"
+    ],
+    "package_version": "0.50.7",
+    "probe": "code/deeparche/tests/support/current_cli_probe.py",
+    "runs_compared": 2,
+    "source": "current CLI surface（dev_self_maintain 冻结；临时 workdir + fake LLM/adapter，不触网）"
+  },
+  "completion": {
+    "all_names": [
+      "/agent",
+      "/approval",
+      "/auth",
+      "/cancel",
+      "/cd",
+      "/checkpoint",
+      "/checkpoints",
+      "/cleanup",
+      "/clear",
+      "/code_index",
+      "/compact",
+      "/config",
+      "/cost",
+      "/cost-display",
+      "/decide",
+      "/diff",
+      "/display",
+      "/exit",
+      "/feishu",
+      "/goal",
+      "/help",
+      "/max-turns",
+      "/mcp",
+      "/model",
+      "/name",
+      "/new",
+      "/notices",
+      "/pending",
+      "/persistent",
+      "/provider",
+      "/pwd",
+      "/q",
+      "/quit",
+      "/reload",
+      "/sandbox",
+      "/save",
+      "/sessions",
+      "/skills",
+      "/subagent-cancel",
+      "/t",
+      "/thinking",
+      "/todo",
+      "/tools",
+      "/verbose",
+      "/workspace"
+    ],
+    "canonical_count": 39,
+    "command_names": [
+      "/agent",
+      "/approval",
+      "/auth",
+      "/cancel",
+      "/cd",
+      "/checkpoint",
+      "/checkpoints",
+      "/cleanup",
+      "/code_index",
+      "/compact",
+      "/config",
+      "/cost",
+      "/cost-display",
+      "/decide",
+      "/diff",
+      "/feishu",
+      "/goal",
+      "/help",
+      "/max-turns",
+      "/mcp",
+      "/model",
+      "/name",
+      "/new",
+      "/notices",
+      "/pending",
+      "/persistent",
+      "/provider",
+      "/pwd",
+      "/reload",
+      "/sandbox",
+      "/save",
+      "/sessions",
+      "/skills",
+      "/subagent-cancel",
+      "/thinking",
+      "/todo",
+      "/tools",
+      "/verbose",
+      "/workspace"
+    ],
+    "slash_candidates": {
+      "candidates": [
+        {
+          "detail": "切换智能体预设",
+          "label": "/agent",
+          "value": "/agent"
+        },
+        {
+          "detail": "审批两轴：status | mode <full|reviewer|manual|status|reset>（谁判）| presenter <auto|local|bus|status|reset>（怎么问）",
+          "label": "/approval",
+          "value": "/approval"
+        },
+        {
+          "detail": "API 密钥快速配置指引：guide|status|reauth <id>|reconfigure <id>|help（只读；真实写入用 deeparche config auth）",
+          "label": "/auth",
+          "value": "/auth"
+        },
+        {
+          "detail": "中断当前回合（与 Ctrl+C 同源）",
+          "label": "/cancel",
+          "value": "/cancel"
+        },
+        {
+          "detail": "/cd <路径>：切换工作目录（未登记目录需先 /workspace add）",
+          "label": "/cd",
+          "value": "/cd"
+        },
+        {
+          "detail": "记录代码检查点（git 快照仓库）",
+          "label": "/checkpoint",
+          "value": "/checkpoint"
+        },
+        {
+          "detail": "列出全部检查点",
+          "label": "/checkpoints",
+          "value": "/checkpoints"
+        },
+        {
+          "detail": "上下文清理：status [--ids] | preview <media|tool_results|all> <before_current|older_than:N（示例 older_than:12）> | apply ... | restore <op-id>（只改模型请求投影，不改 EventLog 原文）",
+          "label": "/cleanup",
+          "value": "/cleanup"
+        },
+        {
+          "detail": "代码向量索引（手动控制）：status | index | query \"<文本>\" | reset——查询/建索引/删除索引目录；与工具 code_index 同一 process 实现",
+          "label": "/code_index",
+          "value": "/code_index"
+        },
+        {
+          "detail": "立即压缩上下文",
+          "label": "/compact",
+          "value": "/compact"
+        },
+        {
+          "detail": "显示当前配置（list/show/set/unset/backups [--ids]/restore；flag：--file deeparche|permissions；list packages = 包目录/来源/状态；restore 备份不存在 = 用户错误）",
+          "label": "/config",
+          "value": "/config"
+        },
+        {
+          "detail": "显示成本统计",
+          "label": "/cost",
+          "value": "/cost"
+        },
+        {
+          "detail": "成本显示开关：/cost-display [on|off|status]（无参 = 切换）",
+          "label": "/cost-display",
+          "value": "/cost-display"
+        },
+        {
+          "detail": "审批作答：/decide <id> allow|deny|remember [--as <agent-id>]",
+          "label": "/decide",
+          "value": "/decide"
+        },
+        {
+          "detail": "查看最近变更 diff（git unified diff）",
+          "label": "/diff",
+          "value": "/diff"
+        },
+        {
+          "detail": "飞书目标：help | targets list|discover|test <name> | pair <name> <chat|user> [label] [--no-default] | pair status | pair cancel",
+          "label": "/feishu",
+          "value": "/feishu"
+        },
+        {
+          "detail": "本会话目标：status|set \"<正文>\" [--rounds/--cost/--no-progress]|update \"<新正文>\"|resume [--rounds +N/--cost +M]|pause|complete|lock|unlock（lock 后模型不得修改/变更/关闭；暂停与推进不受限）",
+          "label": "/goal",
+          "value": "/goal"
+        },
+        {
+          "detail": "列出全部命令（注册表单源）；/help <命令> 看单条详情与参数候选",
+          "label": "/help",
+          "value": "/help"
+        },
+        {
+          "detail": "设置本会话最大轮次 <N>（0 = 不限制；常用 0/10/20/50/100）",
+          "label": "/max-turns",
+          "value": "/max-turns"
+        },
+        {
+          "detail": "查看/重启 MCP 服务器（list|restart <名称>）",
+          "label": "/mcp",
+          "value": "/mcp"
+        },
+        {
+          "detail": "切换模型",
+          "label": "/model",
+          "value": "/model"
+        },
+        {
+          "detail": "给当前会话命名：/name <名称>（指定会话用 /sessions rename；名称可任意，含空格请加引号）",
+          "label": "/name",
+          "value": "/name"
+        },
+        {
+          "detail": "开始新对话（原会话保留，上下文重置）",
+          "label": "/new",
+          "value": "/new"
+        },
+        {
+          "detail": "查看启动期工具冲突/跳过/配置通知",
+          "label": "/notices",
+          "value": "/notices"
+        },
+        {
+          "detail": "列出待批审批（跨进程总线）；/pending [<id> | --ids]",
+          "label": "/pending",
+          "value": "/pending"
+        },
+        {
+          "detail": "会话级注入 CRUD（list/show/add/set/remove；id 跨 resume 稳定）",
+          "label": "/persistent",
+          "value": "/persistent"
+        },
+        {
+          "detail": "切换供应商",
+          "label": "/provider",
+          "value": "/provider"
+        },
+        {
+          "detail": "显示生效工作目录 + 命中的工作区",
+          "label": "/pwd",
+          "value": "/pwd"
+        },
+        {
+          "detail": "触发一次工具面热重载（/reload [tools|mcp]；全局 always-on，不随 product:hot_reload 策略消失）",
+          "label": "/reload",
+          "value": "/reload"
+        },
+        {
+          "detail": "沙箱：status（状态）| mode <auto|docker|subprocess|passthrough|capability_guard>（切换并写回 [sandbox].mode）",
+          "label": "/sandbox",
+          "value": "/sandbox"
+        },
+        {
+          "detail": "保存会话",
+          "label": "/save",
+          "value": "/save"
+        },
+        {
+          "detail": "会话：list [main|subagent|all] [--limit N] [--tree|--flat] [--ids] | resume <main|subagent|all> [<完整id>] [--detach|--promote] | show <完整id> [--limit N] | rename <完整id> <名称> | copy [<完整id>] --to <工作区> [--move] | delete <完整id> | fork [event <user_event_id>] | revert status | undo [n|all] | revert <context|both|files> event <user_event_id> | revert <context|both|files> turn <n> | revert <context|both|files> checkpoint <label>（event=user turn start；checkpoint=保存点；n 常用 1/2/3/4/5；all=全部；scope 必填且在最前）",
+          "label": "/sessions",
+          "value": "/sessions"
+        },
+        {
+          "detail": "查看技能（list 列表 / search 检索 / count 数量 / changes 变更 / show 详情）",
+          "label": "/skills",
+          "value": "/skills"
+        },
+        {
+          "detail": "取消后台子代理任务（[--flush] 取回部分产出）",
+          "label": "/subagent-cancel",
+          "value": "/subagent-cancel"
+        },
+        {
+          "detail": "切换思考深度（无参循环/带参指定）",
+          "label": "/thinking",
+          "value": "/thinking"
+        },
+        {
+          "detail": "管理当前会话任务（list/add/set/edit/remove；状态 pending/in_progress/completed/cancelled）",
+          "label": "/todo",
+          "value": "/todo"
+        },
+        {
+          "detail": "列出已注册工具（当前视图——名称 + 描述）",
+          "label": "/tools",
+          "value": "/tools"
+        },
+        {
+          "detail": "明细显示开关：/verbose [on|off|status]（无参 = 切换）",
+          "label": "/verbose",
+          "value": "/verbose"
+        },
+        {
+          "detail": "工作区登记（tree/list [--ids]/add [路径]/remove/use/rename；add 缺省 = 当前工作目录）",
+          "label": "/workspace",
+          "value": "/workspace"
+        }
+      ],
+      "command": "",
+      "mode": "command",
+      "position": null,
+      "prefix": "/",
+      "raw_prefix": "",
+      "token_end": 0,
+      "token_start": 0,
+      "unknown_command": false
+    }
+  },
+  "local": {
+    "commands": [
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "清屏",
+        "name": "/clear",
+        "origin": "cli_local"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [
+            {
+              "choices": [],
+              "footer": "",
+              "free_text": false,
+              "name": "mode",
+              "repeatable": false,
+              "required": false,
+              "source": "display_modes"
+            }
+          ],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "切换显示模式（compact/normal/verbose）",
+        "name": "/display",
+        "origin": "cli_local"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "退出",
+        "name": "/exit",
+        "origin": "cli_local"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "退出",
+        "name": "/q",
+        "origin": "cli_local"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "退出（/exit、/q 同义）",
+        "name": "/quit",
+        "origin": "cli_local"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [
+            {
+              "choices": [],
+              "footer": "",
+              "free_text": false,
+              "name": "entry",
+              "repeatable": false,
+              "required": false,
+              "source": "transcript_args"
+            }
+          ],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "查看输出转录（/t N | /t all | /N 快捷）",
+        "name": "/t",
+        "origin": "cli_local"
+      }
+    ],
+    "count": 6
+  },
+  "registry": {
+    "canonical_count": 39,
+    "command_names": [
+      "/agent",
+      "/approval",
+      "/auth",
+      "/cancel",
+      "/cd",
+      "/checkpoint",
+      "/checkpoints",
+      "/cleanup",
+      "/code_index",
+      "/compact",
+      "/config",
+      "/cost",
+      "/cost-display",
+      "/decide",
+      "/diff",
+      "/feishu",
+      "/goal",
+      "/help",
+      "/max-turns",
+      "/mcp",
+      "/model",
+      "/name",
+      "/new",
+      "/notices",
+      "/pending",
+      "/persistent",
+      "/provider",
+      "/pwd",
+      "/reload",
+      "/sandbox",
+      "/save",
+      "/sessions",
+      "/skills",
+      "/subagent-cancel",
+      "/thinking",
+      "/todo",
+      "/tools",
+      "/verbose",
+      "/workspace"
+    ],
+    "commands": [
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [
+            {
+              "choices": [],
+              "footer": "",
+              "free_text": false,
+              "name": "arg",
+              "repeatable": false,
+              "required": false,
+              "source": "agents"
+            }
+          ],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "切换智能体预设",
+        "name": "/agent",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "approval_args",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {
+            "mode": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [
+                    "full",
+                    "reviewer",
+                    "manual",
+                    "status",
+                    "reset"
+                  ],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "arg",
+                  "repeatable": false,
+                  "required": false,
+                  "source": "approval_mode_args"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "presenter": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [
+                    "auto",
+                    "local",
+                    "bus",
+                    "status",
+                    "reset"
+                  ],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "arg",
+                  "repeatable": false,
+                  "required": false,
+                  "source": "approval_presenter_args"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "status": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [],
+              "rest": null,
+              "subcommands": {}
+            }
+          }
+        },
+        "help": "审批两轴：status | mode <full|reviewer|manual|status|reset>（谁判）| presenter <auto|local|bus|status|reset>（怎么问）",
+        "name": "/approval",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "auth_args",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {
+            "guide": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [],
+              "rest": null,
+              "subcommands": {}
+            },
+            "help": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [],
+              "rest": null,
+              "subcommands": {}
+            },
+            "reauth": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "arg",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "providers"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "reconfigure": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "arg",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "providers"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "status": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [],
+              "rest": null,
+              "subcommands": {}
+            }
+          }
+        },
+        "help": "API 密钥快速配置指引：guide|status|reauth <id>|reconfigure <id>|help（只读；真实写入用 deeparche config auth）",
+        "name": "/auth",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "中断当前回合（与 Ctrl+C 同源）",
+        "name": "/cancel",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [
+            {
+              "choices": [],
+              "footer": "",
+              "free_text": true,
+              "name": "path",
+              "repeatable": false,
+              "required": true,
+              "source": "paths"
+            }
+          ],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "/cd <路径>：切换工作目录（未登记目录需先 /workspace add）",
+        "name": "/cd",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [
+            {
+              "choices": [],
+              "footer": "",
+              "free_text": true,
+              "name": "label",
+              "repeatable": false,
+              "required": false,
+              "source": "none"
+            }
+          ],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "记录代码检查点（git 快照仓库）",
+        "name": "/checkpoint",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "列出全部检查点",
+        "name": "/checkpoints",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "cleanup_args",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {
+            "apply": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [
+                    "media",
+                    "tool_results",
+                    "all"
+                  ],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "arg",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "cleanup_categories"
+                },
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "arg",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "cleanup_scopes"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "preview": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [
+                    "media",
+                    "tool_results",
+                    "all"
+                  ],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "arg",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "cleanup_categories"
+                },
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "arg",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "cleanup_scopes"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "restore": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "arg",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "cleanup_ops"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "status": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {
+                "--ids": {
+                  "aliases": [],
+                  "choices": [],
+                  "exclusive_with_positionals": true,
+                  "name": "--ids",
+                  "repeatable": false,
+                  "required": false,
+                  "takes_value": false,
+                  "value_free_text": false,
+                  "value_source": ""
+                }
+              },
+              "label_source": "",
+              "positionals": [],
+              "rest": null,
+              "subcommands": {}
+            }
+          }
+        },
+        "help": "上下文清理：status [--ids] | preview <media|tool_results|all> <before_current|older_than:N（示例 older_than:12）> | apply ... | restore <op-id>（只改模型请求投影，不改 EventLog 原文）",
+        "name": "/cleanup",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "code_index_args",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {
+            "index": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [],
+              "rest": null,
+              "subcommands": {}
+            },
+            "query": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": true,
+                  "name": "text",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "none"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "reset": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [],
+              "rest": null,
+              "subcommands": {}
+            },
+            "status": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [],
+              "rest": null,
+              "subcommands": {}
+            }
+          }
+        },
+        "help": "代码向量索引（手动控制）：status | index | query \"<文本>\" | reset——查询/建索引/删除索引目录；与工具 code_index 同一 process 实现",
+        "name": "/code_index",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "立即压缩上下文",
+        "name": "/compact",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {
+            "--file": {
+              "aliases": [],
+              "choices": [
+                "deeparche",
+                "permissions"
+              ],
+              "exclusive_with_positionals": false,
+              "name": "--file",
+              "repeatable": false,
+              "required": false,
+              "takes_value": true,
+              "value_free_text": false,
+              "value_source": "config_file"
+            }
+          },
+          "label_source": "config_args",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {
+            "backups": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {
+                "--ids": {
+                  "aliases": [],
+                  "choices": [],
+                  "exclusive_with_positionals": true,
+                  "name": "--ids",
+                  "repeatable": false,
+                  "required": false,
+                  "takes_value": false,
+                  "value_free_text": false,
+                  "value_source": ""
+                }
+              },
+              "label_source": "",
+              "positionals": [],
+              "rest": null,
+              "subcommands": {}
+            },
+            "list": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "arg",
+                  "repeatable": false,
+                  "required": false,
+                  "source": "config_sections"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "restore": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "arg",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "config_backups"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "set": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "arg",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "config_keys"
+                },
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": true,
+                  "name": "value",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "none"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "show": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "arg",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "config_keys"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "unset": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "arg",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "config_keys"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            }
+          }
+        },
+        "help": "显示当前配置（list/show/set/unset/backups [--ids]/restore；flag：--file deeparche|permissions；list packages = 包目录/来源/状态；restore 备份不存在 = 用户错误）",
+        "name": "/config",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "显示成本统计",
+        "name": "/cost",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [
+            {
+              "choices": [],
+              "footer": "",
+              "free_text": false,
+              "name": "arg",
+              "repeatable": false,
+              "required": false,
+              "source": "onoff_status"
+            }
+          ],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "成本显示开关：/cost-display [on|off|status]（无参 = 切换）",
+        "name": "/cost-display",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {
+            "--as": {
+              "aliases": [],
+              "choices": [],
+              "exclusive_with_positionals": false,
+              "name": "--as",
+              "repeatable": false,
+              "required": false,
+              "takes_value": true,
+              "value_free_text": true,
+              "value_source": ""
+            }
+          },
+          "label_source": "",
+          "positionals": [
+            {
+              "choices": [],
+              "footer": "",
+              "free_text": false,
+              "name": "arg",
+              "repeatable": false,
+              "required": true,
+              "source": "approval_ids"
+            },
+            {
+              "choices": [
+                "allow",
+                "deny",
+                "remember",
+                "允许",
+                "拒绝",
+                "记住"
+              ],
+              "footer": "",
+              "free_text": false,
+              "name": "arg",
+              "repeatable": false,
+              "required": true,
+              "source": "decide_words"
+            }
+          ],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "审批作答：/decide <id> allow|deny|remember [--as <agent-id>]",
+        "name": "/decide",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "查看最近变更 diff（git unified diff）",
+        "name": "/diff",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "feishu_args",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {
+            "help": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [],
+              "rest": null,
+              "subcommands": {}
+            },
+            "pair": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {
+                "--no-default": {
+                  "aliases": [],
+                  "choices": [],
+                  "exclusive_with_positionals": false,
+                  "name": "--no-default",
+                  "repeatable": false,
+                  "required": false,
+                  "takes_value": false,
+                  "value_free_text": false,
+                  "value_source": ""
+                }
+              },
+              "label_source": "feishu_args",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "name",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "feishu_targets"
+                },
+                {
+                  "choices": [
+                    "chat",
+                    "user"
+                  ],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "kind",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "feishu_kinds"
+                },
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": true,
+                  "name": "label",
+                  "repeatable": false,
+                  "required": false,
+                  "source": "none"
+                }
+              ],
+              "rest": null,
+              "subcommands": {
+                "cancel": {
+                  "allow_flags_anywhere": true,
+                  "default_subcommand": null,
+                  "flags": {},
+                  "label_source": "",
+                  "positionals": [],
+                  "rest": null,
+                  "subcommands": {}
+                },
+                "status": {
+                  "allow_flags_anywhere": true,
+                  "default_subcommand": null,
+                  "flags": {},
+                  "label_source": "",
+                  "positionals": [],
+                  "rest": null,
+                  "subcommands": {}
+                }
+              }
+            },
+            "targets": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "feishu_args",
+              "positionals": [],
+              "rest": null,
+              "subcommands": {
+                "discover": {
+                  "allow_flags_anywhere": true,
+                  "default_subcommand": null,
+                  "flags": {},
+                  "label_source": "",
+                  "positionals": [],
+                  "rest": null,
+                  "subcommands": {}
+                },
+                "list": {
+                  "allow_flags_anywhere": true,
+                  "default_subcommand": null,
+                  "flags": {},
+                  "label_source": "",
+                  "positionals": [],
+                  "rest": null,
+                  "subcommands": {}
+                },
+                "test": {
+                  "allow_flags_anywhere": true,
+                  "default_subcommand": null,
+                  "flags": {},
+                  "label_source": "",
+                  "positionals": [
+                    {
+                      "choices": [],
+                      "footer": "",
+                      "free_text": false,
+                      "name": "name",
+                      "repeatable": false,
+                      "required": true,
+                      "source": "feishu_targets"
+                    }
+                  ],
+                  "rest": null,
+                  "subcommands": {}
+                }
+              }
+            }
+          }
+        },
+        "help": "飞书目标：help | targets list|discover|test <name> | pair <name> <chat|user> [label] [--no-default] | pair status | pair cancel",
+        "name": "/feishu",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "goal_args",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {
+            "complete": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": true,
+                  "name": "note",
+                  "repeatable": false,
+                  "required": false,
+                  "source": "none"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "lock": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": true,
+                  "name": "note",
+                  "repeatable": false,
+                  "required": false,
+                  "source": "none"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "pause": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": true,
+                  "name": "note",
+                  "repeatable": false,
+                  "required": false,
+                  "source": "none"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "resume": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {
+                "--cost": {
+                  "aliases": [],
+                  "choices": [],
+                  "exclusive_with_positionals": false,
+                  "name": "--cost",
+                  "repeatable": false,
+                  "required": false,
+                  "takes_value": true,
+                  "value_free_text": false,
+                  "value_source": ""
+                },
+                "--rounds": {
+                  "aliases": [],
+                  "choices": [],
+                  "exclusive_with_positionals": false,
+                  "name": "--rounds",
+                  "repeatable": false,
+                  "required": false,
+                  "takes_value": true,
+                  "value_free_text": false,
+                  "value_source": ""
+                }
+              },
+              "label_source": "",
+              "positionals": [],
+              "rest": null,
+              "subcommands": {}
+            },
+            "set": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {
+                "--cost": {
+                  "aliases": [],
+                  "choices": [],
+                  "exclusive_with_positionals": false,
+                  "name": "--cost",
+                  "repeatable": false,
+                  "required": false,
+                  "takes_value": true,
+                  "value_free_text": false,
+                  "value_source": ""
+                },
+                "--no-progress": {
+                  "aliases": [],
+                  "choices": [],
+                  "exclusive_with_positionals": false,
+                  "name": "--no-progress",
+                  "repeatable": false,
+                  "required": false,
+                  "takes_value": true,
+                  "value_free_text": false,
+                  "value_source": ""
+                },
+                "--rounds": {
+                  "aliases": [],
+                  "choices": [],
+                  "exclusive_with_positionals": false,
+                  "name": "--rounds",
+                  "repeatable": false,
+                  "required": false,
+                  "takes_value": true,
+                  "value_free_text": false,
+                  "value_source": ""
+                }
+              },
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": true,
+                  "name": "text",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "none"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "status": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [],
+              "rest": null,
+              "subcommands": {}
+            },
+            "unlock": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [],
+              "rest": null,
+              "subcommands": {}
+            },
+            "update": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": true,
+                  "name": "text",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "none"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            }
+          }
+        },
+        "help": "本会话目标：status|set \"<正文>\" [--rounds/--cost/--no-progress]|update \"<新正文>\"|resume [--rounds +N/--cost +M]|pause|complete|lock|unlock（lock 后模型不得修改/变更/关闭；暂停与推进不受限）",
+        "name": "/goal",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [
+            {
+              "choices": [],
+              "footer": "",
+              "free_text": false,
+              "name": "command",
+              "repeatable": false,
+              "required": false,
+              "source": "command_names"
+            }
+          ],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "列出全部命令（注册表单源）；/help <命令> 看单条详情与参数候选",
+        "name": "/help",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [
+            {
+              "choices": [],
+              "footer": "",
+              "free_text": false,
+              "name": "arg",
+              "repeatable": false,
+              "required": false,
+              "source": "max_turns_args"
+            }
+          ],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "设置本会话最大轮次 <N>（0 = 不限制；常用 0/10/20/50/100）",
+        "name": "/max-turns",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "mcp_args",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {
+            "list": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [],
+              "rest": null,
+              "subcommands": {}
+            },
+            "restart": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "server",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "mcp_servers"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            }
+          }
+        },
+        "help": "查看/重启 MCP 服务器（list|restart <名称>）",
+        "name": "/mcp",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [
+            {
+              "choices": [],
+              "footer": "",
+              "free_text": false,
+              "name": "arg",
+              "repeatable": false,
+              "required": false,
+              "source": "models"
+            }
+          ],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "切换模型",
+        "name": "/model",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [
+            {
+              "choices": [],
+              "footer": "",
+              "free_text": true,
+              "name": "name",
+              "repeatable": false,
+              "required": false,
+              "source": "none"
+            }
+          ],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "给当前会话命名：/name <名称>（指定会话用 /sessions rename；名称可任意，含空格请加引号）",
+        "name": "/name",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "开始新对话（原会话保留，上下文重置）",
+        "name": "/new",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "查看启动期工具冲突/跳过/配置通知",
+        "name": "/notices",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {
+            "--ids": {
+              "aliases": [],
+              "choices": [],
+              "exclusive_with_positionals": true,
+              "name": "--ids",
+              "repeatable": false,
+              "required": false,
+              "takes_value": false,
+              "value_free_text": false,
+              "value_source": ""
+            }
+          },
+          "label_source": "",
+          "positionals": [
+            {
+              "choices": [],
+              "footer": "",
+              "free_text": false,
+              "name": "arg",
+              "repeatable": false,
+              "required": false,
+              "source": "approval_ids"
+            }
+          ],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "列出待批审批（跨进程总线）；/pending [<id> | --ids]",
+        "name": "/pending",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "persistent_args",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {
+            "add": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": true,
+                  "name": "text",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "none"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "list": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {
+                "--ids": {
+                  "aliases": [],
+                  "choices": [],
+                  "exclusive_with_positionals": true,
+                  "name": "--ids",
+                  "repeatable": false,
+                  "required": false,
+                  "takes_value": false,
+                  "value_free_text": false,
+                  "value_source": ""
+                }
+              },
+              "label_source": "",
+              "positionals": [],
+              "rest": null,
+              "subcommands": {}
+            },
+            "remove": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {
+                "--force": {
+                  "aliases": [],
+                  "choices": [],
+                  "exclusive_with_positionals": false,
+                  "name": "--force",
+                  "repeatable": false,
+                  "required": false,
+                  "takes_value": false,
+                  "value_free_text": false,
+                  "value_source": ""
+                }
+              },
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "id",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "persistent_ids"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "set": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "id",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "persistent_ids"
+                },
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": true,
+                  "name": "text",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "none"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "show": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "id",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "persistent_ids"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            }
+          }
+        },
+        "help": "会话级注入 CRUD（list/show/add/set/remove；id 跨 resume 稳定）",
+        "name": "/persistent",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [
+            {
+              "choices": [],
+              "footer": "",
+              "free_text": false,
+              "name": "arg",
+              "repeatable": false,
+              "required": false,
+              "source": "providers"
+            }
+          ],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "切换供应商",
+        "name": "/provider",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "显示生效工作目录 + 命中的工作区",
+        "name": "/pwd",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [
+            {
+              "choices": [
+                "tools",
+                "mcp"
+              ],
+              "footer": "",
+              "free_text": false,
+              "name": "source",
+              "repeatable": false,
+              "required": false,
+              "source": "reload_sources"
+            }
+          ],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "触发一次工具面热重载（/reload [tools|mcp]；全局 always-on，不随 product:hot_reload 策略消失）",
+        "name": "/reload",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "sandbox_args",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {
+            "mode": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [
+                    "auto",
+                    "docker",
+                    "subprocess",
+                    "passthrough",
+                    "capability_guard"
+                  ],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "arg",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "sandbox_modes"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "status": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [],
+              "rest": null,
+              "subcommands": {}
+            }
+          }
+        },
+        "help": "沙箱：status（状态）| mode <auto|docker|subprocess|passthrough|capability_guard>（切换并写回 [sandbox].mode）",
+        "name": "/sandbox",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "保存会话",
+        "name": "/save",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "sessions_args",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {
+            "copy": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {
+                "--move": {
+                  "aliases": [],
+                  "choices": [],
+                  "exclusive_with_positionals": false,
+                  "name": "--move",
+                  "repeatable": false,
+                  "required": false,
+                  "takes_value": false,
+                  "value_free_text": false,
+                  "value_source": ""
+                },
+                "--to": {
+                  "aliases": [],
+                  "choices": [],
+                  "exclusive_with_positionals": false,
+                  "name": "--to",
+                  "repeatable": false,
+                  "required": true,
+                  "takes_value": true,
+                  "value_free_text": false,
+                  "value_source": "workspaces"
+                }
+              },
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "session",
+                  "repeatable": false,
+                  "required": false,
+                  "source": "sessions"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "delete": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "session",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "sessions"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "fork": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [],
+              "rest": null,
+              "subcommands": {
+                "event": {
+                  "allow_flags_anywhere": true,
+                  "default_subcommand": null,
+                  "flags": {},
+                  "label_source": "",
+                  "positionals": [
+                    {
+                      "choices": [],
+                      "footer": "",
+                      "free_text": false,
+                      "name": "event_id",
+                      "repeatable": false,
+                      "required": true,
+                      "source": "event_ids"
+                    }
+                  ],
+                  "rest": null,
+                  "subcommands": {}
+                }
+              }
+            },
+            "list": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {
+                "--flat": {
+                  "aliases": [],
+                  "choices": [],
+                  "exclusive_with_positionals": false,
+                  "name": "--flat",
+                  "repeatable": false,
+                  "required": false,
+                  "takes_value": false,
+                  "value_free_text": false,
+                  "value_source": ""
+                },
+                "--ids": {
+                  "aliases": [],
+                  "choices": [],
+                  "exclusive_with_positionals": false,
+                  "name": "--ids",
+                  "repeatable": false,
+                  "required": false,
+                  "takes_value": false,
+                  "value_free_text": false,
+                  "value_source": ""
+                },
+                "--limit": {
+                  "aliases": [],
+                  "choices": [],
+                  "exclusive_with_positionals": false,
+                  "name": "--limit",
+                  "repeatable": false,
+                  "required": false,
+                  "takes_value": true,
+                  "value_free_text": true,
+                  "value_source": ""
+                },
+                "--tree": {
+                  "aliases": [],
+                  "choices": [],
+                  "exclusive_with_positionals": false,
+                  "name": "--tree",
+                  "repeatable": false,
+                  "required": false,
+                  "takes_value": false,
+                  "value_free_text": false,
+                  "value_source": ""
+                }
+              },
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [
+                    "main",
+                    "subagent",
+                    "all"
+                  ],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "view",
+                  "repeatable": false,
+                  "required": false,
+                  "source": "session_views"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "rename": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "session",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "sessions"
+                },
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": true,
+                  "name": "name",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "none"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "resume": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {
+                "--detach": {
+                  "aliases": [],
+                  "choices": [],
+                  "exclusive_with_positionals": false,
+                  "name": "--detach",
+                  "repeatable": false,
+                  "required": false,
+                  "takes_value": false,
+                  "value_free_text": false,
+                  "value_source": ""
+                },
+                "--promote": {
+                  "aliases": [],
+                  "choices": [],
+                  "exclusive_with_positionals": false,
+                  "name": "--promote",
+                  "repeatable": false,
+                  "required": false,
+                  "takes_value": false,
+                  "value_free_text": false,
+                  "value_source": ""
+                }
+              },
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [
+                    "main",
+                    "subagent",
+                    "all"
+                  ],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "view",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "session_views"
+                },
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "session",
+                  "repeatable": false,
+                  "required": false,
+                  "source": "sessions"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "revert": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "revert_scopes",
+              "positionals": [],
+              "rest": null,
+              "subcommands": {
+                "both": {
+                  "allow_flags_anywhere": true,
+                  "default_subcommand": null,
+                  "flags": {},
+                  "label_source": "revert_args",
+                  "positionals": [],
+                  "rest": null,
+                  "subcommands": {
+                    "checkpoint": {
+                      "allow_flags_anywhere": true,
+                      "default_subcommand": null,
+                      "flags": {},
+                      "label_source": "",
+                      "positionals": [
+                        {
+                          "choices": [],
+                          "footer": "",
+                          "free_text": false,
+                          "name": "label",
+                          "repeatable": false,
+                          "required": true,
+                          "source": "checkpoint_labels"
+                        }
+                      ],
+                      "rest": null,
+                      "subcommands": {}
+                    },
+                    "event": {
+                      "allow_flags_anywhere": true,
+                      "default_subcommand": null,
+                      "flags": {},
+                      "label_source": "",
+                      "positionals": [
+                        {
+                          "choices": [],
+                          "footer": "",
+                          "free_text": false,
+                          "name": "event_id",
+                          "repeatable": false,
+                          "required": true,
+                          "source": "event_ids"
+                        }
+                      ],
+                      "rest": null,
+                      "subcommands": {}
+                    },
+                    "turn": {
+                      "allow_flags_anywhere": true,
+                      "default_subcommand": null,
+                      "flags": {},
+                      "label_source": "",
+                      "positionals": [
+                        {
+                          "choices": [],
+                          "footer": "",
+                          "free_text": false,
+                          "name": "n",
+                          "repeatable": false,
+                          "required": true,
+                          "source": "revert_turn_counts"
+                        }
+                      ],
+                      "rest": null,
+                      "subcommands": {}
+                    }
+                  }
+                },
+                "context": {
+                  "allow_flags_anywhere": true,
+                  "default_subcommand": null,
+                  "flags": {},
+                  "label_source": "revert_args",
+                  "positionals": [],
+                  "rest": null,
+                  "subcommands": {
+                    "checkpoint": {
+                      "allow_flags_anywhere": true,
+                      "default_subcommand": null,
+                      "flags": {},
+                      "label_source": "",
+                      "positionals": [
+                        {
+                          "choices": [],
+                          "footer": "",
+                          "free_text": false,
+                          "name": "label",
+                          "repeatable": false,
+                          "required": true,
+                          "source": "checkpoint_labels"
+                        }
+                      ],
+                      "rest": null,
+                      "subcommands": {}
+                    },
+                    "event": {
+                      "allow_flags_anywhere": true,
+                      "default_subcommand": null,
+                      "flags": {},
+                      "label_source": "",
+                      "positionals": [
+                        {
+                          "choices": [],
+                          "footer": "",
+                          "free_text": false,
+                          "name": "event_id",
+                          "repeatable": false,
+                          "required": true,
+                          "source": "event_ids"
+                        }
+                      ],
+                      "rest": null,
+                      "subcommands": {}
+                    },
+                    "turn": {
+                      "allow_flags_anywhere": true,
+                      "default_subcommand": null,
+                      "flags": {},
+                      "label_source": "",
+                      "positionals": [
+                        {
+                          "choices": [],
+                          "footer": "",
+                          "free_text": false,
+                          "name": "n",
+                          "repeatable": false,
+                          "required": true,
+                          "source": "revert_turn_counts"
+                        }
+                      ],
+                      "rest": null,
+                      "subcommands": {}
+                    }
+                  }
+                },
+                "files": {
+                  "allow_flags_anywhere": true,
+                  "default_subcommand": null,
+                  "flags": {},
+                  "label_source": "revert_args",
+                  "positionals": [],
+                  "rest": null,
+                  "subcommands": {
+                    "checkpoint": {
+                      "allow_flags_anywhere": true,
+                      "default_subcommand": null,
+                      "flags": {},
+                      "label_source": "",
+                      "positionals": [
+                        {
+                          "choices": [],
+                          "footer": "",
+                          "free_text": false,
+                          "name": "label",
+                          "repeatable": false,
+                          "required": true,
+                          "source": "checkpoint_labels"
+                        }
+                      ],
+                      "rest": null,
+                      "subcommands": {}
+                    },
+                    "event": {
+                      "allow_flags_anywhere": true,
+                      "default_subcommand": null,
+                      "flags": {},
+                      "label_source": "",
+                      "positionals": [
+                        {
+                          "choices": [],
+                          "footer": "",
+                          "free_text": false,
+                          "name": "event_id",
+                          "repeatable": false,
+                          "required": true,
+                          "source": "event_ids"
+                        }
+                      ],
+                      "rest": null,
+                      "subcommands": {}
+                    },
+                    "turn": {
+                      "allow_flags_anywhere": true,
+                      "default_subcommand": null,
+                      "flags": {},
+                      "label_source": "",
+                      "positionals": [
+                        {
+                          "choices": [],
+                          "footer": "",
+                          "free_text": false,
+                          "name": "n",
+                          "repeatable": false,
+                          "required": true,
+                          "source": "revert_turn_counts"
+                        }
+                      ],
+                      "rest": null,
+                      "subcommands": {}
+                    }
+                  }
+                },
+                "status": {
+                  "allow_flags_anywhere": true,
+                  "default_subcommand": null,
+                  "flags": {},
+                  "label_source": "",
+                  "positionals": [],
+                  "rest": null,
+                  "subcommands": {}
+                },
+                "undo": {
+                  "allow_flags_anywhere": true,
+                  "default_subcommand": null,
+                  "flags": {},
+                  "label_source": "",
+                  "positionals": [
+                    {
+                      "choices": [],
+                      "footer": "",
+                      "free_text": false,
+                      "name": "n",
+                      "repeatable": false,
+                      "required": false,
+                      "source": "revert_undo"
+                    }
+                  ],
+                  "rest": null,
+                  "subcommands": {}
+                }
+              }
+            },
+            "show": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {
+                "--limit": {
+                  "aliases": [],
+                  "choices": [],
+                  "exclusive_with_positionals": false,
+                  "name": "--limit",
+                  "repeatable": false,
+                  "required": false,
+                  "takes_value": true,
+                  "value_free_text": true,
+                  "value_source": ""
+                }
+              },
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "session",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "sessions"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            }
+          }
+        },
+        "help": "会话：list [main|subagent|all] [--limit N] [--tree|--flat] [--ids] | resume <main|subagent|all> [<完整id>] [--detach|--promote] | show <完整id> [--limit N] | rename <完整id> <名称> | copy [<完整id>] --to <工作区> [--move] | delete <完整id> | fork [event <user_event_id>] | revert status | undo [n|all] | revert <context|both|files> event <user_event_id> | revert <context|both|files> turn <n> | revert <context|both|files> checkpoint <label>（event=user turn start；checkpoint=保存点；n 常用 1/2/3/4/5；all=全部；scope 必填且在最前）",
+        "name": "/sessions",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "skills_args",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {
+            "changes": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [],
+              "rest": null,
+              "subcommands": {}
+            },
+            "count": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [],
+              "rest": null,
+              "subcommands": {}
+            },
+            "list": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [],
+              "rest": null,
+              "subcommands": {}
+            },
+            "search": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": true,
+                  "name": "query",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "none"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "show": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "name",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "skill_names"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            }
+          }
+        },
+        "help": "查看技能（list 列表 / search 检索 / count 数量 / changes 变更 / show 详情）",
+        "name": "/skills",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {
+            "--flush": {
+              "aliases": [],
+              "choices": [],
+              "exclusive_with_positionals": false,
+              "name": "--flush",
+              "repeatable": false,
+              "required": false,
+              "takes_value": false,
+              "value_free_text": false,
+              "value_source": ""
+            }
+          },
+          "label_source": "",
+          "positionals": [
+            {
+              "choices": [],
+              "footer": "",
+              "free_text": false,
+              "name": "task",
+              "repeatable": false,
+              "required": true,
+              "source": "subagent_tasks"
+            }
+          ],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "取消后台子代理任务（[--flush] 取回部分产出）",
+        "name": "/subagent-cancel",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [
+            {
+              "choices": [],
+              "footer": "",
+              "free_text": false,
+              "name": "arg",
+              "repeatable": false,
+              "required": false,
+              "source": "thinking_args"
+            }
+          ],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "切换思考深度（无参循环/带参指定）",
+        "name": "/thinking",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "todo_args",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {
+            "add": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": true,
+                  "name": "text",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "none"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "edit": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "id",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "todo_ids"
+                },
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": true,
+                  "name": "text",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "none"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "list": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {
+                "--ids": {
+                  "aliases": [],
+                  "choices": [],
+                  "exclusive_with_positionals": true,
+                  "name": "--ids",
+                  "repeatable": false,
+                  "required": false,
+                  "takes_value": false,
+                  "value_free_text": false,
+                  "value_source": ""
+                }
+              },
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [
+                    "pending",
+                    "in_progress",
+                    "completed",
+                    "cancelled"
+                  ],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "status",
+                  "repeatable": false,
+                  "required": false,
+                  "source": "todo_statuses"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "remove": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "id",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "todo_ids"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "set": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "id",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "todo_ids"
+                },
+                {
+                  "choices": [
+                    "pending",
+                    "in_progress",
+                    "completed",
+                    "cancelled"
+                  ],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "status",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "todo_statuses"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            }
+          }
+        },
+        "help": "管理当前会话任务（list/add/set/edit/remove；状态 pending/in_progress/completed/cancelled）",
+        "name": "/todo",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "列出已注册工具（当前视图——名称 + 描述）",
+        "name": "/tools",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "",
+          "positionals": [
+            {
+              "choices": [],
+              "footer": "",
+              "free_text": false,
+              "name": "arg",
+              "repeatable": false,
+              "required": false,
+              "source": "onoff_status"
+            }
+          ],
+          "rest": null,
+          "subcommands": {}
+        },
+        "help": "明细显示开关：/verbose [on|off|status]（无参 = 切换）",
+        "name": "/verbose",
+        "origin": "harness_capabilities"
+      },
+      {
+        "grammar": {
+          "allow_flags_anywhere": true,
+          "default_subcommand": null,
+          "flags": {},
+          "label_source": "workspace_args",
+          "positionals": [],
+          "rest": null,
+          "subcommands": {
+            "add": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": true,
+                  "name": "path",
+                  "repeatable": false,
+                  "required": false,
+                  "source": "paths"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "list": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {
+                "--ids": {
+                  "aliases": [],
+                  "choices": [],
+                  "exclusive_with_positionals": true,
+                  "name": "--ids",
+                  "repeatable": false,
+                  "required": false,
+                  "takes_value": false,
+                  "value_free_text": false,
+                  "value_source": ""
+                }
+              },
+              "label_source": "",
+              "positionals": [],
+              "rest": null,
+              "subcommands": {}
+            },
+            "remove": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "arg",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "workspaces"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "rename": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "arg",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "workspaces"
+                },
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": true,
+                  "name": "alias",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "none"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "tree": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": true,
+                  "name": "n",
+                  "repeatable": false,
+                  "required": false,
+                  "source": "none"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            },
+            "use": {
+              "allow_flags_anywhere": true,
+              "default_subcommand": null,
+              "flags": {},
+              "label_source": "",
+              "positionals": [
+                {
+                  "choices": [],
+                  "footer": "",
+                  "free_text": false,
+                  "name": "arg",
+                  "repeatable": false,
+                  "required": true,
+                  "source": "workspaces"
+                }
+              ],
+              "rest": null,
+              "subcommands": {}
+            }
+          }
+        },
+        "help": "工作区登记（tree/list [--ids]/add [路径]/remove/use/rename；add 缺省 = 当前工作目录）",
+        "name": "/workspace",
+        "origin": "harness_capabilities"
+      }
+    ]
+  },
+  "required_commands_present": [
+    "/cost",
+    "/display",
+    "/help",
+    "/model",
+    "/quit",
+    "/sessions",
+    "/skills",
+    "/tools"
+  ],
+  "startup_commands": [
+    "/agent",
+    "/approval",
+    "/auth",
+    "/cancel",
+    "/cd",
+    "/checkpoint",
+    "/checkpoints",
+    "/cleanup",
+    "/clear",
+    "/code_index",
+    "/compact",
+    "/config",
+    "/cost",
+    "/cost-display",
+    "/decide",
+    "/diff",
+    "/display",
+    "/exit",
+    "/feishu",
+    "/goal",
+    "/help",
+    "/max-turns",
+    "/mcp",
+    "/model",
+    "/name",
+    "/new",
+    "/notices",
+    "/pending",
+    "/persistent",
+    "/provider",
+    "/pwd",
+    "/q",
+    "/quit",
+    "/reload",
+    "/sandbox",
+    "/save",
+    "/sessions",
+    "/skills",
+    "/subagent-cancel",
+    "/t",
+    "/thinking",
+    "/todo",
+    "/tools",
+    "/verbose",
+    "/workspace"
+  ],
+  "startup_count": 45
+}

@@ -12,6 +12,60 @@
 > 2. **每版必打 tag**（`v<版本号>`，annotated）并随推送一起推到远端——tag 自
 >    `v0.38.2` 起恢复（此前 `v0.32.3` 之后停过一段时间）。
 
+## 0.50.9（2026-12-14 公开发布）
+
+> 状态：**公开发布**。本版为 0.50.6 之后的能力累积版本：step 成本只读投影
+> 与实时通知、fork 物理复制与事件前缀、agents 候选 live、渠道私有配置目录、
+> 压缩/cleanup 与回合时间框、CLI/Harness 公共面收口。
+
+### 能力变更
+
+- 输入历史：产品 API 与跨进程锁（会话输入历史单源，跨进程恢复一致）。
+- 工具执行耗时：统一记录工具执行时长，CLI resume 复用同一口径。
+- CLI：修复 resume 路径，保持与交互式会话一致的装配。
+- 会话时间线分支：fork/revert/undo 统一为时间线分支语义。
+- 回滚：scope-first revert、用户轮次回滚标记、checkpoint 独立。
+- fork：物理克隆与事件前缀快照；补齐 head fork ledger，修正空前缀成本与 keepalive 口径。
+- agents：候选 live discovery 单源 helper；`[agents]` 目录设置接入 API/Harness/CLI 并保持一致。
+- 渠道：渠道私有配置目录路径与启动快照；渠道工具默认读取根 `[tools.<pack>]` 配置。
+- 压缩/cleanup：摘要隔离为 text 通道、输入规范化与 8 段骨架、输出预算 fail-closed、
+  传输层按 `max_retries` 重试；cleanup 支持 reasoning 历史清理与 selector/config。
+- CLI/会话：新会话与恢复会话统一回合时间框；会话配置快照与 resume 恢复闭合；
+  `/agent` 后 `/model`/`/provider` 不再重置 active_agent；成本账本 resume 投影与
+  历史累计修复；InputQueue 归属会话并统一入队/命令单源。
+- 工具/命令面：file_glob 花括号展开与过滤状态单行化；命令面 CLI/Harness 公共面
+  收口与全量真实测试；examples harness quickstart 与静态守卫。
+- step 成本：新增 `StepCostView` 与 `cost.steps` 只读投影（EventLog
+  `step_usages`/`step_pricing` 单一真源）；支持 `turn_id`/`before_step_id`
+  历史分页，以及 `event_id`/`step_id` 当前 Context 热窗口单事件查询
+  （未命中显式返回 `not_in_hot_context`，不自动全量扫描）；回合结束
+  对账直接使用 `done.cost.entries`。
+- step 通知：core 在 assistant 事件 durable 后产出 `step_ready`
+  （仅新 step；携带 `step_id`/`step_index`/`assistant_event_id`/`turn_id`
+  + 单次调用 usage，不携带 cost/pricing）；取消/终态不复制既有 step，
+  中断 partial 已 durable 的 step 可查，未收到 done usage 的 step 不伪造。
+- 边界：`StepCostView` 归产品层 `product/orch/cost_view.py`；底座
+  `llm/pricing.py` 仅保留通用计费原语，新增平台纯度守卫。
+- 致谢：补充 MiniMax Code（fork 前缀快照、settled prefix、失败补偿设计参考）。
+- 文档/测试：ARCHITECTURE、CONTRACT、integration、feature_tree 同步
+  `step_ready`/`cost.steps` 契约；补齐产品 API、Harness、CLI、成本账本、
+  golden trace 与命令面回归；归档 WebUI 渠道/打包评估。
+
+### 验证
+
+- L1 230/230；L2 `DACH_SLOW_CACHE=1` 200 轮 + `projection_bench_10k`；
+  L3 `stress_300 --turns 3000` `prefix_breaks=0`。
+- 两档 wheel + sdist；`check_dist_manifest`；干净 venv wheel smoke
+  （`deeparche --version == 0.50.9`、`--help` rc0）。
+
+### 缓存纪元
+
+| 项 | 0.50.6 | **0.50.9** |
+|---|---|---|
+| 工具数 | 39 | **39** |
+| `system_norm_sha256` | `c4e932604d074776…` | **`c4e932604d074776…`** |
+| `tools_sha256` | `81a2f07f130ad7d3…` | **`ccf9aafdfc4de2d0…`** |
+
 ## 0.50.6（2026-12-05 内网）
 
 > 状态：**公开发布**。
@@ -23,7 +77,7 @@
 - 启动无输入 / `/new` 无输入 / `/cd` 新会话：不创建 `events.jsonl`、`session.json`、lock。
 - 第一次有效命令：产品命令分发层统一 materialize，写入 `SystemPromptSpec`。
 - 第一次对话：既有 `run_turn` 通用 ensure 落盘。
-- `/sessions resume`、`/fork` 既有 durable 路径保持。
+- `/sessions resume`、`/sessions fork` 既有 durable 路径保持。
 - 平台层不新增产品 pending 策略；产品层单一物化入口。
 
 ### 缓存纪元

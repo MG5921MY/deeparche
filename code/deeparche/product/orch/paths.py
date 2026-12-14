@@ -12,7 +12,10 @@ SESSIONS_DIR = Path(LOCAL_DIR) / "sessions"    # FileSessionStore 默认目录
 MEMORY_DIRNAME = "memory"                      # 记忆目录（见 instructions/工具注册）
 SNAPSHOT_DIRNAME = "snapshot"                  # git 快照仓库目录
 AUDIT_FILENAME = "audit.log"                   # 权限审计日志文件名
+INPUT_HISTORY_FILENAME = "input_history"       # 输入历史（workspace-scoped，JSONL）
+INPUT_HISTORY_LOCK_FILENAME = "input_history.lock"  # 输入历史跨进程锁（存在不代表占用）
 TMP_DIRNAME = "tmp"                            # 工具大输出临时落盘目录
+UPLOADS_DIRNAME = "uploads"                    # 对话输入附件落盘目录（InputAttachment）
 IGNORE_FILENAME = ".deeparcheignore"           # 文件工具忽略文件名（gitignore 语法）
 CAPABILITIES_SNAPSHOT = "capabilities.snapshot.json"  # 能力快照（跨会话变更对比）
 # 注（2026-10-13）：`GOAL_FILENAME` / `goal_path()` 已删除——goal 于 R4 改**会话级**
@@ -47,6 +50,15 @@ def capabilities_snapshot_path(work_dir: str | Path) -> Path:
 def env_cache_dir(work_dir: str | Path) -> Path:
     """环境快照持久缓存目录（<work_dir>/<本地级>/env）。"""
     return local_path(work_dir, "env")
+
+
+def uploads_dir(work_dir: str | Path) -> Path:
+    """对话输入附件根目录（<work_dir>/<本地级>/uploads）。
+
+    只服务 InputAttachment（对话输入附件）：按 session/attachment 分层；
+    不是通用文件管理器目录。
+    """
+    return local_path(work_dir, UPLOADS_DIRNAME)
 
 
 def memory_dir(work_dir: str | Path) -> Path:

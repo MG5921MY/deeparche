@@ -13,11 +13,11 @@
 - S4 流式中 Ctrl+C：打断不退出、回到输入态
 - **S7 快照深度（2026-10-16 加）**：① **启动崩溃 CLI 级回归**——预置"已跟踪于
   排除目录（`.deeparche/`）下"的快照索引（用户实机故障的复现条件）⇒ 真实 CLI
-  启动**不得崩**且索引被收敛；② 真实回合创建文件 ⇒ `/diff` 可见 ⇒ `/revert both 1`
-  （真实按键确认）⇒ 文件按"当时不存在"删除 ⇒ `/revert undo` ⇒ 恢复；
-  ③ `/checkpoint <label>` + 真实回合改文件 ⇒ `/revert both <label>` ⇒ **内容还原**
+  启动**不得崩**且索引被收敛；② 真实回合创建文件 ⇒ `/diff` 可见 ⇒ `/sessions revert both turn 1`
+  （真实按键确认）⇒ 文件按"当时不存在"删除 ⇒ `/sessions revert undo` ⇒ 恢复；
+  ③ `/checkpoint <label>` + 真实回合改文件 ⇒ `/sessions revert both checkpoint <label>` ⇒ **内容还原**
 - **S5 会话产物与工具状态（2026-10-13 加）**：真实模型回合调 `todo`/`goal_set` ⇒
-  落 `<sid>.state/{todo,goal}.json` → `/fork` 复制（原会话保留）→ `/sessions resume main` 回切 →
+  落 `<sid>.state/{todo,goal}.json` → `/sessions fork` 复制（原会话保留）→ `/sessions resume main` 回切 →
   `/sessions` 列出 → `/sessions delete`（真实按键确认）产物全清 →
   **退出后新进程 `/sessions resume main` 再问一次**（跨进程状态存活 = 重启验证）
 
@@ -514,7 +514,7 @@ def main() -> None:
         clean_exit(s4, "S4")
         s4.dump()
 
-    # ---------- S5 会话产物与工具状态（含 /fork /sessions resume main /sessions delete + 重启）----------
+    # ---------- S5 会话产物与工具状态（含 /sessions fork /sessions resume main /sessions delete + 重启）----------
     if "S5" in ONLY:
         proj_c = make_project("interactive_c", approval=False)
         s5a = boot(proj_c, "S5a-工具状态")
@@ -569,8 +569,8 @@ def main() -> None:
         print(f"✅ S5a: 会话级落盘 <sid>.state/{{todo,goal}}.json（{s5_sid}）")
 
         mark = len(s5a.buf)
-        s5a.line("/fork")
-        assert s5a.wait(r"已分叉新会话", 60, since=mark), "S5a: /fork 无响应"
+        s5a.line("/sessions fork")
+        assert s5a.wait(r"已分叉新会话", 60, since=mark), "S5a: /sessions fork 无响应"
         fork_txt = s5a.buf[mark:]
         s5_new = re.findall(r"已分叉新会话: ([0-9a-f]{12})", fork_txt)
         assert s5_new, f"S5a: 未解析新会话 id: {fork_txt[-300:]}"
@@ -582,7 +582,7 @@ def main() -> None:
         assert (new_state / "todo.json").read_bytes() == todo_f.read_bytes(), \
             "S5a: fork 复制的 todo 内容不一致"
         assert state.is_dir(), "S5a: fork 后原会话状态丢失（应为复制而非移动）"
-        print(f"✅ S5a: /fork 复制工具状态到 {s5_new}（原会话保留）")
+        print(f"✅ S5a: /sessions fork 复制工具状态到 {s5_new}（原会话保留）")
 
         mark = len(s5a.buf)
         s5a.line(f"/sessions resume main {s5_sid}")
@@ -723,7 +723,7 @@ def main() -> None:
         assert not left, f"S7a: 排除目录下的路径未被收敛出索引: {left}"
         print("✅ S7a: 预置崩溃条件 ⇒ 真实 CLI 启动不崩 + 索引已收敛")
 
-        # ---- S7b：真实回合创建文件 ⇒ /diff ⇒ /revert both 1 ⇒ /revert undo ----
+        # ---- S7b：真实回合创建文件 ⇒ /diff ⇒ /sessions revert both turn 1 ⇒ /sessions revert undo ----
         mark = len(s7.buf)
         s7.line("请在当前目录创建文件 snap_demo.txt，内容恰好是 SNAP_DEMO_V1，"
                 "然后用一句话确认。")
@@ -739,19 +739,19 @@ def main() -> None:
         print("✅ S7b: /diff 列出本会话新增文件")
 
         mark = len(s7.buf)
-        s7.line("/revert both 1")
-        assert s7.wait(r"回退到", 60, since=mark), "S7b: /revert 未出现确认预览"
-        _confirm(s7, mark, r"已回退到", "S7b /revert")
-        assert not demo.exists(), "S7b: /revert 未按'当时不存在'删除该文件"
-        print("✅ S7b: /revert 1 → 文件按'当时不存在'删除")
+        s7.line("/sessions revert both turn 1")
+        assert s7.wait(r"回退到", 60, since=mark), "S7b: /sessions revert 未出现确认预览"
+        _confirm(s7, mark, r"已回退到", "S7b /sessions revert")
+        assert not demo.exists(), "S7b: /sessions revert 未按'当时不存在'删除该文件"
+        print("✅ S7b: /sessions revert both turn 1 → 文件按'当时不存在'删除")
 
         mark = len(s7.buf)
-        s7.line("/revert undo")
-        assert s7.wait(r"已撤销", 60, since=mark), "S7b: /revert undo 无响应"
-        assert demo.is_file(), "S7b: /revert undo 未恢复文件"
-        print("✅ S7b: /revert undo → 文件已恢复")
+        s7.line("/sessions revert undo")
+        assert s7.wait(r"已撤销", 60, since=mark), "S7b: /sessions revert undo 无响应"
+        assert demo.is_file(), "S7b: /sessions revert undo 未恢复文件"
+        print("✅ S7b: /sessions revert undo → 文件已恢复")
 
-        # ---- S7c：/checkpoint <label> + 真实回合改文件 ⇒ /revert <label> ----
+        # ---- S7c：/checkpoint <label> + 真实回合改文件 ⇒ /sessions revert both checkpoint <label> ----
         mark = len(s7.buf)
         s7.line("/checkpoint demo-cp")
         assert s7.wait(r"检查点", 60, since=mark), "S7c: /checkpoint 无响应"
@@ -766,12 +766,12 @@ def main() -> None:
             f"S7c: 模型未真实改文件: {demo.read_text(encoding='utf-8')!r}"
 
         mark = len(s7.buf)
-        s7.line("/revert both demo-cp")
-        assert s7.wait(r"回退到", 60, since=mark), "S7c: /revert <label> 无确认预览"
-        _confirm(s7, mark, r"已回退到", "S7c /revert <label>")
+        s7.line("/sessions revert both checkpoint demo-cp")
+        assert s7.wait(r"回退到", 60, since=mark), "S7c: /sessions revert both checkpoint <label> 无确认预览"
+        _confirm(s7, mark, r"已回退到", "S7c /sessions revert both checkpoint <label>")
         assert demo.read_text(encoding="utf-8").strip() == "SNAP_DEMO_V1", \
             f"S7c: 检查点回退未还原内容: {demo.read_text(encoding='utf-8')!r}"
-        print("✅ S7c: /revert <label> → 文件内容还原到检查点")
+        print("✅ S7c: /sessions revert both checkpoint <label> → 文件内容还原到检查点")
 
         s7.line("/exit")
         clean_exit(s7, "S7")

@@ -5,7 +5,7 @@ todo 工具——任务清单跟踪（对齐 kilo todo.ts：任务分解/状态�
 -----------------------------
 - **状态经 `core.state.StateStore` 读写**（内核协议）——不再持有进程内 dict；
 - **默认内存**（`InMemoryStateStore`，**不落盘**）——承载"底座默认不持久化"的语义；
-- **落盘由装配注入**：`state_getter`（延迟绑定闭包——会话可中途 `/new`、`/fork` 换 id）
+- **落盘由装配注入**：`state_getter`（延迟绑定闭包——会话可中途 `/new`、`/sessions fork` 换 id）
   由产品层提供（`product/tools/_state.py` 的会话级策略）；未注入 ⇒ 内存。
 - 数据结构：`{"seq": n, "tasks": {id: {description, status, order, created_at}}}`
   ——`seq` **一并落盘**（否则重启后新任务 id 与旧任务撞名）。
@@ -74,7 +74,7 @@ def register_todo_tool(registry: ToolRegistry, *,
     Args:
         registry: 目标工具注册表
         state_getter: **状态存储取值器**（`() -> StateStore | None`）——延迟绑定闭包：
-            装配期注入、运行期取（会话可中途 `/new`、`/fork` 换 id）。
+            装配期注入、运行期取（会话可中途 `/new`、`/sessions fork` 换 id）。
             `None` 或返回 `None` ⇒ 用进程内内存（**默认不落盘**）。
         limits: ToolLimits（None = 出厂默认；`todo_list_limit` 为 list 默认页大小）
 

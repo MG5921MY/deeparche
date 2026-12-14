@@ -1,7 +1,7 @@
 """
 CLI 审批与确认对话框（B3 2026-09-12——自 cli/main.py 拆出）。
 
-职责：审批三键弹窗（approve/deny/remember）与通用 y/N 确认（/revert 等）、
+职责：审批三键弹窗（approve/deny/remember）与通用 y/N 确认（/sessions revert 等）、
 confirm_request 参数提取。非交互恒安全拒绝（绝不 input() 回退）。
 """
 
@@ -12,11 +12,19 @@ import json
 from deeparche.core.types import parse_tool_arguments
 import os
 import sys
-import time
 from typing import Any
 
 from deeparche.product.cli.colors import DIM, RESET, YELLOW
-from deeparche.product.orch.config import resolve_work_dir
+
+#: 审批类别（与 `ApprovalRequestSpec.kind` 公共取值一致；CLI 不持有业务常量）。
+_KIND_TOOL = "tool"
+_KIND_COMMAND = "command"
+
+
+def _presenters_mod():
+    """审批展示方单源模块（延迟 import——展示面只读）。"""
+    from deeparche.product.orch import approval_presenters as _presenters
+    return _presenters
 
 
 def _format_approval_args(arguments) -> str:
@@ -112,12 +120,11 @@ def _approval_dialog(tool_name: str, args_display: str, risk_line: str = "",
     架构（2026-09-10 收敛确认——两类原语 + 一个弹窗实现）：
     - 原语一 审批：回合内审批与子代理 pending 审批共用本函数
       （经 _approval_from_event 同一参数提取——主/子代理无第二实现）
-    - 原语二 命令确认：_confirm_yn（/revert、/agent 切换等显式动作）
+    - 原语二 命令确认：_confirm_yn（/sessions revert、/agent 切换等显式动作）
     """
     # 交互判定：stdin 与 stdout 均须为 tty（prompt_toolkit 弹窗需要 stdout console——
     # 管道/重定向时 stdout 非 tty 会抛 "No Windows console found"）
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        from deeparche.product.orch.config import resolve_work_dir
         print(f"{DIM}  非交互环境：已拒绝（自动化审批需配置审批策略——permissions.toml / require_approval）{RESET}")
         return "deny"
     try:
@@ -153,12 +160,24 @@ def _approval_dialog(tool_name: str, args_display: str, risk_line: str = "",
         return "deny"
 
 
+def _approval_service(service: Any = None, work_dir: str | None = None) -> Any:
+    """审批 transport 服务（生产注入 active HarnessService；测试/独立调用自建）。
+
+    只用于 `approval.publish/wait`——这些方法不依赖已打开会话，work_dir 级
+    的 `FileApprovalBus` 就是单源 transport。
+    """
+    if service is not None:
+        return service
+    from deeparche.product.harness import HarnessService
+    return HarnessService(work_dir or os.getcwd())
+
+
 def _bus_approve(*, kind: str, tool_name: str, args_display: str, risk: str,
                  system_reason: str, model_reason: str,
                  work_dir: str | None, source: str,
                  session_id: str = "", call_id: str = "",
                  request_id: str = "", args_hash: str = "",
-                 audit_here: bool = True) -> str:
+                 audit_here: bool = True, service: Any = None) -> str:
     """经**审批总线**等待外部主体作答（T3-P1；T3-P2 扩展；2026-10-17 两类共用）。
 
     调用方有两处，**同一条链路**（"路径单一"——不为第二类请求再造一条总线）：
@@ -184,13 +203,9 @@ def _bus_approve(*, kind: str, tool_name: str, args_display: str, risk: str,
     **命令确认适用同一口径**（2026-10-17 裁定 A：两类请求超时单源）——非 TTY
     批处理下无人作答会停在该命令上（Ctrl+C 可取消），与工具审批行为一致。
     """
-    from deeparche.product.cli.colors import DIM, RESET, YELLOW
-    from deeparche.product.orch.approval_api import DENY, KIND_COMMAND
-    from deeparche.product.orch.approval_relay import audit_approver_for
-    from deeparche.product.orch.approval_pending import (
-        audit_decision, build_request, normalize_decision, publish_request,
-        wait_request,
-    )
+    from types import SimpleNamespace
+
+    from deeparche.product.harness import ApprovalRequestSpec
 
     try:
         raw_wait = os.environ.get("DACH_APPROVAL_TIMEOUT_S", "").strip()
@@ -198,74 +213,70 @@ def _bus_approve(*, kind: str, tool_name: str, args_display: str, risk: str,
     except ValueError:
         wait_s = 0.0
     wd = work_dir or os.getcwd()
-    from deeparche.product.orch.approval_api import KIND_TOOL
-    if kind == KIND_TOOL and (not request_id or not args_hash):
+    if kind == _KIND_TOOL and (not request_id or not args_hash):
         raise ValueError("工具审批必须复用 confirm_request 的 request_id/args_hash")
-    req = build_request(
+    svc = _approval_service(service, wd)
+    # 发布/等待/审计全部经 harness 单源（transport 仍是 FileApprovalBus，
+    # 由 harness 内部持有；CLI 不 import 审批业务模块/总线类）。
+    ticket = svc.approval.publish(ApprovalRequestSpec(
         kind=kind, tool_name=tool_name or "",
         args_display=args_display or "", risk=risk or "",
         system_reason=system_reason or "", model_reason=model_reason or "",
-        source=source, work_dir=wd, session_id=str(session_id or ""),
-        call_id=str(call_id or ""), request_id=request_id or "",
+        source=source or "main", session_id=str(session_id or ""),
+        call_id=str(call_id or ""), request_id=str(request_id or ""),
         args_hash=str(args_hash or ""),
         timeout_s=(None if wait_s <= 0 else wait_s),
-        default_on_timeout=DENY)
-    publish_request(req)
+        default_on_timeout="deny"))
     # 展示**与 TTY 面板同构**（`render_request_lines` 单源——按 `kind` 分流：
     # 工具审批打"工具/参数/风险/原因"，命令确认只打"确认：<问句>"）。
     # 此前这里只打"需要审批（风险=空）"⇒ 决策方看不到参数与原因（实测反馈"少了原因"）。
     from deeparche.product.orch.approval_command import render_request_lines
-    _is_cmd = kind == KIND_COMMAND
+    _is_cmd = kind == _KIND_COMMAND
     print(f"{YELLOW}  {'需要确认' if _is_cmd else '需要审批'}（非交互环境）{RESET}")
-    for _line in render_request_lines(req, indent="  "):
+    _panel = SimpleNamespace(
+        kind=ticket.kind, tool_name=ticket.tool_name,
+        args_display=args_display or "", risk=risk or "",
+        system_reason=system_reason or "", model_reason=model_reason or "",
+        requester=ticket.requester, request_id=ticket.request_id,
+        timeout_s=ticket.timeout_s)
+    for _line in render_request_lines(_panel, indent="  "):
         print(f"{DIM}{_line}{RESET}")
     # 作答词提示按 `kind` 分流：命令确认无 `remember`（判据单源 `allows_remember`
     # 在 `/decide` 与 `decide_as_agent` 两处作答入口兜底）——不提示不可用的词。
     _words = "allow|deny" if _is_cmd else "allow|deny|remember"
-    print(f"{DIM}  待批 id={req.request_id}——/pending 查看，"
-          f"/decide {req.request_id} {_words} 作答"
-          f"（{'无限等待' if req.timeout_s is None else str(int(req.timeout_s)) + 's 无应答即拒绝'}）{RESET}")
-    if req.timeout_s is None:
+    print(f"{DIM}  待批 id={ticket.request_id}——/pending 查看，"
+          f"/decide {ticket.request_id} {_words} 作答"
+          f"（{'无限等待' if ticket.timeout_s is None else str(int(ticket.timeout_s)) + 's 无应答即拒绝'}）{RESET}")
+    if ticket.timeout_s is None:
         # 2026-10-20 用户裁定 C：批处理（`--exec` / 脚本）同样走总线 ⇒ 无人作答
         # 时会一直等。把"怎么给这个等待设上限"印在等待发生的地方，而不是要求
         # 用户去读文档——否则脚本卡住时看不出是自己没作答还是程序死了。
         print(f"{DIM}    无人作答会一直等；需要上限请设环境变量 "
               f"DACH_APPROVAL_TIMEOUT_S=<秒>（超时按拒绝处理）{RESET}")
-    # 决策取回：**注册点优先**（T3-P2——插件/渠道/其他 agent 可注册展示方，例如
-    # `AgentRelayPresenter` 把 ask 转交另一个 agent），无人注册 ⇒ 总线同步桥
-    # （与 T3-P1 缺省行为同义：发布 + 等外部主体作答 + 超时 deny）。
+    # 决策取回：注册点优先/总线同步桥由 harness wait 内部单源完成；
+    # `audit_here=False` 用于已有 ApprovalPort/terminal 审计 owner 的路径
+    # （旧 `_bus_approve(audit_here=False)` 同义，防双审计）。
     # `DACH_APPROVAL_AGENT`（可选）= 声明本条 ask 预期的**决策 agent 身份**；
     # 同源禁止（不得审自己的 ask）在展示方内按单源判据兜底。
-    dec = wait_request(req,
-                       agent_id=(os.environ.get("DACH_APPROVAL_AGENT")
-                                 or "").strip())
+    info = svc.approval.wait(
+        ticket,
+        agent_id=(os.environ.get("DACH_APPROVAL_AGENT") or "").strip(),
+        audit=audit_here)
     # 状态保真：timeout/cancelled 不再降级为 deny；由 loop 的 ApprovalPort
     # 写唯一终态（本函数只返回决策词）。
-    mapped = normalize_decision(dec)
-    print(f"{DIM}  总线结论：{dec.decision}（{dec.decider}）→ {mapped}{RESET}")
-    # 审计**同源**（与 TTY 路径同一函数 / 同字段）。approver 由**决策方身份**
-    # 单源映射（T3-P2）：跨 agent 作答落 `agent:<id>`、超时落 `system`——
-    # 此前恒写 "user"，"谁批的"在 audit.log 里不可辨（跨 agent 审批不可观测）；
-    # **超时与拒绝经 approver 可辨**（`system` vs `user`/`agent:<id>`）。
-    # 摘要按 `kind` 取（2026-10-17）：工具审批取参数串；命令确认取**那句问句**
-    # （它没有参数维度——`system_reason` 即 `CommandContext.confirm(prompt)`）。
-    _summary = (system_reason if kind == KIND_COMMAND else args_display) or ""
-    if audit_here:
-        audit_decision(wd, tool_name or "", mapped,
-                       summary=str(_summary),
-                       approver=audit_approver_for(dec),
-                       session_id=req.session_id,
-                       request_id=req.request_id,
-                       actor=str(dec.decider or ""))
+    mapped = str(info.decision or "")
+    _raw = str(info.raw_decision or mapped)
+    print(f"{DIM}  总线结论：{_raw}（{info.decider}）→ {mapped}{RESET}")
     return mapped
 
 
 def _confirm_yn(prompt_text: str, *, work_dir: str | None = None,
-                command: str = "", args: str = "") -> bool:
+                command: str = "", args: str = "",
+                service: Any = None) -> bool:
     """通用确认（是/否）——**命令确认原语**的展示实现。
 
     返回 True（是）/ False（否/取消/超时/任何非明确允许——**安全默认拒绝**）。
-    用于 `/revert`、`/sessions delete`、`/new`、`/agent*` 等显式确认动作。
+    用于 `/sessions revert`、`/sessions delete`、`/new`、`/agent*` 等显式确认动作。
 
     `command` / `args`（2026-10-17 工具/命令对齐）：**当前命令名与原始参数**，
     由 `CommandContext.confirm()` 从**分发点单源**补齐（handler 不手写）⇒ 命令
@@ -279,7 +290,7 @@ def _confirm_yn(prompt_text: str, *, work_dir: str | None = None,
     - `bus`：即使 TTY 也走总线（语义 = 把这条确认交给外部主体答）。
 
     改前这里是**硬判 `isatty()` 并在非 TTY 下直接拒绝**（无替代指引、不落审）⇒
-    deeparche 被 CLI 当任务子代理拉起时，`/revert` 一类命令**无人能批**（能力缺口，
+    deeparche 被 CLI 当任务子代理拉起时，`/sessions revert` 一类命令**无人能批**（能力缺口，
     与工具审批在 T3-P1 收口前的状态同形）。
 
     `batch`（**已移除**，2026-10-20 用户裁定 C）：曾加过一个"`--exec` 批处理
@@ -292,8 +303,8 @@ def _confirm_yn(prompt_text: str, *, work_dir: str | None = None,
     超时口径与工具审批**单源**（`DACH_APPROVAL_TIMEOUT_S`；缺省无限等）——见
     `_bus_approve` 的说明。
     """
-    wd = work_dir or resolve_work_dir()
-    from deeparche.product.orch import approval_presenters as _presenters
+    wd = work_dir or os.getcwd()
+    _presenters = _presenters_mod()
     _plan = _presenters.resolve(wd)
     _blocked = _presenters.local_unavailable(_plan)
     if _blocked is not None:
@@ -301,20 +312,19 @@ def _confirm_yn(prompt_text: str, *, work_dir: str | None = None,
         # 显式声明 local 但环境不支持 ⇒ 可见拒绝（**不静默降级**为总线）
         return False
     if _plan.effective == _presenters.PRESENTER_BUS:
-        from deeparche.product.orch.approval_api import APPROVE, KIND_COMMAND
         _dec = _bus_approve(
-            kind=KIND_COMMAND, tool_name=command or "", args_display=args or "",
+            kind=_KIND_COMMAND, tool_name=command or "", args_display=args or "",
             risk="", system_reason=prompt_text or "", model_reason="",
-            work_dir=wd, source="主代理")
+            work_dir=wd, source="主代理", service=service)
         # 只有**明确 allow** 才为"是"：`deny`/`timeout`/任何异常路径 ⇒ 否
         # （命令确认无 `remember` 语义——`/decide` 已在作答入口拦住，此处兜底）
-        return _dec == APPROVE
+        return _dec == "approve"
     return _confirm_yn_local(prompt_text, work_dir=wd,
-                             command=command, args=args)
+                             command=command, args=args, service=service)
 
 
 def _confirm_yn_local(prompt_text: str, *, work_dir: str, command: str = "",
-                      args: str = "") -> bool:
+                      args: str = "", service: Any = None) -> bool:
     """本地确认（**面板 + 两键弹窗**——`local` 档的实现，与工具审批**同构**）。
 
     与 `resolve_confirm_interactive` 的 TTY 路径**结构对齐**（2026-10-17）：
@@ -337,18 +347,19 @@ def _confirm_yn_local(prompt_text: str, *, work_dir: str, command: str = "",
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         print(f"{DIM}  非交互环境：已默认拒绝{RESET}")
         return False
+    from types import SimpleNamespace
+
     from deeparche.product.cli.colors import BOLD, RESET, YELLOW
-    from deeparche.product.orch.approval_api import (
-        APPROVE, DENY, KIND_COMMAND, ApprovalRequest,
-    )
     from deeparche.product.orch.approval_command import render_request_lines
     # 展示行单源（与 `/pending` 投影、工具审批面板**同一份渲染**）。
     # `include_identity=False`：本地面板不需要"申请方/id/等待上限"（就是当前
-    # 进程在问——与工具审批 TTY 面板同款理由）。
-    _req = ApprovalRequest(
-        request_id="-", kind=KIND_COMMAND, tool_name=command or "",
+    # 进程在问——与工具审批 TTY 面板同款理由）。只读字段用轻量适配对象，
+    # 不构造审批业务 DTO（CLI 不持有构造权）。
+    _req = SimpleNamespace(
+        request_id="-", kind=_KIND_COMMAND, tool_name=command or "",
         created_at=0.0, args_display=args or "",
-        system_reason=prompt_text or "", requester="main")
+        system_reason=prompt_text or "", requester="main",
+        model_reason="", risk="", timeout_s=None)
     print(f"{BOLD}{YELLOW}── 命令确认 ──────────────────────────────{RESET}\n"
           + "\n".join(f"{YELLOW}{_l}{RESET}"
                       for _l in render_request_lines(_req, include_identity=False))
@@ -371,12 +382,13 @@ def _confirm_yn_local(prompt_text: str, *, work_dir: str, command: str = "",
         decision = False
     # 审计单点（与工具审批 TTY 路径 / 飞书命令确认**同一入口**）：`what` 记
     # **命令名**（与工具审批记工具名同构；无命令名时才落空——不编造），
-    # 摘要 = 那句问句。
+    # 摘要 = 那句问句。E4b：经 `harness.approval.audit_local`（audit_decision
+    # 单源），CLI 不再直连 `approval_pending.audit_decision`。
     try:
-        from deeparche.product.orch.approval_pending import audit_decision
-        audit_decision(work_dir, command or "",
-                       APPROVE if decision else DENY,
-                       summary=str(prompt_text or ""), approver="user")
+        _approval_service(service, work_dir).approval.audit_local(
+            work_dir=work_dir, tool_name=command or "",
+            decision="approve" if decision else "deny",
+            summary=str(prompt_text or ""), approver="user")
     except Exception:                       # noqa: BLE001
         pass       # 审计失败不得阻断确认链（与既有容错策略一致）
     return decision
@@ -436,8 +448,8 @@ def resolve_confirm_interactive(ev: Any, loop: Any, *,
     # 优先级：运行期 `/approval presenter` > 显式 presenter API 声明 > toml > auto。
     # `local` 在非 TTY 下**可见拒绝**（`local_unavailable`），绝不静默降级——"显式"的意义
     # 就是不让行为被环境悄悄改写。
-    from deeparche.product.orch import approval_presenters as _presenters
-    _plan = _presenters.resolve(work_dir or resolve_work_dir())
+    _presenters = _presenters_mod()
+    _plan = _presenters.resolve(work_dir or os.getcwd())
     _blocked = _presenters.local_unavailable(_plan)
     if _blocked is not None:
         from deeparche.product.cli.colors import RESET, YELLOW
@@ -452,24 +464,21 @@ def resolve_confirm_interactive(ev: Any, loop: Any, *,
     # 这里**（语义 = 把这条 ask 交给外部主体答，本会话不弹窗——这是"执行过程中的
     # agent 友好交互式审批"在交互会话里的入口）。走 `local` 档时**不进入本分支**
     # ⇒ 既有面板/弹窗/审计路径逐字不变（0 回归）。
-    # 防御：此处**不得**局部 import `resolve_work_dir`——局部 import 会把模块级
-    # 同名符号变成局部名，使本函数 TTY 路径末尾的 `work_dir or resolve_work_dir()`
-    # 抛 UnboundLocalError（2026-10-10 S2 交互闸门实测命中；回归锁定见
-    # tests/test_approval_cli_bus.py::test_tty_path_does_not_touch_bus）。
+    # 防御：work_dir 缺省统一落 `os.getcwd()`（与旧 resolve_work_dir 缺省分支
+    # 逐字节一致；不在局部 import 业务配置解析器）。
     if _plan.effective == _presenters.PRESENTER_BUS:
-        from deeparche.product.orch.approval_api import KIND_TOOL
         _owner = _approval_owner(loop)
         _session_id = (str(getattr(_owner, "session_id", "") or "")
                        or str(getattr(getattr(loop, "context", None),
                                       "session_id", "") or ""))
         _dec = _bus_approve(
-            kind=KIND_TOOL,
+            kind=_KIND_TOOL,
             tool_name=tool_name,
             args_display=args_display,
             risk=risk_line,
             system_reason=sys_reason,
             model_reason=model_reason,
-            work_dir=(work_dir or resolve_work_dir()), source=source,
+            work_dir=(work_dir or os.getcwd()), source=source,
             session_id=_session_id,
             call_id=str(getattr(ev, "tool_call_id", "") or ""),
             request_id=str(getattr(ev, "request_id", "") or ""),
@@ -501,20 +510,10 @@ def resolve_confirm_interactive(ev: Any, loop: Any, *,
     # 一直**手拼**（半角冒号 + 缺"原因"）⇒ 声明与实现不符、且两处易漂移。
     # `include_identity=False`：本地面板不需要"申请方/id/等待上限"（就是当前
     # 进程在问）。字段呈现规则（哪些总打、哪些有值才打）随单源统一。
-    from deeparche.product.orch.approval_api import KIND_TOOL, ApprovalRequest
-    from deeparche.product.orch.approval_command import render_request_lines
-    _req = ApprovalRequest(
-        request_id="-", kind=KIND_TOOL, tool_name=tool_name or "",
-        created_at=0.0, args_display=args_display or "", risk=risk_line or "",
-        system_reason=sys_reason or "", model_reason=model_reason or "",
-        requester=source or "main")
-    panel = (
-        f"{BOLD}{YELLOW}── 安全审批 ──────────────────────────────{RESET}\n"
-        + "\n".join(f"{YELLOW}{_l}{RESET}"
-                    for _l in render_request_lines(_req, include_identity=False))
-        + f"\n{YELLOW}────────────────────────────────────────────{RESET}"
-    )
-    print(panel)
+    # R5（2026-12-09）：面板打印抽为 `_print_tool_panel`——`_make_turn_confirm`
+    #（Harness 五参回调路径）复用同一实现，防两处漂移。
+    _print_tool_panel(tool_name, args_display, risk_line,
+                      sys_reason, model_reason, source)
     # 交互弹窗（统一 prompt_toolkit 弹窗，非交互/异常安全拒绝；
     # 绝不回退 input()（与 prompt_toolkit 控制台模式冲突会挂死））
     decision = _approval_dialog(tool_name, args_display, risk_line,
@@ -525,58 +524,107 @@ def resolve_confirm_interactive(ev: Any, loop: Any, *,
     # 子代理路径经 resolve 钩子投给所属 manager——见 docstring）
     (resolve or loop.resolve_confirm)(decision)
     # 审计（决策记录——单点 audited_decision）。有 ApprovalPort 时由 port
-    # 的唯一 terminal 写者落审；无 port 的纯展示测试路径保留旧审计。
+    # 的唯一 terminal 写者落审；无 port 的纯展示测试路径经
+    # `harness.approval.audit_local` 落审（audit_decision 单源——E4b：
+    # CLI 不再直连 `approval_pending.audit_decision`）。
     if _approval_owner(loop) is None:
-        from deeparche.product.orch.approval_pending import audit_decision
-        audit_decision(
-            work_dir or resolve_work_dir(), ev.tool_name or "", decision,
-            summary=str(ev.tool_arguments) if ev.tool_arguments else "",
-            approver="user",
-            session_id=str(getattr(getattr(loop, "context", None),
-                                   "session_id", "") or ""),
-            request_id=str(getattr(ev, "request_id", "") or ""))
+        try:
+            _approval_service(None, work_dir or os.getcwd()).approval.audit_local(
+                work_dir=(work_dir or os.getcwd()), tool_name=ev.tool_name or "",
+                decision=decision,
+                summary=str(ev.tool_arguments) if ev.tool_arguments else "",
+                approver="user",
+                session_id=str(getattr(getattr(loop, "context", None),
+                                       "session_id", "") or ""),
+                request_id=str(getattr(ev, "request_id", "") or ""))
+        except Exception:                   # noqa: BLE001
+            pass       # 审计失败不得阻断确认链（与既有容错策略一致）
     return decision
 
 
-def _wire_subagent_approval_tick(result, subagent_mgr, *,
-                                 work_dir: str = "") -> None:
-    """子代理审批事件通道接线（原 main 2012-2044 段——父线程 tick 弹窗）。
+def _print_tool_panel(tool_name: str, args_display: str, risk_line: str,
+                      sys_reason: str, model_reason: str,
+                      source: str) -> None:
+    """TTY 安全审批面板（`── 安全审批 ──` 块）——面板打印单源。
 
-    `work_dir`（T3-P2 追补）：审批**落点与会话同源**——缺省才回退解析单源
-    `resolve_work_dir()`（= cwd）；CLI 装配侧显式传 `env.work_dir`，否则
-    "子代理的 ask 落在 cwd、`/pending` 读会话目录" ⇒ 同一会话里也看不到待批。
+    两个入口共用：`resolve_confirm_interactive`（事件路径）与
+    `_make_turn_confirm`（ApprovalInfo 回调路径）。C4（2026-10-16）：行内容走
+    `render_request_lines` 展示行单源（`include_identity=False`——本地面板
+    不需要"申请方/id/等待上限"）。
     """
-    loop = result.loop
-    # 子代理审批事件通道（2026-08-03——异步子代理弹窗）：
-    # 父主线程在 wait_all 轮询中处理子代理待决审批（tick 回调语义中立——
-    # runner 属性，任意上层可设；无 subagent 时空转检查零成本）
-    # 2026-08-05：回合内可见性——tick 每 0.1s 调（execute_parallel 等待
-    # 循环）——无审批时每 10s 节流打印子代理运行状态（用户回合内可见进度）
-    _last_status_at = {"t": 0.0}
+    from types import SimpleNamespace
 
-    def _subagent_approval_tick() -> None:
-        if subagent_mgr is None:
-            return
-        # 递归收集（2026-08-19 P4——嵌套审批可达：父 tick 遍历所有层 pending
-        # ——嵌套 manager 的 pending 此前无人 resolve——隐藏问题——现在沿树
-        # 收集 + 用所属 manager resolve——弹窗统一处理）
-        from deeparche.product.orch.approval_pending import run_pending_tick
-        run_pending_tick(
-            subagent_mgr,
-            decide=lambda aev, asource: resolve_confirm_interactive(
-                aev, loop, source=asource,
-                work_dir=(work_dir or resolve_work_dir()),
-                resolve=lambda d: d),
-            resolve=lambda amgr, aid, decision: amgr.resolve_approval(aid, decision),
-        )
-        # 无审批时：节流状态提示（等待期间用户可见子代理进度——⑩ 可见性）
-        now = time.time()
-        if now - _last_status_at["t"] >= 10.0:
-            _last_status_at["t"] = now
-            active = subagent_mgr.list_active()
-            if active:
-                desc = ", ".join(
-                    f"{a['subagent_id']}（{a.get('type', '?')}）" for a in active)
-                print(f"{DIM}  ⟳ 子代理运行中: {desc}{RESET}")
+    from deeparche.product.cli.colors import BOLD, RESET, YELLOW
+    from deeparche.product.orch.approval_command import render_request_lines
+    _req = SimpleNamespace(
+        request_id="-", kind=_KIND_TOOL, tool_name=tool_name or "",
+        created_at=0.0, args_display=args_display or "", risk=risk_line or "",
+        system_reason=sys_reason or "", model_reason=model_reason or "",
+        requester=source or "main", timeout_s=None)
+    panel = (
+        f"{BOLD}{YELLOW}── 安全审批 ──────────────────────────────{RESET}\n"
+        + "\n".join(f"{YELLOW}{_l}{RESET}"
+                    for _l in render_request_lines(_req, include_identity=False))
+        + f"\n{YELLOW}────────────────────────────────────────────{RESET}"
+    )
+    print(panel)
 
-    result.background_runner.tick = _subagent_approval_tick
+
+def _make_turn_confirm(control: Any, work_dir: str) -> Any:
+    """`turn.stream(on_approval=...)` 的 CLI 展示/决策实现（单参回调）。
+
+    DEC-000126 D2：身份（`request_id`/`args_hash`/`session_id`/`call_id`/
+    `source`）与展示字段同在一次 `ApprovalInfo` 中，不做展示字符串反查；
+    bus 档要求身份齐备（缺 ⇒ 可见拒绝——与 `build_request` 的 fail-closed
+    同源）；local 档继续复用 `_print_tool_panel`/`_approval_dialog` 单源，
+    面板文案逐字不变。
+    """
+    _presenters = _presenters_mod()
+
+    def _confirm(info: Any) -> str:
+        plan = _presenters.resolve(work_dir)
+        blocked = _presenters.local_unavailable(plan)
+        if blocked is not None:
+            print(f"{YELLOW}  {blocked}{RESET}")
+            return "deny"
+        tool_name = str(getattr(info, "tool_name", "") or "")
+        args_display = str(getattr(info, "args_display", "") or "")
+        risk = str(getattr(info, "risk_line", "") or "")
+        system_reason = str(getattr(info, "system_reason", "") or "")
+        model_reason = str(getattr(info, "model_reason", "") or "")
+        request_id = str(getattr(info, "request_id", "") or "")
+        args_hash = str(getattr(info, "args_hash", "") or "")
+        session_id = str(getattr(info, "session_id", "") or "")
+        call_id = str(getattr(info, "call_id", "") or "")
+        # R5b（2026-12-09）：主代理路径的 source 为空——本地面板/弹窗必须
+        # 同值回退，否则丢失"（主代理）/申请方"来源标注（A1）。
+        source = str(getattr(info, "source", "") or "") or "主代理"
+        if plan.effective == _presenters.PRESENTER_BUS:
+            if not (request_id and args_hash):
+                # 身份缺失 ⇒ 不能把展示串当身份发布（不静默降级）。
+                print(f"{YELLOW}  审批总线：缺少事件身份"
+                      f"（request_id/args_hash），已拒绝{RESET}")
+                return "deny"
+            return _bus_approve(
+                kind=_KIND_TOOL, tool_name=tool_name,
+                args_display=args_display, risk=risk,
+                system_reason=system_reason,
+                model_reason=model_reason,
+                work_dir=work_dir, source=source,
+                session_id=session_id,
+                call_id=call_id,
+                request_id=request_id,
+                args_hash=args_hash,
+                audit_here=False,
+                service=getattr(control, "service", None))
+        # 本地面板：与 `resolve_confirm_interactive` 同一打印/弹窗实现
+        # （旧 CLI 面板逐字不变——A1）。
+        _print_tool_panel(tool_name, args_display, risk,
+                          system_reason, model_reason, source)
+        decision = _approval_dialog(
+            tool_name, args_display, risk, system_reason, model_reason,
+            source=source)
+        return "approve" if decision == "approve" else (
+            "remember" if decision == "remember" else "deny")
+
+    return _confirm

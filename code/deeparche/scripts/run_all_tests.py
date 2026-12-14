@@ -251,6 +251,7 @@ PACKAGE_ALLOWLIST = {
     "README.md", "__init__.py", "dist.toml",
     "builtin", "core", "docs", "examples", "llm", "orch", "product",
     "protocols",   # 接入入口协议包（2026-10-14 批2）
+    "harness",     # 唯一渠道公共 PyAPI（2026-12-07 T4）
     "scripts", "tests",
 }
 

@@ -11,11 +11,17 @@ import contextlib
 import os
 import sys
 import tempfile
+import warnings
 from pathlib import Path
+from typing import Any
 
 code_dir = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(code_dir))
 from deeparche.tests._config_fixture import write_config
+from deeparche.core.types import Usage  # noqa: E402
+from deeparche.llm.pricing import ModelPricing, PricingSnapshot  # noqa: E402
+from deeparche.product.orch.cost_view import (  # noqa: E402
+    build_step_cost_view)
 from deeparche.tests._test_bootstrap import setup_stdout  # noqa: E402
 from deeparche.tests.support.context_fixture import prompt_spec_dict  # noqa: E402
 import deeparche.orch.providers as _providers_mod  # noqa: E402  # R1 打桩点（LLM 构造单源）
@@ -163,7 +169,9 @@ def test_resume_attaches_journal_save_and_full_fork():
     from deeparche.orch.resume import rebuild_core
     from deeparche.orch.session import FileSessionStore
     from deeparche.product.orch.actions.base import CommandContext
-    from deeparche.product.orch.actions.session import cmd_fork, cmd_name
+    from deeparche.product.orch.actions.session import (
+        cmd_name, cmd_sessions_fork,
+    )
 
     root = Path(tempfile.mkdtemp(prefix="resume_journal_")) / "sessions"
     sid = "resumej"
@@ -226,7 +234,7 @@ def test_resume_attaches_journal_save_and_full_fork():
 
     # P1-7：/fork 复制完整 journal（非当前窗口）。
     full_before = list(context.event_journal.iter_events())
-    cmd_fork(cmdctx, "")
+    cmd_sessions_fork(cmdctx, [])
     new_sid = cmdctx.current_session_id
     assert new_sid and new_sid != sid
     forked, _torn = load_events(root, new_sid)
@@ -238,7 +246,8 @@ def test_resume_attaches_journal_save_and_full_fork():
     _scope = getattr(cmdctx, "scope", None)
     if _scope is not None:
         _scope.close()
-    print("✅ resume attach journal；/name /checkpoint 落盘；/fork 全量 journal")
+    print("✅ resume attach journal；/name /checkpoint 落盘；"
+          "/sessions fork 全量 journal")
 
 
 def test_startup_pending_materializes_on_first_command():
@@ -359,7 +368,7 @@ def test_pending_first_turn_materializes_through_run_turn():
                 sdir = sessions_dir(work)
                 assert rt.context.event_journal is None
                 result = rt.run("执行一个命令",
-                                on_confirm=lambda *a: "approve")
+                                on_approval=lambda info: "approve")
                 assert result.final_content
                 assert rt.context.event_journal is not None
                 assert rt.context.event_journal.session_id == sid
@@ -370,6 +379,98 @@ def test_pending_first_turn_materializes_through_run_turn():
             finally:
                 rt.close()
         print("✅ pending 首轮对话：run_turn 通用 ensure 落盘")
+    finally:
+        _providers_mod.build_adapter = orig
+        os.environ.pop("FAKE_KEY", None)
+
+
+def test_session_config_snapshot_first_save():
+    """PLAN-000418 T1：首次保存写 provider/model/agent；thinking 仅显式。"""
+    from deeparche.product.api import ProductRuntime
+    from deeparche.product.orch.paths import sessions_dir
+
+    work = _make_workdir()
+    orig = _providers_mod.build_adapter
+    _providers_mod.build_adapter = lambda **k: FakeAdapter()
+    try:
+        with _isolated_user_config():
+            os.environ["FAKE_KEY"] = "k"
+            rt = ProductRuntime(provider="fake", api_key="k",
+                                work_dir=str(work),
+                                sandbox_mode="passthrough", load_env=False)
+            try:
+                sid = rt.session_id
+                sdir = sessions_dir(work)
+                assert not (sdir / sid).exists(), "无输入新会话不得落盘"
+                cp = rt.session.checkpoint
+                assert cp.get("agent") == "code", cp
+                assert "provider" not in cp and "model" not in cp, \
+                    f"provider/model 只能在首次保存写入: {cp}"
+                assert "thinking_effort" not in cp, \
+                    f"初始快照不得写模型默认 thinking_effort: {cp}"
+                # 结构类型：helper 不得覆盖 agent_type
+                cp["agent_type"] = "subagent"
+
+                rt.run("执行一个命令", on_approval=lambda info: "approve")
+                loaded = rt.session_mgr.load_window(sid)
+                assert loaded is not None
+                saved = loaded.get("checkpoint") or {}
+                assert saved.get("provider") == "fake", saved
+                assert saved.get("model") == "fake-model", saved
+                assert saved.get("agent") == "code", saved
+                assert "thinking_effort" not in saved, \
+                    f"首次保存不得写默认档位: {saved}"
+                assert saved.get("agent_type") == "subagent", \
+                    f"快照 helper 不得覆盖 agent_type: {saved}"
+                for _derived in ("max_output_tokens", "context_window",
+                                 "active_spec", "model_ref", "api_key",
+                                 "base_url", "system_spec"):
+                    assert _derived not in saved, \
+                        f"派生/运行时字段不得进入 active 快照: {_derived}"
+
+                # /thinking 是显式选择 → 写入 checkpoint 并落盘。
+                assert rt._execute_command_internal("/thinking high") is True
+                loaded = rt.session_mgr.load_window(sid)
+                assert (loaded.get("checkpoint") or {}).get(
+                    "thinking_effort") == "high"
+            finally:
+                rt.close()
+        print("✅ 首次保存配置快照（provider/model/agent）；thinking 仅显式；"
+              "agent_type 不被覆盖")
+    finally:
+        _providers_mod.build_adapter = orig
+        os.environ.pop("FAKE_KEY", None)
+
+
+def test_pending_first_command_snapshots_active_config():
+    """PLAN-000418 T1：首条命令 materialize 时也写 active 配置快照。"""
+    from deeparche.product.api import ProductRuntime
+    from deeparche.product.orch.paths import sessions_dir
+
+    work = _make_workdir()
+    orig = _providers_mod.build_adapter
+    _providers_mod.build_adapter = lambda **k: FakeAdapter()
+    try:
+        with _isolated_user_config():
+            os.environ["FAKE_KEY"] = "k"
+            rt = ProductRuntime(provider="fake", api_key="k",
+                                work_dir=str(work),
+                                sandbox_mode="passthrough", load_env=False)
+            try:
+                sid = rt.session_id
+                sdir = sessions_dir(work)
+                assert not (sdir / sid).exists()
+                assert rt._execute_command_internal("/config") is True
+                loaded = rt.session_mgr.load_window(sid)
+                assert loaded is not None
+                saved = loaded.get("checkpoint") or {}
+                assert saved.get("provider") == "fake", saved
+                assert saved.get("model") == "fake-model", saved
+                assert saved.get("agent") == "code", saved
+                assert "thinking_effort" not in saved, saved
+            finally:
+                rt.close()
+        print("✅ 首条命令物化：active 配置快照进入 checkpoint")
     finally:
         _providers_mod.build_adapter = orig
         os.environ.pop("FAKE_KEY", None)
@@ -425,6 +526,170 @@ def test_pending_cd_drops_empty_session_without_disk():
             finally:
                 rt.close()
         print("✅ /cd pending：旧空会话与目标空会话均不落盘；首命令物化")
+    finally:
+        _providers_mod.build_adapter = orig
+        os.environ.pop("FAKE_KEY", None)
+
+
+def test_command_audit_context_rebind_and_lease_failure():
+    """F3b：命令审计不静默吞 lease；重装配后换新 ctx；重建失败不写旧 journal。"""
+    from types import SimpleNamespace
+
+    from deeparche.core.command_grammar import CommandResult
+    from deeparche.core.tools import CommandDef
+    from deeparche.orch.session_lock import SessionLeaseLost
+    from deeparche.product.orch.command_audit import run_command
+
+    class _Sink:
+        def __init__(self) -> None:
+            self.rows: list[tuple[str, dict, Any]] = []
+
+        def append_control(self, kind, payload, *, critical=None):
+            self.rows.append((kind, dict(payload), critical))
+
+    class _Lost:
+        def __init__(self) -> None:
+            self.rows: list[tuple[str, dict, Any]] = []
+
+        def append_control(self, kind, payload, *, critical=None):
+            self.rows.append((kind, dict(payload), critical))
+            raise SessionLeaseLost("多 writer 租约冲突")
+
+    def _spec():
+        return CommandDef("/probe", "probe",
+                          lambda ctx, arg: CommandResult.ok_result())
+
+    def _ctx(sink):
+        return SimpleNamespace(
+            context=sink, emit=lambda text, level="info": None,
+            last_command_result=None, parsed_args=None,
+            command_name="", command_arg="")
+
+    # 1) 重装配换 session：旧 ctx 的 journal 不写；input/output 成对落新 ctx。
+    old_sink, new_sink = _Lost(), _Sink()
+    old_ctx = _ctx(old_sink)
+    new_ctx = _ctx(new_sink)
+    old_ctx._resolve_command_context = lambda: new_ctx
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = run_command(old_ctx, _spec(), "x y")
+    assert result.ok is True
+    assert not caught, [str(w.message) for w in caught]
+    assert old_ctx.context is old_sink, "不得原地改写旧 CommandContext"
+    assert old_sink.rows == [], "重装配后不得再写旧 journal"
+    assert [row[1]["direction"] for row in new_sink.rows] == [
+        "input", "output"], new_sink.rows
+    assert new_sink.rows[0][1]["call_id"] == new_sink.rows[1][1]["call_id"]
+    assert all(row[2] is True for row in new_sink.rows), "审计必须 critical"
+
+    # 2) 无法安全重建：不写旧 journal，但失败必须可见（不冒充审计成功）。
+    sink = _Sink()
+    ctx = _ctx(sink)
+
+    def _boom():
+        raise RuntimeError("cannot rebuild command context")
+
+    ctx._resolve_command_context = _boom
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = run_command(ctx, _spec(), "")
+    assert result.ok is True
+    assert sink.rows == [], "重建失败不得退回旧 journal"
+    assert any("命令审计上下文重绑失败" in str(w.message) for w in caught), (
+        [str(w.message) for w in caught])
+
+    # 3) 无重绑钩子时 SessionLeaseLost 仍可见（多 writer 不被静默吞掉）。
+    ctx = _ctx(_Lost())
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        run_command(ctx, _spec(), "")
+    assert any("命令审计事件落盘失败" in str(w.message)
+               and "租约" in str(w.message) for w in caught), (
+        [str(w.message) for w in caught])
+    print("✅ 命令审计：rebind 新 ctx 成对写；重建失败不写旧；lease 冲突可见")
+
+
+def test_title_lease_lost_is_best_effort():
+    """F3a：title 旧写者 lease 失效静默跳过；非 lease 异常仍 warning。"""
+    from deeparche.orch.session_lock import SessionLeaseLost
+    from deeparche.product.orch.model_calls import SystemModelCallService
+
+    class _TitleAdapter:
+        model = "fake-model"
+        base_url = "https://fake.local/v1"
+        api_key = "k"
+        thinking = None
+        timeout = 120.0
+        max_retries = 3
+        append_suffix = True
+        headers: dict = {}
+        prompt_cache = None
+        _client = None
+
+        def chat_stream(self, messages, tools=None, capabilities=None,
+                        format=None, **kwargs):
+            yield {"type": "text", "delta": '{"title": "新标题"}'}
+            yield {"type": "done", "usage": None, "finish_reason": "stop"}
+
+    class _LeaseCtx:
+        def append_request_intent(self, *args, **kwargs):
+            return {"call_id": "req-lease"}
+
+        def append_model_result(self, **kwargs):
+            raise SessionLeaseLost("会话写租约已失效")
+
+    class _RequestLeaseCtx:
+        def append_request_intent(self, *args, **kwargs):
+            raise SessionLeaseLost("会话写租约已失效")
+
+        def append_model_result(self, **kwargs):        # pragma: no cover
+            raise AssertionError("request intent 失败后不得继续写结果")
+
+    class _BoomCtx:
+        def append_request_intent(self, *args, **kwargs):
+            return {"call_id": "req-boom"}
+
+        def append_model_result(self, **kwargs):
+            raise ValueError("boom")
+
+    work = _make_workdir()
+    orig = _providers_mod.build_adapter
+    _providers_mod.build_adapter = lambda **k: _TitleAdapter()
+    os.environ["FAKE_KEY"] = "k"
+    try:
+        with _isolated_user_config():
+            def _service(event_context):
+                return SystemModelCallService(
+                    str(work), include_user=False,
+                    fallback_provider="fake", fallback_model="fake-model",
+                    event_context=event_context)
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                res = _service(_LeaseCtx()).invoke_detailed(
+                    "title", first_user_message="hi",
+                    assistant_summary="yo")
+            assert res.value == "" and res.ok is False
+            assert res.fallback_used is True
+            assert not caught, [str(w.message) for w in caught]
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                res = _service(_RequestLeaseCtx()).invoke_detailed(
+                    "title", first_user_message="hi",
+                    assistant_summary="yo")
+            assert res.value == "" and res.fallback_used is True
+            assert not caught, [str(w.message) for w in caught]
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                res = _service(_BoomCtx()).invoke_detailed(
+                    "title", first_user_message="hi",
+                    assistant_summary="yo")
+            assert res.ok is True and res.value == {"title": "新标题"}
+            assert any("结果事件落盘失败" in str(w.message) for w in caught), (
+                [str(w.message) for w in caught])
+        print("✅ title 旧写者 lease 失效静默跳过；非 lease 异常仍可见")
     finally:
         _providers_mod.build_adapter = orig
         os.environ.pop("FAKE_KEY", None)
@@ -563,7 +828,7 @@ def test_product_runtime_roundtrip():
             assert isinstance(rt.sessions(), list)
 
             # 回合（审批 allow → shell 执行；两调用回合）
-            result = rt.run("执行一个命令", on_confirm=lambda *a: "approve")
+            result = rt.run("执行一个命令", on_approval=lambda info: "approve")
             assert result.final_content, "应有最终正文"
             assert rt.session_id and rt.messages_log, "会话应建立"
             assert rt.cost_tracker.total.input_tokens > 0, "sink 应自动记账"
@@ -1010,8 +1275,89 @@ def test_product_runtime_sandbox_resolution():
         os.environ.pop("FAKE_KEY", None)
 
 
+def test_make_decider_approval_info_identity_and_display_fields():
+    """DEC-000126 D2：`on_approval(ApprovalInfo)` 的身份与展示字段单参透传。
+
+    - 身份：`request_id`/`args_hash`/`session_id`/`call_id` 来自事件
+      （与 loop ticket 同一值），直接进入信息对象；**不读展示字符串**；
+    - 展示：`risk_line` 由工具定义单源 `tool_risk.risk_line` 计算（旧 CLI
+      面板同源）；`model_reason` 从 `tool_arguments["reason"]` 截断提取；
+    - source：tick 挂起的来源标签并入信息对象（子代理审批来源可见）；
+    - `status == "requested"`；缺身份的事件不编造（空串）。
+    """
+    from types import SimpleNamespace
+    from deeparche.product.api import ApprovalInfo, ProductRuntime
+
+    work = _make_workdir()
+    orig = _providers_mod.build_adapter
+    _providers_mod.build_adapter = lambda **k: FakeAdapter()
+    try:
+        with _isolated_user_config():
+            os.environ["FAKE_KEY"] = "k"
+            rt = ProductRuntime(provider="fake", api_key="k",
+                                work_dir=str(work), load_env=False,
+                                sandbox_mode="passthrough")
+            try:
+                from deeparche.product.orch import approval_identity
+                ev = SimpleNamespace(
+                    tool_name="shell_execute",
+                    tool_arguments={"command": "echo a",
+                                    "reason": "查看目录内容"},
+                    reason="策略判定需要审批",
+                    request_id="req-r5", args_hash="hash-r5",
+                    tool_call_id="call-r5", session_id="")
+                captured = {}
+
+                def _cb(info):
+                    captured["info"] = info
+                    return "approve"
+
+                approval_identity.set_source("第 1 个 agent")
+                decider = rt._make_decider(_cb)
+                assert decider(ev) == "approve"
+                info = captured["info"]
+                assert isinstance(info, ApprovalInfo), info
+                assert info.request_id == "req-r5", info
+                assert info.args_hash == "hash-r5", info
+                assert info.call_id == "call-r5", info
+                assert info.session_id == rt.session_id, info
+                assert info.source == "第 1 个 agent", info
+                assert info.tool_name == "shell_execute", info
+                assert info.system_reason == "策略判定需要审批", info
+                assert info.model_reason == "查看目录内容", info
+                assert info.status == "requested", info
+                # risk 行单源：与 tool_risk.risk_line 一致（非空即为真值）
+                from deeparche.product.orch.tool_risk import risk_line
+                assert info.risk_line == risk_line(
+                    rt.tools.get("shell_execute")), info
+                # 来源只消费一次（不泄漏到下一条确认）
+                assert approval_identity.take_source() == ""
+                # 无事件身份的事件 ⇒ 空身份（不编造）
+                captured.clear()
+                decider2 = rt._make_decider(_cb)
+                decider2(SimpleNamespace(tool_name="x", tool_arguments={},
+                                         reason="", request_id="",
+                                         args_hash="", tool_call_id=""))
+                blank = captured["info"]
+                assert blank.request_id == "" and blank.args_hash == ""
+            finally:
+                rt.close()
+        print("✅ ApprovalInfo：事件身份单参透传 + risk/model_reason/"
+              "source/status 恢复")
+    finally:
+        _providers_mod.build_adapter = orig
+        os.environ.pop("FAKE_KEY", None)
+
+
 def test_product_runtime_subagent_approval_tick():
-    """服务面子代理审批 tick（与 CLI 同源接线——s7 场景 E 死等暴露修复）。"""
+    """服务面子代理审批 tick（与 CLI 同源接线——s7 场景 E 死等暴露修复）。
+
+    R5（2026-12-09）语义升级（A3）：
+    - **会话级 decider**（`_session_decider`）是 tick 的唯一真源——回合结束
+      `_active_decider` 清空后仍须推进（旧缺陷：tick 依赖回合内 decider ⇒
+      回合间子代理待批永久挂起）；
+    - **无 decider 显式拒绝**（deny + 内部事件可见），不静默挂起。
+    """
     import deeparche.orch.bootstrap as bs
     from deeparche.product.api import ProductRuntime
 
@@ -1046,22 +1392,38 @@ def test_product_runtime_subagent_approval_tick():
 
             inner = FakeApprovalMgr()
             rt._subagent_mgr = FakeSubMgr(inner)
+            from deeparche.product.orch import internal_events
+            internal_events.drain()
 
-            rt._tick_subagent_approvals()          # 无回合回调 → 空转
-            assert inner.resolved == []
+            # 无任何 decider → 显式拒绝（不静默挂起）+ 内部事件可见
+            rt._tick_subagent_approvals()
+            assert inner.resolved == [("a1", "deny")], inner.resolved
+            events = internal_events.drain()
+            assert any(e.get("kind") == "approval"
+                       and "无决策方" in str(e.get("text"))
+                       for e in events), events
 
+            # 回合内 decider（兼容既有路径）
+            inner.resolved.clear()
             rt._active_decider = lambda ev: "approve"
             rt._tick_subagent_approvals()
             assert inner.resolved == [("a1", "approve")], inner.resolved
 
+            # 回合结束：`_active_decider` 清空，会话级 decider 仍推进
+            inner.resolved.clear()
+            rt._active_decider = None
+            rt._session_decider = lambda ev: "remember"
+            rt._tick_subagent_approvals()
+            assert inner.resolved == [("a1", "remember")], inner.resolved
+
             def _boom(ev):
                 raise RuntimeError("boom")
 
-            rt._active_decider = _boom            # 回调异常 → 拒绝（不抛出）
+            rt._session_decider = _boom       # 回调异常 → 拒绝（不抛出）
             rt._tick_subagent_approvals()
             assert inner.resolved[-1] == ("a1", "deny"), inner.resolved
             rt.close()
-        print("✅ 服务面子代理审批 tick（接线 / 回调决策 / 空转 / 异常拒绝）")
+        print("✅ 服务面子代理审批 tick（会话级 decider / 回合间断点 / 无 decider 显式拒绝）")
     finally:
         _providers_mod.build_adapter = orig
         os.environ.pop("FAKE_KEY", None)
@@ -1263,7 +1625,7 @@ def test_api_and_pending_audit_combo_single_write():
                                 work_dir=str(work),
                                 sandbox_mode="passthrough", load_env=False)
             rt.loop.safety_checker = lambda name, resources: ("ask", "需审批")
-            rt.run("执行一个命令", on_confirm=lambda *a: "approve")
+            rt.run("执行一个命令", on_approval=lambda info: "approve")
             events = [e for e in rt.context.events
                       if getattr(e, "kind", "") == "sys_approval"]
             assert events, "真实 ask 应产生 sys_approval"
@@ -1632,7 +1994,7 @@ def test_assemble_workspace_transaction_and_real_hot_reload():
 
     断言：
     ① build 阶段异常（`assemble_session` 抛错）⇒ 旧 runtime 全部活引用/
-       work_dir/session/generation/on_confirm/attachment 不变，旧 hot_reload
+       work_dir/session/generation/on_approval/attachment 不变，旧 hot_reload
        线程仍在跑；
     ② 新装配已建成、提交前失败（`register_commands` 抛错）⇒ 新 hot_reload
        被停止，旧 runtime 仍不变；
@@ -1666,7 +2028,7 @@ def test_assemble_workspace_transaction_and_real_hot_reload():
             rt = ProductRuntime(provider="fake", api_key="k",
                                 work_dir=str(work1),
                                 sandbox_mode="passthrough", load_env=False,
-                                on_confirm=_confirm)
+                                on_approval=_confirm)
             try:
                 old_mgr = rt.assembly.components.hot_reload_manager
                 assert old_mgr is not None, "开启 hot_reload 应有管理器"
@@ -1705,7 +2067,7 @@ def test_assemble_workspace_transaction_and_real_hot_reload():
                     assert rt.args is old_args
                     assert rt._messages is old_messages
                     assert rt._toml_config is old_toml
-                    assert rt.on_confirm is _confirm
+                    assert rt.on_approval is _confirm
                     assert tuple(sorted(rt.master_tools.command_names())) == \
                         old_command_names
                     assert tuple(sorted(rt.master_tools.names)) == old_tool_names
@@ -1793,11 +2155,12 @@ def test_assemble_workspace_transaction_and_real_hot_reload():
                 assert reasons.get("channel_tools"), res
                 assert all(item.get("reason") for item in res["not_rebuilt"]), res
                 assert res["preserved"] == [
-                    {"item": "on_confirm", "state": "live"}], res
+                    {"item": "on_approval", "state": "live"}], res
                 assert res["queue"] == "cleared", res
                 assert not list(rt.input_queue.list_pending()), \
                     "切工作区应清空旧会话 pending 输入"
-                assert rt.on_confirm is _confirm, "on_confirm 是活绑定，不得被装配重置"
+                assert rt.on_approval is _confirm, (
+                    "on_approval 是活绑定，不得被装配重置")
                 assert old_mgr._thread is None, "旧 manager 提交时应已停止"
                 assert not old_thread.is_alive(), "旧 hot_reload 线程必须退出"
                 new_mgr = rt.assembly.components.hot_reload_manager
@@ -2391,19 +2754,23 @@ def test_display_attachment_events_and_permissions():
                         pass
                 assert rt.execute_command(ctrl.attachment_id, "/max-turns 7")
 
-                rt.run("执行一个命令", on_confirm=lambda *a: "approve")
+                rt.run("执行一个命令", on_approval=lambda info: "approve")
+                # 2026-12-14（公网 CI cursor 竞态）：`run` 返回后，回合边界
+                # drain 与 auto-title 后台线程仍会异步追加 notice/
+                # sys_request/sys_model_result 等事件。先排空后台再读取，
+                # 保证 snapshot 与 events_since 处于同一读取点；不再拿
+                # snapshot 之前预读取的旧 tail 做跨时刻相等比较。
+                rt.flush_boundary()
+                from deeparche.product.orch import auto_title as _auto_title
+                _auto_title._flush_pending_titles()
+                rt.components.context.flush_event_journal()
                 batch = rt.events_since(ctrl.attachment_id, 0, limit=1)
                 assert batch.events, "run 后应有 EventEnvelope"
                 assert batch.events[0].session_ref.session_id == rt.session_id
                 assert batch.events[0].seq >= 1
                 assert batch.next_cursor == batch.events[-1].seq
                 assert batch.truncated is False
-                from deeparche.orch.event_journal import load_events
                 from deeparche.orch.transcript import DisplayProjector
-                evs, _half = load_events(rt.session_mgr.sessions_dir,
-                                         rt.session_id)
-                expected = [r.to_dict()
-                            for r in DisplayProjector.project(evs)]
                 # Phase 5a：snapshot.transcript 是尾页；旧页走 history_page。
                 import deeparche.orch.event_journal as journal_mod
                 original = journal_mod.load_events
@@ -2415,10 +2782,18 @@ def test_display_attachment_events_and_permissions():
                 journal_mod.load_events = _no_load_events
                 try:
                     snap = rt.session_snapshot(ctrl.attachment_id)
+                    # 同一读取点：snapshot 后立刻 fresh 全量读，cursor 与
+                    # transcript 期望均来自这一份 fresh 事件流。
+                    window_batch = rt.events_since(
+                        ctrl.attachment_id, 0, limit=2000)
+                    assert window_batch.has_more is False
                     assert not hasattr(snap, "version")
-                    assert snap.cursor == int(evs[-1]["seq"]), snap.cursor
+                    assert snap.cursor == window_batch.next_cursor, snap.cursor
                     assert isinstance(snap.state, dict)
                     assert snap.has_more is (snap.before_cursor is not None)
+                    expected = [r.to_dict()
+                                for r in DisplayProjector.project(
+                                    window_batch.events)]
                     collected = list(snap.state["transcript"])
                     cursor = snap.before_cursor
                     while cursor is not None:
@@ -2427,12 +2802,6 @@ def test_display_attachment_events_and_permissions():
                         collected = page.records + collected
                         cursor = page.before_cursor
                     assert collected == expected, "尾页+历史页拼接与全量不一致"
-                    window_batch = rt.events_since(
-                        ctrl.attachment_id, 0, limit=2000)
-                    assert [e.seq for e in window_batch.events] == [
-                        int(e["seq"]) for e in evs]
-                    assert window_batch.has_more is False
-                    assert window_batch.next_cursor == int(evs[-1]["seq"])
                 finally:
                     journal_mod.load_events = original
                 moved = rt.transfer_controller(
@@ -2627,7 +2996,7 @@ def test_attachment_generation_lifecycle():
                                 work_dir=str(work), load_env=False,
                                 sandbox_mode="passthrough")
             try:
-                rt.run("建立会话事件", on_confirm=lambda *a: "approve")
+                rt.run("建立会话事件", on_approval=lambda info: "approve")
                 sid = rt.session_id
                 old = rt.attach("controller")
                 old_gen = rt.generation
@@ -2975,11 +3344,693 @@ def test_display_page_config_wiring():
         os.environ.pop("FAKE_KEY", None)
 
 
+def test_continuation_notice_visible_before_sleep():
+    """R4b（2026-12-08）：续跑 `⏱` 提示必须在 interval 睡眠**之前**可见。
+
+    缺陷（REVIEW-000656 FAIL）：`turn.stream` 只有 `emit`（回合边界行——CLI
+    收尾才打印）；运行时的 on_notice 也写进同一通道 ⇒ 提示在睡眠结束后才
+    出现，用户看到"卡住 N 秒后突然出提示"。修法：运行时优先用 payload
+    `notice` 即时回调（`emit` 仅兜底），时序保证 = on_notice 先于 sleep。
+
+    断言：交错序列 `["notice", "slept"]`——只有先回调后睡眠才成立；来源用
+    探针 provider（interval_s>0，只请求一次），回合输入 source="cli"（交互
+    来源 ⇒ interval_wait=True）。
+    """
+    from deeparche.product.api import ProductRuntime
+    from deeparche.product.orch import continuation as _cont
+
+    class _IntervalProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def next_continuation(self, *, work_dir, context, session_id="",
+                              cost_total=None, inject_messages=None):
+            self.calls += 1
+            if self.calls > 1:
+                return None
+            return _cont.Continuation(
+                source="probe", text="[探针续跑段]", reason="探针节奏",
+                interval_s=1.0, user_input="继续推进")
+
+    work = _make_workdir()
+    orig = _providers_mod.build_adapter
+    _providers_mod.build_adapter = lambda **k: FakeAdapter()
+    order: list[str] = []
+    import time as _time
+    orig_sleep = _time.sleep
+
+    def _sleep_probe(seconds: float) -> None:
+        """只记录 continuation 的 interval sleep；其余调用保持真实等待。"""
+        caller = sys._getframe(1)
+        if caller.f_globals.get("__name__") == "deeparche.product.orch.continuation":
+            order.append("slept")
+        else:
+            orig_sleep(seconds)
+
+    _cont.register_provider("probe", _IntervalProvider())
+    try:
+        with _isolated_user_config():
+            os.environ["FAKE_KEY"] = "k"
+            rt = ProductRuntime(provider="fake", api_key="k",
+                                work_dir=str(work),
+                                sandbox_mode="passthrough", load_env=False)
+            emitted: list[str] = []
+            _time.sleep = _sleep_probe
+            try:
+                accepted = rt.input_queue.enqueue(
+                    "user_text",
+                    {"task": "一轮", "source": "cli",
+                     "emit": lambda t, lv="info": emitted.append(t),
+                     "notice": lambda t, lv="info": (
+                         order.append("notice"), emitted.append(t))},
+                    source="cli")
+                assert accepted.accepted, accepted
+                rt.input_queue.process_until(accepted.item_id)
+            finally:
+                _time.sleep = orig_sleep
+            assert "slept" in order, order
+            assert order.index("notice") < order.index("slept"), order
+            assert any("⏱" in t and "1s 后继续" in t for t in emitted), emitted
+            rt.close()
+        print("✅ 续跑 ⏱ 提示在 interval 睡眠之前可见（notice 即时通道）")
+    finally:
+        _cont.unregister_provider("probe")
+        _providers_mod.build_adapter = orig
+        os.environ.pop("FAKE_KEY", None)
+
+
+def test_continuation_boundary_flush_before_prompt_visible():
+    """R4b（2026-12-08）：空闲期 `flush_boundary()` 在下一提示前可取走边界行。
+
+    旧 CLI 在每个输入提示前 `_drain_background_events`（后台结果/能力变更
+    立即展示）；R4 只剩回合内收口 ⇒ 空闲期后台结果要等下一次回合结束才
+    出现。修法：运行时暴露**幂等** `flush_boundary()`（复用
+    `flush_turn_boundary` 单源），交互面提示前调用。
+
+    断言：① 首次调用返回后台行并注入上下文；② 第二次为空（幂等——
+    不重复通知/注入）。
+    """
+    from deeparche.product.api import ProductRuntime
+
+    work = _make_workdir()
+    orig = _providers_mod.build_adapter
+    _providers_mod.build_adapter = lambda **k: FakeAdapter()
+    try:
+        with _isolated_user_config():
+            os.environ["FAKE_KEY"] = "k"
+            rt = ProductRuntime(provider="fake", api_key="k",
+                                work_dir=str(work),
+                                sandbox_mode="passthrough", load_env=False)
+            runner = getattr(rt.assembly, "background_runner", None)
+            assert runner is not None, "服务面应有后台容器"
+            # 与真实 runner 一致：drain 取走即清空（第二次为空 ⇒ 幂等可验）
+            drained: list[str] = ["空闲期后台完成：PROBE-BG"]
+
+            def _drain_once() -> list[str]:
+                taken = list(drained)
+                drained.clear()
+                return taken
+
+            runner.drain_results = _drain_once
+            rows = rt.flush_boundary()
+            assert any("PROBE-BG" in text for _kind, text in rows), rows
+            contents = [str(m.get("content") or "") for m in rt.messages_log]
+            assert any("PROBE-BG" in c and 'kind="background"' in c
+                       for c in contents), \
+                f"空闲期边界行未落盘/注入（resume 后丢失）：{contents[-3:]}"
+            assert rt.flush_boundary() == [], "flush_boundary 必须幂等"
+            rt.close()
+        print("✅ 空闲期 flush_boundary 可取走边界行且幂等（提示前 drain 单源）")
+    finally:
+        _providers_mod.build_adapter = orig
+        os.environ.pop("FAKE_KEY", None)
+
+
+def test_task_source_no_continuation_no_interval_no_pending():
+    """P0-2（R4c）：`source="task"` 回合不得续跑/间隔睡眠/入队 continuation。
+
+    旧 CLI `tasks.py::_run_task` 直接 `run_turn` 后退出：不问来源、不睡眠、
+    不入队续跑条目。新 `--task` 曾用 `source="cli"` ⇒ 运行时无条件
+    `next_turn_input(interval_wait=True)` + `enqueue(source="continuation")`
+    ⇒ task 睡眠并留下 pending（可能被后续 REPL `_maybe_continue` 消费成
+    非预期回合）。修法：task 来源在运行时提前返回（同一 loop，无第二
+    executor）；即时 notice 不受影响。
+    """
+    import time as _time
+
+    from deeparche.product.api import ProductRuntime
+    from deeparche.product.orch import continuation as _cont
+
+    class _AlwaysProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def next_continuation(self, *, work_dir, context, session_id="",
+                              cost_total=None, inject_messages=None):
+            self.calls += 1
+            return _cont.Continuation(
+                source="probe", text="[探针续跑段]", reason="探针节奏",
+                interval_s=5.0, user_input="继续推进")
+
+    work = _make_workdir()
+    orig = _providers_mod.build_adapter
+    _providers_mod.build_adapter = lambda **k: FakeAdapter()
+    provider = _AlwaysProvider()
+    _cont.register_provider("probe", provider)
+    notices: list[str] = []
+    orig_sleep = _time.sleep
+
+    def _fake_sleep(seconds: float) -> None:
+        raise AssertionError(f"task 回合不得 interval 睡眠：{seconds}")
+
+    try:
+        with _isolated_user_config():
+            os.environ["FAKE_KEY"] = "k"
+            rt = ProductRuntime(provider="fake", api_key="k",
+                                work_dir=str(work),
+                                sandbox_mode="passthrough", load_env=False)
+            _time.sleep = _fake_sleep
+            try:
+                accepted = rt.input_queue.enqueue(
+                    "user_text",
+                    {"task": "一次任务", "source": "task",
+                     "emit": lambda t, lv="info": notices.append(t),
+                     "notice": lambda t, lv="info": notices.append(t)},
+                    source="task")
+                assert accepted.accepted, accepted
+                rt.input_queue.process_until(accepted.item_id)
+            finally:
+                _time.sleep = orig_sleep
+            assert provider.calls == 0, \
+                f"task 回合不得询问续跑来源：{provider.calls}"
+            pending = list(rt.input_queue.list_pending())
+            assert not any(p.get("source") == "continuation"
+                           for p in pending), \
+                f"task 回合不得入队 continuation：{pending}"
+            assert not any("⏱" in t for t in notices), notices
+            rt.close()
+        print("✅ task 回合不续跑/不睡眠/不留 pending continuation")
+    finally:
+        _cont.unregister_provider("probe")
+        _providers_mod.build_adapter = orig
+        os.environ.pop("FAKE_KEY", None)
+
+
+def test_cli_source_does_not_double_notify_user_activity():
+    """P0-1（R4c）：运行时**不再**按 `source="cli"` 通知用户活动。
+
+    B7 单次来源在 CLI 输入后统一通知（`repl._notify_user_activity`）；
+    运行时若同时通知 ⇒ 来源两次暂停/两行提示。用探针来源锁住
+    `notify_user_activity` 的调用次数（cli 回合 = 0）。
+    """
+    from deeparche.product.api import ProductRuntime
+    from deeparche.product.orch import continuation as _cont
+
+    class _ActivityProvider:
+        def __init__(self) -> None:
+            self.activity = 0
+
+        def on_user_activity(self, *, work_dir, context, session_id="",
+                             cost_total=None, reason=""):
+            self.activity += 1
+            return "CAPTURE-ACTIVITY"
+
+    work = _make_workdir()
+    orig = _providers_mod.build_adapter
+    _providers_mod.build_adapter = lambda **k: FakeAdapter()
+    provider = _ActivityProvider()
+    _cont.register_provider("probe", provider)
+    try:
+        with _isolated_user_config():
+            os.environ["FAKE_KEY"] = "k"
+            rt = ProductRuntime(provider="fake", api_key="k",
+                                work_dir=str(work),
+                                sandbox_mode="passthrough", load_env=False)
+            accepted = rt.input_queue.enqueue(
+                "user_text", {"task": "一轮", "source": "cli"}, source="cli")
+            assert accepted.accepted, accepted
+            rt.input_queue.process_until(accepted.item_id)
+            assert provider.activity == 0, \
+                f"运行时不得重复通知 cli 回合（CLI 已通知一次）：" \
+                f"{provider.activity}"
+            rt.close()
+        print("✅ cli 回合仅由 CLI 侧通知一次（运行时零重复）")
+    finally:
+        _cont.unregister_provider("probe")
+        _providers_mod.build_adapter = orig
+        os.environ.pop("FAKE_KEY", None)
+
+
+# ---------------------------------------------------------------------------
+# StepCostView（产品层只读投影；2026-12-13 自 test_pricing 迁入）
+# ---------------------------------------------------------------------------
+
+def _step_ev(eid, seq, role, *, usage=None, steps=None, pricing=None,
+             reported=None):
+    payload = {"turn": {"role": role, "parts": []}}
+    if usage is not None:
+        payload["usage"] = usage
+    if steps is not None:
+        payload["step_usages"] = steps
+    if pricing is not None:
+        payload["step_pricing"] = pricing
+    if reported is not None:
+        payload["step_reported_cost"] = reported
+    return {"event_id": eid, "seq": seq, "kind": "turn",
+            "payload": payload, "ts": ""}
+
+
+def _step_meta(eid, seq, target, *, stopped=None):
+    payload = {"target_event_id": target}
+    if stopped is None:
+        payload["ui_ts"] = "2026-12-13T00:00:00Z"
+    else:
+        payload.update({"stopped": bool(stopped), "duration_ms": 1})
+    return {"event_id": eid, "seq": seq, "kind": "sys_turn_meta",
+            "payload": payload, "ts": ""}
+
+
+def test_step_cost_view_multi_step_multi_turn_completed():
+    """P1：单轮多 step / 多轮；累计 step_usages 不跨事件重复。
+
+    assistant 事件的 step_usages 是累计列表——中间事件 a1 的 [u1] 与终态
+    a2 的 [u1,u2] 不得各算一次；每轮只取最后一个带 usage 的事件。
+    """
+    pricing = ModelPricing(input_price=1.0, output_price=2.0, symbol="$")
+    u1 = Usage(input_tokens=1_000_000, output_tokens=0, calls=1)
+    u2 = Usage(input_tokens=0, output_tokens=1_000_000, calls=1)
+    u3 = Usage(input_tokens=3_000_000, output_tokens=0, calls=1)
+    total = Usage()
+    total.add(u1)
+    total.add(u2)
+    s1 = PricingSnapshot.capture(pricing, u1, at=1.0, provider="p", model="m")
+    s2 = PricingSnapshot.capture(pricing, u2, at=2.0, provider="p", model="m")
+    s3 = PricingSnapshot.capture(pricing, u3, at=3.0, provider="p", model="m")
+
+    events = [
+        _step_ev("u1", 1, "user"),
+        _step_meta("m1", 2, "u1"),
+        _step_ev("a1", 3, "assistant", usage=u1.to_dict(),
+                 steps=[u1.to_dict()], pricing=[s1.to_dict()]),
+        _step_ev("a2", 4, "assistant", usage=total.to_dict(),
+                 steps=[u1.to_dict(), u2.to_dict()],
+                 pricing=[s1.to_dict(), s2.to_dict()]),
+        _step_meta("m2", 5, "a2", stopped=False),
+        _step_ev("u2", 6, "user"),
+        _step_ev("a3", 7, "assistant", usage=u3.to_dict(),
+                 steps=[u3.to_dict()], pricing=[s3.to_dict()]),
+        _step_meta("m3", 8, "a3", stopped=False),
+    ]
+    view = build_step_cost_view(events, session_id="ses-p1", limit=50)
+    data = view.to_dict()
+    assert data["schema"] == 1 and data["session_id"] == "ses-p1", data
+    assert data["owner"] == "main" and data["partial"] is None, data
+    steps = data["steps"]
+    assert [s["step_id"] for s in steps] == ["a2:0", "a2:1", "a3:0"], steps
+    assert [s["turn_id"] for s in steps] == ["a2", "a2", "a3"], steps
+    assert [s["step_index"] for s in steps] == [0, 1, 0], steps
+    assert [s["usage"]["input_tokens"] for s in steps] == [
+        1_000_000, 0, 3_000_000], steps
+    assert [s["total"]["amount"] for s in steps] == ["1.0", "2.0", "3.0"], steps
+    assert all(s["state"] == "completed" for s in steps), steps
+    assert all(s["priced"] and not s["unpriced"] for s in steps), steps
+    assert all(s["pricing_snapshot"] is not None for s in steps), steps
+    print("✅ P1：单轮多 step 不跨 assistant 事件重复；多轮独立")
+
+
+def test_step_cost_view_partial_cancelled_no_step_old_events():
+    """P1：completed/cancelled/partial/no_step；旧事件缺 pricing/step 显式。"""
+    pricing = ModelPricing(input_price=1.0, output_price=2.0, symbol="$")
+    u = Usage(input_tokens=1_000_000, output_tokens=0, calls=1)
+    snap = PricingSnapshot.capture(pricing, u, at=1.0, provider="p", model="m")
+    events = [
+        _step_ev("u1", 1, "user"),
+        _step_ev("a1", 2, "assistant", usage=u.to_dict(),
+                 steps=[u.to_dict()], pricing=[snap.to_dict()]),
+        _step_meta("m1", 3, "a1", stopped=False),
+        _step_ev("u2", 4, "user"),
+        _step_ev("a2", 5, "assistant", usage=u.to_dict(),
+                 steps=[u.to_dict()], pricing=[snap.to_dict()]),
+        _step_meta("m2", 6, "a2", stopped=True),
+        _step_ev("u3", 7, "user"),
+        _step_ev("a3", 8, "assistant", usage=u.to_dict(),
+                 steps=[u.to_dict()], pricing=[snap.to_dict()]),
+    ]
+    view = build_step_cost_view(events, session_id="ses-state", limit=50)
+    data = view.to_dict()
+    assert [s["state"] for s in data["steps"]] == [
+        "completed", "cancelled", "partial"], data["steps"]
+    assert [s["turn_id"] for s in data["steps"]] == ["a1", "a2", None], \
+        data["steps"]
+    assert data["partial"] == {
+        "turn_id": None, "user_event_id": "u3",
+        "assistant_event_id": "a3", "step_count": 1, "state": "partial",
+    }, data["partial"]
+
+    # no usage = no_step：仅 user 的当前轮只给 partial 元数据，不伪造 step。
+    no_step = build_step_cost_view(
+        events + [_step_ev("u4", 9, "user")], limit=50).to_dict()
+    assert len(no_step["steps"]) == 3, no_step["steps"]
+    assert no_step["partial"]["user_event_id"] == "u4", no_step["partial"]
+    assert no_step["partial"]["assistant_event_id"] is None
+    assert no_step["partial"]["step_count"] == 0
+
+    # 旧事件：无 step_usages / 空列表 → 诊断且不生成 step。
+    old_events = [
+        _step_ev("u5", 1, "user"),
+        _step_ev("a5", 2, "assistant", usage=u.to_dict()),
+        _step_meta("m5", 3, "a5", stopped=False),
+        _step_ev("u6", 4, "user"),
+        _step_ev("a6", 5, "assistant", usage=u.to_dict(), steps=[]),
+        _step_meta("m6", 6, "a6", stopped=False),
+    ]
+    old = build_step_cost_view(old_events, limit=50).to_dict()
+    assert old["steps"] == [], old["steps"]
+    kinds = [d["kind"] for d in old["diagnostics"]]
+    assert kinds.count("step_usages_missing") == 1, kinds
+    assert kinds.count("step_usages_empty") == 1, kinds
+
+    # 旧事件有 step_usages 但缺 pricing：step 可见、金额 UNVERIFIED。
+    no_pricing = build_step_cost_view([
+        _step_ev("u7", 1, "user"),
+        _step_ev("a7", 2, "assistant", usage=u.to_dict(),
+                 steps=[u.to_dict()]),
+        _step_meta("m7", 3, "a7", stopped=False),
+    ], limit=50).to_dict()
+    assert len(no_pricing["steps"]) == 1, no_pricing
+    step = no_pricing["steps"][0]
+    assert step["pricing_snapshot"] is None and step["total"] is None, step
+    assert step["priced"] is False and step["unpriced"] is True, step
+    assert step["state"] == "completed", step
+    assert [d["kind"] for d in no_pricing["diagnostics"]] == [
+        "pricing_missing"], no_pricing["diagnostics"]
+    print("✅ P1：partial/cancelled/no_step/旧事件 UNVERIFIED（不伪造）")
+
+
+def test_step_cost_view_pagination_turn_filter_owner():
+    """P1：limit/before_step_id/turn_id/owner 与 event seq+step_index 排序。"""
+    pricing = ModelPricing(input_price=1.0, output_price=2.0, symbol="$")
+    u = Usage(input_tokens=1_000_000, output_tokens=0, calls=1)
+    snap = PricingSnapshot.capture(pricing, u, at=1.0, provider="p", model="m")
+    events = []
+    seq = 1
+    for t in range(6):
+        events.append(_step_ev(f"u{t}", seq, "user"))
+        seq += 1
+        events.append(_step_ev(
+            f"a{t}", seq, "assistant", usage=u.to_dict(),
+            steps=[u.to_dict()] * 10,
+            pricing=[snap.to_dict()] * 10))
+        seq += 1
+        events.append(_step_meta(f"m{t}", seq, f"a{t}", stopped=False))
+        seq += 1
+    events.append(_step_ev("u-partial", seq, "user"))
+    seq += 1
+    events.append(_step_ev(
+        "a-partial", seq, "assistant", usage=u.to_dict(),
+        steps=[u.to_dict()] * 2, pricing=[snap.to_dict()] * 2))
+
+    data = build_step_cost_view(events, limit=50).to_dict()
+    assert len(data["steps"]) == 52, len(data["steps"])
+    assert data["steps"][0]["step_id"] == "a1:0", data["steps"][0]
+    assert data["steps"][-1]["state"] == "partial"
+    assert data["next_before_step_id"] == "a0:9", data
+    assert data["has_more"] is True
+
+    older = build_step_cost_view(
+        events, limit=50, before_step_id="a1:0").to_dict()
+    assert len(older["steps"]) == 10, len(older["steps"])
+    assert older["steps"][0]["step_id"] == "a0:0", older["steps"][0]
+    assert older["steps"][-1]["step_id"] == "a0:9"
+    assert older["partial"]["turn_id"] is None, older["partial"]
+    assert older["next_before_step_id"] is None and older["has_more"] is False
+
+    older_limit = build_step_cost_view(
+        events, limit=3, before_step_id="a0:5").to_dict()
+    assert [s["step_id"] for s in older_limit["steps"]] == [
+        "a0:2", "a0:3", "a0:4"], older_limit["steps"]
+    assert older_limit["next_before_step_id"] == "a0:1", older_limit
+
+    per_turn = build_step_cost_view(events, limit=50, turn_id="a3").to_dict()
+    assert len(per_turn["steps"]) == 12, len(per_turn["steps"])
+    assert {s["turn_id"] for s in per_turn["steps"]} == {"a3", None}, per_turn
+    assert all(s["turn_id"] != "a4" for s in per_turn["steps"])
+
+    missing = build_step_cost_view(
+        events, limit=50, turn_id="nope").to_dict()
+    assert len(missing["steps"]) == 2, missing["steps"]
+    assert [d["kind"] for d in missing["diagnostics"]] == [
+        "turn_id_not_found"], missing["diagnostics"]
+
+    tiny = build_step_cost_view(events, limit=5).to_dict()
+    assert len(tiny["steps"]) == 7, tiny["steps"]
+    assert tiny["steps"][0]["step_id"] == "a5:5", tiny["steps"][0]
+    assert tiny["next_before_step_id"] == "a5:4", tiny
+
+    unknown = build_step_cost_view(
+        events, limit=50, before_step_id="missing:0").to_dict()
+    assert unknown["steps"] == [], unknown["steps"]
+    assert [d["kind"] for d in unknown["diagnostics"]] == [
+        "before_step_id_unknown"], unknown["diagnostics"]
+
+    owned = build_step_cost_view(
+        events, limit=3, owner="subagent:sa-1").to_dict()
+    assert owned["owner"] == "subagent:sa-1"
+    assert all(s["owner"] == "subagent:sa-1" for s in owned["steps"])
+
+    try:
+        build_step_cost_view(events, limit=0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("limit=0 必须 ValueError")
+    print("✅ P1：limit/before/turn_id/owner 分页与排序")
+
+
+def test_step_cost_view_hot_event_lookup():
+    """P1：热窗口单事件投影；未命中显式诊断；不扫描历史；无效 ID 可见。"""
+    import json
+
+    from deeparche.product.orch.cost_view import build_hot_step_cost_view
+
+    pricing = ModelPricing(input_price=1.0, output_price=2.0, symbol="$")
+    u1 = Usage(input_tokens=1_000_000, output_tokens=0, calls=1)
+    u2 = Usage(input_tokens=0, output_tokens=1_000_000, calls=1)
+    u3 = Usage(input_tokens=3_000_000, output_tokens=0, calls=1)
+    u4 = Usage(input_tokens=4_000_000, output_tokens=0, calls=1)
+    total = Usage()
+    total.add(u1)
+    total.add(u2)
+    s1 = PricingSnapshot.capture(pricing, u1, at=1.0, provider="p", model="m")
+    s2 = PricingSnapshot.capture(pricing, u2, at=2.0, provider="p", model="m")
+    s3 = PricingSnapshot.capture(pricing, u3, at=3.0, provider="p", model="m")
+    events = [
+        _step_ev("u1", 1, "user"),
+        _step_ev("a1", 2, "assistant", usage=u1.to_dict(),
+                 steps=[u1.to_dict()], pricing=[s1.to_dict()]),
+        _step_ev("a2", 3, "assistant", usage=total.to_dict(),
+                 steps=[u1.to_dict(), u2.to_dict()],
+                 pricing=[s1.to_dict(), s2.to_dict()]),
+        _step_meta("m2", 4, "a2", stopped=False),
+        _step_ev("u2", 5, "user"),
+        _step_ev("a3", 6, "assistant", usage=u3.to_dict(),
+                 steps=[u3.to_dict()], pricing=[s3.to_dict()]),
+        _step_meta("m3", 7, "a3", stopped=True),
+        _step_ev("u3", 8, "user"),
+        _step_ev("a4", 9, "assistant", usage=u4.to_dict(),
+                 steps=[u4.to_dict()]),
+    ]
+
+    # 命中：只投影该事件；completed state 由热窗口 meta 决定。
+    hot = build_hot_step_cost_view(events, event_id="a2",
+                                   session_id="ses-hot").to_dict()
+    assert hot["source"] == "hot_context", hot
+    assert [s["step_id"] for s in hot["steps"]] == ["a2:0", "a2:1"], hot
+    assert [s["turn_id"] for s in hot["steps"]] == ["a2", "a2"], hot
+    assert all(s["state"] == "completed" for s in hot["steps"]), hot
+    assert hot["partial"] is None and hot["has_more"] is False, hot
+
+    # step_index 精确过滤（单 step）。
+    one = build_hot_step_cost_view(
+        events, event_id="a2", step_index=1).to_dict()
+    assert [s["step_id"] for s in one["steps"]] == ["a2:1"], one
+    assert one["steps"][0]["usage"]["output_tokens"] == 1_000_000, one
+
+    # 中间 assistant（无 meta）⇒ partial + 当前轮元数据。
+    mid = build_hot_step_cost_view(events, event_id="a1").to_dict()
+    assert [s["state"] for s in mid["steps"]] == ["partial"], mid
+    assert mid["steps"][0]["turn_id"] is None, mid
+    assert mid["partial"] == {
+        "turn_id": None, "user_event_id": "u1",
+        "assistant_event_id": "a1", "step_count": 1, "state": "partial",
+    }, mid["partial"]
+
+    # stopped meta ⇒ cancelled（不伪造 completed）。
+    cancelled = build_hot_step_cost_view(events, event_id="a3").to_dict()
+    assert [s["state"] for s in cancelled["steps"]] == ["cancelled"], cancelled
+    assert cancelled["steps"][0]["turn_id"] == "a3", cancelled
+
+    # 缺 pricing ⇒ UNVERIFIED（可见但不伪造金额）。
+    unpriced = build_hot_step_cost_view(events, event_id="a4").to_dict()
+    step = unpriced["steps"][0]
+    assert step["pricing_snapshot"] is None and step["total"] is None, step
+    assert step["unpriced"] is True and step["state"] == "partial", step
+    assert [d["kind"] for d in unpriced["diagnostics"]] == [
+        "pricing_missing"], unpriced
+
+    # 不在热窗口：显式诊断 + 空 steps；即使事件在别的历史页存在也不回退扫描。
+    miss = build_hot_step_cost_view(
+        events[4:], event_id="a2").to_dict()
+    assert miss["steps"] == [] and miss["source"] == "hot_context", miss
+    assert [d["kind"] for d in miss["diagnostics"]] == [
+        "not_in_hot_context"], miss
+
+    # 命中热窗口但不是 assistant turn 事件。
+    not_assistant = build_hot_step_cost_view(events, event_id="u1").to_dict()
+    assert not_assistant["steps"] == [], not_assistant
+    assert [d["kind"] for d in not_assistant["diagnostics"]] == [
+        "not_assistant_event"], not_assistant
+
+    # step_index 不在事件内：显式诊断，不伪造。
+    missing_step = build_hot_step_cost_view(
+        events, event_id="a2", step_index=9).to_dict()
+    assert missing_step["steps"] == [], missing_step
+    assert [d["kind"] for d in missing_step["diagnostics"]] == [
+        "step_index_not_found"], missing_step
+
+    # 只读/JSON：输入事件不被改写，结果可序列化。
+    before = [dict(ev) for ev in events]
+    json.dumps(hot)
+    assert events == before
+
+    for bad_event in ("", None):
+        try:
+            build_hot_step_cost_view(events, event_id=bad_event)
+        except (ValueError, TypeError):
+            pass
+        else:
+            raise AssertionError("非法 event_id 必须失败")
+    for bad_index in (-1, True):
+        try:
+            build_hot_step_cost_view(events, event_id="a2",
+                                     step_index=bad_index)
+        except (ValueError, TypeError):
+            pass
+        else:
+            raise AssertionError("非法 step_index 必须失败")
+    print("✅ P1：hot 单事件投影 + 未命中诊断 + partial/cancelled/UNVERIFIED")
+
+
+def test_step_ready_cancel_partial_and_no_fake_step():
+    """G1-G6：step_ready 只发新 step；取消由 done/cost.steps 表达。"""
+    from deeparche.core.context import ContextManager
+    from deeparche.core.loop import AgentLoop
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.core.types import CANCELLED_MARKER, StreamEvent, Usage
+    from deeparche.product.orch.cost_view import build_step_cost_view
+
+    class CancelLLM:
+        """第一调用完成工具轮；第二调用产出部分文本后取消（无 done 记账）。"""
+
+        def __init__(self):
+            self.calls = 0
+            self.loop = None
+
+        def stream(self, messages, tools=None, capabilities=None):
+            self.calls += 1
+            if self.calls == 1:
+                yield StreamEvent(type="tool_call", tool_call={
+                    "name": "noop", "arguments": {}, "id": "c1"})
+                yield StreamEvent(
+                    type="done", content="",
+                    usage=Usage(input_tokens=10, output_tokens=2, calls=1))
+            else:
+                yield StreamEvent(type="text", delta="部分答复")
+                self.loop.cancel()
+                # 取消后本调用 done 不被消费：99/9 不得进入任何 step。
+                yield StreamEvent(
+                    type="done", content="部分答复",
+                    usage=Usage(input_tokens=99, output_tokens=9, calls=1))
+
+    tools = ToolRegistry()
+
+    @tools.register(name="noop", description="noop",
+                    parameters={"type": "object", "properties": {}})
+    def noop(**kwargs):
+        return "ok"
+
+    ctx = ContextManager(system_message="s")
+    llm = CancelLLM()
+    loop = AgentLoop(llm=llm, context=ctx, tools=tools)
+    llm.loop = loop
+    events = list(loop.run_stream("任务"))
+    assert events[-1].type == "done"
+    assert events[-1].content == CANCELLED_MARKER
+
+    steps = [e for e in events if e.type == "step_ready"]
+    assistants = [
+        e for e in ctx.events
+        if e.kind == "turn"
+        and (e.payload.get("turn") or {}).get("role") == "assistant"]
+    assert len(assistants) == 2, assistants
+    # 只有第一次调用产生新 step；取消 partial 事件无新 step ⇒ 不重复通知。
+    assert len(steps) == 1, [e.extra for e in steps]
+    first = steps[0]
+    assert first.extra["assistant_event_id"] == assistants[0].event_id
+    assert first.extra["turn_id"] is None, first.extra
+    assert first.extra["step_index"] == 0
+    assert first.usage.input_tokens == 10 and first.usage.output_tokens == 2
+    assert not [s for s in steps
+                if s.extra["turn_id"] == assistants[-1].event_id], \
+        "取消 partial 无新 step 不得重发 step_ready"
+    assert all(s.usage.input_tokens != 99 for s in steps), "未完成 step 不得生成"
+
+    # 取消仍可见：done 已发出；cost.steps 返回 cancelled 的已完成 step。
+    ctx.append_control("sys_turn_meta", {
+        "target_event_id": assistants[-1].event_id, "stopped": True,
+        "duration_ms": 1}, critical=True)
+    view = build_step_cost_view(ctx.events, session_id=ctx.session_id)
+    assert [(s.step_id, s.state) for s in view.steps] == [
+        (f"{assistants[-1].event_id}:0", "cancelled")], view.to_dict()
+    assert view.steps[0].usage.input_tokens == 10
+    assert view.steps[0].usage.output_tokens == 2
+    # 热窗口单事件查询同一取消 step（state 由热窗口 meta 决定）。
+    from deeparche.product.orch.cost_view import build_hot_step_cost_view
+    hot = build_hot_step_cost_view(
+        ctx.events, event_id=assistants[-1].event_id)
+    assert hot.source == "hot_context", hot.to_dict()
+    assert [(s.step_id, s.state) for s in hot.steps] == [
+        (f"{assistants[-1].event_id}:0", "cancelled")], hot.to_dict()
+    assert hot.steps[0].usage.input_tokens == 10
+    assert hot.steps[0].usage.output_tokens == 2
+    one = build_hot_step_cost_view(
+        ctx.events, event_id=assistants[-1].event_id, step_index=0)
+    assert [s.step_id for s in one.steps] == [
+        f"{assistants[-1].event_id}:0"], one.to_dict()
+
+    # 无 usage 的调用不生成 step_ready（不伪造 pending）。
+    class NoUsageLLM:
+        def stream(self, messages, tools=None, capabilities=None):
+            yield StreamEvent(type="text", delta="hi")
+            yield StreamEvent(type="done")
+
+    no_ctx = ContextManager(system_message="s")
+    no_events = list(AgentLoop(
+        llm=NoUsageLLM(), context=no_ctx,
+        tools=ToolRegistry()).run_stream("hi"))
+    assert not [e for e in no_events if e.type == "step_ready"], no_events
+    print("✅ 取消 partial：无新 step 不发 step_ready；cost.steps 仍可查")
+
+
 if __name__ == "__main__":
     setup_stdout()
     test_startup_pending_materializes_on_first_command()
     test_pending_first_turn_materializes_through_run_turn()
+    test_session_config_snapshot_first_save()
+    test_pending_first_command_snapshots_active_config()
     test_pending_cd_drops_empty_session_without_disk()
+    test_command_audit_context_rebind_and_lease_failure()
+    test_title_lease_lost_is_best_effort()
     test_session_journal_helper_contract()
     test_product_runtime_roundtrip()
     test_resume_recovers_interleaved_tool_batch()
@@ -3016,6 +4067,7 @@ if __name__ == "__main__":
     test_product_runtime_view_rebuild_from_master()
     test_product_runtime_sandbox_resolution()
     test_product_runtime_subagent_approval_tick()
+    test_make_decider_approval_info_identity_and_display_fields()
     test_resume_goal_guard_without_product_restore()
     test_service_restore_product_state_flag()
     test_service_approval_audit_single_source()
@@ -3023,4 +4075,13 @@ if __name__ == "__main__":
     test_approval_api_local_bus_contract()
     test_approval_audit_callpoint_single_source()
     test_private_coupling_guard()
+    test_continuation_notice_visible_before_sleep()
+    test_continuation_boundary_flush_before_prompt_visible()
+    test_task_source_no_continuation_no_interval_no_pending()
+    test_cli_source_does_not_double_notify_user_activity()
+    test_step_cost_view_multi_step_multi_turn_completed()
+    test_step_cost_view_partial_cancelled_no_step_old_events()
+    test_step_cost_view_pagination_turn_filter_owner()
+    test_step_cost_view_hot_event_lookup()
+    test_step_ready_cancel_partial_and_no_fake_step()
     print("产品服务面测试全部通过 ✅")

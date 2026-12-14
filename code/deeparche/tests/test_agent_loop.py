@@ -302,6 +302,135 @@ def test_usage_sink_once():
     print("✅ usage_sink 每回合恰一次（累计/last_call/逐次 steps；无 usage 不通知）")
 
 
+def test_step_ready_after_assistant_durable():
+    """G1-G3：step_ready 在 assistant 事件 durable 后发出；字段/顺序/单次 usage。"""
+    from deeparche.core.context import ContextManager
+    from deeparche.core.loop import AgentLoop
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.core.types import StreamEvent, Usage
+
+    class TwoCallLLM:
+        def __init__(self):
+            self.calls = 0
+
+        def stream(self, messages, tools=None, capabilities=None):
+            self.calls += 1
+            if self.calls == 1:
+                yield StreamEvent(type="tool_call", tool_call={
+                    "id": "c1", "name": "echo",
+                    "arguments": {"text": "x"}})
+                yield StreamEvent(type="done", usage=Usage(
+                    input_tokens=100, output_tokens=10))
+            else:
+                yield StreamEvent(type="text", delta="ok")
+                yield StreamEvent(type="done", usage=Usage(
+                    input_tokens=50, output_tokens=5))
+
+    tools = ToolRegistry()
+
+    @tools.register(name="echo", description="echo",
+                    parameters={"type": "object",
+                                "properties": {"text": {"type": "string"}}})
+    def echo(text: str) -> str:
+        return text
+
+    ctx = ContextManager(system_message="t")
+    sink = []
+    loop = AgentLoop(llm=TwoCallLLM(), context=ctx, tools=tools, max_turns=0,
+                     usage_sink=lambda u, lc, el, st: sink.append((u, st)))
+
+    def _assistants():
+        return [e for e in ctx.events if e.kind == "turn"
+                and (e.payload.get("turn") or {}).get("role") == "assistant"]
+
+    events = []
+    durable_at = []
+    for ev in loop.run_stream("hi"):
+        events.append(ev)
+        if ev.type == "step_ready":
+            # 顺序断言：收到通知时对应 assistant 已 durable。
+            durable_at.append((len(_assistants()), ev.extra["assistant_event_id"]))
+
+    seq = [e.type for e in events]
+    assert seq == ["tool_call", "usage", "step_ready", "tool_result",
+                   "text", "usage", "step_ready", "done"], seq
+    steps = [e for e in events if e.type == "step_ready"]
+    assert len(steps) == 2, steps
+    assistants = _assistants()
+    assert len(assistants) == 2, assistants
+    assert durable_at == [(1, assistants[0].event_id),
+                          (2, assistants[1].event_id)], durable_at
+
+    first, terminal = steps
+    assert first.extra == {
+        "step_id": f"{assistants[0].event_id}:0", "step_index": 0,
+        "assistant_event_id": assistants[0].event_id, "turn_id": None}
+    assert terminal.extra == {
+        "step_id": f"{assistants[1].event_id}:1", "step_index": 1,
+        "assistant_event_id": assistants[1].event_id,
+        "turn_id": assistants[1].event_id}
+    assert first.usage.input_tokens == 100 and first.usage.output_tokens == 10
+    # G2：terminal usage = 最后一次调用（50/5），不是轮累计（150/15）。
+    assert terminal.usage.input_tokens == 50 and terminal.usage.output_tokens == 5
+    done = events[-1]
+    assert done.usage.input_tokens == 150 and done.usage.output_tokens == 15
+    # 无成本字段：通知只引用 EventLog；成本真源是 cost.steps。
+    assert all("cost" not in e.extra and "pricing" not in e.extra
+               for e in steps)
+    # 成本记账仍恰一次（step_ready 不重复计）。
+    assert len(sink) == 1 and sink[0][0].input_tokens == 150, sink
+    assert [u.output_tokens for u in sink[0][1]] == [10, 5], sink
+    print("✅ step_ready：assistant durable 后顺序/字段（terminal=last_call）")
+
+
+def test_step_ready_terminal_without_new_step_is_silent():
+    """终态 assistant 无新 step（本次调用无 done usage）⇒ 不发重复 step_ready。"""
+    from deeparche.core.context import ContextManager
+    from deeparche.core.loop import AgentLoop
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.core.types import StreamEvent, Usage
+
+    class ToolThenNoUsageLLM:
+        def __init__(self):
+            self.calls = 0
+
+        def stream(self, messages, tools=None, capabilities=None):
+            self.calls += 1
+            if self.calls == 1:
+                yield StreamEvent(type="tool_call", tool_call={
+                    "id": "c1", "name": "noop", "arguments": {}})
+                yield StreamEvent(type="done", usage=Usage(
+                    input_tokens=100, output_tokens=10))
+            else:
+                yield StreamEvent(type="text", delta="ok")
+                yield StreamEvent(type="done")   # 无 usage：不产生新 step
+
+    tools = ToolRegistry()
+
+    @tools.register(name="noop", description="noop",
+                    parameters={"type": "object", "properties": {}})
+    def noop() -> str:
+        return "ok"
+
+    ctx = ContextManager(system_message="t")
+    events = list(AgentLoop(llm=ToolThenNoUsageLLM(), context=ctx,
+                            tools=tools, max_turns=0).run_stream("hi"))
+    assert [e.type for e in events] == [
+        "tool_call", "usage", "step_ready", "tool_result", "text", "done"], \
+        [e.type for e in events]
+    steps = [e for e in events if e.type == "step_ready"]
+    assistants = [e for e in ctx.events if e.kind == "turn"
+                  and (e.payload.get("turn") or {}).get("role") == "assistant"]
+    assert len(assistants) == 2, assistants
+    assert len(steps) == 1, [e.extra for e in steps]
+    assert steps[0].extra["assistant_event_id"] == assistants[0].event_id
+    assert steps[0].extra["turn_id"] is None
+    assert not [e for e in steps
+                if e.extra["assistant_event_id"] == assistants[-1].event_id], \
+        "终态无新 step 不得重发 step_ready"
+    print("✅ 终态无新 step 不发 step_ready（不复制既有 step）")
+
+
 def test_max_turns_unlimited_and_notice():
     """路线 A：max_turns=0 = 不限制（超旧默认继续；无触顶 done）；进度提示按阈值。"""
     from deeparche.core.loop import AgentLoop
@@ -2402,6 +2531,8 @@ if __name__ == "__main__":
     test_hook_before_tool_call()
     test_result_truncation()
     test_usage_sink_once()
+    test_step_ready_after_assistant_durable()
+    test_step_ready_terminal_without_new_step_is_silent()
     test_max_turns_unlimited_and_notice()
     test_d2_inject_messages_deny_texts()
     test_d2_inject_messages_default_byte_identical()

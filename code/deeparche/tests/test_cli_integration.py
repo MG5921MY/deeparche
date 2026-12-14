@@ -18,7 +18,8 @@ from pathlib import Path
 
 code_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, code_dir)
-from deeparche.tests._test_bootstrap import setup_stdout  # 导入即钉扎临时根（.tmp/scratch/）
+from deeparche.tests._test_bootstrap import (  # 导入即钉扎临时根（.tmp/scratch/）
+    scoped_user_config, scratch_path, setup_stdout)
 from deeparche.tests.support.subagent_fixture import with_assembler
 from deeparche.tests._config_fixture import write_config
 
@@ -315,9 +316,9 @@ def test_error_arguments_safe():
     register_subagent_tool(reg, manager=None)
 
     cases = [
-        ("/revert", "not-a-label"),       # 检查点不存在
-        ("/revert", "both abc"),          # 非数字非检查点
-        ("/revert", "undo xyz"),          # 非数字
+        ("/sessions", "revert context checkpoint not-a-label"),  # 检查点不存在
+        ("/sessions", "revert context turn abc"),                # 非数字
+        ("/sessions", "revert undo xyz"),                        # 非数字
         ("/agent", "nonexistent"),        # 预设不存在
         ("/thinking", "bogus"),           # 档位不存在
         ("/max-turns", "-5"),             # 负数
@@ -349,7 +350,7 @@ def test_display_mode_wiring():
         r = DisplayRenderer(verbose=False, history=None, display_mode=mode)
         buf = io.StringIO()
         with redirect_stdout(buf):
-            r.tool_result("file_read", "l1\nl2\nl3\nl4\nl5")
+            r.tool_result("file_read", "l1\nl2\nl3\nl4\nl5", duration_ms=123)
         return buf.getvalue()
 
     out_compact = preview_output("compact")
@@ -358,6 +359,8 @@ def test_display_mode_wiring():
     # OUT-000233 T3：结果行携带工具名（append-only 关联；不重排事件）
     assert "file_read | ok" in out_compact, out_compact
     assert "| 5 lines" in out_compact, out_compact
+    # PLAN-000401：统一 execution duration（毫秒）由 AgentLoop 提供
+    assert "123ms" in out_compact, out_compact
     assert "l1" in out_compact and "l2" not in out_compact, "compact 只预览 1 行"
     assert "l3" in out_normal and "l4" not in out_normal, "normal 预览 3 行"
     assert "l5" in out_verbose, "verbose 全量"
@@ -379,7 +382,7 @@ def test_display_mode_wiring():
 # 4. main() 真实启动构造冒烟（2026-08-15 启动事故回归锁）
 # ============================================================
 
-def test_resume_repl_ref_sync():
+def _legacy_resume_repl_ref_sync():
     """/sessions resume 后 REPL 引用同步（2026-08-16 重启调查根因——回归锁定）。
 
     背景：REPL 主循环用装配时局部 loop/context——/sessions resume 在 command_ctx
@@ -551,6 +554,19 @@ def test_resume_repl_ref_sync():
     print("✅ /sessions resume 后 REPL 引用同步（loop/context/会话 id/消息日志 + 模型看到历史）")
 
 
+def _tracker_from_usage_records(records, pricing):
+    """测试桩：usage 记录 → 完整 CostLedger（新记录绑定 event_id）。"""
+    from deeparche.llm.pricing import CostTracker
+    tracker = CostTracker(pricing=pricing)
+    for eid, rec in records.items():
+        usage = rec.get("total")
+        if usage is None:
+            continue
+        tracker.add(usage, last_call=usage)
+        tracker.bind_last_turn(eid)
+    return tracker
+
+
 def test_post_command_cost_per_turn_render():
     """重放渲染逐轮 cost 内嵌（2026-08-17 用户语义——**每轮都要打印**）。
 
@@ -563,7 +579,7 @@ def test_post_command_cost_per_turn_render():
     import contextlib
     import io
 
-    from deeparche.llm.pricing import CostTracker, ModelPricing
+    from deeparche.llm.pricing import ModelPricing
     from deeparche.product.cli.main import _render_history
     from deeparche.product.orch.actions import _cost_rows
 
@@ -592,7 +608,8 @@ def test_post_command_cost_per_turn_render():
     }
 
     class Ctx:
-        cost_tracker = CostTracker(pricing=ModelPricing.mimo())
+        cost_tracker = _tracker_from_usage_records(_records,
+                                                  ModelPricing.mimo())
         components = type("C", (), {
             "compaction": type("M", (), {"max_tokens": 1000000})()})()
         loop = type("L", (), {"capabilities": {}})()
@@ -682,7 +699,8 @@ def test_cost_rows_context_window_snapshots():
     }
 
     class Ctx:
-        cost_tracker = CostTracker(pricing=ModelPricing.deepseek())
+        cost_tracker = _tracker_from_usage_records(records,
+                                                  ModelPricing.deepseek())
         components = type("C", (), {
             "compaction": type("M", (), {"max_tokens": 1048576})()})()
         loop = type("L", (), {"capabilities": {}})()
@@ -703,9 +721,9 @@ def test_cost_rows_context_window_snapshots():
 
 def test_cost_rows_after_from_events_frozen_step_usages():
     """resume 路径：冻结 tuple step_usages → last 恢复 → 历史显示上下文。"""
-    from deeparche.core.context import ContextManager, SystemPromptSpec
+    from deeparche.core.context import ContextManager
     from deeparche.core.types import Part, Turn, Usage
-    from deeparche.llm.pricing import CostTracker, ModelPricing
+    from deeparche.llm.pricing import ModelPricing
     from deeparche.product.orch.actions import _cost_rows
 
     ctx = ContextManager("SYS")
@@ -721,7 +739,8 @@ def test_cost_rows_after_from_events_frozen_step_usages():
     assert rec["last"] is not None and rec["last"].input_tokens == 1000, rec
 
     class Ctx:
-        cost_tracker = CostTracker(pricing=ModelPricing.deepseek())
+        cost_tracker = _tracker_from_usage_records(
+            {ev.event_id: {"total": u, "last": u}}, ModelPricing.deepseek())
         components = type("C", (), {
             "compaction": type("M", (), {"max_tokens": 1048576})()})()
         loop = type("L", (), {"capabilities": {}})()
@@ -733,9 +752,547 @@ def test_cost_rows_after_from_events_frozen_step_usages():
     print("✅ from_events frozen step_usages → last → 历史上下文行")
 
 
+def _resume_cost_row(*, event_elapsed: float, generation_ms=None,
+                     duration_ms=None, step_elapsed: float = 0.0,
+                     window_elapsed=None) -> str:
+    """构造 resume 场景的单轮成本行（TG2：事件是 elapsed 唯一来源）。"""
+    from types import SimpleNamespace
+
+    from deeparche.core.context import ContextManager
+    from deeparche.core.types import Part, Turn, Usage
+    from deeparche.llm.pricing import CostTracker, ModelPricing
+    from deeparche.product.orch.actions import _cost_rows
+
+    ctx = ContextManager("SYS")
+    ctx.ensure_epoch("SYS", [])
+    ctx.add_user("u")
+    step = Usage(input_tokens=1000, output_tokens=50, calls=1,
+                 elapsed=step_elapsed)
+    total = Usage(input_tokens=1000, output_tokens=50, calls=1,
+                  elapsed=event_elapsed)
+    ev = ctx.add_assistant(
+        Turn(role="assistant", parts=[Part(type="text", text="a")]),
+        usage=total, step_usages=[step], context_window=200_000)
+    if generation_ms is not None or duration_ms is not None:
+        meta = {"target_event_id": ev.event_id}
+        if generation_ms is not None:
+            meta["generation_ms"] = generation_ms
+        if duration_ms is not None:
+            meta["duration_ms"] = duration_ms
+        ctx.append_control("sys_turn_meta", meta, critical=True)
+    tracker = CostTracker(pricing=ModelPricing(
+        input_price=1.0, output_price=2.0, symbol="$"))
+    tracker.add(total, at=1000.0, elapsed=event_elapsed,
+                last_call=None, steps=[step])
+    assert tracker.bind_last_turn(ev.event_id)
+    records = {}
+    if window_elapsed is not None:
+        records[ev.event_id] = {
+            "total": Usage(input_tokens=1000, output_tokens=50, calls=1,
+                           elapsed=window_elapsed),
+            "last": Usage(input_tokens=1000, output_tokens=50, calls=1,
+                          elapsed=window_elapsed),
+        }
+    host = SimpleNamespace(
+        cost_tracker=tracker,
+        components=SimpleNamespace(
+            compaction=SimpleNamespace(max_tokens=200_000)),
+        loop=SimpleNamespace(capabilities={}),
+        context=SimpleNamespace(
+            events=[e.to_dict() for e in ctx.events],
+            usage_records=lambda: records))
+    msgs = [{"role": "assistant", "content": "a", "event_id": ev.event_id}]
+    return _cost_rows(host, msgs)[ev.event_id]
+
+
+def test_cost_rows_rebuild_elapsed_from_event_not_usage_window():
+    """TG2：usage 窗口未命中时仍从 assistant 事件重建 tok/s/生成耗时。"""
+    row = _resume_cost_row(event_elapsed=6.266, step_elapsed=1.0)
+    assert "输出 50 tok" in row, row
+    assert "8 tok/s" in row, f"50/6.266≈8 tok/s: {row}"
+    assert "生成 6.3s/请求" in row, row
+    assert "$0.0011" in row, row
+    print("✅ TG2：窗口外事件 usage.elapsed 重建生成表现（不累加 step elapsed）")
+
+
+def test_cost_rows_elapsed_falls_back_to_generation_ms():
+    """TG2：usage.elapsed 缺失时回退 sys_turn_meta.generation_ms。"""
+    row = _resume_cost_row(event_elapsed=0.0, generation_ms=6266,
+                           duration_ms=9999)
+    assert "8 tok/s" in row, row
+    assert "生成 6.3s/请求" in row, row
+    assert "5 tok/s" not in row, f"不得用 duration_ms 冒充生成耗时: {row}"
+    print("✅ TG2：sys_turn_meta.generation_ms 重建（duration_ms 不冒充）")
+
+
+def test_cost_rows_old_event_elapsed_not_fabricated():
+    """TG2：旧事件 elapsed=0 保持未记录；token/费用不受 elapsed 影响。"""
+    old = _resume_cost_row(event_elapsed=0.0, duration_ms=6266,
+                           step_elapsed=1.0, window_elapsed=9.0)
+    assert "输出 50 tok" in old, old
+    assert "tok/s" not in old, f"旧事件不得伪造 tok/s: {old}"
+    assert "s/请求" not in old, f"旧事件不得伪造生成 s/请求: {old}"
+    new = _resume_cost_row(event_elapsed=6.266, step_elapsed=1.0)
+
+    def _without_generation(row: str) -> list[str]:
+        return [l for l in row.splitlines() if not l.startswith("  生成表现")]
+
+    assert _without_generation(old) == _without_generation(new), \
+        "elapsed 修复不得改变 token/费用/命中率行"
+    print("✅ TG2：旧事件未记录（窗口 elapsed 也不冒充）；token/费用不变")
+
+
+def test_turn_time_meta_live_resume_parity():
+    """TG3：同一新回合 live display_meta 与 resume transcript 同源。"""
+    import time as _time
+    from types import SimpleNamespace
+
+    from deeparche.core.context import ContextManager
+    from deeparche.core.types import Part, Turn, Usage
+    from deeparche.orch.turn import run_turn
+    from deeparche.orch.transcript import DisplayProjector
+    from deeparche.product.orch.transcript_view import to_messages
+
+    class _Store:
+        sessions_dir = None
+
+        def __init__(self):
+            self.saved = []
+
+        def save_index(self, session_id, **kwargs):
+            self.saved.append(session_id)
+
+    ctx = ContextManager(system_message="SYS")
+    holder = {}
+
+    def consume(loop, user_input, media_parts, subagent_mgr,
+                cost_tracker, messages_log):
+        ctx.add_user(user_input)
+        _time.sleep(0.02)
+        usage = Usage(input_tokens=11, output_tokens=5, calls=1, elapsed=6.266)
+        ev = ctx.add_assistant(
+            Turn(role="assistant", parts=[Part(type="text", text="答复")]),
+            usage=usage, step_usages=[usage], context_window=None)
+        holder["eid"] = ev.event_id
+        return ("答复", [], "", {})
+
+    result = run_turn(
+        loop=SimpleNamespace(last_abort_reason=None),
+        user_input="hi", messages_log=[],
+        session=SimpleNamespace(checkpoint={}, system_message="SYS"),
+        session_mgr=_Store(), current_session_id="sid",
+        components=SimpleNamespace(), cost_tracker=None,
+        args=SimpleNamespace(), consume=consume, context=ctx,
+        user_ts="2026-12-11T10:00:00Z")
+
+    meta = result.display_meta
+    assert meta["user_ts"] == "2026-12-11T10:00:00Z", meta
+    assert meta["generation_ms"] == 6266, meta
+    assert isinstance(meta["duration_ms"], int) and meta["duration_ms"] >= 10, \
+        meta
+    assert str(meta["completed_at"]).endswith("Z"), meta
+
+    metas = [e for e in ctx.events if e.kind == "sys_turn_meta"]
+    user_meta = next(m.payload for m in metas if m.payload.get("ui_ts"))
+    assistant_meta = next(
+        m.payload for m in metas
+        if m.payload.get("target_event_id") == holder["eid"])
+    assert user_meta["ui_ts"] == meta["user_ts"], (user_meta, meta)
+    assert assistant_meta["completed_at"] == meta["completed_at"], \
+        (assistant_meta, meta)
+    assert assistant_meta["duration_ms"] == meta["duration_ms"], \
+        (assistant_meta, meta)
+    assert assistant_meta["generation_ms"] == meta["generation_ms"], \
+        (assistant_meta, meta)
+
+    msgs = to_messages(DisplayProjector.project(ctx.events))
+    user_msg = next(m for m in msgs if m["role"] == "user")
+    assistant_msg = next(m for m in msgs if m["role"] == "assistant")
+    assert user_msg["ts"] == meta["user_ts"], (user_msg, meta)
+    assert assistant_msg["ts"] == meta["completed_at"], (assistant_msg, meta)
+    assert assistant_msg["duration_ms"] == meta["duration_ms"], \
+        (assistant_msg, meta)
+    print("✅ TG3：live display_meta == sys_turn_meta == resume transcript")
+
+
+def test_transcript_assistant_ts_prefers_completed_at_and_falls_back():
+    """TG3：resume 助手优先 completed_at；旧事件回退 event ts，不崩溃。"""
+    from deeparche.core.context import ContextManager
+    from deeparche.core.types import Part, Turn
+    from deeparche.orch.transcript import DisplayProjector
+    from deeparche.product.orch.transcript_view import to_messages
+
+    def _messages(*, with_meta: bool):
+        ctx = ContextManager(system_message="SYS")
+        ctx.ensure_epoch("SYS", [])
+        user_ev = ctx.add_user("u")
+        ev = ctx.add_assistant(
+            Turn(role="assistant", parts=[Part(type="text", text="a")]),
+            usage=None, context_window=None)
+        if with_meta:
+            ctx.append_control("sys_turn_meta", {
+                "target_event_id": user_ev.event_id,
+                "ui_ts": "2026-12-11T10:00:00Z"}, critical=True)
+            ctx.append_control("sys_turn_meta", {
+                "target_event_id": ev.event_id,
+                "completed_at": "2026-12-11T10:00:08Z",
+                "duration_ms": 8200}, critical=True)
+        msgs = to_messages(DisplayProjector.project(ctx.events))
+        return ev.ts, msgs
+
+    event_ts, msgs = _messages(with_meta=True)
+    user_msg = next(m for m in msgs if m["role"] == "user")
+    assistant_msg = next(m for m in msgs if m["role"] == "assistant")
+    assert user_msg["ts"] == "2026-12-11T10:00:00Z", user_msg
+    assert assistant_msg["ts"] == "2026-12-11T10:00:08Z", assistant_msg
+    assert assistant_msg["duration_ms"] == 8200, assistant_msg
+
+    event_ts, msgs = _messages(with_meta=False)
+    assistant_msg = next(m for m in msgs if m["role"] == "assistant")
+    assert event_ts and assistant_msg["ts"] == event_ts, \
+        (event_ts, assistant_msg)
+    assert "duration_ms" not in assistant_msg, assistant_msg
+    print("✅ TG3：resume 助手优先 completed_at；旧事件回退 event ts")
+
+
+def test_live_turn_time_lines_use_runtime_display_meta():
+    """TG3：live 用户行/助手行用 user_ts + completed_at/duration（非 wall）。"""
+    import io
+    from types import SimpleNamespace
+
+    from deeparche.orch.turn import TurnResult
+    from deeparche.product.cli import repl
+    from deeparche.product.cli.banner import _local_ts
+    from deeparche.product.cli.history import OutputHistory
+    from deeparche.product.harness.contracts import (
+        MediaBuildInfo, MediaCapabilities,
+    )
+
+    class _Stream:
+        accepted = SimpleNamespace(ts="2026-12-11T10:00:00Z")
+
+        def __iter__(self):
+            return iter(())
+
+        @property
+        def result(self):
+            return TurnResult(
+                final_content="ok", reasoning_text="", tool_msgs=[],
+                cancelled=False, dropped=0, display_meta={
+                    "user_ts": "2026-12-11T10:00:00Z",
+                    "completed_at": "2026-12-11T10:00:08Z",
+                    "duration_ms": 8200,
+                    "generation_ms": 6266,
+                })
+
+    class _Ctl:
+        def __init__(self):
+            self.service = SimpleNamespace(
+                media=SimpleNamespace(
+                    build=lambda **_kwargs: MediaBuildInfo()))
+
+        def capabilities(self):
+            return SimpleNamespace(media=MediaCapabilities())
+
+        def turn_stream(self, text, **kwargs):
+            return _Stream()
+
+        def cost_summary(self, **_kwargs):
+            return ""
+
+    env = SimpleNamespace(
+        control=_Ctl(),
+        args=SimpleNamespace(verbose=False, image=None, audio=None,
+                             video=None),
+        work_dir=tempfile.mkdtemp(prefix="cli_time_meta_"),
+        history=OutputHistory(),
+        executing={"flag": False, "force_exit": False, "cancel_sent": False},
+        context_window=None, confirm_handler=None, _paste_parts=[],
+        cost_display=False)
+
+    out = io.StringIO()
+    with redirect_stdout(out):
+        rc = repl._run_user_turn(env, "hello")
+    assert rc == "continue", rc
+    text = out.getvalue()
+    assert f"[{_local_ts('2026-12-11T10:00:00Z')}]" in text, text
+    assert (f"✓ {_local_ts('2026-12-11T10:00:08Z')} · 8.2s"
+            in text), text
+    assert "| stream" not in text, text
+    print("✅ TG3：live 用户/助手时间标签来自 runtime 元数据（单一时间源）")
+
+
+def test_live_turn_frame_order_user_ts_sep_body_sep_footer_cost():
+    """PLAN-000430：live 时间框顺序——user_ts → sep → 正文 → sep → ✓ → cost。"""
+    import io
+    from types import SimpleNamespace
+
+    from deeparche.orch.turn import TurnResult
+    from deeparche.product.cli import repl
+    from deeparche.product.cli.banner import _local_ts
+    from deeparche.product.cli.history import OutputHistory
+    from deeparche.product.harness.contracts import (
+        MediaBuildInfo, MediaCapabilities,
+    )
+
+    class _Stream:
+        accepted = SimpleNamespace(ts="2026-12-11T10:00:00Z")
+
+        def __iter__(self):
+            yield SimpleNamespace(type="text", delta="正文答复")
+
+        @property
+        def result(self):
+            return TurnResult(
+                final_content="正文答复", reasoning_text="", tool_msgs=[],
+                cancelled=False, dropped=0, display_meta={
+                    "user_ts": "2026-12-11T10:00:00Z",
+                    "completed_at": "2026-12-11T10:00:08Z",
+                    "duration_ms": 8200,
+                })
+
+    class _Ctl:
+        def __init__(self):
+            self.service = SimpleNamespace(
+                media=SimpleNamespace(
+                    build=lambda **_kwargs: MediaBuildInfo()))
+
+        def capabilities(self):
+            return SimpleNamespace(media=MediaCapabilities())
+
+        def turn_stream(self, text, **kwargs):
+            return _Stream()
+
+        def cost_summary(self, **_kwargs):
+            return "[本轮消耗]\n  COST-LINE"
+
+    env = SimpleNamespace(
+        control=_Ctl(),
+        args=SimpleNamespace(verbose=False, image=None, audio=None,
+                             video=None),
+        work_dir=tempfile.mkdtemp(prefix="cli_frame_order_"),
+        history=OutputHistory(),
+        executing={"flag": False, "force_exit": False, "cancel_sent": False},
+        context_window=None, confirm_handler=None, _paste_parts=[],
+        cost_display=True)
+
+    out = io.StringIO()
+    with redirect_stdout(out):
+        rc = repl._run_user_turn(env, "hello")
+    assert rc == "continue", rc
+    lines = out.getvalue().splitlines()
+    user_ts = f"[{_local_ts('2026-12-11T10:00:00Z')}]"
+    i_ts = next(i for i, l in enumerate(lines) if user_ts in l)
+    sep = [i for i, l in enumerate(lines) if "────" in l]
+    assert len(sep) >= 2, lines
+    i_body = next(i for i, l in enumerate(lines) if "正文答复" in l)
+    i_done = next(i for i, l in enumerate(lines) if "✓" in l)
+    i_cost = next(i for i, l in enumerate(lines) if "COST-LINE" in l)
+    assert i_ts < sep[0] < i_body < sep[1] < i_done < i_cost, lines
+    assert sep[1] == i_body + 1, f"正文与底部分隔线之间不得有空行: {lines}"
+    assert (f"✓ {_local_ts('2026-12-11T10:00:08Z')} · 8.2s"
+            in lines[i_done]), lines[i_done]
+    assert "| stream" not in out.getvalue(), out.getvalue()
+    print("✅ PLAN-000430 live 顺序：user_ts → sep → 正文 → sep → ✓ → cost")
+
+
+def test_live_turn_no_blank_line_before_footer_with_trailing_newline():
+    """PLAN-000430：正文流自带换行时，底部分隔线紧跟正文（无空行）。
+
+    live 与 history 一致：正文 → separator → ✓；不得因逐块流式末尾
+    已换行、收尾又补换行而多出一个空行。
+    """
+    import io
+    from types import SimpleNamespace
+
+    from deeparche.orch.turn import TurnResult
+    from deeparche.product.cli import repl
+    from deeparche.product.cli.banner import _local_ts
+    from deeparche.product.cli.history import OutputHistory
+    from deeparche.product.harness.contracts import (
+        MediaBuildInfo, MediaCapabilities,
+    )
+
+    class _Stream:
+        accepted = SimpleNamespace(ts="2026-12-11T10:00:00Z")
+
+        def __iter__(self):
+            yield SimpleNamespace(type="text", delta="正文答复\n")
+
+        @property
+        def result(self):
+            return TurnResult(
+                final_content="正文答复\n", reasoning_text="", tool_msgs=[],
+                cancelled=False, dropped=0, display_meta={
+                    "user_ts": "2026-12-11T10:00:00Z",
+                    "completed_at": "2026-12-11T10:00:08Z",
+                    "duration_ms": 8200,
+                })
+
+    class _Ctl:
+        def __init__(self):
+            self.service = SimpleNamespace(
+                media=SimpleNamespace(
+                    build=lambda **_kwargs: MediaBuildInfo()))
+
+        def capabilities(self):
+            return SimpleNamespace(media=MediaCapabilities())
+
+        def turn_stream(self, text, **kwargs):
+            return _Stream()
+
+        def cost_summary(self, **_kwargs):
+            return "[本轮消耗]\n  COST-LINE"
+
+    env = SimpleNamespace(
+        control=_Ctl(),
+        args=SimpleNamespace(verbose=False, image=None, audio=None,
+                             video=None),
+        work_dir=tempfile.mkdtemp(prefix="cli_frame_no_blank_"),
+        history=OutputHistory(),
+        executing={"flag": False, "force_exit": False, "cancel_sent": False},
+        context_window=None, confirm_handler=None, _paste_parts=[],
+        cost_display=True)
+
+    out = io.StringIO()
+    with redirect_stdout(out):
+        rc = repl._run_user_turn(env, "hello")
+    assert rc == "continue", rc
+    lines = out.getvalue().splitlines()
+    i_body = next(i for i, l in enumerate(lines) if "正文答复" in l)
+    sep = [i for i, l in enumerate(lines) if "────" in l]
+    assert len(sep) >= 2, lines
+    assert sep[1] == i_body + 1, f"底部分隔线前不得有空行: {lines}"
+    i_done = next(i for i, l in enumerate(lines) if "✓" in l)
+    assert (f"✓ {_local_ts('2026-12-11T10:00:08Z')} · 8.2s"
+            in lines[i_done]), lines[i_done]
+    print("✅ PLAN-000430 live 正文自带换行时 footer 前无空行")
+
+
+def test_live_turn_missing_ts_uses_placeholder_not_fake():
+    """PLAN-000430：live 缺失 user_ts/completed_at 显示占位 —，不伪造时间。"""
+    import io
+    from types import SimpleNamespace
+
+    from deeparche.product.cli import repl
+    from deeparche.product.cli.history import OutputHistory
+    from deeparche.product.harness.contracts import (
+        MediaBuildInfo, MediaCapabilities,
+    )
+
+    class _Ctl:
+        def __init__(self):
+            self.service = SimpleNamespace(
+                media=SimpleNamespace(
+                    build=lambda **_kwargs: MediaBuildInfo()))
+
+        def capabilities(self):
+            return SimpleNamespace(media=MediaCapabilities())
+
+        def turn_stream(self, text, **kwargs):
+            return iter(())
+
+        def cost_summary(self, **_kwargs):
+            return ""
+
+    env = SimpleNamespace(
+        control=_Ctl(),
+        args=SimpleNamespace(verbose=False, image=None, audio=None,
+                             video=None),
+        work_dir=tempfile.mkdtemp(prefix="cli_frame_nots_"),
+        history=OutputHistory(),
+        executing={"flag": False, "force_exit": False, "cancel_sent": False},
+        context_window=None, confirm_handler=None, _paste_parts=[],
+        cost_display=False)
+
+    out = io.StringIO()
+    with redirect_stdout(out):
+        rc = repl._run_user_turn(env, "hello")
+    assert rc == "continue", rc
+    text = out.getvalue()
+    assert "[—]" in text, text
+    assert "✓ —" in text, text
+    print("✅ PLAN-000430 live 缺失时间显式 —（不伪造）")
+
+
+def test_resume_turn_frame_order_user_ts_sep_body_sep_footer_cost():
+    """PLAN-000430：resume 顺序与 live 一致（user → user_ts → sep → 正文 →
+    sep → ✓ completed → cost）。"""
+    import contextlib
+    import io
+
+    from deeparche.product.cli.banner import _local_ts, _render_history
+    from deeparche.product.cli.renderer import DisplayRenderer
+
+    msgs = [
+        {"role": "user", "content": "问题",
+         "ts": "2026-12-11T10:00:00Z"},
+        {"role": "assistant", "content": "回答", "event_id": "a1",
+         "ts": "2026-12-11T10:00:08Z", "duration_ms": 8200},
+    ]
+    rows = {"a1": "COST-LINE"}
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        _render_history(msgs, DisplayRenderer(), rows)
+    lines = buf.getvalue().splitlines()
+    i_user = next(i for i, l in enumerate(lines) if "问题" in l)
+    i_ts = next(
+        i for i, l in enumerate(lines)
+        if f"[{_local_ts('2026-12-11T10:00:00Z')}]" in l)
+    sep = [i for i, l in enumerate(lines) if "────" in l]
+    assert len(sep) >= 2, lines
+    i_body = next(i for i, l in enumerate(lines) if "回答" in l)
+    i_done = next(i for i, l in enumerate(lines) if "✓" in l)
+    i_cost = next(i for i, l in enumerate(lines) if "COST-LINE" in l)
+    assert i_user < i_ts < sep[0] < i_body < sep[1] < i_done < i_cost, lines
+    assert sep[1] == i_body + 1, f"正文与底部分隔线之间不得有空行: {lines}"
+    assert (f"✓ {_local_ts('2026-12-11T10:00:08Z')} · 8.2s"
+            in lines[i_done]), lines[i_done]
+    print("✅ PLAN-000430 resume 顺序与 live 一致（共享 header/footer）")
+
+
+def test_resume_stopped_footer_not_success_and_missing_ts_placeholder():
+    """PLAN-000430：stopped 显示中断而不显示 ✓；缺失 ts 显示 ✓ —。"""
+    import contextlib
+    import io
+
+    from deeparche.product.cli.banner import _render_history
+    from deeparche.product.cli.renderer import DisplayRenderer
+
+    stopped = [{
+        "role": "assistant", "content": "半截答复", "event_id": "a1",
+        "ts": "2026-12-11T10:00:08Z", "duration_ms": 8200,
+        "stopped": True,
+    }]
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        _render_history(stopped, DisplayRenderer(), {"a1": "COST-LINE"})
+    lines = buf.getvalue().splitlines()
+    i_body = next(i for i, l in enumerate(lines) if "半截答复" in l)
+    sep = [i for i, l in enumerate(lines) if "────" in l]
+    i_stop = next(
+        i for i, l in enumerate(lines) if "此轮被用户中断" in l)
+    i_cost = next(i for i, l in enumerate(lines) if "COST-LINE" in l)
+    assert i_body < sep[0] < i_stop < i_cost, lines
+    assert not any("✓" in line for line in lines), lines
+
+    missing = [{
+        "role": "user", "content": "问题",
+    }, {
+        "role": "assistant", "content": "回答", "event_id": "a2",
+    }]
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        _render_history(missing, DisplayRenderer())
+    text = buf.getvalue()
+    assert "[—]" in text, text
+    assert "✓ —" in text, text
+    print("✅ PLAN-000430 stopped 不伪装成功；缺失 ts 显式 —")
+
+
 def test_replay_history_passes_cost_rows():
     """_replay_history 传逐轮 cost 行（2026-08-17——渲染内嵌每轮成本）。"""
-    from deeparche.llm.pricing import CostTracker, ModelPricing
+    from deeparche.llm.pricing import ModelPricing
     from deeparche.product.orch.actions import _replay_history
 
     from deeparche.core.types import Usage
@@ -749,7 +1306,8 @@ def test_replay_history_passes_cost_rows():
 
     class Ctx:
         messages_log = msgs
-        cost_tracker = CostTracker(pricing=ModelPricing.mimo())
+        cost_tracker = _tracker_from_usage_records(
+            {"a1": {"total": _u, "last": _u}}, ModelPricing.mimo())
         components = type("C", (), {
             "compaction": type("M", (), {"max_tokens": 1000000})()})()
         loop = type("L", (), {"capabilities": {}})()
@@ -830,10 +1388,10 @@ def test_replay_history_command_visibility():
 
 
 def test_post_command_cost_single_line_state():
-    """/new /fork 命令后单行成本状态（2026-08-17——不重放渲染的命令打印
+    """/new 与 /sessions fork 命令后单行成本状态（2026-08-17——不重放渲染的命令打印
     单行当前状态：new 空会话累计 0；fork 继承累计。无本轮段——命令无新
-    调用）。同时锁定注册区标记范围：仅 new/fork 标记（resume/revert
-    逐轮已随渲染内嵌——误加标记会导致重复堆叠）。"""
+    调用）。同时锁定注册区标记范围：/new 标记；/sessions 整体不标记
+    （fork 成功经 ctx 标记；resume/revert 逐轮已随渲染内嵌）。"""
     import contextlib
     import io
 
@@ -846,15 +1404,16 @@ def test_post_command_cost_single_line_state():
     from deeparche.product.api.commands import register_commands
     reg = ToolRegistry()
     register_commands(reg)
-    for name in ("/new", "/fork"):
-        sh = reg.find_command(name)
-        assert sh is not None and getattr(sh.handler, "_needs_post_cost", False), \
-            f"{name} 应标记 _needs_post_cost（单行状态打印）"
+    sh_new = reg.find_command("/new")
+    assert sh_new is not None and getattr(sh_new.handler, "_needs_post_cost", False), \
+        "/new 应标记 _needs_post_cost（单行状态打印）"
     assert reg.find_command("/resume") is None, "/resume 已移除（/sessions 唯一）"
-    for name in ("/revert",):
-        sh = reg.find_command(name)
-        assert sh is not None and not getattr(sh.handler, "_needs_post_cost", False), \
-            f"{name} 不应标记（逐轮 cost 已随渲染内嵌）"
+    sh_sessions = reg.find_command("/sessions")
+    assert sh_sessions is not None and not getattr(
+        sh_sessions.handler, "_needs_post_cost", False), \
+        "/sessions 不应整体标记（仅 fork 成功经 ctx 标记）"
+    assert reg.find_command("/fork") is None, "/fork 已移除（/sessions fork）"
+    assert reg.find_command("/revert") is None, "/revert 已移除（/sessions revert）"
     assert reg.find_command("/revert-undo") is None, "/revert-undo 已移除"
 
     spec = type("S", (), {"handler": type("H", (), {"_needs_post_cost": True})()})()
@@ -875,7 +1434,7 @@ def test_post_command_cost_single_line_state():
             and "API 总输入 0（未缓存 0）" in out
             and "[本轮消耗]" not in out), f"/new 应显示全局零状态: {out!r}"
 
-    # /fork：继承累计 → 单行含累计（无本轮段——命令无新调用）
+    # /sessions fork：继承累计 → 单行含累计（无本轮段——命令无新调用）
     tracker_fork = CostTracker(pricing=ModelPricing.mimo())
     tracker_fork.add(Usage(input_tokens=7715, output_tokens=27,
                            cache_read_tokens=7680, cache_miss_tokens=35),
@@ -892,8 +1451,8 @@ def test_post_command_cost_single_line_state():
     out2 = buf2.getvalue()
     assert ("输入统计   API 总输入 7.7K（未缓存 35 · 缓存重读 7.7K）"
             in out2 and "[本轮消耗]" not in out2), \
-        f"/fork 应继承累计: {out2!r}"
-    print("✅ /new /fork 单行成本状态（new 零 / fork 继承、无本轮段）"
+        f"/sessions fork 应继承累计: {out2!r}"
+    print("✅ /new + /sessions fork 单行成本状态（new 零 / fork 继承、无本轮段）"
           + " + 注册区标记范围锁定")
 
 
@@ -1515,7 +2074,7 @@ def test_c4b_exec_same_handler_as_interactive():
     print("✅ C4b --exec ≡ /xxx（同 registry/handler + 顺序单源 + 未知命令 rc=2）")
 
 
-def test_cli_agent_provider_config_default():
+def _legacy_cli_agent_provider_config_default():
     """[agent] provider 配置链（H1 2026-09-25——C4b 回归守卫）。
 
     C4b 删除 --provider 后 CLI 曾硬置 args.provider=None——配置链被跳过
@@ -1559,6 +2118,103 @@ def test_cli_agent_provider_config_default():
     finally:
         os.environ.pop("H1_GUARD_KA", None)
         os.environ.pop("H1_GUARD_KB", None)
+
+
+def test_f1_local_help_details_repl_and_exec():
+    """F1（2026-12-11）：`/help <本地命令>` 在 REPL 与 --exec 同源返回详情。
+
+    本地命令属于 CLI 展示层（LOCAL_SPECS），不进入产品命令注册表；
+    `/help <local>` 是只读查询（不执行本地命令）；`--exec /quit` 仍
+    fail-visible；`/help /nope` 仍交给产品 /help（unknown）。
+    """
+    import io
+    from types import SimpleNamespace
+
+    from deeparche.product.cli import repl
+    from deeparche.product.cli.commands import LOCAL_SPECS
+    from deeparche.product.cli.main import main as cli_main
+
+    tmp = Path(tempfile.mkdtemp(prefix="f1_local_help_"))
+    write_config(tmp, "deeparche.toml",
+        '[agent]\nprovider = "smoke"\n'
+        '[providers.smoke]\nname = "smoke"\n'
+        'base_url = "https://api.example.com/v1"\n'
+        'api_key = "${SMOKE_API_KEY}"\ndefault_model = "smoke-model"\n',
+        encoding="utf-8")
+    write_config(tmp, ".env", "SMOKE_API_KEY=sk-smoke\n", encoding="utf-8")
+    old_env = {k: os.environ.get(k) for k in ("APPDATA", "HOME")}
+    if os.name == "nt":
+        os.environ["APPDATA"] = str(tmp / "appdata")
+    else:
+        os.environ["HOME"] = str(tmp)
+    old_cwd, old_argv = os.getcwd(), sys.argv
+
+    def _run_exec(*steps: str) -> tuple[int, str]:
+        argv = ["deeparche", "--allow-workdir", str(tmp)]
+        for step in steps:
+            argv += ["--exec", step]
+        sys.argv = argv
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main()
+        return rc, buf.getvalue()
+
+    os.chdir(str(tmp))
+    try:
+        # A/B：6 个本地命令在 REPL 与 --exec 返回同一份详情。
+        rc, exec_out = _run_exec(
+            *(f"/help {name}" for name in LOCAL_SPECS))
+        assert rc == 0, (rc, exec_out[-1200:])
+        repl_env = SimpleNamespace()
+        for name, spec in LOCAL_SPECS.items():
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                returned = repl._handle_local_command(
+                    repl_env, f"/help {name}")
+            out = buf.getvalue()
+            assert returned == "handled", (name, returned)
+            assert name in out and spec.help in out, (name, out)
+            assert exec_out.count(out) == 1, (name, exec_out[-1200:])
+
+        # C：未知 token 仍交给产品 /help（product unknown，rc2）。
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            returned = repl._handle_local_command(repl_env, "/help /nope")
+        assert returned == "", returned
+        assert buf.getvalue() == "", buf.getvalue()
+        rc, exec_out = _run_exec("/help /nope")
+        assert rc == 2, (rc, exec_out[-1200:])
+        assert "未知命令" in exec_out, exec_out[-1200:]
+
+        # D：--exec 本地命令本身仍拒绝（只有 /help 查询放行）。
+        rc, exec_out = _run_exec("/quit")
+        assert rc == 2, (rc, exec_out[-1200:])
+        assert "展示层本地命令不支持 --exec: /quit" in exec_out, \
+            exec_out[-1200:]
+
+        # E：无参 /help 的本地段只出现一次（CLI 展示层单源合并）。
+        rc, exec_out = _run_exec("/help")
+        assert rc == 0, (rc, exec_out[-1200:])
+        assert exec_out.count("本地命令（仅 CLI）：") == 1, exec_out[-1200:]
+        local_lines = [
+            line for line in exec_out.splitlines()
+            if line.startswith("  /")
+            and line[2:].split(None, 1)[0] in LOCAL_SPECS
+        ]
+        assert len(local_lines) == len(LOCAL_SPECS), exec_out[-1200:]
+        for name in LOCAL_SPECS:
+            assert any(line.startswith(f"  {name:<20}")
+                       for line in local_lines), (name, exec_out[-1200:])
+    finally:
+        sys.argv = old_argv
+        os.chdir(old_cwd)
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    print("✅ F1 `/help <本地命令>`：REPL ≡ --exec；unknown 交产品；"
+          "--exec /quit 拒绝；无参 /help 本地段不重复")
 
 
 def test_p2_help_via_exec_three_face_source():
@@ -1762,35 +2418,126 @@ def test_notice_rendered_as_user_message():
     print("✅ 通知按用户消息样式渲染（render_user_message 单源；空内容不渲染）")
 
 
-def test_agent_candidates_rescan_live():
-    """/agent 候选**实时重扫**（2026-10-13 用户报障）。
+def test_agent_candidates_live_from_harness():
+    """/agent 候选每次补全走 harness live options（E4b；不读 caps 快照）。
 
-    缺陷：补全器（`agents_getter`）与无参菜单此前取**装配期快照**
-    `env.agent_presets` ⇒ 手动新建/改名/删除 `.deeparche/agents/<name>/agent.toml`
-    后候选仍是旧列表（此前只有命令边界按需重扫）。
-    修法：`repl._discover_presets_now(env)` 每次调用都重扫（与 `/agent` 同源
-    `discover_presets`）；`cmd_agent` 无参菜单同源。
+    E4 曾把候选改为 `CapabilitiesInfo.agent_options` 命令边界快照；
+    E4b 恢复 live 语义：每次补全调用
+    `service.agents.options(work_dir=..., toml_config=...)`，由 harness
+    用同一 `discover_agent_options` 单源重扫，并应用当前会话
+    `[agents].directories` 设置。
     """
-    from pathlib import Path as _Path
     from types import SimpleNamespace
 
     from deeparche.product.cli import repl as repl_mod
-    from deeparche.product.orch.agents import AgentCatalog
-    from deeparche.scripts.scratch import ensure_root
 
-    work = str(ensure_root("agent_rescan_"))
-    env = SimpleNamespace(
-        work_dir=work, agent_presets=AgentCatalog.discover(work),
-        command_ctx=None)
-    # 注意：用户级目录（~/.deeparche/agents）也会被扫 ⇒ 只断言"probe 尚不存在"
-    assert "probe" not in repl_mod._discover_presets_now(env), "初始不应有 probe"
-    d = _Path(work) / ".deeparche" / "agents" / "probe"
-    d.mkdir(parents=True)
-    (d / "agent.toml").write_text(
-        '[agent]\ndescription = "探针"\nmode = "all"\n', encoding="utf-8")
-    found = repl_mod._discover_presets_now(env)
-    assert "probe" in found, f"手动新建预设未实时可见：{sorted(found)}"
-    print("✅ /agent 候选实时重扫（手动新建预设立即可见——不再读装配期快照）")
+    calls: list[tuple[str, dict | None]] = []
+
+    class _Agents:
+        @staticmethod
+        def options(*, work_dir: str = "", toml_config=None):
+            calls.append((str(work_dir), toml_config))
+            return (SimpleNamespace(name="probe", description="探针"),
+                    SimpleNamespace(name="reviewer", description="审阅"))
+
+    class _Service:
+        agents = _Agents()
+
+    class _Control:
+        service = _Service()
+
+    cfg = {"agents": {"directories": ["extra"]}}
+    options = repl_mod._agent_options_from_harness(
+        _Control(), "/tmp/live", cfg)
+    assert ("probe", "探针") in options, options
+    assert ("reviewer", "审阅") in options, options
+    # toml_config 必须原样透传给 harness（CLI 不自拼发现/不消费丢弃）。
+    assert calls[0][0] == "/tmp/live", calls
+    assert calls[0][1] is cfg, calls
+    # 第二次调用必须再次触达 harness（不是缓存快照）
+    options2 = repl_mod._agent_options_from_harness(
+        _Control(), "/tmp/live", cfg)
+    assert options2 == options, (options, options2)
+    assert calls == [("/tmp/live", cfg), ("/tmp/live", cfg)], calls
+    # 未提供配置时透传 None（harness 侧按空配置默认锚定）。
+    assert repl_mod._agent_options_from_harness(
+        _Control(), "/tmp/live") == options
+    assert calls[-1] == ("/tmp/live", None), calls
+    assert repl_mod._agent_options_from_harness(None, "/tmp/live") == []
+
+    class _Boom:
+        @staticmethod
+        def options(*, work_dir: str = "", toml_config=None):
+            raise RuntimeError("discovery failed")
+
+    class _BadService:
+        agents = _Boom()
+
+    assert repl_mod._agent_options_from_harness(
+        SimpleNamespace(service=_BadService()), "/tmp/live") == []
+    print("✅ /agent 候选 = harness agents.options live 重扫"
+          "（每次补全触达；toml_config 原样透传；不读 caps 快照）")
+
+
+def test_agent_candidates_cli_getter_real_harness():
+    """T3：真实 harness 的 CLI getter 路径应用当前会话 [agents] 设置。
+
+    `env.toml_config` 由 getter 透传给 harness；已配置目录内 agent 文件
+    增删 live；目录设置切换（新快照）不崩溃；无参仍默认锚定。
+    """
+    import shutil
+    from types import SimpleNamespace
+
+    from deeparche.product.cli import repl as repl_mod
+    from deeparche.product.harness import HarnessService
+
+    def _write_preset(root: Path, name: str, description: str) -> Path:
+        folder = root / name
+        folder.mkdir(parents=True)
+        (folder / "agent.toml").write_text(
+            f'[agent]\ndescription = "{description}"\nmode = "all"\n',
+            encoding="utf-8")
+        return folder
+
+    with scoped_user_config(prefix="cli_agents_home_"):
+        work = scratch_path("cli_agents_live_")
+        extra_root = Path(work) / "extra_agents"
+        probe = _write_preset(extra_root, "cli_probe", "cli probe")
+        only_root = Path(work) / "only_agents"
+        _write_preset(only_root, "cli_only", "cli only")
+
+        control = SimpleNamespace(service=HarnessService(work))
+        cfg = {"agents": {"directories": ["extra_agents"]}}
+        options = repl_mod._agent_options_from_harness(control, work, cfg)
+        names = [name for name, _ in options]
+        assert "code" in names, names
+        assert ("cli_probe", "cli probe") in options, options
+        assert "cli_only" not in names, options
+
+        # 已配置目录内文件增删 live（service/配置快照不变）。
+        shutil.rmtree(probe)
+        after = [name for name, _ in repl_mod._agent_options_from_harness(
+            control, work, cfg)]
+        assert "cli_probe" not in after, after
+        _write_preset(extra_root, "cli_probe_new", "new live")
+        added = [name for name, _ in repl_mod._agent_options_from_harness(
+            control, work, cfg)]
+        assert "cli_probe_new" in added, added
+
+        # 目录设置切换（如 /cd 后新配置快照）：replace 生效且不崩溃。
+        replace_cfg = {"agents": {
+            "directories": ["only_agents"],
+            "directories_mode": "replace"}}
+        replaced = repl_mod._agent_options_from_harness(
+            control, work, replace_cfg)
+        assert replaced == [("cli_only", "cli only")], replaced
+
+        # 无参 = 空配置默认锚定（不伪装配置热读）。
+        base = [name for name, _ in repl_mod._agent_options_from_harness(
+            control, work)]
+        assert "code" in base and "cli_only" not in base, base
+    print("✅ CLI getter 真实 harness：当前会话配置目录增删 live；"
+          "replace/无参不崩溃")
 
 
 def test_snapshot_unavailable_notice_and_checkpoint_hint():
@@ -1817,7 +2564,7 @@ def test_snapshot_unavailable_notice_and_checkpoint_hint():
     print("✅ 快照不可用：启动警告 + /checkpoint 原因可见")
 
 
-def test_consume_stream_closes_iterator_on_keyboard_interrupt():
+def _legacy_consume_stream_closes_iterator_on_keyboard_interrupt():
     """OUT-000244 S5：CLI 取消/弃流时显式 close 迭代器（触发核心收口）。"""
     from types import SimpleNamespace
     from unittest import mock
@@ -1978,6 +2725,288 @@ def test_cli_exec_delayed_materialization():
     print("✅ CLI --exec：/help 物化；/new 无输入不落盘")
 
 
+def test_resume_repl_ref_sync():
+    """/sessions resume 后 CLI 控制面句柄同步（T5：Harness new_handle 单源）。"""
+    import json
+    from unittest import mock
+
+    from deeparche.product.harness import HarnessService
+    from deeparche.orch.session import FileSessionStore
+    from deeparche.product.cli.control import CliControl
+
+    work = tempfile.mkdtemp(prefix="resume_ref_harness_")
+    write_config(work, "deeparche.toml",
+                 '[providers.p]\nname = "p"\n'
+                 'base_url = "https://example.invalid/v1"\n'
+                 'api_key = "k"\ndefault_model = "m"\n',
+                 encoding="utf-8")
+    store = FileSessionStore(Path(work) / ".deeparche" / "sessions")
+    write_event_session(store, "s-old", "saved-system", [
+        {"role": "user", "content": "历史问题"},
+        {"role": "assistant", "content": "历史回答"},
+    ])
+
+    seen: list[list[dict]] = []
+
+    def _fake_stream(self, messages, tools=None, capabilities=None,
+                     response_format=None, *, reasoning=()):
+        seen.append(list(messages))
+        yield {"type": "text", "delta": "回复"}
+        yield {"type": "done", "finish_reason": "stop"}
+
+    with mock.patch("deeparche.llm.adapter.ProtocolAdapter.chat_stream",
+                    _fake_stream):
+        ctl = CliControl(work)
+        try:
+            ctl.start()
+            old_handle = ctl.handle
+            outcome = ctl.command("/sessions resume all s-old", emit=None)
+            assert outcome.ok and outcome.new_handle is not None, outcome
+            assert ctl.handle is outcome.new_handle
+            assert ctl.handle is not old_handle
+            assert ctl.session_id == "s-old"
+            events = list(ctl.turn_stream("新问题"))
+            assert any(getattr(ev, "type", "") == "text" for ev in events)
+            flat = json.dumps(seen[-1], ensure_ascii=False)
+            assert "历史问题" in flat, f"模型必须看到恢复的历史: {flat[:200]}"
+        finally:
+            ctl.close()
+    print("✅ /sessions resume：Harness new_handle 同步 + 模型看到历史")
+
+
+def test_cli_agent_provider_config_default():
+    """[agent] provider 配置链（T5：Harness startup 投影单源）。"""
+    from deeparche.product.harness import HarnessService
+
+    work = tempfile.mkdtemp(prefix="cli_agent_provider_")
+    write_config(work, "deeparche.toml",
+                 '[agent]\nprovider = "b"\n'
+                 '[providers.a]\nbase_url = "https://a.example.com"\n'
+                 'api_key = "ka"\nmodels = ["ma"]\ndefault_model = "ma"\n'
+                 '[providers.b]\nbase_url = "https://b.example.com"\n'
+                 'api_key = "kb"\nmodels = ["mb"]\ndefault_model = "mb"\n',
+                 encoding="utf-8")
+    svc = HarnessService(work)
+    handle = svc.session.create(work)
+    try:
+        startup = svc.startup(handle)
+        assert startup.provider == "b", startup.provider
+        assert startup.model == "mb", startup.model
+    finally:
+        svc.session.close(handle)
+    print("✅ [agent] provider 配置链（Harness startup：provider=b / model=mb）")
+
+
+def test_consume_stream_closes_iterator_on_keyboard_interrupt():
+    """T5：consume_turn 在 KeyboardInterrupt 时显式 close 流（触发回合收口）。"""
+    from deeparche.product.cli.consume import consume_turn
+    from deeparche.product.cli.history import OutputHistory
+
+    closed: list[bool] = []
+
+    class FakeIter:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            raise KeyboardInterrupt
+
+        def close(self):
+            closed.append(True)
+
+    meta = consume_turn(FakeIter(), "x", verbose=False,
+                        history=OutputHistory())
+    assert meta["cancelled"] is True
+    assert closed == [True], "KeyboardInterrupt 必须显式 close 迭代器"
+    print("✅ CLI 弃流/取消显式 close（触达核心 turn finalizer）")
+
+
+def test_exit_saved_session_hint_only_when_durable():
+    """2026-12-09：退出“会话已保存”提示只在 Harness 目录已落盘时出现。
+
+    延迟物化后 pending 不在 `session.list`；退出提示必须由同一 helper 按
+    `control.sessions(view="all")` 判定（不得用 messages_log 伪造）：
+    pending/查询失败不打印，已落盘打印且只打印一次。
+    """
+    import io
+    import re
+    import shutil
+    import subprocess
+    from contextlib import redirect_stdout
+    from types import SimpleNamespace
+    from unittest import mock
+
+    from deeparche.core.environment import NO_WINDOW_FLAGS
+    from deeparche.product.cli import repl as repl_mod
+    from deeparche.product.cli import tasks as tasks_mod
+    from deeparche.product.cli.control import CliControl
+
+    class _FakeCtl:
+        def __init__(self, sid: str, rows: tuple = (), *,
+                     fail: bool = False):
+            self.session_id = sid
+            self._rows = tuple(rows)
+            self._fail = fail
+            self.close_calls = 0
+
+        def sessions(self, *, view: str = "all"):
+            assert view == "all"
+            if self._fail:
+                raise RuntimeError("catalog unavailable")
+            return self._rows
+
+        def close(self) -> None:
+            self.close_calls += 1
+            self.session_id = ""
+
+    def _capture(fn) -> str:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            fn()
+        return buf.getvalue()
+
+    # helper 分支矩阵：pending/查询失败不打印；已落盘打印一次。
+    assert "会话已保存" not in _capture(
+        lambda: tasks_mod._print_saved_session_if_durable(
+            _FakeCtl("s-pending")))
+    durable = _FakeCtl("s-dup", (SimpleNamespace(session_id="s-dup"),))
+    out_fake = _capture(
+        lambda: tasks_mod._print_saved_session_if_durable(durable))
+    assert out_fake.count("会话已保存") == 1 and "s-dup" in out_fake, out_fake
+    assert "会话已保存" not in _capture(
+        lambda: tasks_mod._print_saved_session_if_durable(
+            _FakeCtl("s-x", fail=True)))
+
+    toml = (
+        '[approval]\n'
+        'enabled = true\n'
+        '[snapshot]\n'
+        'enabled = false\n'
+        '[providers.fake]\n'
+        'name = "Fake"\n'
+        'base_url = "https://fake.local"\n'
+        'api_key = "k"\n'
+        'protocol = "compatible"\n'
+        'models = ["m"]\n'
+        'default_model = "m"\n'
+    )
+    child_env = {**os.environ, "PYTHONPATH": code_dir,
+                 "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+    work = tempfile.mkdtemp(prefix="cli_exit_hint_")
+
+    def _run_in(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-m", "deeparche.product.cli",
+             "--allow-workdir", work, *args],
+            cwd=work, env=child_env, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=180,
+            creationflags=NO_WINDOW_FLAGS)
+
+    try:
+        write_config(work, "deeparche.toml", toml, encoding="utf-8")
+        # 生命周期命令（/new）不物化 ⇒ 退出不打印“已保存”。
+        r_new = _run_in("--exec", "/new")
+        out_new = r_new.stdout + r_new.stderr
+        assert r_new.returncode == 0, (r_new.returncode, out_new[-500:])
+        assert "会话已保存" not in out_new, out_new[-500:]
+        # 非生命周期命令（/help）物化 ⇒ 打印且与目录 sid 一致，仅一次。
+        r_help = _run_in("--exec", "/help")
+        out_help = r_help.stdout + r_help.stderr
+        assert r_help.returncode == 0, (r_help.returncode, out_help[-500:])
+        found = re.search(r"会话已保存: ([0-9a-zA-Z]+)", out_help)
+        assert found, out_help[-800:]
+        sid_exec = found.group(1)
+        assert out_help.count("会话已保存") == 1, out_help[-800:]
+        dirs = sorted(p.name for p in
+                      (Path(work) / ".deeparche" / "sessions").iterdir()
+                      if p.is_dir() and not p.name.startswith("."))
+        assert dirs == [sid_exec], (dirs, out_help[-800:])
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+    work_turn = tempfile.mkdtemp(prefix="cli_exit_hint_turn_")
+    try:
+        write_config(work_turn, "deeparche.toml", toml, encoding="utf-8")
+
+        def _fake_stream(self, messages, tools=None, capabilities=None,
+                         response_format=None, *, reasoning=(), **kwargs):
+            yield {"type": "text", "delta": "回复"}
+            yield {"type": "done", "finish_reason": "stop"}
+
+        with mock.patch("deeparche.llm.adapter.ProtocolAdapter.chat_stream",
+                        _fake_stream):
+            # turn 物化后 repl 退出：打印 id，“再见”在后；二次收尾不重复。
+            ctl = CliControl(work_turn)
+            ctl.start()
+            sid_turn = ctl.session_id
+            assert sid_turn and tasks_mod._durable_session_id(ctl) == ""
+            list(ctl.turn_stream("你好"))
+            assert tasks_mod._durable_session_id(ctl) == sid_turn
+            out_turn = _capture(
+                lambda: repl_mod._shutdown_session(
+                    SimpleNamespace(control=ctl, work_dir=work_turn)))
+            assert out_turn.count("会话已保存") == 1, out_turn
+            assert f"会话已保存: {sid_turn}" in out_turn, out_turn
+            assert (out_turn.index("会话已保存")
+                    < out_turn.index("再见")), out_turn
+            out_twice = _capture(
+                lambda: repl_mod._shutdown_session(
+                    SimpleNamespace(control=ctl, work_dir=work_turn)))
+            assert "会话已保存" not in out_twice, out_twice
+
+            # task 清理：pending 不打印；已落盘打印一次。
+            ctl_pending = CliControl(work_turn)
+            ctl_pending.start()
+            out_pending = _capture(
+                lambda: tasks_mod._cleanup_task_env(
+                    SimpleNamespace(control=ctl_pending,
+                                    work_dir=work_turn)))
+            assert "会话已保存" not in out_pending, out_pending
+
+            ctl_durable = CliControl(work_turn)
+            ctl_durable.start()
+            list(ctl_durable.turn_stream("第二回合"))
+            sid_durable = ctl_durable.session_id
+            out_cleanup = _capture(
+                lambda: tasks_mod._cleanup_task_env(
+                    SimpleNamespace(control=ctl_durable,
+                                    work_dir=work_turn)))
+            assert out_cleanup.count("会话已保存") == 1, out_cleanup
+            assert f"会话已保存: {sid_durable}" in out_cleanup, out_cleanup
+    finally:
+        shutil.rmtree(work_turn, ignore_errors=True)
+    print("✅ 退出“会话已保存”仅在已落盘时打印（pending 不伪造；不重复）")
+
+
+def test_consume_turn_ignores_step_ready():
+    """G6：CLI 消费未知 step_ready 类型不崩溃（忽略，不影响正文/终态）。"""
+    import io
+    from contextlib import redirect_stdout
+    from types import SimpleNamespace
+
+    from deeparche.product.cli.consume import consume_turn
+    from deeparche.product.cli.history import OutputHistory
+
+    events = [
+        SimpleNamespace(
+            type="step_ready", usage=None, cost=None,
+            step_id="evt-1:0", step_index=0,
+            assistant_event_id="evt-1", turn_id=None,
+            delta="", extra={}),
+        SimpleNamespace(type="text", delta="ok", first_chunk=True, extra={}),
+        SimpleNamespace(type="done", content="ok", usage=None, extra={}),
+    ]
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        meta = consume_turn(
+            iter(events), "x", verbose=False,
+            history=OutputHistory(), display_mode="normal")
+    assert meta["text"] == "ok", meta
+    assert not meta["error"], meta
+    assert "step_ready" not in buf.getvalue(), buf.getvalue()
+    print("✅ CLI 忽略 step_ready（未知类型不崩溃；正文/终态不受影响）")
+
+
 if __name__ == "__main__":
     # cwd 隔离（**CLI 测试纪律**——见 MEMORY 与
     # `.tasks/EXPERIENCE/CLI交互测试的cwd陷阱-包目录污染-20261011.md`）：
@@ -2006,6 +3035,17 @@ if __name__ == "__main__":
         test_post_command_cost_per_turn_render,
         test_cost_rows_context_window_snapshots,
         test_cost_rows_after_from_events_frozen_step_usages,
+        test_cost_rows_rebuild_elapsed_from_event_not_usage_window,
+        test_cost_rows_elapsed_falls_back_to_generation_ms,
+        test_cost_rows_old_event_elapsed_not_fabricated,
+        test_turn_time_meta_live_resume_parity,
+        test_transcript_assistant_ts_prefers_completed_at_and_falls_back,
+        test_live_turn_time_lines_use_runtime_display_meta,
+        test_live_turn_frame_order_user_ts_sep_body_sep_footer_cost,
+        test_live_turn_no_blank_line_before_footer_with_trailing_newline,
+        test_live_turn_missing_ts_uses_placeholder_not_fake,
+        test_resume_turn_frame_order_user_ts_sep_body_sep_footer_cost,
+        test_resume_stopped_footer_not_success_and_missing_ts_placeholder,
         test_replay_history_passes_cost_rows,
         test_replay_history_command_visibility,
         test_post_command_cost_single_line_state,
@@ -2019,15 +3059,19 @@ if __name__ == "__main__":
         test_clipboard_missing_pil_warns_once,
         test_stdio_encoding_hardening,
         test_cli_agent_provider_config_default,
+        test_f1_local_help_details_repl_and_exec,
         test_p2_help_via_exec_three_face_source,
         test_s1_cli_local_timestamp_display,
         test_exit_cleanup_survives_keyboard_interrupt,
         test_notice_rendered_as_user_message,
-        test_agent_candidates_rescan_live,
+        test_agent_candidates_live_from_harness,
+        test_agent_candidates_cli_getter_real_harness,
         test_consume_stream_closes_iterator_on_keyboard_interrupt,
+        test_consume_turn_ignores_step_ready,
         test_cli_prompt_mode_flag_removed,
         test_media_missing_files_exit2,
         test_cli_exec_delayed_materialization,
+        test_exit_saved_session_hint_only_when_durable,
     ]
     failed = 0
     for fn in tests:

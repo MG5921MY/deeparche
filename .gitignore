@@ -47,6 +47,8 @@ build/
 # === 会话与历史（运行时数据）===
 .deeparche_history
 .deeparche/
+# 输入历史（workspace-scoped，JSONL；由 .deeparche/ 统一覆盖，显式声明语义）
+.deeparche/input_history
 sessions/
 
 # === 项目状态（.tasks 为项目记忆，提交保留；如不需版本管理请取消注释）===

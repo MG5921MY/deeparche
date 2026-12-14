@@ -532,19 +532,25 @@ class ProtocolAdapter:
     def chat_stream(self, messages: list[dict], tools: list[dict] | None = None,
                     capabilities: dict | None = None,
                     response_format: dict | None = None,
-                    *, reasoning=(), timeout: float | None = None):
+                    *, reasoning=(), timeout: float | None = None,
+                    max_retries: int | None = None):
         """流式对话（Phase 2：委托协议策略）。
 
         `timeout`（CMP-2B）：**本次请求**的供应商 inactivity 阈值（秒）。
-        非 None 时由协议层作为 SDK 的 per-request `timeout` 下发，并禁用
-        SDK 请求级重试（超时必须真正中止，而不是被 SDK 重试延长）。None =
-        旧行为（客户端级 timeout/retry 不变）。
+        非 None 时由协议层作为 SDK 的 per-request `timeout` 下发；默认同时
+        禁用 SDK 请求级重试（超时必须真正中止，而不是被 SDK 重试延长）。
+
+        `max_retries`（PLAN-000428 C1）：**本次请求的传输层重试覆盖**。
+        非 None 时以该值替代"timeout ⇒ 0"的默认，使带 inactivity timeout 的
+        侧调用（summarize）也能按配置重试无输出/网络失败。None = 旧行为。
         """
         extra = {}
         if reasoning:
             extra["reasoning"] = reasoning
         if timeout is not None:
             extra["timeout"] = float(timeout)
+        if max_retries is not None:
+            extra["max_retries"] = int(max_retries)
         if not extra:
             # 空旁路 = 旧行为（自定义/测试 Strategy 的 stream 无需新增参数）
             return self._strategy.stream(self, messages, tools, capabilities,
@@ -552,17 +558,23 @@ class ProtocolAdapter:
         return self._strategy.stream(self, messages, tools, capabilities,
                                      response_format, **extra)
 
-    def _stream_client(self, timeout: float | None) -> Any:
+    def _stream_client(self, timeout: float | None,
+                       max_retries: int | None = None) -> Any:
         """流式请求的 SDK 客户端（per-request inactivity timeout 单点）。
 
         SDK 的客户端 `max_retries` 会重试 APITimeoutError（连接建立/首包
-        等待超时）——侧调用要求“阈值处真正中止”，故非 None 时用
-        `with_options(max_retries=0)` 关闭请求级重试；timeout 本身作为
-        本次 create 的 `timeout` 参数（httpx read timeout 按每次 read 重置）。
+        等待超时）——侧调用默认要求"阈值处真正中止"，故 timeout 非 None 且
+        未显式给 `max_retries` 时用 `with_options(max_retries=0)` 关闭请求级
+        重试；timeout 本身作为本次 create 的 `timeout` 参数（httpx read
+        timeout 按每次 read 重置）。
+
+        `max_retries` 非 None（summarize 的 C1 契约）= 显式请求级重试覆盖：
+        按该值重试，每次尝试仍受同一 timeout 约束；供"无输出/网络失败"使用。
         """
         client = self._sdk()
-        if timeout is not None:
-            client = client.with_options(max_retries=0)
+        if timeout is not None or max_retries is not None:
+            retries = max_retries if max_retries is not None else 0
+            client = client.with_options(max_retries=int(retries))
         return client
 
 

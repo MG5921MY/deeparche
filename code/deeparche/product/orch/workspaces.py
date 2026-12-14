@@ -62,7 +62,7 @@ def normalize_path(path: str | os.PathLike[str]) -> str:
         return str(path)
 
 
-def _path_key(path: str) -> str:
+def path_key(path: str) -> str:
     return path.casefold() if os.name == "nt" else path
 
 
@@ -140,7 +140,7 @@ def _layer_entries(toml_path: Path | None) -> dict[str, dict]:
         except (OSError, ValueError):
             norm = str(decl)
         rec = dict(fields) if isinstance(fields, dict) else {}
-        out[_path_key(norm)] = {"path": norm, "fields": rec}
+        out[path_key(norm)] = {"path": norm, "fields": rec}
     return out
 
 
@@ -217,9 +217,9 @@ def resolve_workspace(ref: str, entries: list[WorkspaceEntry]) -> WorkspaceEntry
         norm = os.path.realpath(ref)
     except (OSError, ValueError):
         norm = str(ref)
-    key = _path_key(norm)
+    key = path_key(norm)
     for e in entries:
-        if _path_key(e.path) == key:
+        if path_key(e.path) == key:
             return e
     return resolve_workspace_alias_or_name(ref, entries)
 
@@ -233,9 +233,9 @@ def match_workspace(path: str | os.PathLike[str],
     自声明）。返回值第二项保留为“是否精确命中”，当前只可能为 True/False。
     """
     target = normalize_path(path)
-    tkey = _path_key(target)
+    tkey = path_key(target)
     for e in entries_for(target, include_user=include_user):
-        if _path_key(e.path) == tkey:
+        if path_key(e.path) == tkey:
             return e, True
     return None, False
 
@@ -296,9 +296,9 @@ def resolve_workspace_ref(ref: str, *, work_dir: str) -> WorkspaceEntry | None:
         ref if os.path.isabs(str(ref or "").strip())
         else os.path.join(str(work_dir or os.getcwd()), str(ref or "").strip()))
     entries = entries_for(str(work_dir or os.getcwd()))
-    ckey = _path_key(candidate)
+    ckey = path_key(candidate)
     for entry in entries:
-        if _path_key(entry.path) == ckey:
+        if path_key(entry.path) == ckey:
             return entry
     return resolve_workspace_alias_or_name(ref, entries)
 
@@ -310,7 +310,7 @@ def set_alias(path: str, alias: str, *, work_dir: str | None = None) -> Workspac
     from deeparche.product.orch.config import local_config_path
     norm = normalize_path(path)
     entries = entries_for(str(work_dir or os.getcwd()))
-    entry = next((e for e in entries if _path_key(e.path) == _path_key(norm)), None)
+    entry = next((e for e in entries if path_key(e.path) == path_key(norm)), None)
     source = entry.source if entry is not None else "user"
     if source == "local":
         target = local_config_path(str(work_dir or os.getcwd()))
@@ -337,11 +337,11 @@ def remove_workspace(path: str) -> dict:
     from deeparche.product.orch.config_write import remove_toml_section
     norm = normalize_path(path)
     others = [e for e in entries_for(norm)
-              if e.source != "user" and _path_key(e.path) == _path_key(norm)]
+              if e.source != "user" and path_key(e.path) == path_key(norm)]
     target = user_toml_path()
     user_declared = (
         target is not None and
-        _path_key(norm) in _layer_entries(Path(target)))
+        path_key(norm) in _layer_entries(Path(target)))
     if not user_declared:
         layer = others[0].source if others else ""
         src_file = ""

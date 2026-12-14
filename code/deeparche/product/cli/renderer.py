@@ -388,7 +388,8 @@ class DisplayRenderer:
 
     # ---- 工具结果 ----
 
-    def tool_result(self, name: str, result: str, status: str = "ok", elapsed: float = 0.0,
+    def tool_result(self, name: str, result: str, status: str = "ok",
+                    duration_ms: int | None = None,
                     error_code: str = "") -> None:
         """工具结果显示（实时 + 历史共享）。
 
@@ -396,25 +397,27 @@ class DisplayRenderer:
             name: 工具名称
             result: 工具结果
             status: 状态
-            elapsed: 耗时
+            duration_ms: 统一 execution 耗时毫秒（AgentLoop 测量；None =
+                未实际执行——不显示）
             error_code: 结构化错误码（2026-08-14 dsh 借鉴 ①——非空时
                 以 dim 标签显示；机器路由/审计另有落库旁路）
         """
         color = GREEN if status == "ok" else RED
         label = "ok" if status == "ok" else "fail"
         lines = result.splitlines()
-        elapsed_str = f" {elapsed:.1f}s" if elapsed > 0 else ""
+        duration_str = (f" {duration_ms}ms"
+                        if isinstance(duration_ms, int) else "")
         code_str = f"{DIM} [{error_code}]{RESET}" if error_code else ""
         # 2026-11-13（OUT-000233 T3 / DEC-000056）：append-only CLI 不重排
         # 事件，结果行补工具名——《调用列表 + 结果列表》可按名字关联。
         name_str = f"{name} | " if name else ""
 
-        sys.stdout.write(f"{color}  └ {name_str}{label}{RESET} | {len(lines)} lines{DIM}{elapsed_str}{RESET}{code_str}\n")
+        sys.stdout.write(f"{color}  └ {name_str}{label}{RESET} | {len(lines)} lines{DIM}{duration_str}{RESET}{code_str}\n")
         self._preview_lines(lines)
 
         if self.history:
             self._record("tool_result", result, name=name, status=status,
-                         elapsed=elapsed, error_code=error_code)
+                         duration_ms=duration_ms, error_code=error_code)
 
     # ---- 辅助方法 ----
 

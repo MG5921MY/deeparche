@@ -42,7 +42,7 @@ from deeparche.orch.transcript import (  # noqa: E402
 from deeparche.product.orch.actions.base import (  # noqa: E402
     CommandContext, save_session)
 from deeparche.product.orch.actions.revert import (  # noqa: E402
-    cmd_revert)
+    cmd_sessions_revert)
 from deeparche.product.orch.revert import (  # noqa: E402
     TimelineIndex, record_turn_snapshot, undo_head)
 from deeparche.tests.support.context_fixture import prompt_spec_dict  # noqa: E402
@@ -281,7 +281,7 @@ def test_revert_to_prior_window_branch_bytes_and_messages():
     n = 10
     target, _head = _expected_target(full, n)
     with _no_load_events():
-        cmd_revert(ctx, f"both {n}")
+        cmd_sessions_revert(ctx, f"both turn {n}")
     branch_summaries = [e.payload.get("summary")
                         for e in ctx.context.events
                         if e.kind == "sys_compaction"]
@@ -313,7 +313,7 @@ def test_revert_without_prior_window_full_branch():
     loaded = store.load_window_at("s1", _seq_of(full, target))
     assert loaded is not None and loaded["branch_full"] is True
     with _no_load_events():
-        cmd_revert(ctx, "both 15")
+        cmd_sessions_revert(ctx, "both turn 15")
     assert not [e for e in ctx.context.events
                 if e.kind == "sys_compaction"], "全量分支不得含目标后压缩"
     expected = ContextManager.from_events("SYS", full)
@@ -332,7 +332,7 @@ def test_revert_in_current_window_uses_in_place():
     ctx, journal, _out = _open_command_ctx(store, golden)
     original = ctx.context
     target, _head = _expected_target(full, 1)
-    cmd_revert(ctx, "both 1")
+    cmd_sessions_revert(ctx, "both turn 1")
     assert ctx.context is original, "窗口内目标不得重建 Context"
     expected = ContextManager.from_events("SYS", full)
     expected.apply_revert(target)
@@ -350,12 +350,12 @@ def test_revert_undo_branch_and_messages():
     golden = _build_session(store)
     full = golden["events"]
     ctx, journal, _out = _open_command_ctx(store, golden)
-    cmd_revert(ctx, "both 10")          # 目标在 comp1 窗口（分支）
+    cmd_sessions_revert(ctx, "both turn 10")          # 目标在 comp1 窗口（分支）
     head, head_seq = undo_head(ctx.session.checkpoint, 1)
     assert head == ctx.session.checkpoint["revert_stack"][-1][
         "branch_head_event_id"]
     with _no_load_events():
-        cmd_revert(ctx, "undo 1")
+        cmd_sessions_revert(ctx, "undo 1")
     expected = ContextManager.from_events("SYS", full)
     expected.apply_revert(head)
     assert _canon(ctx.context.build_messages(mark_sent=False)) == _canon(
@@ -390,7 +390,7 @@ def test_revert_in_window_save_resume_durable_branch():
     ctx, journal, _out = _open_command_ctx(store, golden)
     target, _head = _expected_target(full, 1)
     with _no_load_events():
-        cmd_revert(ctx, "both 1")
+        cmd_sessions_revert(ctx, "both turn 1")
         ctx.context.flush_event_journal()
         branches = _branch_events(journal)
         assert len(branches) == 1, branches
@@ -427,7 +427,7 @@ def test_cross_window_revert_save_resume_durable_branch():
     ctx, journal, _out = _open_command_ctx(store, golden)
     target, _head = _expected_target(full, 10)
     with _no_load_events():
-        cmd_revert(ctx, "both 10")
+        cmd_sessions_revert(ctx, "both turn 10")
         ctx.context.flush_event_journal()
         journal.close()
         loaded, resumed, _loop = _restart(store)
@@ -456,10 +456,10 @@ def test_revert_undo_save_resume_durable_branch():
     golden = _build_session(store)
     full = golden["events"]
     ctx, journal, _out = _open_command_ctx(store, golden)
-    cmd_revert(ctx, "both 10")
+    cmd_sessions_revert(ctx, "both turn 10")
     head, _head_seq = undo_head(ctx.session.checkpoint, 1)
     with _no_load_events():
-        cmd_revert(ctx, "undo 1")
+        cmd_sessions_revert(ctx, "undo 1")
         ctx.context.flush_event_journal()
         branches = _branch_events(journal)
         assert branches and branches[-1]["payload"]["reason"] == "undo"
@@ -483,7 +483,7 @@ def test_branch_new_turn_survives_resume():
     full = golden["events"]
     ctx, journal, _out = _open_command_ctx(store, golden)
     _target, _head = _expected_target(full, 10)
-    cmd_revert(ctx, "both 10")
+    cmd_sessions_revert(ctx, "both turn 10")
     ctx.context.add_user("branch-new-user")
     ctx.context.add_assistant(Turn(
         role="assistant", parts=[Part(type="text", text="branch-new-assistant")]))
@@ -513,7 +513,7 @@ def test_branch_persistent_survives_resume():
     ctx, journal, _out = _open_command_ctx(store, golden)
     ctx.context.inject_persistent("PERSIST-RULES")
     _target, _head = _expected_target(full, 10)
-    cmd_revert(ctx, "both 10")
+    cmd_sessions_revert(ctx, "both turn 10")
     assert [p["text"] for p in ctx.context.list_persistent()] == [
         "PERSIST-RULES"], "分支不得丢失 persistent"
     ctx.context.add_user("after-persist")
@@ -547,7 +547,7 @@ def test_full_branch_without_prior_window_save_resume():
     ctx, journal, _out = _open_command_ctx(store, golden)
     target, _head = _expected_target(full, 15)
     with _no_load_events():
-        cmd_revert(ctx, "both 15")
+        cmd_sessions_revert(ctx, "both turn 15")
         ctx.context.flush_event_journal()
         journal.close()
         loaded, resumed, _loop = _restart(store)
@@ -614,7 +614,7 @@ def test_unbounded_branch_save_resume():
     cmd_ctx.emit = lambda text, level="info": None
     target, _head = _expected_target(full, 2)
     with _no_load_events():
-        cmd_revert(cmd_ctx, "both 2")
+        cmd_sessions_revert(cmd_ctx, "both turn 2")
         assert _branch_events(wjournal)
         wjournal.close()
         loaded2, resumed, _loop = _restart(store)
@@ -634,7 +634,7 @@ def test_branch_then_new_window_resumes_via_window():
     golden = _build_session(store)
     full = golden["events"]
     ctx, journal, _out = _open_command_ctx(store, golden)
-    cmd_revert(ctx, "both 10")
+    cmd_sessions_revert(ctx, "both turn 10")
     ctx.context.add_user("post-branch")
     post_user_id = str(ctx.context.turns[-1].event_id)
     ctx.context.add_assistant(Turn(
@@ -746,9 +746,9 @@ def test_revert_file_snapshot_across_window():
     cmd_ctx.emit = lambda text, level="info": None
     target, _head = _expected_target(full, 4)   # a3（comp 之前）
     with _no_load_events():
-        cmd_revert(cmd_ctx, "both 4")
+        cmd_sessions_revert(cmd_ctx, "both turn 4")
     assert open(os.path.join(work, "out.txt"), encoding="utf-8").read() == "v3"
-    cmd_revert(cmd_ctx, "undo 4")
+    cmd_sessions_revert(cmd_ctx, "undo 4")
     assert open(os.path.join(work, "out.txt"), encoding="utf-8").read() == "v7"
 
     # files-only + undo：文件来回，**上下文/窗口/分支零改动**（scope-aware）
@@ -756,12 +756,12 @@ def test_revert_file_snapshot_across_window():
     window_before = wctx.context_window
     messages_before = _canon(wctx.build_messages(mark_sent=False))
     with _no_load_events():
-        cmd_revert(cmd_ctx, "files 1")
+        cmd_sessions_revert(cmd_ctx, "files turn 1")
     assert open(os.path.join(work, "out.txt"), encoding="utf-8").read() == "v6"
     assert wctx.context_window is window_before, "files-only 不得换 window"
     assert _canon(wctx.build_messages(mark_sent=False)) == messages_before
     with _no_load_events():
-        cmd_revert(cmd_ctx, "undo 1")
+        cmd_sessions_revert(cmd_ctx, "undo 1")
     assert open(os.path.join(work, "out.txt"), encoding="utf-8").read() == "v7"
     assert len(_branch_events(wjournal)) == branch_before, \
         "files-only undo 不得写 sys_branch"
@@ -833,7 +833,7 @@ def test_revert_no_snapshot_uses_journal_page_segment():
     cmd_ctx._confirm_impl = lambda prompt, command, args: True
     cmd_ctx.emit = lambda text, level="info": None
     with _no_load_events():
-        cmd_revert(cmd_ctx, "both 1")
+        cmd_sessions_revert(cmd_ctx, "both turn 1")
     assert not os.path.exists(os.path.join(work, "out2.txt"))
     assert os.path.exists(os.path.join(work, "out1.txt"))
     wjournal.close()

@@ -131,7 +131,9 @@ def test_pending_manage_and_start_audit():
     # a（hold）完成；b（second-edited）仍在队（FIFO——process_until 只跑到 a）
     assert q.in_flight is None and q.depth == 1
     assert q.list_pending()[0]["text"] == "second-edited"
-    assert q.process_next() and q.depth == 0
+    # user_text 编辑必须真正作用于既有 handler（task 与 text 同步）
+    assert q.process_until(b.item_id, timeout=2) == "second-edited"
+    assert q.depth == 0
     # set_event_sink：替换后新事件进新 sink
     newer: list[str] = []
     q.set_event_sink(lambda e, d: newer.append(e))
@@ -175,6 +177,57 @@ def test_user_text_enqueue_ts_contract():
     assert starts[1].get("ts") == fixed, starts
     # 消费后 payload 全量到达 handler（ts 随消息透传——finalize 不再改写）
     print("✅ user_text 入队 ts 契约（ISO-Z 单源 / 已有不覆盖 / command 不注入 / start 审计带 ts）")
+
+
+def test_atomic_claim_head_and_process_item():
+    """PLAN-000416 §12 R4：原子认领（队首校验 + 置 in_flight 同一锁）——
+    非队首/在途不消费任何条目；process_item 只消费目标；ts 真实。"""
+    seen: list[str] = []
+    q, _ = _q(user_text=lambda p: seen.append(p["task"]) or p["task"],
+              command=lambda p: True)
+    a = q.enqueue(KIND_USER_TEXT, {"task": "first"}, source="cli")
+    b = q.enqueue(KIND_USER_TEXT, {"task": "second"}, source="cli")
+    assert a.accepted and b.accepted
+    assert q.list_pending()[0]["ts"] == a.ts, q.list_pending()
+
+    # 非队首：结构化 not_head；pending 原状、无消费
+    claim = q.claim_head(b.item_id)
+    assert not claim.accepted and claim.reason == "not_head", claim
+    assert [row["item_id"] for row in q.list_pending()] == [
+        a.item_id, b.item_id]
+    assert q.in_flight is None and seen == []
+
+    # 队首：同一锁弹出并置 in_flight；ts 来自条目本体（非空）
+    claim = q.claim_head(a.item_id)
+    assert claim.accepted and claim.item_id == a.item_id
+    assert claim.ts and claim.ts == a.ts
+    assert q.in_flight == a.item_id
+    assert q.in_flight_item["ts"] == a.ts
+    assert q.depth == 1
+    assert q.update_text(a.item_id, "nope") is False
+    assert q.remove(a.item_id) is False
+
+    # 在途时再次认领（哪怕队首已变）→ 结构化 not_ready；不消费其他条目
+    again = q.claim_head(b.item_id)
+    assert not again.accepted and again.reason == "in_flight", again
+    assert seen == []
+
+    # 完成认领条目；其他 pending 不被带动
+    assert q.process_claimed(claim) == "first"
+    assert seen == ["first"]
+    assert q.in_flight is None and q.depth == 1
+
+    # process_item：原子认领 + 执行（指定条目；ts 透出）
+    out = q.process_item(b.item_id)
+    assert out.accepted and out.error == "" and out.result == "second", out
+    assert out.ts == b.ts
+    assert seen == ["first", "second"] and q.depth == 0
+
+    # 不存在：missing（结构化；不消费）
+    missing = q.process_item("in-404")
+    assert not missing.accepted and missing.reason == "missing", missing
+    print("✅ 原子 claim/process_item（队首校验+in_flight 同锁；"
+          "不消费非目标；ts 真实）")
 
 
 def test_depth_limit_reject():
@@ -272,10 +325,10 @@ def test_runtime_integration_with_queue():
         with test_product_api._isolated_user_config():
             rt = ProductRuntime(provider="fake", api_key="k", work_dir=str(work),
                                 sandbox_mode="passthrough", load_env=False)
-            r = rt.run("你好", on_confirm=lambda *a: "deny")
+            r = rt.run("你好", on_approval=lambda info: "deny")
             assert r is not None and rt.last_content
             assert rt.input_queue.depth == 0 and rt.input_queue.in_flight is None
-            events = list(rt.stream("继续", on_confirm=lambda *a: "deny"))
+            events = list(rt.stream("继续", on_approval=lambda info: "deny"))
             assert any(e.type == "done" for e in events)
             assert rt.input_queue.depth == 0
             # 显式入队面（source 必填）
@@ -402,6 +455,7 @@ if __name__ == "__main__":
         test_queue_unit_semantics,
         test_pending_manage_and_start_audit,
         test_user_text_enqueue_ts_contract,
+        test_atomic_claim_head_and_process_item,
     test_depth_limit_reject,
         test_two_sources_alternating_fifo,
         test_concurrent_two_writers,

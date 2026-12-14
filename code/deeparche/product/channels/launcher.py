@@ -1,9 +1,11 @@
 """薄渠道 Launcher：只做发现后的工厂激活与 Display 生命周期。
 
-职责边界：
+职责边界（E5 / DEC-000126 D4、DEC-000127 N2）：
 - 只 import `entry` factory（activate 时），不代理业务 API；
-- 只传递公共 API handle/config/capabilities；
-- 只 start/stop Display，不创建/关闭 ProductRuntime；
+- 只传递 harness 公共面（`HarnessService`）与 process 初始化的
+  `SessionHandle`；不持有/不暴露 `ProductRuntime`；
+- 只 start/stop Display，不创建/关闭 runtime，不安装/卸载 channel tools
+  （工具生命周期归 `product.process`）；
 - 不实现 session/queue/approval/event/tool 业务。
 """
 
@@ -11,10 +13,13 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import os
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
+
+from deeparche.product.orch.config import channel_config_dir
 
 from .contract import (
     APPROVAL_PRESENTERS,
@@ -31,16 +36,27 @@ class ChannelLaunchError(RuntimeError):
 
 @dataclass(frozen=True)
 class ChannelContext:
-    """传给 Display 的公共上下文（API handle 原样传递）。
+    """传给 Display 的公共上下文（harness 公共面 + 会话句柄）。
+
+    `harness` 是 `product.harness.HarnessService` 公共面；`session` 是
+    process 在启动阶段取得的 `SessionHandle`。渠道的 turn/command/event/
+    approval 能力一律经这两者使用，不直接持有 `ProductRuntime`。
+
+    `config` 是激活方**显式传入**的 dict（Launcher 不读文件/不注入）；
+    `config_dir` 是激活时计算的渠道私有配置目录快照（DEC-000137）：
+    平台只提供路径，渠道自行管理该目录下的文件/子目录/格式——不自动
+    loader、不自动创建、不读取/解析任何配置内容。
 
     `approval_presenter` / `approval_policy` / `can_decide` 只是**传递声明**：
     Launcher 不决定审批、不解析 auto、不创建 pending。
     """
 
-    api: Any
+    harness: Any
+    session: Any
     config: dict
     capabilities: ChannelCapabilities
     descriptor: ChannelDescriptor
+    config_dir: Path
     approval_policy: dict | str | None = field(default_factory=dict)
     approval_presenter: str = "local"
     can_decide: bool = True
@@ -56,19 +72,19 @@ class Display(Protocol):
 
 
 class ChannelLauncher:
-    """发现后的薄启动器：factory -> Display -> start/stop。"""
+    """发现后的薄启动器：factory -> Display -> start/stop（不碰 runtime）。"""
 
-    def __init__(self, api: Any, registry: ChannelRegistry | None = None) -> None:
-        self.api = api
+    def __init__(self, harness: Any, registry: ChannelRegistry | None = None) -> None:
+        self.harness = harness
         self.registry = registry
         self._active: dict[str, Any] = {}
-        self._installed_tools: set[str] = set()
 
     def activate(self, descriptor: ChannelDescriptor | ChannelSpec | str,
                  config: dict | None = None,
                  approval_policy: dict | str | None = None,
                  approval_presenter: str = "local",
-                 can_decide: bool = True) -> Any:
+                 can_decide: bool = True, *,
+                 session: Any) -> Any:
         desc = self._resolve(descriptor)
         if not desc.enabled:
             raise ChannelLaunchError(f"渠道已禁用（enabled=false）: {desc.name!r}")
@@ -102,15 +118,19 @@ class ChannelLauncher:
                     f"渠道 entry 文件越界（必须位于渠道包内）: {module_name!r}"
                     f"（base={base}）") from exc
 
-        installed = self._install_tools(desc, config)
+        config_dir = channel_config_dir(
+            desc.name, work_dir=self._config_work_dir())
+
         display = None
         try:
             factory = self._load_factory(desc, module_name, factory_name)
             context = ChannelContext(
-                api=self.api,
+                harness=self.harness,
+                session=session,
                 config=dict(config or {}),
                 capabilities=desc.capabilities,
                 descriptor=desc,
+                config_dir=config_dir,
                 approval_policy=({} if approval_policy is None else
                                  (dict(approval_policy)
                                   if isinstance(approval_policy, dict)
@@ -120,14 +140,12 @@ class ChannelLauncher:
             )
             display = factory(context)
         except Exception as exc:  # noqa: BLE001
-            self._rollback_tools(desc, installed)
             raise ChannelLaunchError(
                 f"渠道工厂失败 {desc.name!r}（{desc.entry}）: "
                 f"{type(exc).__name__}: {exc}") from exc
 
         if display is None or not callable(getattr(display, "start", None)) \
                 or not callable(getattr(display, "stop", None)):
-            self._rollback_tools(desc, installed)
             raise ChannelLaunchError(
                 f"渠道工厂返回值不是 Display（需要 start/stop）: {desc.name!r}")
 
@@ -138,49 +156,15 @@ class ChannelLauncher:
                 display.stop()
             except Exception:  # noqa: BLE001
                 pass
-            self._rollback_tools(desc, installed)
             raise ChannelLaunchError(
                 f"Display 启动失败 {desc.name!r}: "
                 f"{type(exc).__name__}: {exc}") from exc
 
         self._active[desc.name] = display
-        if installed:
-            self._installed_tools.add(desc.name)
         return display
 
-    def _install_tools(self, desc: ChannelDescriptor,
-                       config: dict | None) -> bool:
-        """渠道工具装载（无 tools 跳过；有 tools 但 API 不支持 fail-visible）。"""
-        if not desc.tools:
-            return False
-        install = getattr(self.api, "install_channel_tools", None)
-        if not callable(install):
-            raise ChannelLaunchError(
-                f"渠道 {desc.name!r} 声明了 tools，但 API 不支持"
-                f" install_channel_tools")
-        try:
-            root = desc.tools_root
-        except ValueError as exc:
-            raise ChannelLaunchError(
-                f"渠道 {desc.name!r} tools 配置非法: {exc}") from exc
-        try:
-            install(desc.name, root, config)
-        except Exception as exc:  # noqa: BLE001
-            raise ChannelLaunchError(
-                f"渠道 {desc.name!r} 工具装载失败: "
-                f"{type(exc).__name__}: {exc}") from exc
-        return True
-
-    def _rollback_tools(self, desc: ChannelDescriptor, installed: bool) -> None:
-        if not installed:
-            return
-        try:
-            self.api.uninstall_channel_tools(desc.name)
-        except Exception:  # noqa: BLE001
-            pass
-
     def stop(self, display: Any) -> None:
-        """停止 Display 并卸载激活期渠道工具；不关闭 ProductRuntime。"""
+        """停止 Display（runtime/tools 生命周期归 product.process）。"""
         if display is None:
             return
         name = next((n for n, active in self._active.items()
@@ -188,15 +172,8 @@ class ChannelLauncher:
         try:
             display.stop()
         finally:
-            try:
-                if name is not None and name in self._installed_tools:
-                    try:
-                        self.api.uninstall_channel_tools(name)
-                    finally:
-                        self._installed_tools.discard(name)
-            finally:
-                if name is not None:
-                    self._active.pop(name, None)
+            if name is not None:
+                self._active.pop(name, None)
 
     def stop_all(self) -> None:
         for display in list(self._active.values()):
@@ -204,6 +181,18 @@ class ChannelLauncher:
 
     def active(self) -> dict[str, Any]:
         return dict(self._active)
+
+    def _config_work_dir(self) -> str:
+        """配置来源判定工作区：`harness.work_dir`；缺失/非法退 cwd。
+
+        合法 = 非空字符串（`HarnessService` 构造时已归一化为绝对路径）。
+        `None` / 空串 / 非字符串不做强转或猜测——明确退到当前进程 cwd；
+        路径本身仍由 `channel_config_dir` 按 `source_dir` 单源派生。
+        """
+        work_dir = getattr(self.harness, "work_dir", None)
+        if isinstance(work_dir, str) and work_dir.strip():
+            return work_dir
+        return os.getcwd()
 
     def _load_factory(self, desc: ChannelDescriptor, module_name: str,
                       factory_name: str) -> Any:

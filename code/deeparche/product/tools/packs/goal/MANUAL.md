@@ -5,7 +5,7 @@
 **带预算与硬闸门的目标态**：把"我要把这个做完"写成一条**状态**（不是自由文本），
 并给这条状态加**预算**与**硬闸门**——避免"启动目标后无法关闭/暂停导致成本爆炸"。
 
-- **状态落盘（会话级）**：`<sessions_dir>/<session_id>.state/goal.json`——由 `product/orch/session_store.py` 的旁路产物名册整体携带（`/sessions resume` 恢复 · `/fork` 复制 · `/sessions delete` 一并清除）；旧工作区级落点 `<work_dir>/.deeparche/goal.json` **已废弃**（R4 裁定）；
+- **状态落盘（会话级）**：`<sessions_dir>/<session_id>.state/goal.json`——由 `product/orch/session_store.py` 的旁路产物名册整体携带（`/sessions resume` 恢复 · `/sessions fork` 复制 · `/sessions delete` 一并清除）；旧工作区级落点 `<work_dir>/.deeparche/goal.json` **已废弃**（R4 裁定）；
 - **三条硬闸门**（越界即**自动暂停**，不依赖调用方自觉）：
   1. 轮次上限（`max_rounds`）；2. 成本上限（`max_cost`）；3. 连续无进展（`max_no_progress`）；
 - **同一时刻仅 1 个活跃目标**（多目标并行会把预算摊薄）；
@@ -40,7 +40,7 @@
 
 | 维度 | `goal`（本 pack） | `todo`（会话清单） |
 |---|---|---|
-| 时间尺度 | **中长**（跨回合；随会话落盘 `goal.json`——`/sessions resume` 恢复、`/fork` 复制、`/new` 无） | 短期（会话内） |
+| 时间尺度 | **中长**（跨回合；随会话落盘 `goal.json`——`/sessions resume` 恢复、`/sessions fork` 复制、`/new` 无） | 短期（会话内） |
 | 谁定 | **用户**（正文与预算；可锁定） | 模型自管（展示即用） |
 | 治理 | 三硬闸门 + 唤醒记账 | 无 |
 | 回答的问题 | "**为什么继续**"（方向 + 成本边界） | "继续时**做什么**"（执行清单） |

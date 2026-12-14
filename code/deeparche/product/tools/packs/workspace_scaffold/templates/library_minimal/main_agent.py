@@ -14,13 +14,14 @@ from pathlib import Path
 APP = Path(__file__).resolve().parent
 
 
-def _auto_approve(tool_name: str, args_display: str, risk: str,
-                  reason: str, model_reason: str) -> str:
-    """审批回调——**五参契约**（`deeparche/product/api/runtime.py`）。
+def _auto_approve(info) -> str:
+    """审批回调——**单参 `ApprovalInfo` 契约**（DEC-000126 D2）。
 
-    参数：工具名 · 参数展示串 · 风险行 · 系统判定原因 · 模型简述。
+    参数：`ApprovalInfo`（身份 request_id/session_id/call_id/args_hash/source +
+    展示 tool_name/args_display/risk_line/model_reason/system_reason/status）。
     返回：`"approve"` / `"deny"` / `"remember"`（其它值按 deny 处理）。
-    本骨架演示一律放行；生产里应按 risk/reason 决策（或交给上层展示层询问用户）。
+    本骨架演示一律放行；生产里应按 risk/system_reason 决策（或交给上层
+    展示层询问用户）。
     """
     return "approve"
 
@@ -37,7 +38,7 @@ def main() -> int:
               "填入 DEEPSEEK_API_KEY 后重试")
         return 2
     try:
-        result = rt.run(task, on_confirm=_auto_approve)
+        result = rt.run(task, on_approval=_auto_approve)
         print(result.final_content or "(无正文)")
         print(f"\n[成本] {rt.cost_summary()}")
     finally:

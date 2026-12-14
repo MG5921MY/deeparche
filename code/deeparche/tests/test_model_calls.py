@@ -93,6 +93,56 @@ def _fake_adapter(text: str = "", *, exc: Exception | None = None):
         os.environ.pop("MC_FAKE_KEY", None)
 
 
+class _ScriptedAdapter:
+    """按脚本依次返回文本的假适配器（记录每次请求的 messages/tools）。"""
+
+    model = "fake-model"
+    base_url = "https://fake.invalid/v1"
+    api_key = "k"
+    thinking = None
+    timeout = 120.0
+    max_retries = 3
+    append_suffix = True
+    headers: dict = {}
+    prompt_cache = None
+    _client = None
+
+    def __init__(self, outputs: list, calls: list):
+        # 共享调用方列表：同一 Context 内服务可能为每次 invoke 新建 adapter，
+        # 脚本必须按调用顺序连续消费（不各自复制成第一项）。
+        self._outputs = outputs
+        self._calls = calls
+
+    def chat(self, messages, tools=None, capabilities=None, format=None):
+        raise AssertionError("侧调用走流式（chat 不应被调用）")
+
+    def chat_stream(self, messages, tools=None, capabilities=None, format=None,
+                    **kwargs):
+        self._calls.append({"messages": messages, "tools": tools,
+                            "kwargs": kwargs})
+        text = self._outputs.pop(0) if self._outputs else ""
+        if isinstance(text, Exception):
+            raise text
+        if text:
+            yield {"type": "text", "delta": text}
+        yield {"type": "done", "usage": None, "finish_reason": "stop"}
+
+
+@contextlib.contextmanager
+def _scripted_adapter(outputs: list):
+    """脚本化假适配器（不发真实请求）；yield 已发生的请求记录列表。"""
+    import deeparche.orch.providers as providers_mod
+    real = providers_mod.build_adapter
+    calls: list = []
+    providers_mod.build_adapter = lambda **k: _ScriptedAdapter(outputs, calls)
+    os.environ["MC_FAKE_KEY"] = "k"
+    try:
+        yield calls
+    finally:
+        providers_mod.build_adapter = real
+        os.environ.pop("MC_FAKE_KEY", None)
+
+
 @contextlib.contextmanager
 def _isolated_user_config():
     """单源：`_test_bootstrap.scoped_user_config`（前缀仅诊断）。"""
@@ -159,11 +209,22 @@ def test_kind_semantics_and_spec_contract():
     assert specs["title"].kind == "assistive" and specs["title"].fallback == ""
     assert specs["summarize"].kind == "assistive"
     assert specs["title"].audit_source == "", "命名不落审批审计"
-    # S3 已接线：summarize 契约（默认开/JSON 必填键/输入映射/预算与超时）
+    # title/reviewer 的 JSON 契约不变（PLAN-000428 C1）
+    assert specs["reviewer"].output_mode == "json"
+    assert specs["title"].output_mode == "json"
+    assert specs["title"].output_schema.get("required") == ["title"]
+    # S3 已接线：summarize 契约（默认开/text 输出/隔离请求/输入映射）
     sm = specs["summarize"]
     assert sm.enabled_default is True, "S3：summarize 默认开（可显式关闭）"
-    assert sm.output_schema.get("required") == ["summary"], sm.output_schema
+    assert sm.output_mode == "text", "C1：摘要直接消费文本（不 parse JSON）"
+    assert sm.output_schema == {}, "C1：text 模式不再声明 JSON 必填键"
+    assert sm.session_prefixed is False, "C1：摘要为隔离请求（无会话前缀）"
     assert set(sm.input_fields()) == {"turns", "guidance"}, sm.input_map
+    assert sm.max_retries == 3, "transport 默认重试保留 3（0 = 不重试）"
+    assert sm.retry_transport is True, \
+        "C1：summarize 必须把 max_retries 下发给传输层"
+    assert specs["title"].retry_transport is False
+    assert specs["reviewer"].retry_transport is False
     # ⚠ 2026-10-16：**不再有魔法预算**。原 `timeout_s=90.0 / max_tokens=1024`
     # 是无官方背书的常量（本项目审计把这类列为 P1——见
     # .tasks/PLAN/审计-双轨与无背书回退-20260913.md）。现在缺省 = `None` =
@@ -352,7 +413,7 @@ def test_explicit_overrides_win():
 
 
 def test_affinity_header_and_body():
-    """title 隔离 key / summarize 主 key；headers + request_extensions 同源渲染。"""
+    """title 隔离 key / summarize 隔离 key；headers + request_extensions 同源渲染。"""
     work = _workdir(model_calls=(
         '\n[providers.fake.headers]\n'
         '"x-opencode-session" = "{affinity_key}"\n'
@@ -390,17 +451,18 @@ def test_affinity_header_and_body():
         sspec = svc.spec("summarize")
         scfg = svc.call_config("summarize")
         stargets = svc._resolve_targets(sspec, scfg)
-        skey = svc._affinity_key(sspec, True)
-        assert skey == "s-1", skey
+        skey = svc._affinity_key(sspec, False)
+        assert skey == "s-1:summarize", skey
         sclients, serr, s_no_response = svc._build_clients(
             sspec, scfg, stargets, affinity_key=skey)
         assert sclients and not serr, (sclients, serr)
         assert s_no_response > 0
         skw = captured[-1]
-        assert skw["headers_render"](skw["headers"])["x-opencode-session"] == "s-1"
+        assert skw["headers_render"](skw["headers"])["x-opencode-session"] \
+            == "s-1:summarize"
         assert (skw["request_extensions_render"](skw["request_extensions"])
-                ["prompt_cache_key"] == "s-1")
-        print("✅ affinity header/body（title 隔离 / summarize 主 key）")
+                ["prompt_cache_key"] == "s-1:summarize")
+        print("✅ affinity header/body（title/summarize 均为隔离 key）")
     finally:
         providers_mod.build_llm_client = real
         os.environ.pop("MC_FAKE_KEY", None)
@@ -595,6 +657,227 @@ def test_side_call_no_response_no_cost_or_result():
     print("✅ 无响应 abort：无成本行/结果事件（失败可见）")
 
 
+def test_output_mode_text_and_json_contract():
+    """C1：text 模式直接返回文本；空输出不重试；json 模式契约不变。"""
+    work = _workdir()
+    text_spec = ModelCallSpec(
+        name="digest", kind="assistive",
+        prompt="历史:\n{text}", input_map={"text": "text"},
+        output_mode="text", fallback="")
+    json_spec = ModelCallSpec(
+        name="digest", kind="assistive",
+        prompt="历史:\n{text}", input_map={"text": "text"},
+        output_schema={"required": ["summary"]})
+
+    def _svc(spec):
+        return SystemModelCallService(
+            str(work), specs={"digest": spec},
+            fallback_provider="fake", fallback_model="fake-model")
+
+    # text：非 JSON 的 Markdown 直接作为结果（不 parse/不做 JSON fallback）
+    with _isolated_user_config(), _scripted_adapter(
+            ["## Goal\n- [GOAL] 隔离摘要"]) as calls:
+        svc = _svc(text_spec)
+        value = svc.invoke("digest", text="待摘要")
+        assert value == "## Goal\n- [GOAL] 隔离摘要", value
+        assert calls[-1]["tools"] == [], calls[-1]["tools"]
+        assert len(calls[-1]["messages"]) == 1, calls[-1]["messages"]
+        assert "待摘要" in calls[-1]["messages"][0]["content"]
+        assert svc.cost_lines()["digest"]["calls"] == 1
+
+    # text：空/纯空白 = 语义失败 → fallback；只调用一次（无语义重试）
+    with _isolated_user_config(), _scripted_adapter(["   "]) as calls:
+        svc = _svc(text_spec)
+        res = svc.invoke_detailed("digest", text="待摘要")
+        assert res.ok is False and res.fallback_used, res
+        assert res.value == "", res.value
+        assert len(calls) == 1, f"语义失败不得重试: {len(calls)}"
+        assert svc.cost_lines()["digest"]["calls"] == 1
+
+    # json：Markdown（非 JSON）仍按 fallback（title/reviewer 契约不变）
+    with _isolated_user_config(), _scripted_adapter(["Markdown 不是 JSON"]) as calls:
+        svc = _svc(json_spec)
+        res = svc.invoke_detailed("digest", text="待摘要")
+        assert res.ok is False and res.fallback_used, res
+        assert len(calls) == 1
+    print("✅ output_mode：text 直接返回/空输出不重试；json 契约不变")
+
+
+def test_output_mode_invalid_fail_visible():
+    """非法 output_mode → SpecError（含完整键路径）。"""
+    try:
+        ModelCallSpec(name="bad", kind="assistive", output_mode="yaml")
+    except SpecError as exc:
+        assert "model_calls.bad.output_mode" in str(exc), exc
+    else:
+        raise AssertionError("非法 output_mode 应 fail-visible")
+    print("✅ 非法 output_mode → SpecError（完整键路径）")
+
+
+def test_retry_zero_is_not_unlimited():
+    """transport 默认 3 保留；0 = 不重试（不是 unlimited）；负数 fail-visible。"""
+    work = _workdir()
+    with _isolated_user_config(), _fake_adapter("{}"):
+        svc = SystemModelCallService(str(work), fallback_provider="fake",
+                                     fallback_model="fake-model")
+        spec = svc.spec("summarize")
+        assert svc._resolve_limits(spec, svc.call_config("summarize"))[2] == 3
+
+        svc0 = SystemModelCallService(
+            str(work), fallback_provider="fake", fallback_model="fake-model",
+            overrides={"summarize": {"max_retries": 0}})
+        assert svc0._resolve_limits(
+            svc0.spec("summarize"), svc0.call_config("summarize"))[2] == 0
+
+        svc_bad = SystemModelCallService(
+            str(work), fallback_provider="fake", fallback_model="fake-model",
+            overrides={"summarize": {"max_retries": -1}})
+        try:
+            svc_bad._resolve_limits(
+                svc_bad.spec("summarize"), svc_bad.call_config("summarize"))
+        except SpecError as exc:
+            assert "model_calls.summarize.max_retries" in str(exc), exc
+        else:
+            raise AssertionError("负数 max_retries 应 fail-visible")
+    print("✅ transport 默认 3；0 = 不重试；负数 fail-visible")
+
+
+def test_summarize_transport_retries_propagation():
+    """C1：summarize 把有效 max_retries 下发给传输层；title 保持旧语义。"""
+    work = _workdir()
+    with _isolated_user_config(), _scripted_adapter(
+            ["摘要正文", '{"title": "T"}']) as calls:
+        svc = SystemModelCallService(str(work), fallback_provider="fake",
+                                     fallback_model="fake-model")
+        assert svc.invoke("summarize", turns="X") == "摘要正文"
+        assert calls[-1]["kwargs"].get("max_retries") == 3, calls[-1]["kwargs"]
+        assert calls[-1]["kwargs"].get("timeout") == 180.0, calls[-1]["kwargs"]
+        assert svc.invoke("title", first_user_message="hi",
+                          assistant_summary="") == {"title": "T"}
+        assert "max_retries" not in calls[-1]["kwargs"], \
+            f"title 保持旧语义（timeout ⇒ 0 重试）: {calls[-1]['kwargs']}"
+    # 显式 max_retries=0 → 下发 0（不重试；不是 unlimited/3）
+    with _isolated_user_config(), _scripted_adapter(["摘要正文"]) as calls0:
+        svc0 = SystemModelCallService(
+            str(work), fallback_provider="fake", fallback_model="fake-model",
+            overrides={"summarize": {"max_retries": 0}})
+        assert svc0.invoke("summarize", turns="X") == "摘要正文"
+        assert calls0[-1]["kwargs"].get("max_retries") == 0, calls0[-1]["kwargs"]
+    print("✅ summarize 传输层重试下发（默认 3 / 显式 0）；title 不变")
+
+
+def test_llm_transport_retry_fake_sdk():
+    """C1：fake SDK 验证无输出重试；None/0 不重试；重试耗尽早失败。"""
+    from types import SimpleNamespace
+
+    from deeparche.core.compaction import NoResponseTimeout, collect_stream
+    from deeparche.llm.adapter import ProtocolAdapter, ThinkingConfig
+    from deeparche.llm.client import LLMClient
+
+    class _Chunk:
+        def __init__(self, content=None, finish=None):
+            self.usage = None
+            self.choices = [SimpleNamespace(
+                finish_reason=finish,
+                delta=SimpleNamespace(content=content, reasoning_content=None,
+                                      tool_calls=None))]
+
+    class _Stream:
+        def __init__(self, chunks):
+            self._chunks = list(chunks)
+            self.closed = False
+
+        def __iter__(self):
+            return iter(self._chunks)
+
+        def close(self):
+            self.closed = True
+
+    class _State:
+        def __init__(self, failures):
+            self.failures = failures
+            self.attempts = 0
+            self.configured = []
+
+    class _SDK:
+        """模拟 SDK：create 按 max_retries 重试连接/超时失败。"""
+
+        def __init__(self, state, max_retries=0):
+            self._state = state
+            self.max_retries = max_retries
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(create=self._create))
+
+        def with_options(self, *, max_retries):
+            self._state.configured.append(max_retries)
+            return _SDK(self._state, max_retries)
+
+        def _create(self, **kwargs):
+            for attempt in range(self.max_retries + 1):
+                self._state.attempts += 1
+                if self._state.failures > 0:
+                    self._state.failures -= 1
+                    if attempt >= self.max_retries:
+                        raise TimeoutError("fake no response")
+                    continue
+                return _Stream([_Chunk("OK"), _Chunk(None, "stop")])
+            raise TimeoutError("fake no response")
+
+    def _client(failures):
+        adapter = ProtocolAdapter(
+            protocol="compatible", base_url="https://fake.invalid/v1",
+            api_key="k", model="m", append_suffix=False,
+            thinking=ThinkingConfig(enabled=False),
+            timeout=5.0, max_retries=3)
+        client = LLMClient(adapter, read_timeout=5, max_retries=3)
+        adapter._client = _SDK(_State(failures))
+        return adapter._client._state, client
+
+    msgs = [{"role": "user", "content": "hi"}]
+    # ① max_retries=3：失败 2 次后成功（无输出/网络失败被重试）
+    state, client = _client(failures=2)
+    content, _calls, _usage, _reasoning, finish = collect_stream(
+        client.stream(msgs, no_response_timeout_s=180, max_retries=3))
+    assert content == "OK" and finish == "stop", (content, finish)
+    assert state.attempts == 3, state.attempts
+    assert state.configured == [3], state.configured
+
+    # ② max_retries=3：重试耗尽 → NoResponseTimeout（共 1+3 次尝试）
+    state, client = _client(failures=4)
+    try:
+        collect_stream(client.stream(msgs, no_response_timeout_s=180,
+                                     max_retries=3))
+    except NoResponseTimeout:
+        pass
+    else:
+        raise AssertionError("重试耗尽必须 NoResponseTimeout")
+    assert state.attempts == 4, state.attempts
+
+    # ③ 不传 max_retries（title/reviewer 旧语义）：timeout ⇒ 0 重试
+    state, client = _client(failures=1)
+    try:
+        collect_stream(client.stream(msgs, no_response_timeout_s=180))
+    except NoResponseTimeout:
+        pass
+    else:
+        raise AssertionError("旧语义应无重试并中止")
+    assert state.attempts == 1, state.attempts
+    assert state.configured == [0], state.configured
+
+    # ④ max_retries=0：不重试（不是 unlimited）
+    state, client = _client(failures=1)
+    try:
+        collect_stream(client.stream(msgs, no_response_timeout_s=180,
+                                     max_retries=0))
+    except NoResponseTimeout:
+        pass
+    else:
+        raise AssertionError("0 必须不重试")
+    assert state.attempts == 1, state.attempts
+    assert state.configured == [0], state.configured
+    print("✅ fake SDK：无输出重试 3 / 耗尽失败 / None 与 0 均不重试")
+
+
 if __name__ == "__main__":
     tests = [
         test_invoke_forced_json_and_fallbacks,
@@ -611,6 +894,11 @@ if __name__ == "__main__":
         test_side_call_request_result_and_crash_unknown,
         test_no_response_timeout_unified_default_and_override,
         test_side_call_no_response_no_cost_or_result,
+        test_output_mode_text_and_json_contract,
+        test_output_mode_invalid_fail_visible,
+        test_retry_zero_is_not_unlimited,
+        test_summarize_transport_retries_propagation,
+        test_llm_transport_retry_fake_sdk,
     ]
     failed = 0
     for fn in tests:

@@ -31,18 +31,37 @@
   **`EventCursor`/`EventPage`/`WindowCheckpoint`/`EventArchive`/`EventWindowError`/
   `validate_page_limit`（`core.event_window`——有界事件窗口纯契约；Phase 2 展示页
   读取复用，零 IO/零路径）**、
+  **`FileLock`/`FileLockError`/`FileLockTimeout`/`try_lock`/`unlock`（`core.file_lock`——
+  跨进程 OS 锁原语单源；session 租约与输入历史共用，锁文件存在不代表占用）**、
   `Part`/`Turn`/`Usage`/`StreamEvent`、`EnvDetailsFilter`、
   **`run_stream` 逐步 `usage` 事件（W2 2026-09-24）**——每次 LLM 调用
   （`done.usage` 时点）额外产出 `StreamEvent(type="usage", usage=<单次>)`：
   step 级成本/审计的信号（内核只透传实报值，不做成本业务；B++ 2026-10-23
   起 usage 同时内聚进 assistant 事件，展示/成本投影从事件重建，
   **不产出 DisplayEvent**——展示契约零变化）、
+  **`step_ready`（G1-G3 2026-12-13）**——assistant 事件 durable 后由
+  core 产出 `StreamEvent(type="step_ready")`（**仅当该事件带来新的
+  step usage**；无新 step 的终态/取消 partial 不发——结束/取消由 `done`
+  + `cost.steps` 表达，不复制既有 step），orch converter 转为
+  `DisplayEvent(type=TYPE_STEP_READY)`（不得丢弃）：字段
+  `step_id` / `step_index` / `assistant_event_id` / `turn_id` + `usage`；
+  `usage` 是该 step 的**单次调用**口径（terminal 即 `last_call_usage`，
+  绝不使用轮累计 `total_usage`）；`turn_id` = 终态 assistant event_id
+  （中间 tool_calls / 未终态为 None）；**不携带 cost/pricing**——它只是
+  通知引用，step 成本真源是产品层 `cost.steps` / `StepCostView`
+  （`product/orch/cost_view.py`，由 EventLog `step_usages`/`step_pricing`
+  单一派生，复用 llm 通用计费原语；不新增成本事件/账本）、
   **`sys_request`（B++）**：每次 LLM 调用发送前 `critical=True` 落事件，
   payload 含 `call_id/request_digest/serializer_epoch/prompt_hash/config_hash/
   tools_digest/model/step_index`；写失败不发送；`ACTION_BARRIERS["llm_call"]`
   = `sys_compaction/sys_request`（小表，不替代 `CRITICAL_KINDS`）、
   **`sys_branch`（B3）**：revert + durable 分支坐标合并为单事件，一次
-  critical append（失败无半分支）；旧 `sys_revert`/旧 `revert_event_id`
+  critical append（失败无半分支）；字段语义：
+  `target_event_id`/`target_seq` = 实际 cut boundary（最后保留事件，供投影
+  与分支重建）；`target_user_event_id`/`target_user_seq` = selected user
+  turn start（仅 event/turn 回退写入；checkpoint/undo 为 None/0；旧 branch
+  缺该可选字段仍按 `target_event_id` 投影，不迁移/不伪造 selected）；
+  旧 `sys_revert`/旧 `revert_event_id`
   数据 fail-visible，不迁移/不双读、
   **`sys_compaction`（B5）**：compaction 摘要 + ContextWindowCheckpoint
   合并为单事件，一次 critical append；旧 `sys_context_window` 双事件
@@ -201,7 +220,7 @@
   **`product/orch/session_store`（2026-10-13——会话存储**构造单源** + 会话旁路产物
   **名册**）**：`make_session_store`（全部构造点走它 ⇒ 路径锚 + 旁路产物一次到位）、
   `Sidecar`/`register_sidecar`（**新增会话级产物家族只登记一次**）、
-  `fork_sidecars`/`drop_sidecars` ⇒ `/fork`、`/sessions copy`、`/sessions delete`
+  `fork_sidecars`/`drop_sidecars` ⇒ `/sessions fork`、`/sessions copy`、`/sessions delete`
   三处**零改动**（接入指南 `docs/extending.md` §1.2）
 - **Tier 2 低层装配面**：`AssemblyConfig` / `assemble_session` /
   `ProductSessionAssembler` 采用同一导出口径（`deeparche.product` 与
@@ -221,10 +240,14 @@
   `product.cli.*`、`product.agent` 模块路径
 - 机械保障：`scripts/check_dependencies.py` 的"示例契约面"守卫
   （examples 不得 import 产品内部子系统）
-- 第一方 CLI import 规则（OUT-000164）：新增 CLI→orch 只能命中
-  `tests/test_api_contract.py::CLI_DISPLAY_ORCH_ALLOWLIST`（展示适配）或
-  改走 `product.api`；现有 79 条 CLI→orch 是迁移基线，不是稳定契约；
-  第三方绕过 API 不阻止，但不保证稳定。
+- 第一方 CLI import 规则（E6 最终守卫，OUT-000645）：
+  `tests/test_api_contract.py` 把 CLI 模块分为 business/display/process_auth/
+  entry 四类；business 的产品依赖只允许 `deeparche.product.harness`
+  （业务 CLI→orch=0）；display/process/auth 的 orch/process 例外按
+  “文件 + 模块 + 符号”精确登记（`CLI_DISPLAY_ORCH_EXCEPTIONS` /
+  `CLI_PROCESS_AUTH_EXCEPTIONS`）；`--channel` 的 process/channels 入口
+  只允许 `cli/main.py`（`CLI_CHANNEL_EXCEPTIONS`）。未登记 import 即失败；
+  旧 78/79 条迁移基线已清零。第三方绕过 API 不阻止，但不保证稳定。
 
 ### 服务面细则（ProductRuntime——2026-09-21 批1 收束；**全部以实现为准**）
 
@@ -237,7 +260,7 @@ from deeparche.product.api import (
 from deeparche.orch.service import (
     DisplayEvent, TYPE_REASONING, TYPE_REASONING_END, TYPE_TEXT, TYPE_TOOL_CALL,
     TYPE_TOOL_RESULT, TYPE_CONFIRM_REQUEST, TYPE_COMPACTION, TYPE_DONE,
-    TYPE_ERROR, TYPE_WARN,
+    TYPE_ERROR, TYPE_WARN, TYPE_STEP_READY,
 )
 ```
 
@@ -252,9 +275,24 @@ from deeparche.orch.service import (
   EventLog / audit / export 永远完整；模型上下文与 conversation_count 不受影响
 Snapshot = 当前唯一契约（无 version/旧格式回退）
 Snapshot.transcript = tail（before_cursor/has_more）
+Snapshot.state.tool_timings = 尾页工具执行耗时（sys_tool_timing 派生；
+  call_id/tool_name/duration_ms/read_only）
+history_page.tool_timings = 同页工具执行耗时（与 records 同页事件范围）
 完整可见历史 = Snapshot + history_page/export
 FileSessionStore.load_window().transcript = orch 内部中性窗口/分支可见投影，
   不是公共完整 transcript；不读取 display 配置；不新增 full/第二读取
+```
+
+**输入历史（workspace-scoped，2026-12-06）**：
+
+```text
+input_history(*, limit=None) / record_input_history(text) / clear_input_history()
+存储 = <work_dir>/.deeparche/input_history（JSONL，UTF-8）
+上限 = [display].input_history_max（默认 200）/
+       [display].input_history_max_bytes（默认 1048576）
+不进入 EventLog/session/模型上下文；API 不暴露文件路径。
+CLI 经同一 API 适配 InMemoryHistory；旧包目录 .deeparche_history
+不读取、不迁移、不双读/fallback。
 ```
 
 **构造**（构造即装配——配置/凭证/沙箱/工具/会话）：
@@ -262,7 +300,7 @@ FileSessionStore.load_window().transcript = orch 内部中性窗口/分支可见
 ```python
 ProductRuntime(*, provider=None, model=None, api_key=None, work_dir=None,
                session_id=None, hooks=None, register_tools=None,
-               on_confirm=None, sandbox_mode=None, session_overrides=None,
+               on_approval=None, sandbox_mode=None, session_overrides=None,
                llm=None, load_env=True, restore_product_state=False,
                agent=None, extra_dirs=None)
 ```
@@ -275,17 +313,21 @@ ProductRuntime(*, provider=None, model=None, api_key=None, work_dir=None,
 
 | 方法 | 语义 |
 |------|------|
-| `run(task, *, on_confirm=None, on_event=None, emit=None) -> TurnResult` | 同步完整回合（`final_content`/usage）；同时刷新 `last_content` |
-| `stream(task, *, on_confirm=None) -> Iterator[DisplayEvent]` | 流式回合（后台线程驱动；消费完即 finalize——消息入库/快照/会话保存） |
+| `run(task, *, on_approval=None, on_event=None, emit=None) -> TurnResult` | 同步完整回合（`final_content`/usage）；同时刷新 `last_content` |
+| `stream(task, *, on_approval=None) -> Iterator[DisplayEvent]` | 流式回合（后台线程驱动；消费完即 finalize——消息入库/快照/会话保存） |
 
 **事件**（`DisplayEvent.type`；常量 `TYPE_*` 定义于 `deeparche.orch.service.events`，
 展示层唯一事件契约，内容一律不可信）：`reasoning` / `reasoning_end` / `text` /
 `tool_call` / `tool_result` / `tool_result_rewrite` / `confirm_request` / `compaction` /
 `done` / `error` / `warn`。
 
-**审批回调 `on_confirm`**：`(tool_name, args_display, risk, system_reason,
-model_reason) -> "approve" | "deny" | "remember"`；`None` = 拒绝（安全默认）；
-`run`/`stream` 可逐次覆盖构造期默认。
+**审批回调 `on_approval`**：`(info: ApprovalInfo) -> "approve" | "deny" |
+"remember"`；`None` = 拒绝（安全默认）；`run`/`stream` 可逐次覆盖构造期默认。
+`ApprovalInfo`（`product.api.display`，`harness` 重导出）字段：`request_id` /
+`session_id` / `call_id` / `args_hash` / `source`（身份，来自确认事件/loop
+ticket）与 `tool_name` / `args_display` / `risk_line` / `model_reason` /
+`system_reason` / `status`（展示；实时确认 `status="requested"`）。展示字段
+不是身份来源——不做展示字符串反查；本地/总线审批面板文案不变。
 
 **审批事实（M1.2）**：`sys_approval` 请求/决策事件（`session_id/request_id/
 call_id/tool_name/args_hash/status`；模型不可见）是审计事实源；决策在
@@ -294,30 +336,55 @@ call_id/tool_name/args_hash/status`；模型不可见）是审计事实源；决
 `sys_internal` 永久排除 approval。工具 side-effect/process 另有
 `sys_tool_start/sys_tool_end`（outcome applied/not_applied/unknown），
 `tool_effect` barrier 前置。
+`sys_tool_timing` = 所有**实际执行**工具的唯一 canonical 执行耗时
+（`call_id/tool_name/duration_ms/read_only`；非 critical，先于 critical
+tool_result 写入并借用其 fsync）：`duration_ms` 只含 handler/process host
+执行边界，不含审批等待/线程排队/模型生成；未实际执行不写（展示端为
+null）。`sys_tool_end` 只承担 side-effect/process 生命周期，不携带
+`duration_ms`。
+
+**会话时间线分支 API（2026-12-06）**：
+
+| 方法 | 语义 |
+|------|------|
+| `fork_session(attachment_id, *, event_id=None) -> ForkResult` | 头/事件前缀 fork；`event_id` 必须是可见 user turn start（目标 user event 不进入新分支）；成功后旧 attachment 失效，返回新 controller attachment |
+| `revert_plan(attachment_id, *, event_id=None, turn=None, checkpoint=None, scope: str) -> RevertPlan` | 只读计划；`event_id` 必须是可见 user turn start；计划报告 `target_event_id`（实际 cut boundary）与 `target_user_event_id`（selected user turn），plan_id 绑定当前 view/head |
+| `revert_commit(attachment_id, plan_id) -> RevertResult` | 提交计划；视图/头变化 → `StaleGeneration`（stale_view_epoch） |
+| `revert_undo(attachment_id, steps=1) -> UndoResult` | 撤销已有回退；空栈 `performed=False` |
+| `branch_info(attachment_id) -> BranchInfo` | 只读分支来源/成本策略/回退栈/视图头；并报告最近 `sys_branch` 的 `target_user_event_id`（旧 branch 为 None） |
+
+API 与命令共用 `SessionBranchService`；event target 错误稳定 code =
+`target_not_found` / `target_not_visible` / `target_not_user_turn`
+（assistant/tool/control 不静默映射）；`target_not_safe` 不再作为 event
+target 错误。checkpoint 是独立保存点，不参与 user-only target 改造。
+pending 空会话 → `SessionNotOpen`。
 
 **命令桥**：`execute_command(text, *, ctx=None, **ctx_kwargs) -> bool`（经注册表
 `find_command` 分发；命中返回 True）。命令集 = 运行时注册表：
 
-- **业务命令**（`register_commands`——**31 条**）：`/agent`
+- **业务命令**（`register_commands`——**29 条**）：`/agent`
   `/approval` `/auth` `/cancel` `/cd` `/checkpoint`
   `/checkpoints` `/cleanup` `/compact` `/config` `/cost` `/cost-display` `/decide` `/diff`
-  `/fork` `/help` `/max-turns` `/model` `/name` `/new` `/pending`
-  `/provider` `/pwd` `/reload` `/revert` `/sandbox` `/save`
-  `/sessions`（`list|resume|show|rename|copy|delete`，唯一会话命名空间）
+  `/help` `/max-turns` `/model` `/name` `/new` `/pending`
+  `/provider` `/pwd` `/reload` `/sandbox` `/save`
+  `/sessions`（`list|resume|show|rename|copy|delete|fork|revert`，唯一会话命名空间）
   `/thinking` `/verbose` `/workspace`
   （**清单以 `register_commands` 实测为准**——2026-12-01 校准；
   2026-12-02 P4：`/reload` 收编为全局 always-on 命令，不随
   `product:hot_reload` pack/policy 消失）；
-  S4 移除独立 `/resume` 命令（由 `/sessions resume` 取代）。
+  S4 移除独立 `/resume` 命令（由 `/sessions resume` 取代）；
+  2026-12-06 PLAN-000399：会话分支统一为
+  `/sessions fork`、`/sessions revert`（无 alias/旧位置参数/双语法）。
 - **命令错误与默认值（D 系列）**：`/config restore` 备份不存在/非法、
-  `/revert` 0 轮/目标不存在、`/revert undo` 非数字/负数/0 均为
-  `user_error`（exit 2），不中止 `--exec` batch；`/revert undo` 无参默认 1；
+  `/sessions revert` 0 轮/目标不存在、`/sessions revert undo` 非数字/负数/0
+  均为 `user_error`（exit 2），不中止 `--exec` batch；
+  `/sessions revert undo` 无参默认 1；
   `/workspace add` 无参默认 `ctx.work_dir`（缺失才回退 cwd）；persistent
   条目 id 跨 `/sessions resume` 稳定（checkpoint 保存 id；缺失/损坏才重生成）。
 - **能力命令**（随对应工具族注册，默认 10 条）：`/tools`（通用工具）、`/notices`、
   `/code_index`、`/todo`、`/skills`、`/persistent`、`/mcp`、`/subagent-cancel`、
   `/goal`（**会话级**目标——2026-10-13 校准：状态随会话保存，`/sessions resume` 恢复 ·
-  `/fork` 复制 · `/new` 无目标；旧工作区级落点已废弃）、
+  `/sessions fork` 复制 · `/new` 无目标；旧工作区级落点已废弃）、
   `/feishu`（飞书通知目标管理：`targets list|discover|test`；
   `pair <name> <chat|user> [label]|status|cancel`）。
   `/reload [tools|mcp]` 是 **api 全局 always-on 命令**（不属于任何可禁用包；
@@ -364,25 +431,31 @@ token_start, token_end, raw_prefix}`，不写盘。
 **Tier2 命令宿主面**：`dispatch_command(ctx, spec, text, *, after_sync=None) -> bool`
 ——调用方已通过 registry 命中 `spec`；只填 ctx、调用 `run_command`、可选执行
 `after_sync`；不查 registry、不捕获展示异常；`after_sync` 异常传播给宿主。
-`ProductRuntime.execute_command` 仍是 Tier1 渠道日常入口。
+`ProductRuntime.execute_command` 仍是 Tier1 嵌入方的直连命令入口；CLI/
+ChannelHost 的日常命令必须经 `deeparche.product.harness` `CommandService`（2026-12-07
+T7 收口：无私有命令旁路，不建第二 parser/registry）。
 
 **会话与恢复**：`session_id`（当前会话 id）；`resume(session_id)` 单源恢复
 （`SessionRuntime.open`——与 CLI `/sessions resume` 同源）；构造 `session_id=` +
 `restore_product_state=True` = 续接并应用产品语义（LLM 设置/预设身份视图/倾向重放；
-单源 `product/orch/restore`）；`sessions` 列会话；会话数据落 `SESSIONS_DIR`
-（第三方互操作契约）。
+单源 `product/orch/restore`）。会话首次落盘时 checkpoint 记录 active 配置快照
+（`provider`/`model`/`agent`；`thinking_effort` 仅 `/thinking` 显式写）；resume 按
+该快照恢复并同步 active/startup/capabilities/cost pricing（`PLAN-000418`）。
+快照存在但 provider/key/model 不可用 ⇒ `restored=false` + 可见 `fallback_reason`
+（不静默冒充成功）；旧会话无快照 ⇒ 保持既有 fallback，不伪造。`sessions` 列会话；
+会话数据落 `SESSIONS_DIR`（第三方互操作契约）。
 
 **工作区切换（运行期事务化重装配）**：`reload_workspace(target) -> dict`——
 序列单源 `product/orch/reload.py`（归一化/信任门禁/幂等）；`ProductRuntime`
 在 `_assemble_workspace` 内做运行时事务（失败不改 `work_dir/session/loop/
-context/tools/commands/on_confirm`，旧 hot_reload 只在提交时停止）。结果：
+context/tools/commands/on_approval`，旧 hot_reload 只在提交时停止）。结果：
 
 | 键 | 语义 |
 |----|------|
 | `ok` / `work_dir` / `noop` | 门禁与幂等结果 |
 | `rebuilt` | 本次**实际重建**的生命周期项：`workspace` / `session` / `commands` / `channel_tools` / `tool_view` / `hot_reload` |
 | `not_rebuilt` | 未重建项与原因：`[{item, reason}]`（不猜） |
-| `preserved` | 保留的活绑定：`on_confirm` 为 `live`（Display/宿主注入，重装配不重置） |
+| `preserved` | 保留的活绑定：`on_approval` 为 `live`（Display/宿主注入，重装配不重置） |
 | `queue` | 面填充：`cleared`（新会话）/ `preserved`（noop/失败） |
 | `session_id` | 新会话 id（切工作区 = 新会话） |
 
@@ -427,7 +500,10 @@ secret 遮蔽/隐藏/可见性策略。未来如需要，必须另立报告、�
 **其余公开成员**：属性 `loop` / `context` / `session` / `tools` / `master_tools` /
 `cost_tracker` / `messages_log`（`tools` = 当前 agent scoped registry——唯一
 能力/命令消费源；`master_tools` = 定义池/诊断，不参与消费）；`cost_summary(context_window=None)` /
-`cost_full(context_window=None)`；`close()`（保存会话）。
+`cost_full(context_window=None)` / `cost_steps(limit=50, turn_id=None,
+before_step_id=None, owner="main")`（**step 成本真源投影**：只读 EventLog
+`step_usages/step_pricing`，返回 completed/partial/cancelled step；不写盘、
+不重算历史、不按当前价重估）；`close()`（保存会话）。
 
 ### 输入队列契约（InputQueue——批4 2026-09-22）
 
@@ -458,6 +534,41 @@ system/tools 字节。
 `queue_clear` 仅作用于 **pending 业务项**；`in_flight` 不可改/删/清空；
 observer attachment 写拒绝（`PermissionDenied`）；空文本拒绝。清空保留
 in_flight，FIFO/控制消息语义不变。
+
+**队列所有权 = 当前会话（PLAN-000417）**：`InputQueue` 属于会话，`ProductRuntime`
+只是当前 session 的 host。成功切换会话（`/new`、`/sessions resume|fork`、`/cd`、
+`/workspace use`、`session.fork`）后：旧队列 `close` —— 旧 pending 丢弃、**不迁移**；
+`in_flight` 条目已出队并归执行层，**不取消**，由当前命令/回合独立完成；新会话得到
+新的空队列；旧 handle 失效，`new_handle` 返回。失败/用户取消（session_ref 未变）⇒
+旧会话与旧队列原样保持。`reload_workspace` 的 `result["queue"]` 契约保留：
+成功非 noop → `"cleared"`；noop/失败 → `"preserved"`。不建第二 InputQueue，
+渠道不自建队列。
+
+**原子认领（R4）**：`InputQueue.claim_head(item_id)` 在同一 `_lock` 内验证
+「pending 队首 == item_id 且无 in_flight」并置 in_flight（唯一的指定条目
+消费入口）；`process_claimed(claim)` 在锁外执行既有 handler，finally 清
+in_flight/写 completed/审计；`process_item(item_id)` = 两者组合；
+非队首/不存在/在途/消费者忙 → 结构化 `not_ready`，**不消费其他条目**。
+`turn.stream`/`turn.run` 仍走 `process_until`（行为不变）。
+
+**Harness 公共队列/驱动面（PLAN-000416）**：渠道只经稳定 DTO/操作使用
+InputQueue（不导出 InputQueue/ProductRuntime/process_until）：
+
+| 方法 | 语义 |
+|------|------|
+| `queue.create(handle, kind, payload, *, source="api", attachments=None, attachment_media=None)` | 入队业务项（仅 `user_text` / `command`；`confirm`/`cancel` → `queue_kind_forbidden`）；返回 `QueueAccepted`；`user_text` 与 `turn.submit` **共用同一用户文本入队原语**（附件准备/payload/槽/enqueue/失败回滚）；`command` 不接受附件 |
+| `queue.get(handle, item_id)` | **canonical typed read**：返回 `QueueItemInfo`（pending/in_flight 同一形状，含 `enqueued_at`/`ts` 与 payload 单源的 `attachments`/`media_parts` 摘要；`in_flight=True` 只读）；不存在 → None |
+| `queue.list_items(handle)` | **canonical typed read**：pending → `tuple[QueueItemInfo, ...]`（与 `queue.get` 同一 DTO 形状；不含 in_flight——用 `get` 读取在途条目） |
+| `queue.list(handle)` | **legacy pending 行**：`tuple[dict, ...]`（item_id/kind/text/source/enqueued_at/ts）——CLI 现有消费者兼容，不做 DTO 转换 |
+| `queue.update/remove/clear` | 现有 pending 语义不变（in_flight 拒绝；observer 写拒绝）；`remove/clear` 同步清理对应 drive 回调槽 |
+| `turn.stream(...).accepted` | `TurnAccepted` 在返回流对象前可见；迭代事件不变；条目不注册可二次 drive 槽（一次性直连回调） |
+| `turn.drive(handle, item_id, ..., confirm=None, select=None, render_history=None)` | 只驱动 FIFO 队首（原子认领；否则 `queue_not_ready`）；user_text → `DisplayEvent`，command → `QueueItemResult`（含 `cancelled`/`status`）；命令上下文与 `command.execute` 同源注入回调；不 enqueue；`accepted.ts` 取目标条目真实受理 ts |
+| `turn.run(..., on_event=...)` | 透传既有 DisplayEvent 回调；timeout/error/cancelled 不变 |
+
+`turn.stream` / `turn.drive` / `turn.run` 是同一会话的三个 driver 入口：
+进程内单 driver lease（`turn.status().driver` 只读投影），第二个 driver →
+`HarnessError("turn_busy")`；`close()` 只取消自身回合。InputQueue 仍是唯一
+业务队列（FIFO/max_depth/source/审计不变），渠道不自建第二队列。
 
 ### 清单包契约（Manifest Pack——批 C1 2026-09-22）
 
@@ -502,13 +613,226 @@ in_flight，FIFO/控制消息语义不变。
 | 内部测试渠道（已归档） | **webui-test**（`name="webui-test"` / `source="webui-test"` / `kind="manifest"`）——**internal-only test channel**，**2026-11-12 已归档到 `code/archived/webui_test/`**（含 `channel.toml` / `entry.py` / `display.py` / `ui.html` / `tools`；测试在 `code/archived/webui_test/tests/`）。归档后 active `ChannelRegistry` **不再发现**该渠道（产品 packs 根无该包），**不进发行**（`dist.toml` 无对应 active 源）。归档前用途：loopback HTTP 大号 CLI，验证**输入 / 输出 / SSE 增量 / 审批 / 队列 CRUD / 渠道作用域工具 / 停止服务**；能力声明按归档时实际行为：`text` / `stream` / `approval_modal` / `queue_edit` = true，`tool_select` = false，不提供第二工具执行入口。恢复步骤见 `code/archived/webui_test/RESTORE.md` |
 | 可插拔渠道 | `channel.toml`（`kind="manifest"`）——统一清单发现（根表同 agents：项目锚定 `.deeparche/channels` → `[channels] directories` → 用户级）；`source` 缺省 = 包名，可 `[channel] source` 声明 |
 | source 对齐 | 渠道 `source` 即 `InputQueue.enqueue(source=…)` 的取值（active：`"cli"`/`"api"`/`"webui"`；`"webui-test"` 随渠道归档保留为历史标签，不再由 active 渠道产生）——**单源**（CLI 侧引用 `channels.BUILTIN_CLI_SOURCE`，不再裸字面量） |
-| 装配入口 | `ChannelLauncher.activate(descriptor|name, config, approval_presenter, can_decide)`：只解析声明、import entry 工厂、构造 Display 并 start/stop；不代理 session/queue/approval/event/tool 业务。非 CLI 宿主的生命周期单源在 `product/host/runtime_host.py::launch_host(options, registry=...)`：终端 Ctrl+C / UI shutdown / 错误只 `request_stop`，由 host 主线程执行 `launcher.stop(display)` 与有界 `runtime.close()`；Windows console processed 模式由 daemon guard 维护 |
+| 装配入口 | `ChannelLauncher(harness, registry).activate(descriptor\|name, config, approval_presenter, can_decide, session=handle)`：只解析声明、import entry 工厂、构造 Display 并 start/stop；`ChannelContext` 只携带 `harness`（`HarnessService` 公共面）、`session`（`SessionHandle`）与声明字段，不直接持有 `ProductRuntime`。非 CLI 宿主的生命周期单源在 `product/process/launch_host.py::launch_host(options, registry=...)`：process 创建 HarnessService + 初始句柄；终端 Ctrl+C / UI shutdown / 错误只 `request_stop`，由 host 主线程执行 `launcher.stop(display)`、卸载渠道工具、有界 `session.close`；Windows console processed 模式由 daemon guard 维护 |
 | 边界 | 只登记声明与装配入口——不写回合逻辑、不复制队列/审批；出站通知（feishu_send 等）是 **tool.toml** 工具，不是渠道；飞书入站渠道已归档（归档目录不维护） |
-| 渠道作用域工具 | `channel.toml [channel].tools`（相对 channel.toml 的 pack 根）→ `ChannelLauncher.activate` 调 `ProductRuntime.install_channel_tools`；复用 `product/tools` 的统一 pack 链（discover/manifest/registrar/RegistrationPlan），`ToolDef.scope="channel:<name>"`，注册进 master 并并入当前 `loop.tools` 视图；`/agent`、`/sessions resume`、`/cd` 重建视图后重新并入；`stop` 调 `uninstall_channel_tools` 卸载。有 tools 但 API 不支持 ⇒ `ChannelLaunchError`（fail-visible） |
-| 渠道工具 API | `install_channel_tools(channel_name, tool_root, tools_config=None) -> list[str]` / `uninstall_channel_tools(channel_name) -> None`：引用计数属于**同一 ProductRuntime**——跨 `ChannelLauncher` 实例（如 controller/observer 各自 launcher）重复 install 也只增计数，归零才从 master 与当前视图卸载；`ChannelLauncher.stop` 只回滚本实例激活期装载 |
+| 渠道作用域工具 | `channel.toml [channel].tools`（相对 channel.toml 的 pack 根）→ **`product.process`** 的 `ChannelRuntimeHost` 在 runtime 构造完成后调用 `install_channel_tools`（默认使用该 runtime 已加载的根 `[tools]`；复用 `product/tools` 的统一 pack 链：discover/manifest/registrar/RegistrationPlan，`ToolDef.scope="channel:<name>"`，进入独立 channel registry 并并入当前 `loop.tools` 视图）；`/agent`、`/sessions resume`、`/cd` 重建视图后重新并入；停止时先 `uninstall_channel_tools` 再关闭 runtime。工具解析/安装失败或 Display 启动失败 ⇒ process 回滚卸载并关闭半成品 runtime（fail-visible） |
+| 渠道工具 API | `install_channel_tools(channel_name, tool_root, tools_config=None) -> list[str]` / `uninstall_channel_tools(channel_name) -> None` 是 runtime 低层能力，只由 `product.process` 渠道装配调用；`ChannelLauncher`/`ChannelContext`/Display 不接触。`tools_config=None` = 使用本 runtime 已加载的根 `[tools]`（scoped：只把该 pack 的 `[tools.<pack>]` + `config_requires` 交给它）；显式 `{}` = 空配置；显式 dict = 最终配置（完全接管，不合并根 `[tools]`）。渠道实例/display 配置仍归 `ChannelContext.config`，不在 `[tools]`。引用计数属于**同一 ProductRuntime**——同 runtime 重复 install 只增计数，归零才清理 |
+
+渠道工具归属（DEC-000126 D4 / DEC-000127 N2 / E5）：`channel.toml [channel].tools`
+的解析、install/uninstall、激活与回滚归 **`product.process`**；process 经
+`ChannelRuntimeHost`（runtime_factory）在 runtime 构造完成后安装、停止前卸载，
+`product.harness` 只消费已初始化 runtime，不提供 channel tools 构造绑定或
+`install_channel_tools` / `uninstall_channel_tools` 业务方法。`ChannelRuntimeHost`
+按 `session.open/resume` 传入的 `restore` 构造 runtime（open=False、
+resume=True、pending=False），只转发意图，不复制产品恢复逻辑。
 
 渠道层运行时仍共用同一 `InputQueue` / 审批 / EventLog（`source` 是入队标签）；
 渠道不建立第二套 session/queue/approval/event/tool 业务真相。
+
+## 产品·harness（唯一渠道公共 PyAPI——2026-12-07 T4）
+
+`deeparche.product.harness` 是渠道/CLI 与 harness 内部之间的**唯一公共入口**：
+
+```python
+from deeparche.product.harness import HarnessService, SessionRef
+```
+
+- `HarnessService(work_dir, *, runtime_factory=None, host=None,
+  attachment_media="path")` 组合产品领域服务：
+  `workspace`/`session` 结构操作走 T1/T2；`session.open/resume/close/create` 走
+  T3 `HarnessHost` + 既有 `ProductRuntime` 生命周期；`turn`/`event`/`attachment`/
+  `approval`/`queue`/`command`/`config`/`agents`/`cost`/`input_history` 全部委托现有
+  `ProductRuntime` 单源（不复制 turn/queue/approval/event 业务）。
+  注入的 `runtime_factory` 签名为 `factory(ref, *, restore: bool)`：
+  `session.open` 传 False、`session.resume` 传 True、`session.create` 传
+  False（0 兼容内部协议；注入方按意图构造/配置 runtime）。
+  渠道工具（`channel.toml [channel].tools`）的解析/安装/卸载/回滚归
+  `product.process`（E5 经 runtime_factory/宿主装配落地）；harness 只消费
+  已初始化 runtime，不提供 channel tools 构造绑定或 install/uninstall 面。
+  `attachment_media` 是渠道级附件媒体默认（`path`|`auto`；回合参数优先）。
+- `workspace.use(ref, handle=...)` 复用 `product/orch/reload.py` 单源：不给句柄
+  只切换 facade 默认工作区（下一次 `session.create` 使用）；给句柄则对该会话
+  执行重装配 + 新会话，Host registry key/writer lease 迁到新 `SessionRef`，
+  返回 `WorkspaceBinding`（含可用于后续 turn 的新句柄）。
+- `session.create(workspace_ref=None)` 只建内存 pending 会话：session_id 由
+  装配内部生成（不接受客户端 ID），首次 turn 才物化；pending close 不落盘。
+- `session.resume(handle)` 应用 checkpoint 配置快照（provider/model/agent/
+  显式 thinking_effort）；`session.open(handle)` 保持**不恢复**产品配置
+  （调用方显式配置）。渠道 runtime 与普通 session 同语义（不再有固定
+  `restore_product_state=False` 的渠道例外）。`session.restore_info(handle)
+  -> SessionRestoreInfo` 是只读查询：`source` = `checkpoint|fallback|none`、
+  `restored`、`fallback_reason`、`restore_requested`、`restore_applied`、
+  `restore_skipped_reason`（open/新会话 = `open_no_restore`、resume 无快照 =
+  `no_checkpoint`、fallback = `fallback`、已应用 = 空）与 saved/active 对比
+  （供渠道诊断，不改变会话状态）。
+- `session.fork(handle, event_id=None)` 复用既有 `fork_session`（event 仅接受
+  user turn start）；同一 runtime 切到新 session id/generation，Host 接收
+  rekey，旧句柄由 generation 保护失效。
+- `turn.submit/run/stream(handle, text, *, attachments=None,
+  attachment_media=None, media_parts=None, ...)` 复用既有 InputQueue +
+  `run_turn` 单源：用户文本入队后由单消费者驱动，逐条产出 `DisplayEvent`
+  （token/display 增量、工具/压缩/审批事件）；`on_approval` 是单参
+  `ApprovalInfo` 审批回调，媒体与用户消息 ts 原样透传。`attachments` 是
+  **有序 attachment_id 数组**：只接受当前 session、ready、未绑定；绑定一次后
+  不可 drop/cleanup；`attachment_media="path"`（默认）只为所有附件生成一次
+  模型文本路径块；`"auto"` 在 turn 组装期按当前模型 capabilities 额外生成
+  media_parts（路径块始终保留；不支持的 modality 回退路径块，不伪造 part）。
+  `media_parts` 仍是独立显式参数。不建立第二 loop/queue；迭代器 `close()`
+  （含未开始迭代时）会取消当前回合并等待 worker 收口，回合异常以
+  `HarnessError` 可见抛出。
+- `turn.stream(...)` 返回带 `accepted: TurnAccepted` 的流对象——入队在返回
+  流对象前完成，`accepted` 立即可见；现有 `for ev in stream` / `list(stream)`
+  迭代用法不变（不重复入队、不产生第二事件时间线）。
+- `turn.drive(handle, item_id, *, on_event=None, on_approval=None,
+  emit=None, notice=None, confirm=None, select=None, render_history=None)`
+  驱动**已入队**条目（不 enqueue）：驱动前经
+  `InputQueue.claim_head` **原子认领**（队首校验与置 in_flight 同一锁，
+  并发 remove/clear 不得让它消费非目标条目）；非队首/在途/不存在 →
+  `queue_not_ready`（不跳队）；`user_text` 复用既有事件流产出
+  `DisplayEvent`、`command` 复用既有命令 handler 返回 `QueueItemResult`
+  （`ok/result/error/cancelled/status`，命令上下文回调与 `command.execute`
+  同源注入）；submit 条目无 drive 槽 ⇒ 可见 warning 后由 drive 直接接管
+  事件（不空流静默）；stream 条目（一次性直连回调）拒绝二次 drive；
+  `accepted.ts` 取目标条目真实受理 ts（不以空字符串冒充）；`close()`
+  只取消本 driver 自己的回合。
+- `turn.run(..., on_event=None)` 原样透传 `ProductRuntime.run(on_event=...)`；
+  timeout/error/cancelled 语义不变。
+- **单 driver**：`turn.stream` / `turn.drive` / `turn.run` 都是 driver，同会话
+  同一时刻最多一个（进程内 lease，不持久化/不跨进程）；第二个 driver →
+  `HarnessError("turn_busy")`。`turn.status().driver` 只读投影当前 driver
+  （`kind` + `item_id`）。
+- `queue.create(handle, kind, payload, *, source="api", attachments=None,
+  attachment_media=None)` / `queue.get(handle, item_id)` /
+  `queue.list_items(handle)` /
+  `queue.list/update/remove/clear` 是 InputQueue 的公共 CRUD（唯一业务
+  队列；不暴露 InputQueue/process_until）：
+  - `create` 只接受 `user_text` / `command`（`confirm`/`cancel` 是控制消息，
+    渠道创建 → `queue_kind_forbidden`）；`user_text` 与 `turn.submit`
+    **共用同一用户文本入队原语**（附件准备/payload/槽/enqueue/失败回滚），
+    支持 `attachments`/`attachment_media`；`command` 不接受附件；返回
+    `QueueAccepted`（accepted/item_id/queued/ts/error/kind）；队列满沿用
+    max_depth 拒绝；
+  - `get` 包含 pending 与 in_flight（`QueueItemInfo.in_flight` 标记，
+    含 `enqueued_at`/`ts` 与 payload 单源的 `attachments`（attachment_id/
+    display_name/media_type/size_bytes/status）/`media_parts`（type/
+    mime_type）摘要——不暴露路径实现、base64 或 TurnInput）；in_flight
+    只读，不可 update/remove/clear；
+  - `list_items` 是 pending 的 canonical typed read（与 `get` 同一
+    `QueueItemInfo` 形状）；`list` 保留 legacy pending dict 行（CLI 现有
+    消费者逐字兼容）；`update/remove/clear` 仅作用于 pending 业务项
+    （observer 写拒绝；空文本拒绝；remove/clear 同步清理 drive 回调槽）。
+- `approval.publish(spec)` / `approval.wait(ticket, *, agent_id="", audit=True)`
+  是审批**请求方侧** transport 公共面：`ApprovalRequestSpec` →
+  `ApprovalTicketInfo` → `ApprovalDecisionInfo`；复用
+  `approval_pending.build_request/publish_request` 与
+  `resolve_decision`（注册点优先 → `FileApprovalBus` 同步桥）单源。
+  工具审批必须复用确认身份（`request_id`/`args_hash`，缺一即
+  `invalid_argument`）；`timeout`/`cancelled` 不降级为 deny；
+  `wait` 默认用 `audit_decision` + `audit_approver_for` 单源落审，
+  `audit=False` 仅供已有 ApprovalPort/terminal 审计 owner 的路径
+  （避免同一决策双审计）。`approval.list/get/decide` 保持既有
+  投影/作答语义；harness 不暴露 `FileApprovalBus`。
+- `approval.audit_local(*, work_dir=None, tool_name="", decision="",
+  summary="", approver="user", session_id="", request_id="")` 是本地
+  （TTY）确认决策的审计公共面：不发布审批总线，只经 `audit_decision`
+  单源落审；字段与旧 CLI 直连一致（`what` = 命令名/工具名，摘要 = 问句/
+  参数，approver 默认 `user`）。CLI 本地路径不再直连
+  `approval_pending.audit_decision`。
+- `agents.options(*, work_dir=None, toml_config=None)` 是 agent 候选的
+  **live** 只读投影：每次调用用 `discover_agent_options`（settings +
+  discovery + options 单源）重扫目录并应用调用方当前会话
+  `[agents].directories / directories_mode`（`work_dir` 缺省 = facade
+  工作区；`toml_config` 缺省 = 空配置默认锚定——不重新 load
+  deeparche.toml）。返回 `AgentInfo` 元组；CLI 补全每次按键传
+  `env.toml_config` 以反映新增/改名/删除预设。`capabilities().agent_options`
+  仍是命令边界快照，二者不构成第二预设源。
+- `media.capabilities(model, *, config=None, model_map=None)` 用
+  `resolve_model_config` + `media_capabilities` 投影 modalities；
+  `media.build(images=..., audio=..., video=..., capabilities=...)`
+  复用既有 `build_media_parts`：支持模态编码；纯文本/不支持 modality
+  返回 `media_path` 路径引用块（不伪造编码）；输入错误可见进入
+  `errors`；返回 `MediaBuildInfo`。CLI/渠道经此入口构建媒体（E4 迁移后
+  不直连 `orch.service.media` / `orch.model_config`）。
+- `input.attach(handle, filename, media_type, content)` 流式落盘对话输入附件
+  （`<work_dir>/.deeparche/uploads/<session>/<attachment>/<safe_name>`；
+  safe_name/原子写/sha256/不覆盖；禁止 symlink/路径穿越）。`input.drop` 只
+  删除 ready/unbound；`input.storage` 只读统计；`input.cleanup` 显式清理
+  未绑定附件，默认 `dry_run=True`、`confirm=True` 才执行。默认
+  `auto_cleanup=false`、大小/数量/TTL=0；bound 永不自动删；
+  `session.delete` 默认保留附件。`input` 不是通用文件管理器。
+- `command.execute(handle, text, *, emit=None, confirm=None, select=None,
+  render_history=None)` 复用既有命令注册表/handler/审计单源，返回
+  `CommandOutcome`：`ok` / `output` / `request_run` /
+  `last_command_result`（稳定投影）/ `session_ref` / `new_handle` /
+  `cancelled` / `status`（`completed|cancelled|session_changed|failed`）。
+  命令改变会话（`/new`、`/sessions resume|fork`、`/cd`、`/workspace use`）
+  时由 HarnessService 失效旧 attachment、把 Host registry key/writer lease
+  迁到新 `SessionRef` 并返回新句柄；未改变会话时两者为 None。用户取消
+  （confirm/select 被拒）`ok=True` 但 `cancelled=True`、**不产生**会话
+  变更/新句柄（取消 != 成功换会话）。
+- `bootstrap(work_dir=None, *, provider=None, model=None)` 返回只读
+  `BootstrapInfo`（work_dir/config/source/provider/model/protocol/thinking/
+  trust/config_paths）：不建 runtime/journal、不写盘，复用 `load_config` /
+  `resolve_config_source` / `load_providers` / `select_model` /
+  `resolve_model_config` / `WorkspaceService.trust_status` / `config_paths`
+  单源。启动前展示/校验只读投影用它，不实例化 `ProductRuntime`。
+- `startup(handle)` / `capabilities(handle)` 是启动台只读投影：provider/
+  model/protocol/endpoint/thinking/agent/sandbox/trust + pricing_source/
+  subagent_configs/subagent_policy/trust_paths（`ConfigPathInfo` 投影）/
+  snapshot_unavailable_reason + tools/commands/skills/mcp/presets/
+  compaction/user_tools/agent_options（`AgentInfo`）/model_efforts
+  （`ModelEffortsInfo`：当前模型 + 可用档位）/providers（`ProviderInfo`，
+  无凭证）/media（`MediaCapabilities`：模型 modalities + 渠道
+  `attachment_media`）；返回 `StartupInfo` / `CapabilitiesInfo` 稳定 DTO，
+  不暴露 `ProductRuntime` 或内部装配对象。`trust_paths` 与
+  `product.orch.workspaces.config_paths` 同源；`snapshot_unavailable_reason`
+  与旧 CLI probe 同源（`components.snapshot_unavailable_reason`）。
+- `event.stream(handle, cursor, *, limit, max_batches, idle_timeout, poll_interval)`
+  复用 `EventLog/events_since` 单源，返回 `EventBatch` 迭代器：默认有限消费，
+  `idle_timeout` 允许轻量轮询等待新事件，生成器支持 `close()` 提前终止；
+  不建立第二事件总线/cursor 语义，不含网络传输。
+- 公共值对象：`SessionRef` / `Attachment` / `ApprovalInfo`（复用
+  `product.api.display`）、`ApprovalRequestSpec` / `ApprovalTicketInfo` /
+  `ApprovalDecisionInfo`、`BootstrapInfo` / `ConfigSourceInfo` /
+  `WorkspaceInfo` / `WorkspaceBinding` / `SessionInfo` / `SessionDetail` /
+  `SessionPage` / `SessionHandle` / `TurnAccepted` / `TurnStatus` /
+  `TurnResultInfo` / `QueueAccepted` / `QueueItemInfo` / `QueueItemResult` /
+  `CommandOutcome` / `CommandResultInfo` /
+  `StartupInfo` / `CapabilitiesInfo` / `AgentInfo` / `ModelEffortsInfo` /
+  `ProviderInfo` / `MediaCapabilities` / `MediaBuildInfo` /
+  `InputAttachmentRef` / `InputStorageInfo` / `CleanupInfo` / `TurnInput`；
+  错误统一 `HarnessError(code, message, details)`。
+- `SessionHandle` 只含稳定 DTO 与 writer lease 标识；`open/resume/create/fork`
+  不返回 `ProductRuntime` / `CommandContext`；controller attachment 只能由
+  `open/resume/create/fork` 的 writer lease 路径创建，observer 经
+  `attachment.attach`。
+- 运行时 attachment 的 list/storage/cleanup 与 turn idempotency 显式返回
+  `unsupported_capability`（`UNSUPPORTED_CAPABILITIES` 同源），不伪造；
+  对话输入附件归 `input.*`（InputAttachmentService 单源）。网络
+  HTTP/SSE/Auth 不属于本 PyAPI，CLI/Channel 迁移由后续任务承接。
+
+## 产品·process（auth/config env——2026-12-09 E3）
+
+`deeparche.product.process` 是**进程组合/管理面**（DEC-000126 D1/D4/D6）：
+
+- `config_env.py`：config/env 管理入口——`resolve_work_dir` / 来源判定 /
+  `resolve_session_config` / bootstrap 目标解析与展示 / `load_env` /
+  `load_config` / `init_config`；全部复用 `product.orch.config` /
+  `product.orch.env` / `orch.actions.config` 单源，**不新增第二配置源**，
+  也不复制解析或写入实现。
+- `auth.py`：auth 管理面——provider 状态识别、凭证/TOML 写入事务、失败
+  回滚与审计（`ConfigManager` / 原子写 / `orch.env.write_env_text` /
+  `orch.approval.log_auth` 单源）；CLI（`product.cli.auth`）只负责交互、
+  输入、提示与确认。
+- `launch_host.py`：非 CLI 渠道宿主生命周期单源（`--channel` 走本层）。
+- CLI 启动：`cli/main.py` 经 **`harness.bootstrap`** 读取启动前只读事实
+  （config/source/trust）；来源层 `.env` 必须先加载再读配置。启动台
+  CONFIG 分区的层状态/生效层级取 **harness `startup.trust_paths`** 投影，
+  不重新读盘。
+- 硬边界：auth/env 不进入 `product.harness`（任何渠道都不得经公共面写
+  凭据）；CLI 业务不直接 import `product.orch.config` / `orch.env` /
+  `orch.actions.config`；`display`/`process`/`auth` 的例外由最终守卫
+  （E6）显式登记。
 
 ## 演进策略（开发期）
 
@@ -543,20 +867,42 @@ SessionScope** 新建 `ScopedApprovalPending`（新 session/work_dir/context/bus
 pending，不波及旧会话。无 scope/context 的降级 resume 不创建 port，ask
 继续 fail-closed。
 
-**New/fork approval 重绑（M1.2e）**：`/new` 用新 session id + 新 root
-SessionScope/service，绑定 new context/loop；`/fork` 用新 session id + 新
-root scope/service，绑定同一 context/loop；两者旧 service 先 close、旧
-loop/context 的 port 置空（同对象时由新 service 覆盖），默认不复制旧
-pending。`FileApprovalBus` request/decision、`sys_approval.session_id` 与
-audit.log 均使用新 session；新 scope close 只收口新 pending，不波及旧
+**New / `/sessions fork` approval 重绑（M1.2e）**：`/new` 用新 session id + 新 root
+SessionScope/service，绑定 new context/loop；`/sessions fork` 用新 session id
++ 新 root scope/service，复用同一 loop、绑定新分支 Context；两者旧 service
+先 close、旧 loop/context 的 port 置空（同对象时由新 service 覆盖），默认
+不复制旧 pending。`FileApprovalBus` request/decision、`sys_approval.session_id`
+与 audit.log 均使用新 session；新 scope close 只收口新 pending，不波及旧
 会话。
 
-**Fork EventJournal 单源（M1.2f）**：`/fork` 语义 = 保留历史分叉。旧
-`events.jsonl`（含轮转段）按内存事件逐条复制到新 session 的新 journal，
-`event_id/seq/kind/payload/ts` 不变；随后 `detach` 旧 journal、`attach`
-新 journal，所有新事件只写新 session，旧 journal flush 后关闭。新
-session 的 `session.json` 在 journal 就位后写；旧 session 索引/事件不变。
-无 store/旧 journal 的系统为纯内存，不得用“新 session id + 旧 journal”。
+**会话时间线分支（PLAN-000399，2026-12-06）**：唯一领域入口
+`SessionBranchService`（`product/orch/session_branch.py`）；命令面与
+`ProductRuntime` API 共用同一 plan/commit/undo 实现，不得各自实现切点。
+坐标只用 `event_id`/`seq`（不读 `messages_log`/`view_count` 反推）。
+
+- `/sessions fork [event <user_event_id>]`：无 event = 父会话**完整物理复制**
+  + 新 session id（events/messages/cost/usage_ledger/checkpoint/sidecar/
+  name/created_at 与父一致；父会话与工作区不变）；event = cut-before 的
+  **物理 prefix snapshot**（只复制 `seq <= boundary` 的事件/成本/usage/
+  checkpoint，target user event 及其后不进入；sidecar/当前配置按会话
+  当前状态复制，不参与事件时间旅行）。event 目标须存在→可见→
+  **user turn start**；assistant/tool/control/residual 与 notice/compaction
+  均为 `target_not_user_turn`（不静默映射）。前缀必须 settled（未配对
+  tool call ⇒ `prefix_not_settled` fail-visible）；终止 task 子会话复制并
+  remap，in-flight task 不继续。`session.json.fork` 独立于 subagent
+  parent/root；`cost_policy=own`（fork 成本归新会话自己的累计）。
+- `/sessions revert status | undo [n|all] | <context|both|files> event <user_event_id> |
+  <context|both|files> turn <n> | <context|both|files> checkpoint <label>`：
+  scope 必须显式且在最前；旧顺序（目标在 scope 前）不再解析。
+  `event` 为 user turn start 的 cut-before，`turn` 按用户轮次，
+  `checkpoint` 沿用独立保存点语义；文件恢复沿用
+  `SnapshotRepo`/`revert_stack`。目标解析顺序 =
+  会话激活→存在→可见→user turn start；event target 稳定 code =
+  `target_not_found` / `target_not_visible` / `target_not_user_turn`。
+  empty undo stack = no-op / `performed=False`（不新增 not_undoable）。
+- event fork 后旧 journal flush 关闭，新事件只写新 session；旧 session
+  索引/事件不变。无 EventJournal 的 pending 空会话保持 `/sessions fork`
+  `unavailable`、`/sessions revert` `revert_failed`，不得误报 target 错误。
 
 **CallLease / 资源托管 / watchdog（M1.3b）**：`CallGrant` 只授权；`CallLease`
 只负责本次调用的资源/生命周期，二者分离且不持久化。SessionScope 拥有

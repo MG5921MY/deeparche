@@ -26,39 +26,33 @@ from deeparche.product.orch.actions.base import (
     save_session,
 )
 from deeparche.product.orch.actions.helpers import (
+    emit_session_ref_error,
     fmt_session_time,
     resolve_session_id,
 )
 from deeparche.product.orch.command_args import AUTH_SUBCOMMANDS, SESSION_VIEWS
+from deeparche.product.orch.session_service import (
+    SessionService,
+    find_session_meta as _find_session_meta,
+    session_kind as _session_kind,
+    view_match as _view_match,
+)
 
 _SESSIONS_USAGE = (
     "用法：/sessions list [main|subagent|all] [--limit N] [--tree|--flat] "
     "[--ids] | resume <main|subagent|all> [<完整id>] [--detach|--promote] | "
     "show <完整id> [--limit N] | rename <完整id> <名称> | "
-    "copy [<完整id>] --to <工作区> [--move] | delete <完整id>")
+    "copy [<完整id>] --to <工作区> [--move] | delete <完整id> | "
+    "fork [event <user_event_id>] | "
+    "revert status | undo [n|all] | "
+    "revert <context|both|files> event <user_event_id> | turn <n> | "
+    "checkpoint <label>")
+# event = user turn start；turn = 用户轮次；checkpoint = 保存点（与 user
+# turn 标记独立）。
 _RESUME_USAGE = (
     "用法：/sessions resume <main|subagent|all> [id] [--detach|--promote]"
     "（第一位置必须是视图；无默认 main）")
 _SHOW_DEFAULT_LIMIT = 20
-
-
-def _session_kind(meta: Any) -> str:
-    return ("subagent" if str(getattr(meta, "agent_kind", "")
-                             or "primary") == "subagent" else "primary")
-
-
-def _view_match(view: str, meta: Any) -> bool:
-    kind = _session_kind(meta)
-    if view == "all":
-        return True
-    if view == "main":
-        return kind == "primary"
-    return kind == "subagent"
-
-
-def _find_session_meta(sessions: list, sid: str):
-    return next((s for s in sessions
-                 if str(getattr(s, "session_id", "") or "") == sid), None)
 
 
 def _limit_value(ctx: CommandContext, raw: str) -> int | None:
@@ -74,8 +68,8 @@ def _limit_value(ctx: CommandContext, raw: str) -> int | None:
 
 
 def cmd_save(ctx: CommandContext, arg: str) -> CommandResult:
-    """/save —— 保存当前会话。"""
-    save_session(ctx)
+    """/save —— 保存当前会话（统一落盘入口由服务单源委托）。"""
+    SessionService(ctx.session_mgr, work_dir=ctx.work_dir).save(ctx)
     ctx.emit(f"  会话已保存: {ctx.current_session_id}", L_DIM)
     return CommandResult.ok_result()
 
@@ -86,16 +80,16 @@ def _sessions_list(ctx: CommandContext, *, ids_only: bool = False,
                    view: str = "main", tree: bool = False,
                    limit: int = 0) -> CommandResult:
     from deeparche.product.orch.actions.helpers import fmt_message_count
-    all_sessions = ctx.session_mgr.list_sessions()
-    sessions = [s for s in all_sessions if _view_match(view, s)]
-    if limit:
-        sessions = sessions[:limit]
+    page = SessionService(
+        ctx.session_mgr, work_dir=ctx.work_dir).list(
+            view=view, limit=limit, tree=tree, ids=ids_only)
+    sessions = page.sessions
     if ids_only:
         for s in sessions:
             ctx.emit(s.session_id, L_INFO)
         return CommandResult.ok_result()
     if not sessions:
-        ctx.emit("  没有保存的会话" if not all_sessions else
+        ctx.emit("  没有保存的会话" if not page.total_known else
                  f"  没有匹配的会话（视图 {view}）", L_DIM)
         return CommandResult.ok_result()
     for s in sessions:
@@ -110,6 +104,10 @@ def _sessions_list(ctx: CommandContext, *, ids_only: bool = False,
             extra = (f" | subagent | parent: "
                      f"{getattr(s, 'parent_session_id', '') or '-'}"
                      f" | depth: {getattr(s, 'depth', 0) or 0}")
+        fork_parent = str(getattr(s, "fork_parent_session_id", "") or "")
+        if fork_parent:
+            extra += (f" | fork | parent: {fork_parent}"
+                      f" | from: seq {int(getattr(s, 'forked_at_seq', 0) or 0)}")
         ctx.emit(f"  {prefix}{s.session_id}{name_part} | {s.role}{extra} | "
                  f"{fmt_message_count(s)} msgs | {t}", L_DIM)
     return CommandResult.ok_result()
@@ -124,12 +122,13 @@ def _sessions_rename(ctx: CommandContext, rest: list[str]) -> CommandResult:
     if not name:
         ctx.emit("用法：/sessions rename <完整id> <名称>", L_ERR)
         return CommandResult.user_error("missing_value", "")
-    target, error = resolve_session_id(
-        ctx, list(ctx.session_mgr.list_sessions()), rest[0],
-        action="命名会话")
-    if error:
-        return CommandResult.user_error(error, "")
-    if not ctx.session_mgr.set_name(target, name):
+    result = SessionService(
+        ctx.session_mgr, work_dir=ctx.work_dir).rename(rest[0], name)
+    if result.resolution.error:
+        emit_session_ref_error(ctx, result.resolution, action="命名会话")
+        return CommandResult.user_error(result.resolution.error, "")
+    target = result.session_id
+    if not result.renamed:
         ctx.emit(f"  命名失败（会话不存在或不可写）: {target}", L_ERR)
         return CommandResult.user_error("write_failed", "")
     tail = "" if target == ctx.current_session_id else f"（{target[:8]}）"
@@ -138,7 +137,7 @@ def _sessions_rename(ctx: CommandContext, rest: list[str]) -> CommandResult:
 
 
 def cmd_sessions(ctx: CommandContext, arg: str) -> CommandResult:
-    """/sessions [list|resume|show|rename|copy|delete] —— 唯一会话命名空间。"""
+    """/sessions [list|resume|show|rename|copy|delete|fork|revert] —— 唯一会话命名空间。"""
     from deeparche.core.command_grammar import has_unclosed_quote, tokenize
     raw = arg or ""
     tokens = tokenize(raw)
@@ -156,6 +155,13 @@ def cmd_sessions(ctx: CommandContext, arg: str) -> CommandResult:
         return _sessions_show(ctx, rest)
     if sub == "rename":
         return _sessions_rename(ctx, rest)
+    if sub == "fork":
+        return cmd_sessions_fork(ctx, rest)
+    if sub == "revert":
+        from deeparche.product.orch.actions.revert import cmd_sessions_revert
+
+        tail = raw[tokens[0].end:] if tokens else ""
+        return cmd_sessions_revert(ctx, tail)
     tail = raw[tokens[0].end:].strip() if tokens else ""
     if sub == "copy":
         return _sessions_copy(ctx, tail)
@@ -316,6 +322,7 @@ def _sessions_resume(ctx: CommandContext, rest: list[str]) -> CommandResult:
         ]
         sid = ctx.select("选择要恢复的会话（输入过滤）", options)
         if sid is None:
+            ctx.cancelled = True
             ctx.emit("  已取消", L_DIM)
             return CommandResult.ok_result()
         if not _validate_view_target(ctx, view, sid, sessions):
@@ -431,25 +438,25 @@ def _sessions_show(ctx: CommandContext, rest: list[str]) -> CommandResult:
     if len(positionals) != 1:
         ctx.emit("用法：/sessions show <完整id> [--limit N]", L_ERR)
         return CommandResult.user_error("missing_value", "")
-    sessions = ctx.session_mgr.list_sessions()
-    sid, error = resolve_session_id(
-        ctx, sessions, positionals[0], action="查看会话", allow_missing=True)
-    if error:
-        return CommandResult.user_error(error, "")
-    loader = getattr(ctx.session_mgr, "load_window", None)
-    if not callable(loader):
+    view = SessionService(
+        ctx.session_mgr, work_dir=ctx.work_dir).show(
+            positionals[0], limit=limit)
+    if view.resolution.error:
+        emit_session_ref_error(ctx, view.resolution, action="查看会话")
+        return CommandResult.user_error(view.resolution.error, "")
+    if view.error == "unavailable":
         ctx.emit("  会话存储不支持 load_window（只读查看）", L_ERR)
         return CommandResult.user_error("unavailable", "")
-    try:
-        loaded = loader(sid)
-    except Exception as exc:  # noqa: BLE001 —— 只读路径 fail-visible
-        ctx.emit(f"  会话 {sid} 不可读：{type(exc).__name__}: {exc}", L_ERR)
+    if view.error == "corrupt_session":
+        ctx.emit(f"  会话 {view.session_id} 不可读：{view.detail}", L_ERR)
         return CommandResult.user_error("corrupt_session", "")
-    if not loaded:
-        ctx.emit(f"  会话 {sid} 不存在（或缺少 events.jsonl）", L_ERR)
+    if view.error == "not_found":
+        ctx.emit(f"  会话 {view.session_id} 不存在（或缺少 events.jsonl）",
+                 L_ERR)
         return CommandResult.user_error("not_found", "")
-    meta = loaded.get("meta")
-    checkpoint = loaded.get("checkpoint") or {}
+    sid = view.session_id
+    meta = view.meta
+    checkpoint = view.checkpoint
     # 头部消息数与 show footer/list 同一口径：load_window 的 meta.message_count
     # 已按对话 turn（与 turn_dicts 同源）给出（A1 2026-11-30）。
     kind = ("subagent" if checkpoint.get("agent_type") == "subagent"
@@ -466,13 +473,19 @@ def _sessions_show(ctx: CommandContext, rest: list[str]) -> CommandResult:
              f" | root: {checkpoint.get('root', '') or '-'}"
              f" | depth: {getattr(meta, 'depth', 0) or 0}"
              f" | status: {checkpoint.get('status', '') or '-'}", L_DIM)
-    from deeparche.orch.transcript import turn_dicts
-    messages = turn_dicts(loaded.get("transcript") or [])
+    _fork_parent = str(getattr(meta, "fork_parent_session_id", "") or "")
+    if _fork_parent:
+        _fork_from = str(getattr(meta, "forked_from_event_id", "") or "")
+        ctx.emit(f"  fork: 来源 {_fork_parent}"
+                 f" | root {getattr(meta, 'fork_root_session_id', '') or '-'}"
+                 f" | from {_fork_from or '-'}"
+                 f" @ seq {int(getattr(meta, 'forked_at_seq', 0) or 0)}", L_DIM)
+    messages = view.messages
     if not messages:
         # A1 空态：会话可能只有命令/通知等控制记录——不能静默显示为空。
         ctx.emit("  （无对话 turn——该会话只有命令/通知等记录）", L_DIM)
         return CommandResult.ok_result()
-    page = messages[-limit:] if limit else messages
+    page = view.page
     for m in page:
         content = str(m.get("content") or "")
         if m.get("role") == "assistant" and m.get("tool_calls"):
@@ -495,8 +508,6 @@ def _sessions_copy(ctx: CommandContext, rest: str) -> CommandResult:
     失败行为（可见）：目标未登记 / 已存在同名 / 会话缺失 ⇒ 拒绝并提示。
     """
     from deeparche.core.command_grammar import has_unclosed_quote, tokenize
-    from deeparche.product.orch.paths import local_path
-    from deeparche.product.orch.workspaces import resolve_workspace_ref
 
     _tokens = tokenize(rest or "")
     if has_unclosed_quote(_tokens):
@@ -530,54 +541,42 @@ def _sessions_copy(ctx: CommandContext, rest: str) -> CommandResult:
                  "（/sessions list 查看 id）", L_ERR)
         return CommandResult.user_error("invalid_argument", "")
 
-    try:
-        ws = resolve_workspace_ref(
-            target_ref, work_dir=str(ctx.work_dir or os.getcwd()))
-    except ValueError as exc:
-        ctx.emit(f"  {exc}", L_ERR)
+    copied = SessionService(
+        ctx.session_mgr, work_dir=ctx.work_dir).copy(
+            ref, target_ref, move=move,
+            current_session_id=ctx.current_session_id)
+    if copied.status == "target_invalid":
+        ctx.emit(f"  {copied.detail}", L_ERR)
         return CommandResult.user_error("invalid_argument", "")
-    if ws is None:
+    if copied.status == "target_unregistered":
         ctx.emit(f"目标工作区未登记/无法解析：{target_ref}"
                  "——先 `/workspace add <路径>`（未信任目录不可写入）", L_ERR)
         return CommandResult.user_error("not_registered", "")
-    ws_path = str(ws.path or "")
-    if not os.path.isdir(ws_path):
-        ctx.emit(f"目标工作区目录缺失：{ws_path}", L_ERR)
+    if copied.status == "target_missing":
+        ctx.emit(f"目标工作区目录缺失：{copied.target_path}", L_ERR)
         return CommandResult.user_error("not_found", "")
-
-    # 源会话选择：缺省 = 当前会话；显式引用只接受完整 id。
-    if ref:
-        sid, error = resolve_session_id(
-            ctx, list(ctx.session_mgr.list_sessions()), ref, action="复制会话",
-            allow_missing=True)
-        if error:
-            return CommandResult.user_error(error, "")
-    else:
-        sid = ctx.current_session_id
-        if not sid:
-            ctx.emit("当前无会话可复制——指定完整会话 id", L_ERR)
-            return CommandResult.user_error("missing_value", "")
-
-    from deeparche.product.orch.session_store import make_session_store
-
-    target_store = make_session_store(local_path(ws_path, "sessions"))
-    result = ctx.session_mgr.copy_to(sid, target_store, move=move)
-    if result.get("ok"):
-        verb = "已移动" if result.get("moved") else "已复制"
-        ctx.emit(f"{verb}会话 {sid} → {ws.display}"
-                 f"（{len(result.get('copied') or [])} 个文件，sha256 校验一致）",
-                 L_OK)
+    if copied.status == "ref_error":
+        emit_session_ref_error(ctx, copied.resolution, action="复制会话")
+        return CommandResult.user_error(copied.resolution.error, "")
+    if copied.status == "no_current":
+        ctx.emit("当前无会话可复制——指定完整会话 id", L_ERR)
+        return CommandResult.user_error("missing_value", "")
+    sid = copied.session_id
+    if copied.status == "ok":
+        verb = "已移动" if copied.moved else "已复制"
+        ctx.emit(f"{verb}会话 {sid} → {copied.target_display}"
+                 f"（{copied.copied} 个文件，sha256 校验一致）", L_OK)
         if move:
             ctx.emit("  原会话已移除（--move 显式移动）；复制模式下原会话保留",
                      L_DIM)
         return CommandResult.ok_result()
-    reason = result.get("reason")
-    if reason == "exists":
+    if copied.status == "exists":
         ctx.emit(f"拒绝复制 {sid}：目标已存在同名会话（不覆盖）", L_ERR)
-    elif reason == "missing":
+    elif copied.status == "missing":
         ctx.emit(f"拒绝复制 {sid}：会话不存在（`/sessions` 查看 id）", L_ERR)
     else:
-        ctx.emit(f"复制 {sid} 失败：{reason}（源已保留——未丢数据）", L_ERR)
+        ctx.emit(f"复制 {sid} 失败：{copied.reason}（源已保留——未丢数据）",
+                 L_ERR)
     return CommandResult.user_error("copy_failed", "")
 
 
@@ -590,14 +589,14 @@ def _sessions_delete(ctx: CommandContext, rest: str) -> CommandResult:
       产物（工具状态 `<sid>.state/` 等）经**名册**清理——两者合起来才是"删干净"
       （此前 `delete` 只删 manifest + 段：WAL 与 `.state/` 成孤儿）。
     - **拒绝删除当前会话**：它仍在内存里，下一轮 finalize 会把它重新落盘 ⇒
-      "删了又回来"是假删除。请先 `/new` 或 `/fork` 切换（可见提示，不静默跳过）。
+      "删了又回来"是假删除。请先 `/new` 或 `/sessions fork` 切换（可见提示，不静默跳过）。
     - **只接受完整 id**：前缀即使唯一也列候选并拒绝；`recent:N` 批量删除已移除。
     - **破坏性 ⇒ 显式确认**（非交互环境默认拒绝——与 `/new` 同纪律）。
     """
     ref = (rest or "").strip()
     if not ref:
         ctx.emit("用法：/sessions delete <完整会话id>"
-                 "（删除会话及其全部产物；当前会话需先 /new 或 /fork）", L_ERR)
+                 "（删除会话及其全部产物；当前会话需先 /new 或 /sessions fork）", L_ERR)
         return CommandResult.user_error("missing_value", "")
     if ctx.session_mgr is None:
         ctx.emit("  会话存储不可用", L_ERR)
@@ -607,15 +606,17 @@ def _sessions_delete(ctx: CommandContext, rest: str) -> CommandResult:
                  "（/sessions list 查看 id）", L_ERR)
         return CommandResult.user_error("invalid_argument", "")
 
-    sid, error = resolve_session_id(
-        ctx, list(ctx.session_mgr.list_sessions()), ref, action="删除会话")
-    if error:
-        return CommandResult.user_error(error, "")
+    service = SessionService(ctx.session_mgr, work_dir=ctx.work_dir)
+    resolution = service.resolve(ref)
+    if resolution.error:
+        emit_session_ref_error(ctx, resolution, action="删除会话")
+        return CommandResult.user_error(resolution.error, "")
+    sid = resolution.session_id
 
     cur = ctx.current_session_id
     if sid == cur:
         ctx.emit(f"  拒绝删除当前会话 {cur}（仍在内存中——下一轮会重新落盘）；"
-                 f"先 `/new` 或 `/fork` 切换后再删", L_ERR)
+                 f"先 `/new` 或 `/sessions fork` 切换后再删", L_ERR)
         return CommandResult.user_error("current_session", "")
     if not ctx.confirm(f"删除会话 {sid} 及其全部产物（不可恢复）：{sid}，继续？"):
         ctx.emit("  已取消（会话保持）", L_DIM)
@@ -624,7 +625,7 @@ def _sessions_delete(ctx: CommandContext, rest: str) -> CommandResult:
     # 单源（F5 2026-10-13）：`delete` 经 `session_entries` **一次**清掉该会话的
     # 全部产物（manifest/段/WAL + 名册家族）——不再另调 `drop_sidecars`
     # （双路径清同一批 + 后者恒 0 ⇒ "旁路产物 N 份"是死分支）。
-    removed = ctx.session_mgr.delete(sid)
+    removed = service.delete(sid)
     if removed:
         ctx.emit(f"  已删除会话 {sid}（含全部产物）", L_OK)
         return CommandResult.ok_result()
@@ -833,7 +834,7 @@ def cmd_compact(ctx: CommandContext, arg: str) -> CommandResult:
         # B5 修复（2026-10-16 实测）：摘要标记此前只进了**内存** messages_log
         # ——本命令无 save_session ⇒ 重启后会话文件仍是压缩前（实测：命令报
         # "17 → 7 消息"，而落盘日志仍 17 条、压缩标记 0 个）⇒ 手动压缩白做。
-        # 与 /revert 同源（回滚路径本就 save_session）。
+        # 与 /sessions revert 同源（回滚路径本就 save_session）。
         save_session(ctx)
         after = len(result)
         # D7 摘要可见（2026-10-16）：此前只报条数——**摘要正文从不显示**，
@@ -1154,7 +1155,7 @@ def cmd_checkpoint(ctx: CommandContext, arg: str) -> CommandResult:
         #   —— **快照仓库不可用（HEAD 不可读）**，与"无变更"无关。
         # 此前报"无变更？"把不可用说成了没有变更（用户会以为一切正常）。
         ctx.emit("  检查点创建失败：**快照仓库不可用**（HEAD 不可读）——"
-                 "文件还原与 /diff 不可用；对话回退（/revert）仍可用", L_DIM)
+                 "文件还原与 /diff 不可用；对话回退（/sessions revert）仍可用", L_DIM)
         return CommandResult.internal_error("checkpoint_failed", "")
 
 
@@ -1176,134 +1177,77 @@ def cmd_checkpoints(ctx: CommandContext, arg: str) -> CommandResult:
     for point in points:
         ctx.emit(f"  {point.get('label', '?'):<20} {point['hash'][:8]}  "
                  f"事件 seq {point.get('seq', '?')}", L_INFO)
-    ctx.emit("  回滚: /revert status|both|context|files|undo | 记录: /checkpoint [label]", L_DIM)
+    ctx.emit("  回滚: /sessions revert status | undo [n|all] | "
+             "<context|both|files> event <user_event_id> | turn <n> | "
+             "checkpoint <label> | 记录: /checkpoint [label]"
+             "（event/turn 回滚 user turn；checkpoint 是保存点）",
+             L_DIM)
     return CommandResult.ok_result()
 
 
-def _fork_event_journal(ctx: CommandContext, new_sid: str) -> Any:
-    """把当前 EventLog 完整复制到新 session 并切换写入点（M1.2f）。
+def cmd_sessions_fork(ctx: CommandContext, rest: list[str]) -> CommandResult:
+    """`/sessions fork [event <user_event_id>]` —— 从当前时间线分叉新会话。
 
-    fork 语义 = **保留历史分叉**：事件逐条复制到新 session 的
-    events.jsonl（event_id/seq/payload/ts 原样），之后所有新事件只写新
-    journal；旧 journal 在切换并 flush 后关闭。
-
-    **无 journal ⇒ fail-visible**：活动 Context 只保留热窗口，绝不把
-    `context.events` 当完整历史复制（P1-7）。
+    语义在 `SessionBranchService`（唯一入口）：只复制对话前缀，不操作
+    工作区文件；event 只接受 user turn start，目标 user event 不进入新分支。
     """
-    from deeparche.orch.event_journal import EventJournal
+    from deeparche.product.orch.session_branch import (
+        BranchForkNotSettled,
+        BranchCheckpointNotCuttable,
+        BranchSessionInactive,
+        BranchTargetError,
+        SessionBranchService,
+    )
 
-    context = ctx.context
-    old_journal = getattr(context, "event_journal", None)
-    if old_journal is None:
-        raise RuntimeError(
-            "当前 Context 没有 EventJournal（事件真源）——拒绝用当前窗口"
-            "冒充完整历史；请重新 /sessions resume main <id> 重建可写 journal "
-            "或 /new")
-    old_journal.flush()
-    # Phase 5b：活动 Context 只保留热窗口；fork 必须复制 journal 全量
-    # 历史（事件真源），不得只复制当前窗口。
-    events = list(old_journal.iter_events())
-    # RES-089：fork 出的新会话也是 writable 会话——先 acquire 再写 journal。
-    from deeparche.orch.session_lock import SessionBusy
-    lease = None
-    acquired_here = False
-    acquire = getattr(ctx.session_mgr, "acquire_writer", None)
-    if callable(acquire):
-        held = getattr(ctx.session_mgr, "writer_lease", None)
-        already = (held(new_sid) is not None) if callable(held) else False
-        lease = acquire(new_sid)
-        acquired_here = not already
-    try:
-        new_journal = EventJournal(
-            old_journal.sessions_dir, new_sid, lease=lease)
-        new_journal.sync_existing(events)
-    except BaseException:
-        if lease is not None and acquired_here:
-            release = getattr(ctx.session_mgr, "release_writer", None)
-            if callable(release):
-                release(new_sid)
-        raise
-    context.detach_event_journal()
-    context.attach_event_journal(new_journal, sync=False)
-    old_journal.close()
-    return new_journal
-
-
-def cmd_fork(ctx: CommandContext, arg: str) -> CommandResult:
-    """/fork —— 从当前会话分叉出新会话（原会话保留）。
-
-    实现要点：只切换 session_id——system/context/checkpoint 全部继承
-    （system 字节不变 → 缓存命中；消息/检查点随新会话保存）。
-
-    **旁路产物随 fork 复制**（2026-10-13 收口）：goal/todo 等**会话级状态**属于
-    会话 ⇒ fork 时**复制**到新会话（**不是移动**——原会话保留，两边都要有状态）。
-    实现走 `session_store.fork_sidecars`（**名册遍历**）——本处不硬编码任何家族：
-    新增家族只需在装配期登记一次（`register_sidecar`），本函数零改动。
-    """
-    from deeparche.orch.session import new_session_id
-    old_sid = ctx.current_session_id
-    new_sid = new_session_id()
-    # P1-7：fork 必须复制完整 journal——无 journal 时先拒绝（不切换任何
-    # 会话状态、不关闭旧 approval service）。
+    event_id: str | None = None
+    if rest:
+        if len(rest) != 2 or rest[0].lower() != "event":
+            ctx.emit("用法：/sessions fork [event <user_event_id>]"
+                     "（event 仅接受 user turn start）", L_ERR)
+            return CommandResult.user_error("unexpected_argument", "")
+        event_id = rest[1]
     if getattr(ctx.context, "event_journal", None) is None:
         ctx.emit("  无法分叉：当前 Context 没有 EventJournal（事件真源）——"
                  "不复制当前窗口；请重新 /sessions resume main <id> 或 /new",
                  L_ERR)
         return CommandResult.user_error("unavailable", "")
-    # 先收口旧 service（若有 pending，终态写旧 journal），再切换 journal。
-    _old_service = (getattr(ctx.loop, "approval", None)
-                    or getattr(ctx.context, "approval_port", None))
-    if _old_service is not None:
-        _old_service.close()
-        ctx.loop.approval = None
-        ctx.context.approval_port = None
-        setattr(ctx.context, "_approval_pending", None)
-    # M1.2f：fork 保留历史——完整复制事件前缀到新 session journal，之后
-    # 新事件只进新 journal；旧 journal 关闭。
+    service = SessionBranchService(ctx)
     try:
-        _fork_event_journal(ctx, new_sid)
-    except RuntimeError as exc:
+        plan = (service.plan_fork_event(service.session_ref, event_id)
+                if event_id else
+                service.plan_fork_head(service.session_ref))
+        result = service.commit_fork(plan)
+    except BranchTargetError as exc:
+        ctx.emit(f"  无法分叉：{exc}", L_ERR)
+        return CommandResult.user_error(exc.code, str(exc))
+    except (BranchForkNotSettled, BranchCheckpointNotCuttable) as exc:
+        ctx.emit(f"  无法分叉：{exc}", L_ERR)
+        return CommandResult.user_error(exc.code, str(exc))
+    except BranchSessionInactive as exc:
+        ctx.emit(f"  无法分叉：{exc}", L_ERR)
+        return CommandResult.user_error("unavailable", str(exc))
+    except Exception as exc:                        # noqa: BLE001
         ctx.emit(f"  无法分叉：{exc}", L_ERR)
         return CommandResult.internal_error("fork_failed", str(exc))
-    # M1.2e：fork 换 session id，approval owner 必须换成新 scope/service；
-    # 旧 pending 不复制（旧 service 已收口）。
-    _new_scope = SessionScope(session_id=new_sid)
-    _rebind_resume_approval(
-        old_loop=ctx.loop, old_context=ctx.context,
-        context=ctx.context, loop=ctx.loop, scope=_new_scope,
-        session_id=new_sid, work_dir=ctx.work_dir)
-    ctx.scope = _new_scope
-    ctx.current_session_id = new_sid
-    # /fork 已把完整事件复制到新 journal ⇒ 新会话不是 pending。
-    ctx.pending_session = False
-    # 0.43.1 P1-1：/fork 复用同一 loop/context；compaction 同一对象即可，
-    # 不得创建新策略（防止误换）。
-    rebind_loop_components(ctx.components, ctx.loop, ctx.context)
-    # 索引在新 journal 已就位后写，message_count 以新日志为准。
-    save_session(ctx, session_id=new_sid)
-    # RES-089：旧会话 journal 已收口 ⇒ 释放旧 writable 租约。
-    if old_sid and old_sid != new_sid:
-        release_old = getattr(ctx.session_mgr, "release_writer", None)
-        if callable(release_old):
-            release_old(old_sid)
-    copied = 0
-    sessions_dir = getattr(getattr(ctx, "session_mgr", None), "sessions_dir", None)
-    if sessions_dir and old_sid:
-        try:
-            from deeparche.product.orch.session_store import fork_sidecars
-            copied = fork_sidecars(sessions_dir, str(old_sid), new_sid)
-        except Exception:                                            # noqa: BLE001
-            copied = 0            # 状态复制失败不阻断分叉（可见性由 /goal status 落点行承担）
-    extra = f"；工具状态已复制 {copied} 份" if copied else ""
-    ctx.emit(f"  已分叉新会话: {new_sid}（继承 {len(ctx.messages_log)} 条消息，"
-             f"原会话保留{extra}）", L_OK)
+    extra = (f"；工具状态已复制 {result.sidecars_copied} 份"
+             if result.sidecars_copied else "")
+    count = len(ctx.messages_log)
+    if result.forked_from_event_id:
+        detail = (f"事件前缀裁切至 seq {result.cursor}，"
+                  f"保留 {count} 条消息")
+    else:
+        detail = f"完整复制 {count} 条消息"
+    ctx._needs_post_cost = True
+    ctx.emit(f"  已分叉新会话: {result.new_session_id}"
+             f"（{detail}，原会话保留{extra}）",
+             L_OK)
     return CommandResult.ok_result()
 
 
 def cmd_new(ctx: CommandContext, arg: str) -> CommandResult:
     """/new —— 开始新对话（立即开始对话——原会话保留，上下文重置）。
 
-    2026-08-17（用户需求）：与 /fork 的区别——fork 继承历史分叉；/new
+    2026-08-17（用户需求）：与 /sessions fork 的区别——fork 继承历史分叉；/new
     清空上下文开始全新对话。实现要点（与 /sessions resume 同模式——重建 loop/
     context 后 REPL 经 _sync_repl_refs 每轮自动取最新引用）：
     - 原会话已随每轮 finalize 保存（无需显式保存）
@@ -1329,6 +1273,7 @@ def cmd_new(ctx: CommandContext, arg: str) -> CommandResult:
             f"开始新对话将清空当前上下文（{len(ctx.messages_log)} 条消息"
             f"——原会话 {old_sid} 保留可 /sessions resume main {old_sid} "
             f"恢复），继续？"):
+        ctx.cancelled = True
         ctx.emit("  已取消（当前对话保持）", L_DIM)
         return CommandResult.ok_result()
 
@@ -1465,7 +1410,7 @@ def cmd_diff(ctx: CommandContext, arg: str) -> CommandResult:
     `git diff`（cwd）——①要求用户项目是 git 仓库（违反 checkpoint.py
     明示的"用户项目无需 git"承诺）②展示的是用户自己的未提交变更
     （含与 agent 无关的修改）。现改用 SnapshotRepo：--git-dir 隔离
-    仓库、基线 → 当前工作树——语义与 /revert 同一快照世界。
+    仓库、基线 → 当前工作树——语义与 /sessions revert 同一快照世界。
     """
     try:
         # 用**会话的**快照仓库（与 baseline 哈希同仓库——ctx.components.

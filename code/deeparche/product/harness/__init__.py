@@ -1,0 +1,174 @@
+"""`deeparche.product.harness`：唯一渠道公共 PyAPI（PLAN-000406 §15.6）。
+
+本包是产品层**公共 facade**——渠道/CLI 只依赖这里，不直接依赖
+`ProductRuntime` / `CommandContext` / 内部 `product.orch` 实现。
+
+    from deeparche.product.harness import HarnessService, SessionRef
+
+    service = HarnessService("/path/to/workspace")
+    handle = service.session.open(SessionRef("/path/to/workspace", sid, 0))
+    service.turn.run(handle, "你好")
+    service.session.close(handle)
+
+分层（实现仍在 product 层，本包只组合）：
+
+    workspace/session 结构      -> product.orch WorkspaceService/SessionService
+    open/resume/close/create    -> product.host HarnessHost + ProductRuntime
+    fork/workspace.use          -> 既有 fork_session / reload_workspace 单源
+    bootstrap                   -> 启动前只读投影（不建 runtime/journal）
+    turn.submit/run/stream      -> 现有 InputQueue + run_turn（DisplayEvent 流）
+    turn.stream.accepted        -> 入队结果（返回流对象前可见；迭代用法不变）
+    turn.drive                  -> 驱动已入队 FIFO 队首（user_text 事件 /
+                                   command 结果；不 enqueue、不跳队）
+    driver lease                -> stream/drive/run 同会话单 driver；
+                                   第二个 -> HarnessError("turn_busy")
+    queue.create/get/list_items/... -> InputQueue 公共 CRUD（唯一业务队列；
+                                   create 仅 user_text/command；in_flight 只读；
+                                   list = legacy pending dict rows（CLI 兼容）/
+                                   list_items = canonical typed read；
+                                   get 与 list_items 同一 QueueItemInfo 形状）
+    turn.run(on_event=...)      -> 透传现有 DisplayEvent 回调
+    on_approval(ApprovalInfo)   -> 单参审批回调（身份+展示；无五参门面）
+    command.execute             -> 现有命令注册表/handler/审计（CommandOutcome）
+    startup/capabilities        -> 当前运行时只读投影（含 agent_options/
+                                   model_efforts/providers/media）
+    event/queue/approval/
+    attachment/config/cost/
+    input_history               -> 现有 ProductRuntime 单源
+    approval.publish/wait       -> 既有 approval_pending/FileApprovalBus 单源
+                                   （请求方侧 transport；审计内部完成）
+    approval.audit_local        -> 本地确认审计（audit_decision 单源；不发总线）
+    agents.options              -> agent 预设 live 只读投影（每次调用重扫）
+    media.capabilities/build    -> 既有 model_config + build_media_parts 单源
+    input                       -> T6 InputAttachmentService（对话输入附件）
+
+附件媒体（DEC-000128）：`turn.*` 的 `attachment_media` 默认 `path`（所有附件
+文本路径块）；显式 `auto` 才在 turn 组装期按模型 capabilities 生成 media_parts。
+渠道工具（`channel.toml [channel].tools`）的解析/安装/卸载/回滚归
+`product.process`（E5 经 runtime_factory/宿主装配落地）；本 facade 只消费
+已初始化 runtime，不提供 channel tools 构造绑定或 install/uninstall 面。
+
+范围外（显式 `unsupported_capability`，不伪造）：运行时 attachment 的
+list/storage/cleanup、turn idempotency。网络 HTTP/SSE/Auth 不属于
+Harness PyAPI；对话输入附件（attach/drop/storage/cleanup）走 `input.*`，
+不是通用文件管理器。
+"""
+
+from __future__ import annotations
+
+from deeparche.product.harness.bootstrap import BootstrapInfo, bootstrap
+from deeparche.product.harness.cmd_service import CommandService
+from deeparche.product.harness.contracts import (
+    UNSUPPORTED_CAPABILITIES,
+    AgentInfo,
+    ApprovalDecisionInfo,
+    ApprovalInfo,
+    ApprovalRequestSpec,
+    ApprovalTicketInfo,
+    Attachment,
+    CapabilitiesInfo,
+    CleanupInfo,
+    CommandInfo,
+    CommandOutcome,
+    CommandOutput,
+    CommandResultInfo,
+    CompactionInfo,
+    ConfigPathInfo,
+    ConfigSourceInfo,
+    HarnessError,
+    InputAttachmentRef,
+    InputStorageInfo,
+    McpServerInfo,
+    MediaBuildInfo,
+    MediaCapabilities,
+    ModelEffortsInfo,
+    PresetInfo,
+    ProviderInfo,
+    QueueAccepted,
+    QueueItemInfo,
+    QueueItemResult,
+    SessionCopyInfo,
+    SessionDeleteInfo,
+    SessionDetail,
+    SessionHandle,
+    SessionInfo,
+    SessionPage,
+    SessionRef,
+    SessionRestoreInfo,
+    SkillCapability,
+    StartupInfo,
+    TurnAccepted,
+    TurnInput,
+    TurnResultInfo,
+    TurnStatus,
+    WorkspaceBinding,
+    WorkspaceCreateInfo,
+    WorkspaceInfo,
+    WorkspaceTreeInfo,
+    WorkspaceTrustInfo,
+)
+from deeparche.product.harness.service import HarnessService
+from deeparche.product.api.display import (
+    EventBatch,
+    EventEnvelope,
+    HistoryPage,
+    Snapshot,
+)
+
+__all__ = [
+    "AgentInfo",
+    "ApprovalDecisionInfo",
+    "ApprovalInfo",
+    "ApprovalRequestSpec",
+    "ApprovalTicketInfo",
+    "Attachment",
+    "BootstrapInfo",
+    "CapabilitiesInfo",
+    "CleanupInfo",
+    "CommandInfo",
+    "CommandOutcome",
+    "CommandOutput",
+    "CommandResultInfo",
+    "CommandService",
+    "CompactionInfo",
+    "ConfigPathInfo",
+    "ConfigSourceInfo",
+    "EventBatch",
+    "EventEnvelope",
+    "HarnessError",
+    "HarnessService",
+    "HistoryPage",
+    "InputAttachmentRef",
+    "InputStorageInfo",
+    "McpServerInfo",
+    "MediaBuildInfo",
+    "MediaCapabilities",
+    "ModelEffortsInfo",
+    "PresetInfo",
+    "ProviderInfo",
+    "QueueAccepted",
+    "QueueItemInfo",
+    "QueueItemResult",
+    "SessionCopyInfo",
+    "SessionDeleteInfo",
+    "SessionDetail",
+    "SessionHandle",
+    "SessionInfo",
+    "SessionPage",
+    "SessionRef",
+    "SessionRestoreInfo",
+    "SkillCapability",
+    "Snapshot",
+    "StartupInfo",
+    "TurnAccepted",
+    "TurnInput",
+    "TurnResultInfo",
+    "TurnStatus",
+    "UNSUPPORTED_CAPABILITIES",
+    "WorkspaceBinding",
+    "WorkspaceCreateInfo",
+    "WorkspaceInfo",
+    "WorkspaceTreeInfo",
+    "WorkspaceTrustInfo",
+    "bootstrap",
+]

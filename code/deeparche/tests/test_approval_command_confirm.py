@@ -294,6 +294,65 @@ def test_tty_local_panel_and_audit_match_tool_approval():
     print("✅ TTY 档：命令确认同构（面板单源 + 审计单点，两分支留痕）")
 
 
+def test_local_audit_routes_through_harness_single_source():
+    """E4b A1/A2：CLI 本地确认审计经 harness.approval.audit_local。
+
+    源码守卫：`approval_ui` 不得再直连 `approval_pending.audit_decision`；
+    行为守卫：注入 fake service 时审计参数逐字段来自旧路径（work_dir/
+    tool_name/decision/summary/approver），且 CLI 自身不写 audit.log
+    （无双审计）。
+    """
+    import ast
+    import inspect
+
+    src = inspect.getsource(aui)
+    tree = ast.parse(src)
+    modules = set()
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            modules.add(str(node.module or ""))
+            imported.update(alias.name for alias in node.names)
+    assert not any(m.startswith("deeparche.product.orch.approval_pending")
+                   for m in modules), "CLI 不得 import approval_pending"
+    assert "audit_decision" not in imported, "CLI 不得直连审批审计业务单点"
+    assert "audit_local" in src, "本地确认须走 harness.approval.audit_local"
+
+    wd = _ws()
+    calls: list[dict] = []
+
+    class _Approval:
+        def audit_local(self, **kwargs):
+            calls.append(kwargs)
+            return "approve"
+
+    class _Service:
+        approval = _Approval()
+
+    class _Dlg:
+        def run(self):
+            return True
+
+    orig = aui._build_button_dialog
+    aui._build_button_dialog = lambda *a, **k: _Dlg()
+    try:
+        with _stdio(tty=True):
+            ok = aui._confirm_yn("确认回退？", work_dir=wd,
+                                 command="sessions", service=_Service())
+    finally:
+        aui._build_button_dialog = orig
+    assert ok is True
+    assert len(calls) == 1, calls
+    call = calls[0]
+    assert call["work_dir"] == wd, call
+    assert call["tool_name"] == "sessions", call
+    assert call["decision"] == "approve", call
+    assert call["summary"] == "确认回退？", call
+    assert call["approver"] == "user", call
+    assert not audit_path(wd).exists(), "CLI 不得绕过 harness 自行写审计"
+    print("✅ 本地确认审计经 harness.approval.audit_local（无直连/无双审计）")
+
+
 # ---------------------------------------------------------------- 端到端
 
 def test_non_tty_publishes_command_request_and_external_answer_allows():
@@ -427,6 +486,7 @@ if __name__ == "__main__":
         test_non_tty_explicit_local_refuses_visibly_without_touching_bus,
         test_tty_routes_to_local_panel_not_bus,
         test_tty_local_panel_and_audit_match_tool_approval,
+        test_local_audit_routes_through_harness_single_source,
         test_non_tty_publishes_command_request_and_external_answer_allows,
         test_non_tty_deny_answer_cancels_command,
         test_non_tty_explicit_timeout_denies_without_hanging,

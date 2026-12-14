@@ -305,23 +305,28 @@ def make_session_store(sessions_dir: str | Path) -> FileSessionStore:
 # ============================================================
 
 def _entries_of(sidecar: Sidecar, sessions_dir: Path,
-                session_id: str) -> list[tuple[str, Path]]:
+                session_id: str, *, strict: bool = False
+                ) -> list[tuple[str, Path]]:
     """取某家族在某会话下的条目；失败 ⇒ 可见告警 + 返回空（不阻断其余家族）。"""
     try:
         return list(sidecar.entries(sessions_dir, session_id) or [])
     except Exception as exc:                                        # noqa: BLE001
-        warnings.warn(
-            f"会话旁路产物家族 {sidecar.kind!r} 枚举失败（已跳过）：{exc}",
-            RuntimeWarning, stacklevel=2)
+        msg = (f"会话旁路产物家族 {sidecar.kind!r} 枚举失败（已跳过）：{exc}")
+        if strict:
+            raise RuntimeError(msg) from exc
+        warnings.warn(msg, RuntimeWarning, stacklevel=2)
         return []
 
 
-def fork_sidecars(sessions_dir: str | Path, old_sid: str, new_sid: str) -> int:
+def fork_sidecars(sessions_dir: str | Path, old_sid: str, new_sid: str,
+                  *, strict: bool = False) -> int:
     """`/fork`：把旧会话的旁路产物**复制**到新会话（返回复制的文件数）。
 
     **复制而非移动**：fork 语义 = "分叉出新会话，**原会话保留**" ⇒ 两边都要有状态。
     搬运走底座通用原语（**同一套** sha256 校验与失败回滚）；`rel` 的换名由家族
-    自持（`Sidecar.fork_rel`）。单个家族复制失败 ⇒ 可见告警（不阻断分叉本身）。
+    自持（`Sidecar.fork_rel`）。单个家族复制失败 ⇒ 默认可见告警（不阻断分叉本身）；
+    `strict=True`（fork 核心事务）⇒ 抛出 `RuntimeError`，由调用方 cleanup 新会话，
+    不留下缺旁路产物的半成品。
 
     注（F5 2026-10-13）：**没有**对称的 `drop_sidecars`——删除会话由
     `FileSessionStore.delete` 经 `session_entries`（含名册家族）**一次**收口。
@@ -330,7 +335,7 @@ def fork_sidecars(sessions_dir: str | Path, old_sid: str, new_sid: str) -> int:
     root = Path(sessions_dir)
     total = 0
     for sidecar in sidecars():
-        entries = _entries_of(sidecar, root, old_sid)
+        entries = _entries_of(sidecar, root, old_sid, strict=strict)
         if not entries:
             continue
         remapped = [SessionEntry(sidecar.fork_rel(rel, old_sid, new_sid), path)
@@ -339,8 +344,9 @@ def fork_sidecars(sessions_dir: str | Path, old_sid: str, new_sid: str) -> int:
         if result.get("ok"):
             total += len(result.get("copied") or [])
         else:
-            warnings.warn(
-                f"会话旁路产物家族 {sidecar.kind!r} 复制失败"
-                f"（{result.get('reason')}）——新会话 {new_sid} 该家族状态缺失",
-                RuntimeWarning, stacklevel=2)
+            msg = (f"会话旁路产物家族 {sidecar.kind!r} 复制失败"
+                   f"（{result.get('reason')}）——新会话 {new_sid} 该家族状态缺失")
+            if strict:
+                raise RuntimeError(msg)
+            warnings.warn(msg, RuntimeWarning, stacklevel=2)
     return total

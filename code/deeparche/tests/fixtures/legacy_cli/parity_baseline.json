@@ -1,0 +1,6 @@
+{
+  "fixtures": "code/deeparche/tests/fixtures/legacy_cli",
+  "gaps": [],
+  "schema": 1,
+  "source": ".reviewer/REPORTS/REPORT-000627-cli-parity-audit-consolidated.md + .reviewer/PLANS/PLAN-000409-cli-contract-recovery-execution.md §4"
+}

@@ -111,28 +111,28 @@ SHARED_STEPS: tuple[SharedStep, ...] = (
         slug="config_load",
         why="配置加载（两级 + 来源唯一）——两面的配置来源必须同一条链",
         callee=("load_config",),
-        cli_func="_do_assemble",
+        cli_func="",
         service_func="_assemble_workspace",
     ),
     SharedStep(
         slug="session_defaults",
         why="会话级配置解析单点（域默认 ← toml ← 预设 ← 显式覆盖）",
         callee=("resolve_session_config",),
-        cli_func="_do_assemble",
+        cli_func="",
         service_func="_assemble_workspace",
     ),
     SharedStep(
         slug="env_load",
         why="来源层 .env 加载（供应商凭证）——两面同源；服务面经别名导入",
         callee=("load_env", "_load_env"),
-        cli_func="_do_assemble",
+        cli_func="",
         service_func="_assemble_workspace",
     ),
     SharedStep(
         slug="assemble_session",
         why="装配底层单源（`assembly.py`）——**启动 = 切换**同一段代码的依据",
         callee=("assemble_session",),
-        cli_func="_do_assemble",
+        cli_func="",
         service_func="_assemble_workspace",
     ),
 )
@@ -179,10 +179,9 @@ RUNTIME_CAPABILITIES: tuple[RuntimeCapability, ...] = (
         cli_command="/cd",
         cli_flag="--work-dir",
         runtime_switchable=True,
-        true_source=("command_ctx.work_dir（CLI——REPL/命令层每轮取的真源）/"
-                     "ProductRuntime.work_dir（服务面）；切换序列单源 "
-                     "product/orch/reload.py"),
-        faces=("cli", "service"),
+        true_source=("ProductRuntime.work_dir（服务面；CLI 经 Harness 句柄）；"
+                     "切换序列单源 product/orch/reload.py"),
+        faces=("service",),
         wiring_hook="reload_workspace",
         notes=("`/workspace use` 与 `/cd` 同源（actions/cwd.py::switch_and_report）；"
                "`args.work_dir` 是**派生副本**（工具闭包/沙箱锚），"
@@ -194,9 +193,9 @@ RUNTIME_CAPABILITIES: tuple[RuntimeCapability, ...] = (
         cli_command="/sandbox",
         cli_flag="",
         runtime_switchable=True,
-        true_source=("command_ctx.sandbox_mode + 执行器（CLI 经 ctx_ref / 服务面 "
-                     "self.sandbox）；构造单源 sandbox_policy.build_sandbox"),
-        faces=("cli", "service"),
+        true_source=("ProductRuntime.sandbox_mode + 执行器（服务面；CLI 经 "
+                     "Harness 命令上下文）；构造单源 sandbox_policy.build_sandbox"),
+        faces=("service",),
         wiring_hook="rebind_sandbox",
     ),
 )
@@ -435,15 +434,15 @@ def main(argv: list[str] | None = None) -> int:
             elif face not in FACES:
                 problems.append(f"[CM4] {cap.slug}: 未知面 {face!r}（见 FACES）")
 
-    # CM5 真源单点（单源构造 + 派生——禁「副本字段清单」）
+    # CM5 真源单点：CLI 不重建（Harness 句柄单源）；服务面委托序列单源。
     if cli_tree is not None:
-        if not has_call(cli_tree, "_build_command_ctx"):
-            problems.append("[CM5] cli 重装配未走单源构造 `_build_command_ctx(...)`")
-        if not has_dict_update("command_ctx", cli_tree):
+        if not has_call(cli_tree, "CliControl"):
             problems.append(
-                "[CM5] cli 重装配未原地更新真源 `command_ctx.__dict__.update(...)`")
-        if not has_call(cli_tree, "_sync_repl_refs"):
-            problems.append("[CM5] cli 未经 `_sync_repl_refs(...)` 派生副本")
+                "[CM5] cli 未走 Harness 控制面 `CliControl(...)`")
+        if calls_reaching(cli_tree, "_assemble_workspace") \
+                or has_call(cli_tree, "assemble_session"):
+            problems.append(
+                "[CM5] cli 不得再自建装配（Harness session.create 单源）")
     if api_tree is not None and not (
             imports_from(api_tree, "deeparche.product.orch.reload", "reload_workspace")
             or imports_from(api_tree, "deeparche.product.api", "reload_workspace")):
@@ -455,6 +454,8 @@ def main(argv: list[str] | None = None) -> int:
     for step in SHARED_STEPS:
         for face, tree_, fn in (("cli", cli_tree, step.cli_func),
                                 ("service", api_tree, step.service_func)):
+            if not fn:
+                continue
             got = calls_reaching(tree_, fn)
             if not got:
                 problems.append(

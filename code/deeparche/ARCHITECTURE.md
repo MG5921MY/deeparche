@@ -39,9 +39,9 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 
 ### 分层模块树
 
-*由 gen_feature_tree.py 生成（235 个模块）——模块 docstring 首行 = 功能一句话；每层折叠块，点击展开*
+*由 gen_feature_tree.py 生成（253 个模块）——模块 docstring 首行 = 功能一句话；每层折叠块，点击展开*
 
-<details open><summary>🧠 <b>core/</b> —— 内核（引擎——零外部依赖）（35 模块）</summary>
+<details open><summary>🧠 <b>core/</b> —— 内核（引擎——零外部依赖）（37 模块）</summary>
 
 | 模块 | 功能 |
 |------|------|
@@ -57,6 +57,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | environment.py | Shell 环境探测与执行参数（单源）——供环境快照与工具执行共用。 |
 | errors.py | 结构化工具错误码（2026-08-14——dsh 借鉴项 ①：错误码集中单源）。 |
 | event_window.py | 有界事件窗口的纯契约（Phase 0）。 |
+| file_lock.py | 跨进程 OS 文件锁原语（**单源**——session 租约与输入历史共用）。 |
 | filters.py | Agent 输出的流式过滤器模块 |
 | hooks.py | 钩子系统，用于可观测性和控制 |
 | inject_texts.py | 用户通道**注入文案**单源（D2 2026-10-16——提示词可达性收编）。 |
@@ -75,6 +76,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | tool_attempt.py | ToolAttempt —— 从 EventLog 派生的工具尝试状态（0.45.6 Phase 1）。 |
 | tool_host.py | P6.1 ToolHost：独立 worker process + 一行 JSON IPC。 |
 | tool_ipc.py | ToolHost 进程协议 codec：UTF-8 JSON Lines 字节流。 |
+| tool_timing.py | ToolTiming —— 从 EventLog 派生的统一工具执行耗时（纯投影）。 |
 | tool_worker.py | P6.1 process worker：module:func + UTF-8 JSON Lines 字节协议。 |
 | tools.py | 工具注册与执行模块 |
 | turn_token.py | TurnToken —— 回合取消的一等凭据（0.45.6 Phase 1）。 |
@@ -108,7 +110,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | approval.py | 审批编排层（2026-08-26——最终精简——规则 + 策略 + 接线；S3 2026-09-12 路径显式化）。 |
 | bootstrap.py | Agent 装配（Bootstrap）——编排层的总装工厂 |
 | event_journal.py | EventJournal——会话事件日志的唯一磁盘写者（阶段 A，2026-10-22）。 |
-| log.py | 会话消息日志（2026-08-05——/revert /sessions resume /save /checkpoint 的数据源； |
+| log.py | 会话消息日志（2026-08-05——/sessions revert /sessions resume /save /checkpoint 的数据源； |
 | messages.py | 消息 ↔ Turn 重建（平台·纯函数——S3 2026-09-12 自 product/orch/checkpoint 上收）。 |
 | model_config.py | 模型配置解析（纯函数——平台零约定：S3 2026-09-12）。 |
 | model_descriptor.py | 模型语义描述（平台语义层——展示面的唯一模型编码）。 |
@@ -170,7 +172,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 
 </details>
 
-<details open><summary>📦 <b>product/</b> —— 产品层（产品编排/服务契约/展示——第一个产品：harness/CLI）（95 模块）</summary>
+<details open><summary>📦 <b>product/</b> —— 产品层（产品编排/服务契约/展示——第一个产品：harness/CLI）（111 模块）</summary>
 
 | 模块 | 功能 |
 |------|------|
@@ -178,6 +180,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | api/commands.py | 命令注册表（2026-08-05——api 层：业务命令装配；2026-08-26 薄壳化）。 |
 | api/config.py | 前端配置组合适配（API 稳定面薄包装——2026-11-17 OUT-000308）。 |
 | api/display.py | API 展示面值对象与错误（不依赖具体 Display/Channel）。 |
+| api/input_history.py | 输入历史产品 API（workspace-scoped；2026-12-06）。 |
 | api/owner.py | RuntimeOwner：展示层的唯一 ProductRuntime 创建/关闭入口。 |
 | api/runtime.py | 产品运行时（B3 2026-09-12——对外服务面：任意前端）。 |
 | assets/example_assets.py | 示例资产定位器（**单源**——T8 2026-10-06）。 |
@@ -191,22 +194,24 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | cli/banner.py | CLI 信任展示与历史渲染（B3 2026-09-12——自 cli/main.py 拆出）。 |
 | cli/colors.py | CLI ANSI 颜色常量（单源——2026-08-14 P3 边角清理）。 |
 | cli/commands.py | CLI 命令处理器模块 |
-| cli/consume.py | CLI 反馈与流式消费（B3 2026-09-12——自 cli/main.py 拆出）。 |
+| cli/consume.py | CLI 反馈与流式消费（B3 2026-09-12——自 cli/main.py 拆出；T5 迁移到 Harness）。 |
+| cli/control.py | CLI 控制面：唯一依赖 `deeparche.product.harness` 的会话/回合/命令适配。 |
 | cli/display_state.py | CLI 显示模式状态（B3 2026-09-12——跨模块单源）。 |
 | cli/history.py | 输出历史（product/cli——Phase 4 2026-10-21 由 core.display 迁入）。 |
 | cli/input_stack.py | CLI 输入栈（B3 2026-09-12——自 cli/main.py 拆出）。 |
 | cli/main.py | DeepArche CLI 入口点模块 |
 | cli/media.py | CLI 媒体与剪贴板输入（B3 2026-09-12——自 cli/main.py 拆出）。 |
 | cli/picker.py | 可复用交互式选择器 |
-| cli/queue_wiring.py | CLI 输入队列接线（批5 2026-09-22——四类 handler 全部指向既有 CLI 路径）。 |
 | cli/renderer.py | CLI 输出显示渲染器模块 |
-| cli/repl.py | CLI 交互循环（B3 2026-09-12——自 cli/main.py 拆出）。 |
+| cli/repl.py | CLI 交互循环（B3 2026-09-12——自 cli/main.py 拆出；T5 迁移到 Harness）。 |
 | cli/startup.py | 启动台统一渲染（2026-10-20 · item 2）。 |
 | cli/supervise.py | P6.2 CLI adapter：`--supervise` 包装现有 --task / `/sessions resume` 路径。 |
-| cli/tasks.py | CLI 任务模式（B3 2026-09-12——自 cli/main.py 拆出）。 |
-| host/lifecycle.py | 渠道宿主生命周期与终端中断适配（组合根内部状态机）。 |
-| host/options.py | 渠道宿主启动选项（中性值对象——不依赖 argparse/CLI 命名空间）。 |
-| host/runtime_host.py | 渠道宿主运行时组合根：`launch_host(options, registry=...)`。 |
+| cli/tasks.py | CLI 任务模式（B3 2026-09-12——自 cli/main.py 拆出；T5 迁移到 Harness）。 |
+| harness/bootstrap.py | Harness 启动前只读投影（BootstrapInfo——不建 runtime/journal）。 |
+| harness/cmd_service.py | CommandService：既有命令能力的薄公共面（不复制 grammar/parser）。 |
+| harness/contracts.py | Harness 公共契约：DTO、稳定错误码与显式范围外能力。 |
+| harness/service.py | HarnessService：唯一渠道公共 PyAPI（组合产品领域服务，不复制业务）。 |
+| host/harness_host.py | HarnessHost：进程级 Session 生命周期协调器（T3 / PLAN-000406 §15.5）。 |
 | manifest/discover.py | 清单包发现（批 C2 2026-09-22）。 |
 | manifest/loader.py | 统一清单包加载器（Manifest Pack——批 C1 2026-09-22）。 |
 | orch/agent_config.py | 智能体配置字段注册表与合并状态机（0.50.0 PLAN-000351 Phase 2）。 |
@@ -215,6 +220,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | orch/approval.py | 产品审批接线（S3 2026-09-12——平台闭包评估 + 产品路径约定）。 |
 | orch/approval_api.py | approval_api —— 审批的**统一契约 / 注册点 / 跨进程总线**（T3-P1，产品层）。 |
 | orch/approval_command.py | approval_command —— 审批的**命令式展示面**与总线同步桥（T3-P1 第 2 批）。 |
+| orch/approval_identity.py | 审批确认的**申请方来源**单源透传（2026-12-09 DEC-000126 D2 收缩）。 |
 | orch/approval_modes.py | 审批模式单源（2026-09-29——`/approval` 命令 + 三端接线）。 |
 | orch/approval_pending.py | scope-owned approval service（M1.2c 2026-10-24）。 |
 | orch/approval_presenters.py | approval_presenters —— 审批**展示方**的选择单源（P2.5，产品层）。 |
@@ -236,14 +242,16 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | orch/config_write.py | 配置写回（2026-09-30 新建）——**唯一的 TOML 写入口**（路径单一）。 |
 | orch/console.py | 终端控制台卫生（产品级共享——终端入口单源：CLI 主入口 / 桌面/服务型入口）。 |
 | orch/continuation.py | 会话内「回合间续跑」的**统一入口**（2026-10-11 用户裁定）。 |
-| orch/cost_view.py | 父成本只读派生视图（M1.1b 2026-10-23）。 |
+| orch/cost_view.py | 产品成本只读派生视图（M1.1b 2026-10-23；StepCostView 2026-12-13）。 |
 | orch/env.py | 产品环境变量加载（A′5 2026-09-12——自 cli/main.py 抽出，CLI 与 Agent 门面共用）。 |
 | orch/goal.py | goal —— **会话级目标状态机**（P3，产品层）。 |
 | orch/goal_lifecycle.py | goal 生命周期单一入口（F1，2026-11-23）。 |
 | orch/goal_projection.py | goal 状态投影（**唯一 writer**：goal.json → user 前缀块）。 |
 | orch/hooks_loader.py | Hook 配置级加载器（2026-08-16——A2：配置级 hook 注册通道）。 |
 | orch/hot_reload.py | 热重载管理器（2026-08-24 建；2026-11-30 P2b 改为 always-on 配置）。 |
-| orch/input_queue.py | 单会话输入队列（批4 2026-09-22——产品/服务面；不进 core 六件事）。 |
+| orch/input_attachment.py | 对话输入附件（T6 / PLAN-000406 §15.8 / ANALYSIS-000013）。 |
+| orch/input_history.py | 输入历史产品编排（workspace-scoped；2026-12-06）。 |
+| orch/input_queue.py | 当前会话输入队列（批4 2026-09-22——产品/服务面；PLAN-000417：会话拥有队列，切换关闭旧队列/新会话新空队列；不进 core 六件事）。 |
 | orch/instructions.py | 指令加载与文件监视——Kilo SystemContext 同构实现（更省 token 版本）。 |
 | orch/internal_events.py | 内部事件通道（**用户可见、模型不可见**——2026-10-17）。 |
 | orch/model_presentation.py | 模型展示投影（产品展示层——只消费 ModelDescriptor）。 |
@@ -255,6 +263,8 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | orch/reviewer.py | 审批 reviewer 决策器（产品——**通道 C `reviewer` Spec**；批 S1 迁移 2026-09-23）。 |
 | orch/roles.py | 存储 role 词表（**产品自持**——2026-10-17）。 |
 | orch/sandbox_policy.py | 沙箱失败策略（产品层单点——2026-09-18 批 A 硬化）。 |
+| orch/session_branch.py | 会话时间线分支领域服务（唯一 fork/revert/undo 语义入口）。 |
+| orch/session_service.py | 会话领域服务（**非生命周期**——`/sessions list\|show\|rename\|copy\|delete` 业务单源）。 |
 | orch/session_store.py | 会话存储装配（**构造单源**）+ 会话旁路产物名册（**生命周期单源**）。 |
 | orch/system_notice.py | 系统通知标记（**单源**——2026-10-14 用户裁定）。 |
 | orch/template.py | 统一模板占位符（H1 2026-09-25）——**唯一 render 入口**。 |
@@ -262,7 +272,15 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | orch/tools_loader.py | 用户工具配置级加载器（2026-08-18 v2——tool.toml 目录包方案）。 |
 | orch/transcript_view.py | 中性 transcript → 展示消息（Phase B 2026-10-23）。 |
 | orch/turn_boundary.py | 回合边界刷新（`detach` 语义配套）——**单源**（2026-10-13）。 |
+| orch/workspace_service.py | 工作区领域服务（`/workspace` 业务单源——登记/解析/树/信任状态）。 |
 | orch/workspaces.py | 工作区信任清单（`deeparche.toml` `[workspace]` 键控条目——**配置即声明**）。 |
+| process/auth.py | process auth 管理面（DEC-000126 D1：bootstrap/config_admin/auth）。 |
+| process/channel_runtime.py | process 侧渠道 runtime 初始化注入与工具生命周期（E5）。 |
+| process/channel_tools.py | 渠道工具 pack 生命周期（process 所有——DEC-000126 D4 / DEC-000127 N2）。 |
+| process/config_env.py | process config/env 管理面（DEC-000126 D1：bootstrap/config_admin/auth）。 |
+| process/launch_host.py | 产品进程组合根：`launch_host(options, registry=...)`。 |
+| process/lifecycle.py | 渠道宿主生命周期与终端中断适配（product.process 内部状态机）。 |
+| process/options.py | 渠道宿主启动选项（product.process 中性值对象——不依赖 argparse/CLI 命名空间）。 |
 | tools/_state.py | 工具状态存储策略（**工具自持** —— 完整落盘策略，供同层工具共享）。 |
 | tools/capability_set.py | scoped registry 构建（0.50.0 Phase 3——DEC-000099 D19/D20a/D26）。 |
 | tools/hot_reload_tool.py | 热重载工具（product:hot_reload pack）与 `/reload` 全局命令（2026-12-02 P4）。 |
@@ -320,7 +338,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 
 ### 接入点总览
 
-#### 业务命令（api CommandRegistry——31 个）
+#### 业务命令（api CommandRegistry——29 个）
 
 | 命令 | 说明 |
 |------|------|
@@ -331,14 +349,13 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | `/cd` | /cd &lt;路径&gt;：切换工作目录（未登记目录需先 /workspace add） |
 | `/checkpoint` | 记录代码检查点（git 快照仓库） |
 | `/checkpoints` | 列出全部检查点 |
-| `/cleanup` | 上下文清理：status [--ids] \| preview &lt;media\|tool_results\|all&gt; &lt;before_current\|older_than:N（示例 older_than:12）&gt; \| apply ... \| restore &lt;op-id&gt;（只改模型请求投影，不改 EventLog 原文） |
+| `/cleanup` | 上下文清理：status [--ids] \| preview &lt;media\|tool_results\|all&gt; &lt;before_current\|older_than:N（示例 older_than:12）&gt; \| apply ... \| restore &lt;op-id&gt;（只改模型请求投影，不改 EventLog 原文；能力含 reasoning，可用类别以 [context.cleanup].manual_categories 为准，all = 当前手动类别） |
 | `/compact` | 立即压缩上下文 |
 | `/config` | 显示当前配置（list/show/set/unset/backups [--ids]/restore；flag：--file deeparche\|permissions；list packages = 包目录/来源/状态；restore 备份不存在 = 用户错误） |
 | `/cost` | 显示成本统计 |
 | `/cost-display` | 成本显示开关：/cost-display [on\|off\|status]（无参 = 切换） |
 | `/decide` | 审批作答：/decide &lt;id&gt; allow\|deny\|remember [--as &lt;agent-id&gt;] |
 | `/diff` | 查看最近变更 diff（git unified diff） |
-| `/fork` | 从当前会话分叉出新会话 |
 | `/help` | 列出全部命令（注册表单源）；/help &lt;命令&gt; 看单条详情与参数候选 |
 | `/max-turns` | 设置本会话最大轮次 &lt;N&gt;（0 = 不限制；常用 0/10/20/50/100） |
 | `/model` | 切换模型 |
@@ -348,10 +365,9 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | `/provider` | 切换供应商 |
 | `/pwd` | 显示生效工作目录 + 命中的工作区 |
 | `/reload` | 触发一次工具面热重载（/reload [tools\|mcp]；全局 always-on，不随 product:hot_reload 策略消失） |
-| `/revert` | 回退分层：status（只读栈/用法）\| both [n\|检查点]（文件+上下文，默认 1）\| context [n\|检查点]（仅上下文，文件保持现状）\| files [n\|检查点]（仅文件，上下文保持现状）\| undo [n]（按栈条目 scope 撤销，默认 1）；根 /revert 无参只显示状态/用法 |
 | `/sandbox` | 沙箱：status（状态）\| mode &lt;auto\|docker\|subprocess\|passthrough\|capability_guard&gt;（切换并写回 [sandbox].mode） |
 | `/save` | 保存会话 |
-| `/sessions` | 会话：list [main\|subagent\|all] [--limit N] [--tree\|--flat] [--ids] \| resume &lt;main\|subagent\|all&gt; [&lt;完整id&gt;] [--detach\|--promote] \| show &lt;完整id&gt; [--limit N] \| rename &lt;完整id&gt; &lt;名称&gt; \| copy [&lt;完整id&gt;] --to &lt;工作区&gt; [--move] \| delete &lt;完整id&gt; |
+| `/sessions` | 会话：list [main\|subagent\|all] [--limit N] [--tree\|--flat] [--ids] \| resume &lt;main\|subagent\|all&gt; [&lt;完整id&gt;] [--detach\|--promote] \| show &lt;完整id&gt; [--limit N] \| rename &lt;完整id&gt; &lt;名称&gt; \| copy [&lt;完整id&gt;] --to &lt;工作区&gt; [--move] \| delete &lt;完整id&gt; \| fork [event &lt;user_event_id&gt;] \| revert status \| undo [n\|all] \| revert &lt;context\|both\|files&gt; event &lt;user_event_id&gt; \| revert &lt;context\|both\|files&gt; turn &lt;n&gt; \| revert &lt;context\|both\|files&gt; checkpoint &lt;label&gt;（event=user turn start；checkpoint=保存点；n 常用 1/2/3/4/5；all=全部；scope 必填且在最前） |
 | `/thinking` | 切换思考深度（无参循环/带参指定） |
 | `/verbose` | 明细显示开关：/verbose [on\|off\|status]（无参 = 切换） |
 | `/workspace` | 工作区登记（tree/list [--ids]/add [路径]/remove/use/rename；add 缺省 = 当前工作目录） |
@@ -368,14 +384,14 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | `feishu_send_media` | 经飞书发送本地图片/文件/音频/视频（视频原生 media 消息；可选 cover_path 作为视频封面）；路径只能是 work_dir 内本地文件，不接受 URL。若提供 text，会先单独发送一条文本，再发送媒体；每个媒体条目各发一条消息（消息数 = (text?1:0) + 媒体条目数）。 |
 | `feishu_targets` | 列出飞书 enabled 命名目标（name/kind/label/tags/default）。 |
 | `file_edit` | 编辑文件。用 new_string 替换 old_string（精确匹配，且必须唯一）；匹配按 LF 语义（CRLF 文件同样可用），写回**保持原文件的编码与换行风格**。未命中时返回最相近的行与相似度（**仅提示**，不会自动改动文件）；多匹配时回出现行号；成功后附带变更行摘要（无需再读一遍确认）。 |
-| `file_glob` | 文件名模式匹配（内置 glob）。支持 **/*.py、src/**/*.ts 等模式；返回匹配文件路径（**稳定排序**），默认上限 2000 条（max_results；0=不限）。默认遵守工作区 ignore 文件并跳过 .git/node_modules 等目录；需要连同被忽略的文件一起找时传 no_ignore=true（同时不跳过隐藏项；skip_dirs 仍由配置决定）。 |
+| `file_glob` | 文件名模式匹配（内置 glob）。支持 **/*.py、src/**/*.ts、*.{ts,tsx} 等模式（{a,b} 花括号展开；不支持逗号分隔多模式——逗号是合法文件名字符）；返回匹配文件路径（**稳定排序**），默认上限 2000 条（max_results；0=不限）。默认遵守工作区 ignore 文件并跳过 .git/node_modules 等目录；需要连同被忽略的文件一起找时传… |
 | `file_grep` | 内容搜索（内置正则，任何环境可用）。递归搜索目录内文件，支持 include/exclude 过滤（如 *.py、*.{ts,tsx}）。命中行格式 文件:行号:内容，上下文行格式 文件-行号-内容，块间以 -- 分隔；结果按路径与行号**稳定排序**。multiline=true 跨行匹配（如整块标签/结构）；literal=true 按字面量搜索（免手工转义）。需要看命中附近代码时直接用 b… |
 | `file_read` | 读取文件或目录。文件：支持 offset/limit 分页（默认 500 行；limit&lt;=0 = 全部行），每行带**行号前缀**（line_numbers 默认 true；行号仅供定位，**不要**写进 file_edit 的 old_string）；页脚给出总行数、续读 offset 与编码/换行/大小事实。文本按**原文件编码**解码（UTF-8 家族；其它编码需在 [tools.fil… |
 | `file_write` | 写入文件（覆盖已有内容）。覆盖时**保持原文件的编码与换行风格**（原文件编码无法识别 ⇒ 拒绝覆盖，不损坏原文）；新建文件为 UTF-8 + LF。 |
 | `goal_done` | **结项**本会话目标（此后不再有「待唤醒」语义；可再建新目标）。**目标被用户锁定时**：不结项，而是**降级为暂停**（把决定权交回用户）。 |
 | `goal_pause` | **暂停**本会话目标（此后不记回合；继续需唤醒）。 |
 | `goal_resume` | **唤醒**本会话目标（仅对暂停态有效）。因轮次/成本越界自动暂停的目标**需用户加预算**（`/goal resume --rounds +N/--cost +M`）——本工具不接受预算，避免模型自行放宽上限。 |
-| `goal_set` | 建立**本会话的目标**（状态机；同一时刻仅 1 个活跃目标）。预算可选：**只能传收紧值**（≤ 配置 `[tools.goal]` 上限；超过即拒绝；配置为 0 时该键**无上限**，可传任意值）——放宽预算请由用户 `/goal set --rounds/--cost`。状态属**本会话**（随会话保存：`/sessions resume` 恢复、`/fork` 复制；`/new` 开新会… |
+| `goal_set` | 建立**本会话的目标**（状态机；同一时刻仅 1 个活跃目标）。预算可选：**只能传收紧值**（≤ 配置 `[tools.goal]` 上限；超过即拒绝；配置为 0 时该键**无上限**，可传任意值）——放宽预算请由用户 `/goal set --rounds/--cost`。状态属**本会话**（随会话保存：`/sessions resume` 恢复、`/sessions fork` 复制；`… |
 | `goal_status` | 查看**本会话目标**当前状态（状态/预算/已用轮次与成本/连续无进展/最近唤醒记录；越界时给出续跑指引）。 |
 | `goal_update` | **修改**本会话目标正文（实现过程微调）。**锁定态 ⇒ 拒绝**（用户 `/goal lock` 之后，模型不得修改/变更/关闭目标；**暂停与继续推进不受限**）。只能改正文——**预算属用户**（本工具不接受预算参数）。 |
 | `hot_reload` | 触发一次**工具面热重载**（源：tools = 用户工具 / 当前智能体工具 / 渠道工具根；mcp = 全局 + 当前智能体 MCP）——重新读取磁盘并应用，**无需重启进程**。无源时明确返回 no sources。源集合由 `[tools] hot_reload_sources_mode`（extend\|replace）与 `hot_reload_sources`（tools\|mcp）决… |
@@ -539,6 +555,8 @@ DeepArche is organized into a layered modular architecture with strict dependenc
         [providers.opendesign-go.model_map]
             mimo-v2.6-pro = opendesign/mimo-v2.6-pro
             mimo-v2.6-flash = opendesign/mimo-v2.6-flash
+[input]
+    [input.attachments]
 [context]
     [context.cleanup]
 [compaction]
@@ -654,7 +672,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | `DACH_LOCAL_DIR` | 本地级配置目录名覆盖（默认 .deeparche；须为系统环境变量） | product/orch/config.py |
 | `DACH_STRICT_INVARIANTS` | 不变量双态开关（=1 时 fail-fast 抛错；默认 warn） | core/invariants.py |
 
-#### 公开 API（deeparche/__init__.py 显式导出——87 个符号）
+#### 公开 API（deeparche/__init__.py 显式导出——88 个符号）
 
 | 符号 | 来源模块 |
 |--------|----------|
@@ -711,6 +729,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | `TYPE_ERROR` | orch.service |
 | `TYPE_REASONING` | orch.service |
 | `TYPE_REASONING_END` | orch.service |
+| `TYPE_STEP_READY` | orch.service |
 | `TYPE_TEXT` | orch.service |
 | `TYPE_TOOL_CALL` | orch.service |
 | `TYPE_TOOL_RESULT` | orch.service |
@@ -746,7 +765,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | `truncate` | orch.service |
 | `truncate_result` | core.tools |
 
-#### 测试套件（193 个——run_all_tests.ps1 一键全量）
+#### 测试套件（209 个——run_all_tests.ps1 一键全量）
 
 - test_adapter_protocol.py
 - test_agent_config_merge.py
@@ -783,6 +802,8 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 - test_cli_integration.py
 - test_cli_process.py
 - test_cli_queue_wiring.py
+- test_cli_surface_baseline.py
+- test_cli_turn_media.py
 - test_code_index_pack.py
 - test_command_args.py
 - test_command_contract.py
@@ -803,6 +824,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 - test_context_cache_p0.py
 - test_context_cleanup.py
 - test_context_window_contract.py
+- test_cost_ledger_resume.py
 - test_custom_tool_registration.py
 - test_cwd_command.py
 - test_discriminator.py
@@ -831,6 +853,9 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 - test_goal_pack.py
 - test_goal_state.py
 - test_golden_trace.py
+- test_harness_host.py
+- test_harness_service.py
+- test_harness_session_handles.py
 - test_history_page_api.py
 - test_hooks_loader.py
 - test_hot_reload.py
@@ -838,6 +863,8 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 - test_import_isolation.py
 - test_imports.py
 - test_inheritance_live.py
+- test_input_attachment.py
+- test_input_history.py
 - test_input_queue.py
 - test_instruction_lifecycle.py
 - test_instructions.py
@@ -853,6 +880,8 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 - test_media_gating.py
 - test_message_assembly.py
 - test_message_roles.py
+- test_migration_cli_first_turn.py
+- test_migration_parity_harness.py
 - test_minimal_subagent.py
 - test_model_calls.py
 - test_model_calls_follow_switch.py
@@ -879,6 +908,8 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 - test_provider_resolve.py
 - test_providers.py
 - test_public_snapshot_check.py
+- test_r5_approval_workdir.py
+- test_r5b_approval_visibility.py
 - test_rebind_wiring.py
 - test_recycle.py
 - test_register_contract.py
@@ -894,9 +925,11 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 - test_sandbox.py
 - test_scoped_registry_p3.py
 - test_service_face_wiring.py
+- test_session_branch.py
 - test_session_config.py
 - test_session_events_store.py
 - test_session_lease.py
+- test_session_service.py
 - test_session_sidecars.py
 - test_session_state.py
 - test_sessions_copy.py
@@ -926,6 +959,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 - test_tool_cancel.py
 - test_tool_error_codes.py
 - test_tool_host.py
+- test_tool_timing.py
 - test_tools_loader.py
 - test_tools_registry.py
 - test_transcript_contract.py
@@ -940,6 +974,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 - test_workdir_source_guard.py
 - test_workspace_command.py
 - test_workspace_scaffold.py
+- test_workspace_service.py
 - test_workspace_use_rename.py
 
 ### Mermaid（脚本渲染——手工勿改）
@@ -981,6 +1016,7 @@ mindmap
       environment.py
       errors.py
       event_window.py
+      file_lock.py
       filters.py
       hooks.py
       inject_texts.py
@@ -999,6 +1035,7 @@ mindmap
       tool_attempt.py
       tool_host.py
       tool_ipc.py
+      tool_timing.py
       tool_worker.py
       tools.py
       turn_token.py
@@ -1078,6 +1115,7 @@ mindmap
       api/commands.py
       api/config.py
       api/display.py
+      api/input_history.py
       api/owner.py
       api/runtime.py
       assets/example_assets.py
@@ -1092,21 +1130,23 @@ mindmap
       cli/colors.py
       cli/commands.py
       cli/consume.py
+      cli/control.py
       cli/display_state.py
       cli/history.py
       cli/input_stack.py
       cli/main.py
       cli/media.py
       cli/picker.py
-      cli/queue_wiring.py
       cli/renderer.py
       cli/repl.py
       cli/startup.py
       cli/supervise.py
       cli/tasks.py
-      host/lifecycle.py
-      host/options.py
-      host/runtime_host.py
+      harness/bootstrap.py
+      harness/cmd_service.py
+      harness/contracts.py
+      harness/service.py
+      host/harness_host.py
       manifest/discover.py
       manifest/loader.py
       orch/agent_config.py
@@ -1115,6 +1155,7 @@ mindmap
       orch/approval.py
       orch/approval_api.py
       orch/approval_command.py
+      orch/approval_identity.py
       orch/approval_modes.py
       orch/approval_pending.py
       orch/approval_presenters.py
@@ -1143,6 +1184,8 @@ mindmap
       orch/goal_projection.py
       orch/hooks_loader.py
       orch/hot_reload.py
+      orch/input_attachment.py
+      orch/input_history.py
       orch/input_queue.py
       orch/instructions.py
       orch/internal_events.py
@@ -1155,6 +1198,8 @@ mindmap
       orch/reviewer.py
       orch/roles.py
       orch/sandbox_policy.py
+      orch/session_branch.py
+      orch/session_service.py
       orch/session_store.py
       orch/system_notice.py
       orch/template.py
@@ -1162,7 +1207,15 @@ mindmap
       orch/tools_loader.py
       orch/transcript_view.py
       orch/turn_boundary.py
+      orch/workspace_service.py
       orch/workspaces.py
+      process/auth.py
+      process/channel_runtime.py
+      process/channel_tools.py
+      process/config_env.py
+      process/launch_host.py
+      process/lifecycle.py
+      process/options.py
       tools/_state.py
       tools/capability_set.py
       tools/hot_reload_tool.py
@@ -1301,7 +1354,10 @@ from ..llm import adapter
 - **adapter.py**: Protocol adapter for different LLM APIs (OpenAI Compatible, Responses, Claude)
 - **client.py**: Unified LLM client with retry logic
 - **media.py**: 协议媒体块构造与能力门控（PROTOCOL_MODALITIES/media_block/placeholder/官方 Token 估算）
-- **pricing.py**: Model pricing and cost tracking
+- **pricing.py**: Model pricing and cost tracking（通用计费原语：
+  ModelPricing/PricingSnapshot/CostTracker/CostEntry/TurnCost/cost_of；
+  不读取 `sys_turn_meta`、不承载产品 step 查询/状态投影——StepCostView
+  属产品层 `product/orch/cost_view.py`）
 - **stream_parser.py**: SSE stream parsing for different protocols
 - **fallback.py**: 供应商回落（主供应商失败 → 备选供应商）
 
@@ -1348,15 +1404,17 @@ from ..llm import adapter
 ### API Layer（展示服务——2026-08-05 四层架构落地）
 
 - **events.py**: 展示事件协议——`DisplayEvent`（reasoning/text/tool_call/tool_result/
-  confirm_request/done/error + reasoning_end 标记）——展示层唯一消费契约
+  confirm_request/done/error + reasoning_end 标记 + step_ready（assistant durable
+  后的**新 step**引用通知：step_id/step_index/assistant_event_id/turn_id + 单次
+  usage；无新 step 的终态/取消不发，不含 cost——step 成本只读投影由产品层 cost.steps/StepCostView 承载））——展示层唯一消费契约
 - **stream.py**: 统一流式消费器——`StreamSession(loop, input)` 迭代产出 DisplayEvent
   （EnvDetailsFilter 过滤/工具计时/消息收集/结束提醒——CLI/TUI 共用（子代理成本独立记账——2026-08-19），
   消除双展示各自实现的事件消费逻辑）
 - **orch/log.py**（2026-10-21 由 core 迁入）: 会话消息日志——`SessionLog`（统一 reasoning_content 字段——
-  /revert /sessions resume /save /checkpoint 数据源）
+  /sessions revert /sessions resume /save /checkpoint 数据源）
 - **commands.py**: 业务命令注册表——`CommandRegistry`/`CommandContext`（业务
-  命令动作集中：/agent /revert /sessions（list|resume|show|rename|copy|delete） /save /provider /model
-  /thinking /checkpoint /fork 等；**命令数权威口径 = register_commands 注册数**
+  命令动作集中：/agent /sessions（list|resume|show|rename|copy|delete|fork|revert） /save
+  /provider /model /thinking /checkpoint 等；**命令数权威口径 = register_commands 注册数**
   ——`check_doc_drift.py` 机械校验，此处不写死数字）；`emit(text, level)` 语义级反馈——展示层着色；
   confirm/select/render_history 经回调注入（api 零依赖展示层）
 - **approval.py → 已迁 orch/approval.py**（2026-08-26 权限最终精简——规则集
@@ -1639,7 +1697,7 @@ exclude_tools = ["file_write", "shell_execute"]
   用户 `.git`（index/HEAD/stash）**零操作**；用户项目无需是 git 仓库
 - **基线**：会话开始记录工作区状态（`SnapshotRepo.baseline()`）
 - **检查点**：`/checkpoint` 命令记录（`SnapshotRepo.checkpoint()`）
-- **回滚**：`/revert both|context|files [n|检查点]` 恢复代码/上下文
+- **回滚**：`/sessions revert <context|both|files> event <user_event_id>|turn <n>|checkpoint <label>` 恢复代码/上下文
   （`status` 只读、`undo` 按栈条目 scope 撤销）——**优先用逐轮快照 git diff 恢复
   该轮改过的文件**（`record_turn_snapshot` 记录每轮变更，含 file_write/file_edit/
   shell 删除等——`orch/revert.py`）；消息中提取 path 仅是 fallback
@@ -1681,7 +1739,7 @@ python code/deeparche/scripts/check_terminology.py    # 术语一致性（reason
 python code/deeparche/scripts/check_feature_tree.py   # 功能实现树漂移检测（生成区与代码一致）
 ```
 
-Test suites（tests/ 目录——**193 个测试套件 + 21 个检查脚本 = 214 项**全量回归，`run_all_tests.py` / `run_all_tests.ps1` 一键；数字以 `run_all_tests.py` 实测为准——2026-12-02 校准）：
+Test suites（tests/ 目录——**209 个测试套件 + 21 个检查脚本 = 230 项**全量回归，`run_all_tests.py` / `run_all_tests.ps1` 一键；数字以 `run_all_tests.py` 实测为准——2026-12-10 校准）：
 ```bash
 python code/deeparche/tests/test_api.py               # api 层（展示服务）
 python code/deeparche/tests/test_subagent.py          # 子代理

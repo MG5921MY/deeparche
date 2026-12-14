@@ -106,7 +106,7 @@
 | 项 | 依据 | 实现 |
 |---|---|---|
 | DockerSandbox（三模式 + 环境检测三层） | OpenAI Agents/Codex/smolagents 参考；三模式对齐 Codex SandboxPolicy | `core/sandbox.py`：docker CLI 薄封装（~200 行，零 Python 依赖）；read_only/workspace_write/full 三模式；环境检测（CLI→daemon→WSL 提示）；auto 静默降级+提示 / docker 强制模式警告（明确声明沙盒受限）；安全参数纪律（cap-drop/非 root/网络隔离/资源限制） |
-| git 快照仓库（检查点/回滚） | Kilo Snapshot 服务 + KiloSessionRevert（独立 --git-dir 仓库，用户 git 零冲突；files() 从消息提取 agent 变更文件） | `orch/checkpoint.py`（SnapshotRepo + extract_changed_files）+ Session.checkpoint 持久化 + CLI /checkpoint /revert；用户项目无需是 git 仓库 |
+| git 快照仓库（检查点/回滚） | Kilo Snapshot 服务 + KiloSessionRevert（独立 --git-dir 仓库，用户 git 零冲突；files() 从消息提取 agent 变更文件） | `orch/checkpoint.py`（SnapshotRepo + extract_changed_files）+ Session.checkpoint 持久化 + CLI /checkpoint /sessions revert；用户项目无需是 git 仓库 |
 | 记忆目录写入守卫 | opencode memory-path-guard 思想 | 默认策略 confirm 规则（file_write/edit → .deeparche/memory/* → confirm）；实测 confirm_request 全链路 |
 | 权限默认值切换 | opencode 默认 ask（findLast + Wildcard） | `BuildConfig.default_permission`（allow/confirm）+ toml `[safety] default_level` |
 | 工作区边界 | 默认只允许工作区内（已有路径守卫）；工作区外需申请 | SafetyPolicy confirm 规则配置示例（example.toml 文档化） |

@@ -8,11 +8,14 @@ EnvDetailsFilter 过滤、思考→正文转换、工具计时、消息收集、
 ——CLI/TUI 共用同一消费循环。
 
 职责边界（2026-08-26 拆分）：
-- 本模块：规范化（过滤/计时/收集/事件产出）——纯转换器
+- 本模块：规范化（过滤/收集/事件产出）——纯转换器
   （raw StreamEvent → DisplayEvent）——回合业务（context 同步/子代理
   收口）调用 orch/stream.py（api → orch 依赖方向正确）
 - 展示层保留：spinner（CLI 特有）、渲染回调、审批交互（confirm_request
   决策回传——展示交互）、输入组装
+
+工具耗时：由 AgentLoop 统一 execution 测量（`StreamEvent.duration_ms`），
+本模块只透传——不再用 tool_call→tool_result 端到端 timer 冒充执行耗时。
 
 缓存安全：本模块只消费运行期事件流——不触碰装配期 system/tools_description
 （红线零影响）；context 过滤后回写经 orch/stream.sync_context_turn
@@ -21,7 +24,6 @@ EnvDetailsFilter 过滤、思考→正文转换、工具计时、消息收集、
 
 from __future__ import annotations
 
-import time
 from typing import Any, Iterator
 
 from deeparche.orch.service.events import (
@@ -30,6 +32,7 @@ from deeparche.orch.service.events import (
     TYPE_DONE,
     TYPE_ERROR,
     TYPE_REASONING,
+    TYPE_STEP_READY,
     TYPE_TEXT,
     TYPE_TOOL_CALL,
     TYPE_TOOL_RESULT,
@@ -75,7 +78,7 @@ class StreamSession:
                   → tool_result* → done
     - 思考→正文/工具转换处产出 reasoning_end（对齐 CLI _flush_reasoning）
     - text 事件带 first_chunk 标记（首块 lstrip——对齐 CLI 语义）
-    - 工具耗时 elapsed 由本模块计时（展示层零重复）
+    - 工具耗时 duration_ms 由 AgentLoop 统一提供（展示层零重复）
     """
 
     def __init__(self, loop: Any, user_input: str, *,
@@ -109,7 +112,6 @@ class StreamSession:
         self._env_filter = EnvDetailsFilter()
         self._thinking = False               # 思考进行中（reasoning_end 判定）
         self._thinking_parts: list[str] = []  # 思考全文收集（assistant 消息）
-        self._tool_timers: dict[str, float] = {}
         self._first_text_chunk = True
         # 产出结果（展示层消费后读取）
         # 消息日志（tool 消息——/revert 数据源）。传 messages_log ⇒ **写穿**
@@ -227,6 +229,26 @@ def _conv_warn(session, raw: Any) -> list[DisplayEvent]:
 def _conv_usage(session, raw: Any) -> list[DisplayEvent]:
     return []
 
+
+def _conv_step_ready(session, raw: Any) -> list[DisplayEvent]:
+    """step_ready → DisplayEvent（G1-G3：显式引用字段；禁止返回 []）。
+
+    raw 由 core/loop 在 assistant 事件 durable 后产出——extra 只含
+    step_id/step_index/assistant_event_id/turn_id；usage 是该次 API 调用
+    的单次口径（不是轮累计）。本转换器不做成本计算、不携带 pricing。
+    """
+    extra = dict(getattr(raw, "extra", None) or {})
+    step_index = extra.get("step_index")
+    return [DisplayEvent(
+        type=TYPE_STEP_READY,
+        usage=getattr(raw, "usage", None),
+        step_id=str(extra.get("step_id") or ""),
+        step_index=(int(step_index)
+                    if isinstance(step_index, int)
+                    and not isinstance(step_index, bool) else None),
+        assistant_event_id=str(extra.get("assistant_event_id") or ""),
+        turn_id=(str(extra["turn_id"]) if extra.get("turn_id") else None))]
+
 def _live_turn_cost(session) -> Any:
     """从 context 最后一条带 usage 的 turn 事件投影 TurnCost（无则 None）。"""
     context = getattr(getattr(session, "_loop", None), "context", None)
@@ -269,6 +291,10 @@ def _conv_done(session, raw: Any) -> list[DisplayEvent]:
         done_ev.extra["last_call_usage"] = raw_extra["last_call_usage"]
     if raw_extra.get("turn_elapsed") is not None:
         done_ev.extra["turn_elapsed"] = raw_extra["turn_elapsed"]
+    # R4（2026-12-08）：错误终止原因透传（取消/错误语义分离——CLI 据此
+    # 不误报成功；用户取消为 content=CANCELLED_MARKER 且无 abort_reason）。
+    if raw_extra.get("abort_reason"):
+        done_ev.extra["abort_reason"] = raw_extra["abort_reason"]
     out.append(done_ev)
     return out
 
@@ -276,12 +302,16 @@ def _conv_confirm_request(session, raw: Any) -> list[DisplayEvent]:
     out: list[DisplayEvent] = []
     if session._thinking:
         out.append(session._reasoning_end())
+    # R5（2026-12-09）：事件身份透传（request_id/args_hash）——与 loop 终态
+    # 同一 ticket。只增字段；展示层据此走审批总线，禁止用展示串反查待批。
     out.append(DisplayEvent(
         type=TYPE_CONFIRM_REQUEST,
         tool_name=getattr(raw, "tool_name", "") or "",
         tool_arguments=getattr(raw, "tool_arguments", None) or {},
         tool_call_id=getattr(raw, "tool_call_id", "") or "",
-        reason=getattr(raw, "reason", "") or ""))
+        reason=getattr(raw, "reason", "") or "",
+        request_id=getattr(raw, "request_id", "") or "",
+        args_hash=getattr(raw, "args_hash", "") or ""))
     return out
 
 def _conv_tool_result_rewrite(session, raw: Any) -> list[DisplayEvent]:
@@ -293,10 +323,6 @@ def _conv_tool_result_rewrite(session, raw: Any) -> list[DisplayEvent]:
 
 def _conv_tool_result(session, raw: Any) -> list[DisplayEvent]:
     call_id = getattr(raw, "tool_call_id", "") or ""
-    elapsed = 0.0
-    start_t = session._tool_timers.pop(call_id, None)
-    if start_t is not None:
-        elapsed = time.monotonic() - start_t
     result = getattr(raw, "tool_result", "") or ""
     error_code = getattr(raw, "error_code", "") or ""
     session.log.append_tool_result(
@@ -309,14 +335,13 @@ def _conv_tool_result(session, raw: Any) -> list[DisplayEvent]:
         tool_result=result,
         tool_status=getattr(raw, "tool_status", "ok") or "ok",
         error_code=error_code,
-        elapsed=elapsed)]
+        duration_ms=getattr(raw, "duration_ms", None))]
 
 def _conv_tool_call(session, raw: Any) -> list[DisplayEvent]:
     out: list[DisplayEvent] = []
     if session._thinking:
         out.append(session._reasoning_end())
     call_id = getattr(raw, "tool_call_id", "") or ""
-    session._tool_timers[call_id] = time.monotonic()
     reasoning = "".join(session._thinking_parts) if session._thinking_parts else ""
     session._thinking_parts.clear()
     session.log.append_tool_call(
@@ -369,6 +394,7 @@ DISPLAY_CONVERTER_REGISTRY.update({
     TYPE_CONFIRM_REQUEST: _conv_confirm_request,
     TYPE_DONE: _conv_done,
     "usage": _conv_usage,
+    TYPE_STEP_READY: _conv_step_ready,
     TYPE_WARN: _conv_warn,
     TYPE_ERROR: _conv_error,
 })

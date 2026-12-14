@@ -308,8 +308,9 @@ def test_cli_exec_batch_continues_on_user_state_errors():
             cases = (
                 (["--exec", "/config restore definitely-missing.bak",
                   "--exec", "/help"], 2, "配置操作失败"),
-                (["--exec", "/revert both 1", "--exec", "/help"], 2, "当前仅 0 轮"),
-                (["--exec", "/revert undo abc", "--exec", "/help"], 2,
+                (["--exec", "/sessions revert both turn 1", "--exec", "/help"], 2,
+                 "当前仅 0 轮"),
+                (["--exec", "/sessions revert undo abc", "--exec", "/help"], 2,
                  "次数必须是"),
             )
             for argv, expected_rc, needle in cases:
@@ -387,8 +388,9 @@ def test_cli_config_read_precedes_env_load():
     本用例双锁：
     ① **行为**：`_load_config_ready` 在"只有 `.env`、系统环境没有该变量"时也能
        解析出值，且**零告警**；
-    ② **源码**：`cli/main.py` 不得出现裸 `load_config(`（必须经 `_load_config_ready`
-       ——否则同一缺陷随时可复现）。
+    ② **源码**：`cli/main.py` 不得直连 orch config/env/actions.config；
+       启动读取经 `harness.bootstrap`，命令面重载经 process `load_config`，
+       且两条路径都必须先 `load_env`（否则同一缺陷随时可复现）。
 
     专用 HOME：共享 `_FAKE_HOME` 的用户级配置含 `${CLI_CFG_KEY}`（其它用例的
     假供应商）；其变量未设置时的告警会污染本用例的"零告警"断言。
@@ -422,15 +424,27 @@ def test_cli_config_read_precedes_env_load():
         if saved is not None:
             os.environ[var] = saved
 
-    src = (Path(__file__).resolve().parents[1] / "product" / "cli"
-           / "main.py").read_text(encoding="utf-8")
-    bare = [ln.strip() for ln in src.splitlines()
-            if "load_config(" in ln and "_load_config_ready" not in ln
-            and not ln.strip().startswith("#")]
-    assert len(bare) == 1 and "return load_config(" in bare[0], (
-        f"`cli/main.py` 只允许在 `_load_config_ready` 内调 `load_config`；"
-        f"实际裸调用: {bare}")
-    print("✅ ② 源码：cli/main.py 无裸 load_config（序列单源）")
+    import inspect
+    from deeparche.product.cli import main as cli_main
+
+    src = Path(inspect.getsourcefile(cli_main)).read_text(encoding="utf-8")
+    assert "from deeparche.product.orch.config" not in src, (
+        "`cli/main.py` 不得直连 orch.config（经 process/harness）")
+    assert "from deeparche.product.orch.env" not in src, (
+        "`cli/main.py` 不得直连 orch.env（经 process/harness）")
+    assert "product.orch.actions.config" not in src, (
+        "`cli/main.py` 不得直连 orch.actions.config（经 process）")
+    ready_src = inspect.getsource(cli_main._load_config_ready)
+    assert "load_env(" in ready_src and "config_env.load_config(" in ready_src, (
+        f"`_load_config_ready` 必须 env → config 单源: {ready_src}")
+    assert ready_src.index("load_env(") < ready_src.index(
+        "config_env.load_config("), "来源层 .env 必须先于配置读取（零告警契约）"
+    boot_src = inspect.getsource(cli_main._bootstrap_startup)
+    assert "load_env(" in boot_src and "bootstrap(" in boot_src, (
+        f"`_bootstrap_startup` 必须 env → bootstrap 单源: {boot_src}")
+    assert boot_src.index("load_env(") < boot_src.index("bootstrap("), (
+        "来源层 .env 必须先于 bootstrap 加载（零告警契约）")
+    print("✅ ② 源码：env 先行（reload=process load_config；startup=harness.bootstrap）")
 
 
 def test_cli_auth_provider_mode_flags_wire():
@@ -735,24 +749,29 @@ def test_cli_plan_internal_error_stops():
     from types import SimpleNamespace as _NS
     from unittest import mock
 
-    from deeparche.core.command_grammar import CommandResult
+    from deeparche.product.harness import CommandOutcome, CommandResultInfo
     from deeparche.product.cli.main import (
         CommandStep, InvocationPlan, _run_plan)
 
     calls: list[str] = []
-    ctx = _NS(last_command_result=None)
-    env = _NS(master_tools=_NS(find_command=lambda text: object()),
-              command_ctx=ctx, subagent_mgr=None)
 
-    def _dispatch(_env, text):
-        calls.append(text)
-        ctx.last_command_result = CommandResult.internal_error(
-            "boom", "probe")
-        return None
+    class _Control:
+        def command(self, text, **_kwargs):
+            calls.append(text)
+            if text == "/one":
+                return CommandOutcome(
+                    ok=False,
+                    last_command_result=CommandResultInfo(
+                        ok=False, status="internal_error", exit_code=1))
+            return CommandOutcome(ok=True)
 
-    with mock.patch("deeparche.product.cli.repl._dispatch_business_command",
-                    _dispatch), \
-            mock.patch("deeparche.product.cli.main._cleanup_subagents"):
+        def close(self) -> None:
+            return None
+
+    env = _NS(control=_Control(), work_dir=tempfile.mkdtemp(prefix="plan_ie_"),
+              args=_NS(verbose=False), history=None)
+
+    with mock.patch("deeparche.product.cli.main._cleanup_subagents"):
         rc = _run_plan(
             env, InvocationPlan((CommandStep("/one"), CommandStep("/two"))))
     assert rc == 1, rc

@@ -3,10 +3,11 @@ deeparche.product.orch.model_calls —— 通道 C：SystemModelCall（批 S1 20
 
 **产品替系统问模型**的唯一通道（审批决策 / 命名 / 摘要…）：
 
-    SystemModelCallService.invoke("<spec>", **fields) -> 解析后的 JSON 值
-        └── ModelCallSpec（契约：kind/prompt/输入映射/输出/失败策略/审计/成本）
+    SystemModelCallService.invoke("<spec>", **fields) -> 解析后的 JSON 值或文本
+        └── ModelCallSpec（契约：kind/prompt/输入映射/output_mode/失败策略/审计/成本）
 
-- 单次、无状态、**强制 JSON**、失败按 Spec fallback（decision→ask 保守）；
+- 单次、无状态、输出按 Spec 契约（`json` 默认 / `text`）、失败按 Spec fallback
+  （decision→ask 保守）；
 - **不是工具**：不进 ToolRegistry / list_schemas（模型不可见——守卫有测试）；
 - 配置唯一真源 `[model_calls.<name>]`（deeparche.toml；旧别名
   `[approval.reviewer]` 已删除——出现即 SpecError）；

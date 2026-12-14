@@ -1,0 +1,168 @@
+"""CLI 控制面：唯一依赖 `deeparche.product.harness` 的会话/回合/命令适配。
+
+CLI 不再直接持有 ProductRuntime / CommandContext / session_mgr / workspaces /
+EventLog / FileApprovalBus：启动、工作区信任、新会话、恢复、关闭、turn 流、
+命令分发、启动/能力投影、事件/队列/审批/配置/成本/输入历史全部经
+`HarnessService` 公共面（T4.1 契约）。
+
+本模块只做**组合与句柄采用**，不复制 turn/queue/command/approval 业务。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from deeparche.product.harness import HarnessError, HarnessService, SessionHandle, SessionRef
+
+__all__ = ["CliControl"]
+
+
+class CliControl:
+    """CLI 会话控制面（一个 CLI 进程一个活动句柄）。"""
+
+    def __init__(self, work_dir: str, *, owner_id: str = "cli") -> None:
+        self.service = HarnessService(work_dir)
+        self.work_dir = str(self.service.work_dir)
+        self.owner_id = str(owner_id or "cli")
+        self.handle: SessionHandle | None = None
+
+    # ---- 生命周期 -------------------------------------------------
+
+    def trust(self, path: str | None = None) -> Any:
+        return self.service.workspace.trust(path)
+
+    def start(self) -> SessionHandle:
+        self.handle = self.service.session.create(
+            self.work_dir, owner_id=self.owner_id)
+        return self.handle
+
+    def adopt(self, handle: SessionHandle) -> SessionHandle:
+        self.handle = handle
+        # `/cd`、`/workspace use`、resume 后工作区基准以新句柄为真源。
+        _wd = str(getattr(handle.session_ref, "work_dir", "") or "")
+        if _wd:
+            self.work_dir = _wd
+        return handle
+
+    def close(self) -> None:
+        if self.handle is None:
+            return
+        try:
+            self.service.session.close(self.handle)
+        except HarnessError:
+            pass
+        finally:
+            self.handle = None
+
+    @property
+    def session_id(self) -> str:
+        return (str(self.handle.session_ref.session_id)
+                if self.handle is not None else "")
+
+    def require_handle(self) -> SessionHandle:
+        if self.handle is None:
+            raise HarnessError("session_not_open", "CLI 尚未打开会话")
+        return self.handle
+
+    # ---- 启动/能力/事件/队列/审批/成本/历史 -----------------------
+
+    def startup(self) -> Any:
+        return self.service.startup(self.require_handle())
+
+    def capabilities(self) -> Any:
+        return self.service.capabilities(self.require_handle())
+
+    def event_since(self, cursor: int, *, limit: int | None = None) -> Any:
+        return self.service.event.since(self.require_handle(), cursor, limit)
+
+    def event_history(self, *, limit: int | None = None) -> Any:
+        return self.service.event.history(self.require_handle(), limit=limit)
+
+    def event_targets(self, *, limit: int = 100,
+                      before_seq: int | None = None) -> dict:
+        """fork/revert event 目标分页（经 harness 单源；纯只读）。"""
+        return self.service.event.targets(
+            self.require_handle(), limit=limit, before_seq=before_seq)
+
+    def queue_pending(self) -> tuple[dict, ...]:
+        return self.service.queue.list(self.require_handle())
+
+    def queue_remove(self, item_id: str) -> bool:
+        return self.service.queue.remove(self.require_handle(), item_id)
+
+    def approvals(self) -> tuple[dict, ...]:
+        return self.service.approval.list(self.require_handle())
+
+    def cost_summary(self, *, context_window: int | None = None) -> str:
+        return self.service.cost.summary(
+            self.require_handle(), context_window=context_window)
+
+    def input_history_list(self, *, limit: int | None = None) -> tuple[str, ...]:
+        return self.service.input_history.list(
+            self.require_handle(), limit=limit)
+
+    def input_history_record(self, text: str) -> None:
+        self.service.input_history.record(self.require_handle(), str(text))
+
+    def sessions(self, *, view: str = "all", limit: int = 0) -> tuple[Any, ...]:
+        page = self.service.session.list(
+            self.work_dir, view=view, limit=limit)
+        return tuple(page.sessions)
+
+    def workspaces(self) -> tuple[Any, ...]:
+        return tuple(self.service.workspace.list())
+
+    # ---- 回合/命令 ------------------------------------------------
+
+    def turn_stream(self, text: str, *, media_parts: list | None = None,
+                    on_approval: Any = None,
+                    user_ts: str | None = None,
+                    emit: Any = None,
+                    notice: Any = None,
+                    source: str = "cli") -> Any:
+        """回合流（source 默认 `"cli"`——旧 CLI 行为；续跑回合传
+        `"continuation"`，运行时据此区分用户活动/节奏）。
+
+        `notice`：即时展示回调（节奏提示 `⏱ …` 在 interval 睡眠**之前**
+        下发——`emit` 供回合边界行，可能延迟到回合收尾）。
+        """
+        return self.service.turn.stream(
+            self.require_handle(), str(text),
+            media_parts=media_parts,
+            on_approval=on_approval,
+            user_ts=user_ts,
+            emit=emit,
+            notice=notice,
+            source=source)
+
+    def user_activity(self, *, reason: str = "") -> tuple[str, ...]:
+        """B7：告知续跑来源"用户有新输入/命令"（来源自持暂停动作）。"""
+        return self.service.turn.user_activity(
+            self.require_handle(), reason=reason)
+
+    def boundary(self) -> tuple[tuple[str, str], ...]:
+        """空闲期回合边界 drain（幂等——无待收内容即空）。"""
+        return self.service.turn.boundary(self.require_handle())
+
+    def cancel(self) -> None:
+        if self.handle is None:
+            return
+        try:
+            self.service.turn.cancel(self.handle)
+        except HarnessError:
+            pass
+
+    def command(self, text: str, *, emit: Any = None, confirm: Any = None,
+                select: Any = None, render_history: Any = None) -> Any:
+        """执行命令；命令改变会话时采用 new_handle（旧句柄失效）。"""
+        outcome = self.service.command.execute(
+            self.require_handle(), str(text),
+            emit=emit, confirm=confirm, select=select,
+            render_history=render_history)
+        if outcome.new_handle is not None:
+            self.adopt(outcome.new_handle)
+        return outcome
+
+    def candidates(self, text: str, cursor: int | None = None) -> dict:
+        return self.service.command.candidates(
+            self.require_handle(), str(text), cursor=cursor)

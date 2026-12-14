@@ -5,7 +5,7 @@ Quickstart：无头前端（非 CLI——ProductRuntime 服务面）——2026-0
 都经 `product.api.ProductRuntime` 驱动产品——本示例用一个"纯回调前端"
 （零 ANSI、零 prompt_toolkit、零 cli 导入）演示完整链路：
 
-    装配 → 回合（emit 反馈 / on_confirm 审批）→ 成本 → 命令 → 落盘/续接
+    装配 → 回合（emit 反馈 / on_approval 审批）→ 成本 → 命令 → 落盘/续接
 
 运行：
     python code/deeparche/examples/dev/product/quickstart_headless.py
@@ -13,7 +13,7 @@ Quickstart：无头前端（非 CLI——ProductRuntime 服务面）——2026-0
 
 生产用法（服务端）：
     rt = ProductRuntime(work_dir="/srv/app")
-    result = rt.run(task, on_confirm=approval_service, emit=logger.info)
+    result = rt.run(task, on_approval=approval_service, emit=logger.info)
     render(result.final_content, rt.stream("继续"))
 """
 
@@ -81,7 +81,7 @@ def main() -> None:
 
     # ---------- 回合（审批回调 = 前端策略） ----------
     result = rt.run("介绍一下这个运行时的能力",
-                    on_confirm=lambda *a: "approve", emit=emit)
+                    on_approval=lambda info: "approve", emit=emit)
     print(f"[2] 回合完成: {result.final_content}")
     report = rt.cost_report()
     print(f"[3] 成本: {rt.cost_summary()} | "
@@ -112,8 +112,8 @@ def main() -> None:
     rt.close()
     rt2 = ProductRuntime(session_id=sid, **kwargs)
     print(f"[5] 续接 {sid}（历史 {len(rt2.messages_log)} 条）")
-    rr = rt2.run("继续：给一个服务端集成建议", on_confirm=lambda *a: "approve",
-                 emit=emit)
+    rr = rt2.run("继续：给一个服务端集成建议",
+                 on_approval=lambda info: "approve", emit=emit)
     print(f"[6] 续接回合: {rr.final_content}")
     rt2.close()
     print("结论：无头前端仅依赖 product.api——CLI/WebUI/服务同构复用")

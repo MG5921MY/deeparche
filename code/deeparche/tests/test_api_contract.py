@@ -35,158 +35,201 @@ PRODUCT_ROOT = code_dir / "deeparche" / "product"
 
 DOC_EVENTS = ["reasoning", "reasoning_end", "text", "tool_call", "tool_result",
               "tool_result_rewrite", "confirm_request", "compaction", "done",
-              "error", "warn"]
+              "error", "warn", "step_ready"]
 BUSINESS_COMMANDS = [
     "/agent", "/approval", "/auth",
     "/cancel", "/cd", "/checkpoint", "/checkpoints", "/cleanup", "/compact",
     "/config",
-    "/cost", "/cost-display", "/decide", "/diff", "/fork", "/help",
+    "/cost", "/cost-display", "/decide", "/diff", "/help",
     "/max-turns", "/model", "/name", "/new", "/pending", "/provider", "/pwd",
-    "/reload", "/revert", "/sandbox", "/save", "/sessions",
+    "/reload", "/sandbox", "/save", "/sessions",
     "/thinking", "/verbose", "/workspace",
 ]
 CAPABILITY_COMMANDS = ["/tools", "/skills", "/persistent", "/mcp",
                        "/subagent-cancel", "/goal"]
 
-# 第一方 import 基线（OUT-000141）：
-# 允许减少，不允许新增/换名后静默出现。每项 = (file, module, names) -> 次数。
-# 记录的是 import 语句，不是符号数；同一语句在多个作用域出现时保留次数。
-CLI_ORCH_BASELINE = Counter({
-    ('cli/approval_ui.py', 'deeparche.product.orch', ('approval_presenters as _presenters',)): 2,
-    ('cli/approval_ui.py', 'deeparche.product.orch.approval_api', ('APPROVE', 'DENY', 'KIND_COMMAND', 'ApprovalRequest')): 1,
-    ('cli/approval_ui.py', 'deeparche.product.orch.approval_api', ('APPROVE', 'KIND_COMMAND')): 1,
-    ('cli/approval_ui.py', 'deeparche.product.orch.approval_api', ('DENY', 'KIND_COMMAND')): 1,
-    ('cli/approval_ui.py', 'deeparche.product.orch.approval_api', ('KIND_TOOL',)): 2,
-    ('cli/approval_ui.py', 'deeparche.product.orch.approval_api', ('KIND_TOOL', 'ApprovalRequest')): 1,
-    ('cli/approval_ui.py', 'deeparche.product.orch.approval_command', ('render_request_lines',)): 3,
-    ('cli/approval_ui.py', 'deeparche.product.orch.approval_relay', ('audit_approver_for',)): 1,
-    ('cli/approval_ui.py', 'deeparche.product.orch.approval_pending', ('audit_decision',)): 2,
-    ('cli/approval_ui.py', 'deeparche.product.orch.approval_pending', ('audit_decision', 'build_request', 'normalize_decision', 'publish_request', 'wait_request')): 1,
-    ('cli/approval_ui.py', 'deeparche.product.orch.approval_pending', ('run_pending_tick',)): 1,
-    ('cli/approval_ui.py', 'deeparche.product.orch.config', ('resolve_work_dir',)): 2,
-    ('cli/approval_ui.py', 'deeparche.product.orch.tool_risk', ('risk_line',)): 1,
-    ('cli/auth.py', 'deeparche.product.orch.actions.config', ('init_config',)): 1,
-    ('cli/auth.py', 'deeparche.product.orch.approval', ('log_auth',)): 1,
-    ('cli/auth.py', 'deeparche.product.orch.config', ('BootstrapTargetError', 'describe_bootstrap_target', 'resolve_bootstrap_target', 'resolve_config_source')): 1,
-    ('cli/auth.py', 'deeparche.product.orch.config', ('config_filename', 'local_config_dir_name', 'user_config_dir')): 1,
-    ('cli/auth.py', 'deeparche.product.orch.config', ('resolve_config_source',)): 1,
-    ('cli/auth.py', 'deeparche.product.orch.config_manager', ('ConfigManager',)): 1,
-    ('cli/auth.py', 'deeparche.product.orch.config_write', ('atomic_write_text',)): 1,
-    ('cli/auth.py', 'deeparche.product.orch.env', ('write_env_text',)): 1,
-    ('cli/banner.py', 'deeparche.product.orch.checkpoint', ('parse_tool_arguments',)): 1,
-    ('cli/banner.py', 'deeparche.product.orch.system_notice', ('unwrap',)): 1,
-    ('cli/banner.py', 'deeparche.product.orch.workspaces', ('render_trust_display',)): 1,
-    ('cli/consume.py', 'deeparche.product.orch.channel', ('LoopPort',)): 1,
-    ('cli/consume.py', 'deeparche.product.orch.checkpoint', ('append_compaction_summary',)): 1,
-    ('cli/consume.py', 'deeparche.product.orch.internal_events', ('queue',)): 1,
-    ('cli/input_stack.py', 'deeparche.product.orch.actions', ('fmt_session_time',)): 1,
-    ('cli/input_stack.py', 'deeparche.product.orch.command_args', ('resolve_args',)): 1,
-    ('cli/main.py', 'deeparche.product.orch', ('approval_presenters as _presenters',)): 1,
-    ('cli/main.py', 'deeparche.product.orch.actions.config', ('init_config',)): 1,
-    ('cli/main.py', 'deeparche.product.orch.app', ('_resolve_providers_and_model', '_apply_model_level_config', '_make_register_builtin_tools', '_discover_start_preset')): 1,
-    ('cli/main.py', 'deeparche.product.orch.app', ('register_subagent_tool', '_register_skill_tools', 'make_skill_manager', 'make_mcp_manager', 'load_global_hooks', '_load_user_tool_registrars')): 1,
-    ('cli/main.py', 'deeparche.product.orch.approval', ('audited_decision',)): 1,
-    ('cli/main.py', 'deeparche.product.orch.assembly', ('AssemblyConfig', 'assemble_session')): 1,
-    ('cli/main.py', 'deeparche.product.orch.channel', ('ChannelHost',)): 1,
-    ('cli/main.py', 'deeparche.product.orch.config', ('BootstrapTargetError', 'RuntimeConfig', 'SessionConfig', 'SessionOverrides', 'describe_bootstrap_target', 'load_config', 'resolve_bootstrap_target', 'resolve_config_source', 'resolve_session_config', 'resolve_work_dir')): 1,
-    ('cli/main.py', 'deeparche.product.orch.config', ('describe_config_sources',)): 1,
-    ('cli/main.py', 'deeparche.product.orch.console', ('reset_console_mode as _reset_console_mode', 'set_console_processed as _set_console_processed')): 1,
-    ('cli/main.py', 'deeparche.product.orch.env', ('load_env',)): 1,
-    ('cli/main.py', 'deeparche.product.orch.paths', ('sessions_dir',)): 1,
-    ('cli/main.py', 'deeparche.product.orch.session_store', ('make_session_store', 'session_active')): 1,
-    ('cli/main.py', 'deeparche.product.orch.template', ('RenderContext',)): 1,
-    ('cli/main.py', 'deeparche.product.orch.workspaces', ('TrustDecision',)): 1,
-    ('cli/main.py', 'deeparche.product.orch.workspaces', ('normalize_path',)): 1,
-    ('cli/main.py', 'deeparche.product.orch.workspaces', ('require_trusted',)): 1,
-    ('cli/queue_wiring.py', 'deeparche.product.channels', ('BUILTIN_CLI_SOURCE',)): 1,
-    ('cli/queue_wiring.py', 'deeparche.product.orch.input_queue', ('KIND_CANCEL', 'KIND_COMMAND', 'KIND_CONFIRM', 'KIND_USER_TEXT', 'InputHandlers', 'InputQueue')): 1,
-    ('cli/renderer.py', 'deeparche.product.orch.roles', ('BOUNDARY_INTERNAL_PREFIX',)): 1,
-    ('cli/renderer.py', 'deeparche.product.orch.system_notice', ('unwrap',)): 1,
-    ('cli/repl.py', 'deeparche.product.orch', ('continuation as _cont',)): 1,
-    ('cli/repl.py', 'deeparche.product.orch.actions.helpers', ('_current_model_efforts as _shared',)): 1,
-    ('cli/repl.py', 'deeparche.product.orch.agents', ('agent_options',)): 1,
-    ('cli/repl.py', 'deeparche.product.orch.agents', ('discover_presets',)): 1,
-    ('cli/repl.py', 'deeparche.product.orch.approval_command', ('_bus_for',)): 1,
-    ('cli/repl.py', 'deeparche.product.channels', ('BUILTIN_CLI_SOURCE',)): 1,
-    ('cli/repl.py', 'deeparche.product.orch.config', ('RuntimeConfig', 'config_write_target')): 1,
-    ('cli/repl.py', 'deeparche.product.orch.console', ('reset_console_mode as _reset_console_mode', 'set_console_processed as _set_console_processed')): 1,
-    ('cli/repl.py', 'deeparche.product.orch.revert', ('finalize as revert_finalize', 'snapshot_recorder as revert_snapshot_recorder')): 1,
-    ('cli/repl.py', 'deeparche.product.orch.turn_boundary', ('flush_turn_boundary',)): 1,
-    ('cli/repl.py', 'deeparche.product.orch.workspaces', ('entries_for as _entries_for',)): 1,
-    ('cli/startup.py', 'deeparche.product.orch.config', ('ENV_FILENAME', 'config_filename')): 1,
-    ('cli/startup.py', 'deeparche.product.orch.config', ('resolve_config_source',)): 1,
-    ('cli/startup.py', 'deeparche.product.orch.workspaces', ('config_paths',)): 1,
-    ('cli/supervise.py', 'deeparche.product.orch.config', ('resolve_supervisor_settings',)): 1,
-    ('cli/supervise.py', 'deeparche.product.orch.workspaces', ('normalize_path', 'require_trusted')): 1,
-    ('cli/tasks.py', 'deeparche.product.orch.actions', ('rebuild_context_for_resume',)): 1,
-    ('cli/tasks.py', 'deeparche.product.orch.channel', ('LoopPort',)): 1,
-    ('cli/tasks.py', 'deeparche.product.orch.config', ('resolve_work_dir',)): 1,
-    ('cli/tasks.py', 'deeparche.product.orch.restore', ('apply_agent_identity', 'apply_goal_guard', 'apply_llm_settings', 'build_restore_plan')): 1,
-    ('cli/tasks.py', 'deeparche.product.orch.revert', ('finalize as revert_finalize', 'snapshot_recorder as revert_snapshot_recorder')): 1,
-    ('cli/tasks.py', 'deeparche.product.orch.turn_boundary', ('flush_turn_boundary',)): 1,
+# CLI 模块分类（E6 最终守卫，OUT-000645）：每个 CLI 文件必须恰好属于一类。
+# - business：业务/控制面，只允许 `deeparche.product.harness`（业务→orch=0）；
+# - display：终端展示/交互，只允许 harness + 下方逐文件/逐符号 display 例外；
+# - process_auth：auth/supervisor 管理面，只允许 harness + 逐文件 process 例外；
+# - entry：入口/组合根（main），允许 harness + 显式 process/channel 入口例外。
+CLI_BUSINESS_MODULES = frozenset({
+    "commands.py", "control.py", "media.py", "tasks.py",
 })
+CLI_DISPLAY_MODULES = frozenset({
+    "approval_ui.py", "banner.py", "colors.py", "consume.py",
+    "display_state.py", "history.py", "input_stack.py", "picker.py",
+    "renderer.py", "repl.py", "startup.py",
+})
+CLI_PROCESS_AUTH_MODULES = frozenset({"auth.py", "supervise.py"})
+CLI_ENTRY_MODULES = frozenset({"__init__.py", "__main__.py", "main.py"})
+CLI_HARNESS_MODULE = "deeparche.product.harness"
 
-# 第一方 CLI→orch 新增 import 的 display allowlist（OUT-000164）：
-# - 只有展示适配可以新增；B/D（业务/审计/配置写/私有实现）不得加入；
-# - 模块整体 "*" 仅用于 display-only 模块；
-# - 混合模块必须列具体展示符号。
-CLI_DISPLAY_ORCH_ALLOWLIST: dict[str, dict[str, str]] = {
-    "deeparche.product.orch.approval_presenters": {
-        "*": "审批展示档位/presenter（display-only）",
-    },
-    "deeparche.product.orch.console": {
-        "*": "控制台卫生/模式展示（display-only）",
-    },
-    "deeparche.product.orch.approval_command": {
-        "render_request_lines": "审批面板展示行",
-    },
-    "deeparche.product.orch.tool_risk": {
-        "risk_line": "审批风险展示行",
-    },
-    "deeparche.product.orch.workspaces": {
-        "render_trust_display": "工作区信任展示行",
-    },
-    "deeparche.product.orch.checkpoint": {
-        "parse_tool_arguments": "历史工具参数展示",
-        "SnapshotUnavailable": "快照降级（启动警告/命令面呈现）",
-    },
-    "deeparche.product.orch.system_notice": {
-        "unwrap": "通知文本展示",
-    },
-    "deeparche.product.orch.roles": {
-        "BOUNDARY_INTERNAL_PREFIX": "内部角色边界前缀展示",
-    },
-    "deeparche.product.orch.actions": {
-        "fmt_session_time": "会话时间展示格式",
-    },
-    "deeparche.product.orch.template": {
-        "RenderContext": "展示渲染上下文",
-    },
-    "deeparche.product.orch.command_completion": {
-        "*": "slash 命令补全 resolver（display-only）",
-    },
-    "deeparche.product.orch.completion_view": {
-        "*": "命令补全只读数据视图（display-only）",
-    },
-    "deeparche.product.orch.model_presentation": {
-        "*": "模型语义投影（display-only）",
-    },
-    "deeparche.product.orch.transcript_view": {
-        "messages_from_page": "展示页记录 → UI messages（display-only）",
-        "messages_from_transcript": "branch 可见投影 → UI messages（display-only）",
-        "TranscriptWindow": "展示页游标窗口（display-only）",
-    },
+# display-only orch 例外（E6 最终口径）：按 (file, module, names) 精确登记。
+# names 保留 `as` 别名；同一语句新增/删除符号都会变成未登记 import。
+CLI_DISPLAY_ORCH_EXCEPTIONS: dict[tuple[str, str, tuple[str, ...]], str] = {
+    ("approval_ui.py", "deeparche.product.orch",
+     ("approval_presenters as _presenters",)):
+        "审批 presenters 展示档位（display-only）",
+    ("approval_ui.py", "deeparche.product.orch.approval_command",
+     ("render_request_lines",)):
+        "审批面板展示行（display-only）",
+    ("approval_ui.py", "deeparche.product.orch.tool_risk",
+     ("risk_line",)):
+        "审批风险展示行（display-only）",
+    ("banner.py", "deeparche.product.orch.transcript_view",
+     ("messages_from_page",)):
+        "展示页记录 → UI messages（display-only）",
+    ("banner.py", "deeparche.product.orch.system_notice",
+     ("unwrap",)):
+        "通知文本展示（display-only）",
+    ("input_stack.py", "deeparche.product.orch.command_completion",
+     ("config_completion_kind", "resolve_completion")):
+        "slash 命令补全 resolver（display-only）",
+    ("input_stack.py", "deeparche.product.orch.completion_view",
+     ("CompletionView", "visible_event_rows")):
+        "命令补全只读数据视图（display-only）",
+    ("main.py", "deeparche.product.orch.console",
+     ("reset_console_mode as _reset_console_mode",
+      "set_console_processed as _set_console_processed")):
+        "控制台卫生/模式展示（display-only）",
+    ("main.py", "deeparche.product.orch",
+     ("approval_presenters as _presenters",)):
+        "审批 presenters 展示档位（display-only）",
+    ("renderer.py", "deeparche.product.orch.roles",
+     ("BOUNDARY_INTERNAL_PREFIX",)):
+        "内部角色边界前缀展示（display-only）",
+    ("renderer.py", "deeparche.product.orch.system_notice",
+     ("unwrap",)):
+        "通知文本展示（display-only）",
+    ("repl.py", "deeparche.product.orch.config",
+     ("config_write_target",)):
+        "feishu target 名称投影路径（display-only；不装配/不解析 env/不碰 ID）",
+    ("repl.py", "deeparche.product.orch.console",
+     ("reset_console_mode as _reset_console_mode",
+      "set_console_processed as _set_console_processed")):
+        "控制台卫生/模式展示（display-only）",
+    ("startup.py", "deeparche.product.orch.model_presentation",
+     ("present_model",)):
+        "模型语义投影（display-only）",
 }
 
+# process/auth 例外（DEC-000126 D1/D6）：auth/config env 不进 harness。
+CLI_PROCESS_AUTH_EXCEPTIONS: dict[tuple[str, str, tuple[str, ...]], str] = {
+    ("auth.py", "deeparche.product.process", ("auth as auth_api",)):
+        "auth 管理面（process 所有）",
+    ("auth.py", "deeparche.product.process", ("config_env",)):
+        "config/env 管理面（process 所有）",
+    ("main.py", "deeparche.product.process", ("config_env",)):
+        "启动前 config/env 管理面（process 所有）",
+    ("main.py", "deeparche.product.process.config_env",
+     ("BootstrapTargetError", "SessionConfig", "describe_bootstrap_target",
+      "load_env", "resolve_bootstrap_target", "resolve_session_config",
+      "resolve_work_dir")):
+        "启动 bootstrap/config 投影（process 单源）",
+    ("supervise.py", "deeparche.product.orch.config",
+     ("resolve_supervisor_settings",)):
+        "supervisor 配置解析（process 启动面）",
+}
 
-def _is_allowed_display_import(module: str, names: tuple[str, ...]) -> bool:
-    """新增 CLI→orch import 是否命中 display allowlist（alias 按原符号名）。"""
-    allowed = CLI_DISPLAY_ORCH_ALLOWLIST.get(module)
-    if not allowed:
-        return False
-    if "*" in allowed:
-        return True
-    return all(name.split(" as ")[0] in allowed for name in names)
+# `--channel` 入口例外：只允许组合根 main.py 走 process 启动器/渠道注册表。
+CLI_CHANNEL_EXCEPTIONS: dict[tuple[str, str, tuple[str, ...]], str] = {
+    ("main.py", "deeparche.product.process",
+     ("ChannelHostOptions", "launch_host")):
+        "--channel 非 CLI 渠道宿主启动（process）",
+    ("main.py", "deeparche.product.channels",
+     ("build_channel_registry",)):
+        "--channel/help 渠道注册表发现（渠道配置）",
+}
+
+def _cli_category(file: str) -> str:
+    """CLI 文件 → 守卫分类（未分类/重复分类即失败）。"""
+    groups = (
+        ("business", CLI_BUSINESS_MODULES),
+        ("display", CLI_DISPLAY_MODULES),
+        ("process_auth", CLI_PROCESS_AUTH_MODULES),
+        ("entry", CLI_ENTRY_MODULES),
+    )
+    hits = [name for name, members in groups if file in members]
+    assert len(hits) == 1, f"CLI 文件必须恰好属于一类：{file} -> {hits}"
+    return hits[0]
+
+
+def _assert_cli_files_classified() -> None:
+    """所有 CLI .py 都必须显式分类（新增文件不得默认放行）。"""
+    files = {path.name for path in (PRODUCT_ROOT / "cli").glob("*.py")}
+    classified = (set(CLI_BUSINESS_MODULES) | set(CLI_DISPLAY_MODULES)
+                  | set(CLI_PROCESS_AUTH_MODULES) | set(CLI_ENTRY_MODULES))
+    assert classified == files, (
+        f"CLI 模块分类与文件不一致：缺 {sorted(files - classified)} / "
+        f"多 {sorted(classified - files)}")
+    duplicates = (
+        len(CLI_BUSINESS_MODULES) + len(CLI_DISPLAY_MODULES)
+        + len(CLI_PROCESS_AUTH_MODULES) + len(CLI_ENTRY_MODULES)
+        - len(classified))
+    assert duplicates == 0, "CLI 模块分类重叠"
+
+
+def _cli_name(file: str) -> str:
+    """`cli/x.py` -> `x.py`（例外表用裸文件名，actual 用 product 相对路径）。"""
+    return file.rsplit("/", 1)[-1]
+
+
+def _cli_policy_view(actual: Counter) -> Counter:
+    """把 actual 的 CLI 记录归一化为裸文件名 key（便于例外精确比对）。"""
+    view: Counter = Counter()
+    for (file, module, names), count in actual.items():
+        if file.startswith("cli/"):
+            view[(_cli_name(file), module, names)] += count
+    return view
+
+
+def _assert_exception_keys_present(
+        actual: Counter,
+        exceptions: dict[tuple[str, str, tuple[str, ...]], str],
+        label: str) -> None:
+    """例外必须是现存 import 的精确快照——过期例外同样失败。"""
+    missing = sorted(key for key in exceptions if key not in actual)
+    assert not missing, f"{label} 例外已过期（import 已删除/改名）：{missing}"
+
+
+def _check_cli_import_policy(actual: Counter) -> None:
+    """E6：business 只允许 harness；display/process/auth/channel 例外精确登记。"""
+    _assert_cli_files_classified()
+    view = _cli_policy_view(actual)
+    for (file, module, names), _count in view.items():
+        category = _cli_category(file)
+        if module == "deeparche.product.cli" \
+                or module.startswith("deeparche.product.cli."):
+            continue
+        if module == CLI_HARNESS_MODULE:
+            continue
+        key = (file, module, names)
+        if category == "business":
+            raise AssertionError(
+                f"业务 CLI 只允许 import {CLI_HARNESS_MODULE}：{key}")
+        if key in CLI_DISPLAY_ORCH_EXCEPTIONS:
+            assert category in ("display", "entry"), (
+                f"display 例外只能出现在 display/entry：{key} -> {category}")
+            continue
+        if key in CLI_PROCESS_AUTH_EXCEPTIONS:
+            assert category in ("process_auth", "entry"), (
+                f"process/auth 例外只能出现在 process_auth/entry："
+                f"{key} -> {category}")
+            continue
+        if key in CLI_CHANNEL_EXCEPTIONS:
+            assert category == "entry" and file == "main.py", (
+                f"--channel 例外只允许 main.py：{key} -> {category}")
+            continue
+        raise AssertionError(
+            f"未登记的 CLI→产品 import：{key}（业务只允许 harness；"
+            f"display/process/auth/channel 例外必须显式登记）")
+    _assert_exception_keys_present(
+        view, CLI_DISPLAY_ORCH_EXCEPTIONS, "display")
+    _assert_exception_keys_present(
+        view, CLI_PROCESS_AUTH_EXCEPTIONS, "process/auth")
+    _assert_exception_keys_present(
+        view, CLI_CHANNEL_EXCEPTIONS, "channel")
 
 
 _TOML = """\
@@ -250,56 +293,33 @@ def _module_imports(root: Path) -> Counter:
     return records
 
 
-def _assert_import_subset(actual: Counter, baseline: Counter, label: str) -> None:
-    unknown = sorted(k for k in actual if k not in baseline)
-    over = sorted((k, actual[k], baseline.get(k, 0))
-                  for k in actual if actual[k] > baseline.get(k, 0))
-    assert not unknown, f"{label} 出现未记录 import:\n" + "\n".join(map(str, unknown))
-    assert not over, f"{label} import 次数超过基线:\n" + "\n".join(map(str, over))
+def _expect_cli_reject(base: Counter, extra: dict, label: str) -> None:
+    try:
+        _check_cli_import_policy(base + Counter(extra))
+    except AssertionError:
+        return
+    raise AssertionError(f"{label} 未被拒绝：{extra}")
 
 
-def _check_cli_orch_imports(actual: Counter) -> None:
-    """CLI→orch：baseline 只减不增；baseline 外新增必须是 A display。"""
-    for (file, module, names), count in actual.items():
-        baseline = CLI_ORCH_BASELINE.get((file, module, names), 0)
-        if baseline:
-            assert count <= baseline, (
-                f"{file} {module} {names} import 次数超过基线: "
-                f"{count} > {baseline}")
-            continue
-        assert _is_allowed_display_import(module, names), (
-            f"新增 CLI→orch import 未命中 display allowlist: "
-            f"{file} {module} {names}")
+def test_cli_import_guard():
+    """E6 最终守卫：business 只允许 harness；例外逐文件/逐符号登记。"""
+    actual = _module_imports(PRODUCT_ROOT / "cli")
+    _check_cli_import_policy(actual)
+    view = _cli_policy_view(actual)
 
-
-def test_cli_import_baseline():
-    """第一方 import 基线（OUT-000141/165）：orch 只减不增；API 方向允许增长。"""
-    assert sum(CLI_ORCH_BASELINE.values()) == 78, "orch 基线应为 78 条"
-
-    actual_orch = _module_imports(PRODUCT_ROOT / "cli")
-    actual_orch = Counter({k: v for k, v in actual_orch.items()
-                           if k[1].startswith("deeparche.product.orch")})
-    actual_api = _module_imports(PRODUCT_ROOT / "cli")
-    actual_api = Counter({k: v for k, v in actual_api.items()
-                          if k[1].startswith("deeparche.product.api")})
-    _check_cli_orch_imports(actual_orch)
-    # OUT-000165：CLI→product.api 不设精确上界；新增能力优先走 API。
-    # actual_api 仅作统计输出，不参与拒绝。
-
-    # D 类私有 import：只减不增（含 alias 时按原符号名判断）
-    private_base: Counter = Counter()
-    for (file, module, names), count in CLI_ORCH_BASELINE.items():
-        priv = tuple(n for n in names if n.split(" as ")[0].startswith("_"))
-        if priv:
-            private_base[(file, module, priv)] += count
-    private_actual: Counter = Counter()
-    for (file, module, names), count in actual_orch.items():
-        priv = tuple(n for n in names if n.split(" as ")[0].startswith("_"))
-        if priv:
-            private_actual[(file, module, priv)] += count
-    _assert_import_subset(private_actual, private_base, "CLI 私有 orch import")
-    assert sum(private_actual.values()) <= sum(private_base.values()), \
-        "D 类私有 import 只能减少"
+    business_orch = sorted(
+        key for key in view
+        if key[0] in CLI_BUSINESS_MODULES
+        and key[1].startswith("deeparche.product.orch"))
+    assert not business_orch, f"业务 CLI→orch 必须为 0：{business_orch}"
+    private_orch = sorted(
+        key for key in view
+        if key[1].startswith("deeparche.product.orch")
+        and any(name.split(" as ")[0].startswith("_") for name in key[2]))
+    assert not private_orch, f"CLI 不得 import 私有 orch 实现：{private_orch}"
+    api_imports = sorted(
+        key for key in view if key[1].startswith("deeparche.product.api"))
+    assert not api_imports, f"CLI→product.api 必须显式例外（当前为 0）：{api_imports}"
 
     for rec in _module_imports(PRODUCT_ROOT / "api"):
         assert not rec[1].startswith("deeparche.product.cli"), \
@@ -311,122 +331,139 @@ def test_cli_import_baseline():
             f"product.orch 反向 import API/CLI/Channels: {rec}"
 
     print(
-        "✅ 第一方 import 基线（CLI→orch 78 / "
-        f"CLI→api {sum(actual_api.values())}（允许增长） / "
-        f"私有 {sum(private_actual.values())} / API→CLI 0 / orch→API|CLI 0）"
+        "✅ CLI import 最终守卫（business→orch=0 / "
+        f"display 例外 {len(CLI_DISPLAY_ORCH_EXCEPTIONS)} / "
+        f"process-auth 例外 {len(CLI_PROCESS_AUTH_EXCEPTIONS)} / "
+        f"channel 例外 {len(CLI_CHANNEL_EXCEPTIONS)} / "
+        f"CLI→api {len(api_imports)}）")
+
+
+def test_cli_channel_no_private_command_bypass():
+    """T7 最终守卫：CLI/Channel 不直连内部控制面、不调用私有命令入口。"""
+    targets = [
+        PRODUCT_ROOT / "cli",
+        PRODUCT_ROOT / "channels",
+        PRODUCT_ROOT / "orch" / "channel.py",
+    ]
+    banned_modules = (
+        "deeparche.product.api.runtime",
+        "deeparche.product.orch.session_store",
+        "deeparche.product.orch.session_service",
+        "deeparche.product.orch.session_lock",
+        "deeparche.product.orch.workspaces",
+        "deeparche.product.orch.workspace_service",
+        "deeparche.product.orch.input_queue",
+        "deeparche.orch.event_journal",
     )
+    banned_names = {"ProductRuntime", "CommandContext", "EventJournal",
+                    "FileApprovalBus", "SessionService", "WorkspaceService",
+                    "InputQueue", "InputHandlers", "make_session_store"}
+    files = []
+    channel_files = []
+    for target in targets:
+        if target.is_file():
+            files.append(target)
+            channel_files.append(target)
+        else:
+            found = sorted(target.rglob("*.py"))
+            files.extend(found)
+            if target.name == "channels":
+                channel_files.extend(found)
+    checked = 0
+    for path in files:
+        if "__pycache__" in path.parts:
+            continue
+        text = path.read_text(encoding="utf-8")
+        assert "_execute_command_internal" not in text, (
+            f"{path} 仍引用私有命令旁路: _execute_command_internal")
+        if path in channel_files:
+            for token in ("find_command", "dispatch_command",
+                          "register_commands", "_command_registry"):
+                assert token not in text, (
+                    f"{path} 出现第二命令 parser/registry 线索: {token}")
+        tree = ast.parse(text)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                module = str(node.module or "")
+                for banned in banned_modules:
+                    assert not (module == banned
+                                or module.startswith(banned + ".")), (
+                        f"{path} import 内部模块: {module}")
+                for alias in node.names:
+                    assert alias.name not in banned_names, (
+                        f"{path} import 内部符号: {alias.name}")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    for banned in banned_modules:
+                        assert not (alias.name == banned
+                                    or alias.name.startswith(banned + ".")), (
+                            f"{path} import 内部模块: {alias.name}")
+            elif isinstance(node, ast.Name):
+                assert node.id not in banned_names, (
+                    f"{path} 直接引用内部符号: {node.id}")
+        checked += 1
+    assert checked > 0
+    print(f"✅ CLI/Channel 无内部运行时/私有命令旁路（{checked} 个文件）")
 
 
-def test_cli_new_imports_are_display_or_api():
-    """新增 CLI→orch import 只能是 display allowlist；现有 78 条基线不变。"""
-    actual = _module_imports(PRODUCT_ROOT / "cli")
-    actual_orch = Counter({k: v for k, v in actual.items()
-                           if k[1].startswith("deeparche.product.orch")})
-    new = actual_orch - CLI_ORCH_BASELINE
-    _check_cli_orch_imports(actual_orch)
-    assert sum(CLI_ORCH_BASELINE.values()) == 78, "现有 78 条基线不得改动"
-    print(f"✅ CLI 新增 orch import display 守卫（新增 {sum(new.values())} 条）")
+def test_cli_exception_categories():
+    """E6：display/process/auth/channel 例外按文件分类与模块前缀校验。"""
+    for (file, module, names), reason in CLI_DISPLAY_ORCH_EXCEPTIONS.items():
+        assert _cli_category(file) in ("display", "entry"), file
+        assert module.startswith("deeparche.product.orch"), (file, module)
+        assert names and reason, (file, module)
+    for (file, module, names), reason in CLI_PROCESS_AUTH_EXCEPTIONS.items():
+        assert _cli_category(file) in ("process_auth", "entry"), file
+        assert module.startswith(("deeparche.product.process",
+                                  "deeparche.product.orch")), (file, module)
+        assert names and reason, (file, module)
+    for (file, module, names), reason in CLI_CHANNEL_EXCEPTIONS.items():
+        assert file == "main.py", file
+        assert module.startswith(("deeparche.product.process",
+                                  "deeparche.product.channels")), (file, module)
+        assert names and reason, (file, module)
+    print("✅ CLI 例外分类（display/process-auth/channel 逐文件逐符号）")
 
 
-def test_cli_new_api_imports_allowed():
-    """合成新增 product.api import：API 方向允许增长，B/D orch 仍拒绝。"""
-    global _module_imports
-    real = _module_imports
-    extra = Counter({
-        ("cli/main.py", "deeparche.product.api.commands",
-         ("future_command",)): 1,
-    })
+def test_cli_import_guard_synthetic():
+    """E6 合成守卫：业务/展示/process 新 import 被拒；harness 放行；过期例外报错。"""
+    base = _module_imports(PRODUCT_ROOT / "cli")
+    _check_cli_import_policy(base)
 
-    def _fake(root):
-        result = real(root)
-        if root == PRODUCT_ROOT / "cli":
-            result = result + extra
-        return result
-
-    _module_imports = _fake
-    try:
-        # 旧精确上界若存在，会因 extra 失败；OUT-000165 后应通过。
-        test_cli_import_baseline()
-    finally:
-        _module_imports = real
-
-    assert not _is_allowed_display_import(
-        "deeparche.product.orch.approval_pending", ("audit_decision",))
-    assert sum(CLI_ORCH_BASELINE.values()) == 78
-    print("✅ 新增 CLI→product.api import 放行；B/D orch 仍拒绝")
-
-
-def test_cli_orch_import_growth_synthetic():
-    """合成 A/B/D：新增 A display 通过，新增 B/D 仍被拒绝。"""
-    base = Counter(CLI_ORCH_BASELINE)
-
-    # A：新展示文件导入 allowlist 中的 display 符号
-    a = base + Counter({
-        ("cli/new_display.py", "deeparche.product.orch.workspaces",
-         ("render_trust_display",)): 1,
-    })
-    _check_cli_orch_imports(a)
-
-    # B：审批业务/审计 import 必须拒绝
-    b = base + Counter({
+    _expect_cli_reject(base, {
+        ("cli/commands.py", "deeparche.product.orch.config",
+         ("RuntimeConfig",)): 1}, "业务→orch")
+    _expect_cli_reject(base, {
         ("cli/approval_ui.py", "deeparche.product.orch.approval_pending",
-         ("audit_decision",)): 1,
-    })
+         ("audit_decision",)): 1}, "展示→未登记 orch")
+    _expect_cli_reject(base, {
+        ("cli/commands.py", "deeparche.product.api",
+         ("ProductRuntime",)): 1}, "业务→api")
+    _expect_cli_reject(base, {
+        ("cli/banner.py", "deeparche.product.process",
+         ("ChannelHostOptions",)): 1}, "展示→process")
+    _expect_cli_reject(base, {
+        ("cli/media.py", "deeparche.product.orch.console",
+         ("reset_console_mode",)): 1}, "业务→display orch")
+
+    # harness 是业务唯一允许的产品依赖。
+    _check_cli_import_policy(base + Counter({
+        ("cli/commands.py", "deeparche.product.harness",
+         ("HarnessService",)): 1}))
+
+    # 例外必须是现存 import 的精确快照：删除一条即视为过期。
+    stale = Counter(base)
+    key = ("cli/approval_ui.py", "deeparche.product.orch.approval_command",
+           ("render_request_lines",))
+    assert stale[key] > 0, "测试前提：display 例外必须存在"
+    del stale[key]
     try:
-        _check_cli_orch_imports(b)
+        _check_cli_import_policy(stale)
     except AssertionError:
         pass
     else:
-        raise AssertionError("新增 B 类 orch import 未被拒绝")
-
-    # D：私有实现 import 必须拒绝
-    d = base + Counter({
-        ("cli/repl.py", "deeparche.product.orch.approval_command",
-         ("_bus_for",)): 1,
-    })
-    try:
-        _check_cli_orch_imports(d)
-    except AssertionError:
-        pass
-    else:
-        raise AssertionError("新增 D 类 orch import 未被拒绝")
-
-    assert sum(CLI_ORCH_BASELINE.values()) == 78
-    print("✅ 新增 A display orch import 放行；B/D 仍拒绝")
-
-
-def test_cli_display_allowlist_synthetic():
-    """合成 A/B/D：展示 import 放行，业务/私有 import 拒绝。"""
-    allowed = [
-        ("deeparche.product.orch.approval_presenters", ("PRESENTERS",)),
-        ("deeparche.product.orch.console", ("reset_console_mode as _reset",)),
-        ("deeparche.product.orch.approval_command",
-         ("render_request_lines",)),
-        ("deeparche.product.orch.tool_risk", ("risk_line",)),
-        ("deeparche.product.orch.workspaces",
-         ("render_trust_display",)),
-        ("deeparche.product.orch.checkpoint",
-         ("parse_tool_arguments",)),
-        ("deeparche.product.orch.system_notice", ("unwrap",)),
-        ("deeparche.product.orch.roles", ("BOUNDARY_INTERNAL_PREFIX",)),
-        ("deeparche.product.orch.actions", ("fmt_session_time",)),
-        ("deeparche.product.orch.template", ("RenderContext",)),
-    ]
-    for module, names in allowed:
-        assert _is_allowed_display_import(module, names), (module, names)
-
-    rejected = [
-        ("deeparche.product.orch.approval_pending", ("audit_decision",)),
-        ("deeparche.product.orch.approval_api", ("ApprovalRequest",)),
-        ("deeparche.product.orch.config", ("atomic_write_text",)),
-        ("deeparche.product.orch.workspaces", ("require_trusted",)),
-        ("deeparche.product.orch.assembly", ("assemble_session",)),
-        ("deeparche.product.orch.app", ("_resolve_providers_and_model",)),
-        ("deeparche.product.orch.approval_command", ("_bus_for",)),
-    ]
-    for module, names in rejected:
-        assert not _is_allowed_display_import(module, names), (module, names)
-    print("✅ display allowlist 合成 A/B/D 判定")
+        raise AssertionError("过期 display 例外未报错")
+    print("✅ CLI import 合成守卫（业务/展示/process/过期例外）")
 
 
 def test_docs_import_blocks_resolve():
@@ -496,52 +533,57 @@ def test_dispatch_command_tier2_contract():
 
 
 def test_cli_command_sync_failure_is_not_command_failure():
-    """OUT-000167 L-01：同步失败可见，但不误报为命令失败。"""
+    """T5：CLI 命令异常可见，但不误报为回合失败；request_run 原样返回。"""
     import io
     from types import SimpleNamespace
     from unittest import mock
 
+    from deeparche.product.harness import CommandOutcome, CommandResultInfo
     from deeparche.product.cli import repl
 
-    spec = SimpleNamespace(name="/sync-probe")
-    ctx = SimpleNamespace(request_run=None)
     env = SimpleNamespace(
-        master_tools=SimpleNamespace(find_command=lambda _text: spec),
-        command_ctx=ctx,
+        control=SimpleNamespace(
+            command=lambda *_a, **_k: CommandOutcome(
+                ok=True, request_run="next-turn",
+                last_command_result=CommandResultInfo(ok=True))),
+        work_dir=tempfile.mkdtemp(prefix="api_contract_cli_"),
+        args=SimpleNamespace(verbose=False),
+        history=None, context_window=None,
     )
-
-    def _dispatch(c, _spec, _text, **kwargs):
-        assert "after_sync" not in kwargs, "CLI 不应把 after_sync 传给宿主"
-        c.request_run = "next-turn"
-        return True
-
-    def _sync_fail(_env, _ctx):
-        raise RuntimeError("sync boom")
-
-    with mock.patch.object(repl, "dispatch_command", _dispatch), \
-            mock.patch.object(repl, "_sync_cli_after_command", _sync_fail):
+    with mock.patch.object(repl, "_cli_select_adapter", lambda *_a: None), \
+            mock.patch.object(repl, "_cli_render_history_adapter",
+                              lambda *_a: None), \
+            mock.patch.object(repl, "_make_confirm", lambda *_a: None):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            result = repl._dispatch_business_command(env, "/sync-probe")
+            result = repl._dispatch_business_command(env, "/probe")
     assert result == "next-turn", "命令成功状态必须保留"
-    assert "同步失败" in buf.getvalue(), buf.getvalue()
 
-    def _dispatch_fail(*_a, **_k):
-        raise RuntimeError("command boom")
+    class _Boom:
+        def command(self, *_a, **_k):
+            raise RuntimeError("command boom")
 
-    with mock.patch.object(repl, "dispatch_command", _dispatch_fail), \
-            mock.patch.object(repl, "_sync_cli_after_command",
-                              lambda _env, _ctx: None):
+        def cost_summary(self, **_k):
+            return ""
+
+    env2 = SimpleNamespace(
+        control=_Boom(),
+        work_dir=env.work_dir, args=env.args, history=None,
+        context_window=None)
+    with mock.patch.object(repl, "_cli_select_adapter", lambda *_a: None), \
+            mock.patch.object(repl, "_cli_render_history_adapter",
+                              lambda *_a: None), \
+            mock.patch.object(repl, "_make_confirm", lambda *_a: None):
         buf2 = io.StringIO()
         with contextlib.redirect_stdout(buf2):
-            result2 = repl._dispatch_business_command(env, "/sync-probe")
+            result2 = repl._dispatch_business_command(env2, "/probe")
     assert result2 is None, "命令失败仍应返回 None"
     assert "命令执行失败" in buf2.getvalue(), buf2.getvalue()
-    print("✅ CLI 同步失败与命令失败语义分离")
+    print("✅ CLI 命令异常与回合语义分离（Harness 单源）")
 
 
 def test_session_store_path_single_source():
-    """L-25：CLI 会话路径走 sessions_dir 单源，不保留 local_path 别名。"""
+    """T5：CLI 会话生命周期经 Harness，不再自建 FileSessionStore。"""
     import shutil
 
     from deeparche.product.orch.paths import local_path, sessions_dir
@@ -551,9 +593,11 @@ def test_session_store_path_single_source():
         assert local_path(wd, "sessions") == sessions_dir(wd)
         cli_src = (PRODUCT_ROOT / "cli" / "main.py").read_text(
             encoding="utf-8")
-        assert "make_session_store(sessions_dir(work_dir))" in cli_src
+        assert "CliControl(" in cli_src
+        assert "make_session_store" not in cli_src
+        assert "sessions_dir(" not in cli_src
         assert '_local_path(work_dir, "sessions")' not in cli_src
-        print("✅ CLI session store 路径单源（sessions_dir）")
+        print("✅ CLI 会话生命周期经 Harness（无第二 session store）")
     finally:
         shutil.rmtree(wd, ignore_errors=True)
 
@@ -589,18 +633,18 @@ def test_runtime_surface_documented():
         "self", "channel_name"], uninstall_sig
     sig = inspect.signature(ProductRuntime.__init__)
     for param in ("provider", "model", "api_key", "work_dir", "session_id",
-                  "hooks", "register_tools", "on_confirm", "sandbox_mode",
+                  "hooks", "register_tools", "on_approval", "sandbox_mode",
                   "session_overrides", "llm", "load_env",
                   "restore_product_state"):
         assert param in sig.parameters, f"构造参数缺失: {param}"
-    assert sig.parameters["on_confirm"].default is None, \
-        "on_confirm 默认应为 None（安全拒绝——文档语义）"
+    assert sig.parameters["on_approval"].default is None, \
+        "on_approval 默认应为 None（安全拒绝——文档语义）"
     assert inspect.signature(ProductRuntime.run).parameters["task"].default \
         is inspect.Parameter.empty
     # 文档文本与签名互证（防止只改代码不改文档）
     contract = CONTRACT.read_text(encoding="utf-8")
-    assert "restore_product_state" in contract and "on_confirm" in contract
-    print("✅ 服务面成员/构造签名与 CONTRACT 一致（含 on_confirm=None 安全默认）")
+    assert "restore_product_state" in contract and "on_approval" in contract
+    print("✅ 服务面成员/构造签名与 CONTRACT 一致（含 on_approval=None 安全默认）")
 
 
 def test_event_types_match_doc():
@@ -902,10 +946,10 @@ def test_runtime_min_smoke_mock_llm():
                             sandbox_mode="passthrough", load_env=False)
         sid = rt.session_id
         assert sid and isinstance(sid, str), "session_id 应非空"
-        result = rt.run("你好", on_confirm=lambda *a: "deny")
+        result = rt.run("你好", on_approval=lambda info: "deny")
         assert result is not None and hasattr(result, "final_content")
         assert rt.last_content  # 回合末正文已刷新
-        events = list(rt.stream("继续", on_confirm=lambda *a: "deny"))
+        events = list(rt.stream("继续", on_approval=lambda info: "deny"))
         assert events and all(isinstance(e, DisplayEvent) for e in events)
         assert any(e.type == "done" for e in events), "stream 应含 done"
         assert rt._execute_command_internal("/cost") is True, "业务命令 /cost 应命中"
@@ -914,6 +958,90 @@ def test_runtime_min_smoke_mock_llm():
         assert isinstance(rt.sessions(), list)
         rt.close()
     print("✅ 服务面最小可用（session_id/run/stream/命令/成本/关闭——Mock LLM）")
+
+
+def test_event_targets_full_journal_source():
+    """event target 完整时间线：压缩后旧 user turn 仍在；API 候选同源。"""
+    from types import SimpleNamespace
+
+    from deeparche.core.context import ContextManager
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.core.types import Part, Turn
+    from deeparche.orch.event_journal import EventJournal
+    from deeparche.product.api import ProductRuntime
+    from deeparche.product.api.commands import register_commands
+    from deeparche.product.api.runtime import (
+        CommandRuntime, CostRuntime, SessionLifecycle, SessionRuntime,
+        WorkspaceAssembler,
+    )
+    from deeparche.product.orch.completion_view import visible_event_rows
+
+    tmp = Path(tempfile.mkdtemp(prefix="contract_event_targets_"))
+    journal = None
+    try:
+        sid = "ses_event_targets"
+        ctx = ContextManager("SYS")
+        journal = EventJournal(tmp, sid)
+        ctx.attach_event_journal(journal)
+        ctx.ensure_epoch("SYS", [])
+        u1 = ctx.add_user("one")
+        ctx.add_assistant(Turn(role="assistant", parts=[
+            Part(type="text", text="a1")]))
+        u2 = ctx.add_user("two")
+        ctx.add_assistant(Turn(role="assistant", parts=[
+            Part(type="text", text="a2")]))
+        u3 = ctx.add_user("three")
+        ctx.flush_event_journal()
+        ctx.apply_compaction({
+            "summary": "SUM", "source": "model", "index": 1,
+            "tail_start_id": u3.event_id,
+            "pinned_ids": [], "prefix_ids": [],
+        })
+        ctx.flush_event_journal()
+
+        # 当前模型窗口只剩 u3；完整 journal 仍含 u1/u2/u3。
+        window_ids = [row[0] for row in visible_event_rows(ctx.events)]
+        assert window_ids == [u3.event_id], window_ids
+
+        reg = ToolRegistry()
+        register_commands(reg)
+        rt = object.__new__(ProductRuntime)
+        rt.work_dir = str(tmp)
+        rt._generation = 1
+        rt._session_id_override = sid
+        rt.components = SimpleNamespace(context=ctx, tools=reg)
+        rt._attachments = {}
+        rt._controller_attachment_id = None
+        rt._services = (WorkspaceAssembler(rt), SessionRuntime(rt),
+                        CommandRuntime(rt), CostRuntime(rt),
+                        SessionLifecycle(rt))
+
+        full = rt.event_targets(limit=0)
+        assert [row[0] for row in full["rows"]] == [
+            u1.event_id, u2.event_id, u3.event_id], full
+        assert full["has_more"] is False and full["next_before_seq"] is None
+
+        page = rt.event_targets(limit=2)
+        assert [row[0] for row in page["rows"]] == [
+            u2.event_id, u3.event_id], page
+        assert page["has_more"] is True, page
+        older = rt.event_targets(
+            limit=2, before_seq=page["next_before_seq"])
+        assert [row[0] for row in older["rows"]] == [u1.event_id], older
+        assert older["has_more"] is False, older
+
+        att = rt.attach("observer")
+        for text in ("/sessions fork event ",
+                     "/sessions revert both event "):
+            values = [row["value"] for row in rt.command_candidates(
+                att.attachment_id, text)["candidates"]]
+            assert u1.event_id in values, (text, values)
+            assert values == [u1.event_id, u2.event_id, u3.event_id], values
+        print("✅ event target 完整 journal 源（压缩后旧轮仍在；API 候选同源）")
+    finally:
+        if journal is not None:
+            journal.close()
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_command_candidates_sessions_resume_view():
@@ -969,6 +1097,367 @@ def test_command_candidates_sessions_resume_view():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _write_agent_preset(anchor: Path, name: str, description: str) -> Path:
+    preset_dir = anchor / name
+    preset_dir.mkdir(parents=True, exist_ok=True)
+    (preset_dir / "agent.toml").write_text(
+        f'[agent]\ndescription = "{description}"\nmode = "all"\n',
+        encoding="utf-8")
+    return preset_dir
+
+
+def _agent_candidate_rows(rt, attachment_id: str) -> dict[str, str]:
+    rows = rt.command_candidates(attachment_id, "/agent ")["candidates"]
+    return {str(row["value"]): str(row["detail"]) for row in rows}
+
+
+def _file_state(root: Path) -> dict[str, tuple[int, int]]:
+    return {
+        str(path.relative_to(root)): (
+            path.stat().st_size, path.stat().st_mtime_ns)
+        for path in root.rglob("*") if path.is_file()
+    }
+
+
+def _tree_state(root: Path) -> dict[str, tuple[int, int] | None]:
+    """文件+目录全量状态（候选只读：不得写文件/新建配置目录）。"""
+    state: dict[str, tuple[int, int] | None] = {}
+    for path in root.rglob("*"):
+        rel = str(path.relative_to(root))
+        if path.is_file():
+            state[rel] = (path.stat().st_size, path.stat().st_mtime_ns)
+        else:
+            state[rel] = None
+    return state
+
+
+def _agent_surfaces(rt, attachment_id: str, service, work: Path,
+                    cfg: dict) -> list[tuple[str, str]]:
+    """同一 work_dir + 同一配置快照：API/Harness/CLI 三面候选对齐。"""
+    from types import SimpleNamespace
+
+    from deeparche.core.command_grammar import quote_token
+    from deeparche.product.cli import repl as repl_mod
+    from deeparche.product.orch.command_args import resolve_args
+
+    api = rt.command_candidates(attachment_id, "/agent ")["candidates"]
+    harness = [(str(agent.name), str(agent.description))
+               for agent in service.agents.options(
+                   work_dir=str(work), toml_config=cfg)]
+    cli = repl_mod._agent_options_from_harness(
+        SimpleNamespace(service=service), str(work), cfg)
+    assert harness == cli, ("Harness/CLI 候选不一致", harness, cli)
+    expected = [
+        {"value": quote_token(str(value)), "label": str(value),
+         "detail": str(footer)}
+        for value, _label, footer in resolve_args("agents", agents=harness)]
+    assert api == expected, ("API/CLI 候选不一致", api, expected)
+    return harness
+
+
+def test_command_candidates_agents_api_live():
+    """真实装配：/agent 候选 live；快照/active/caps 不变，无 refresh/写盘。"""
+    from deeparche.product.api import ProductRuntime
+    from deeparche.product.orch.agents import agent_options
+
+    work = Path(tempfile.mkdtemp(prefix="contract_agent_api_live_"))
+    write_config(work, "deeparche.toml", _TOML, encoding="utf-8")
+    anchor = work / ".deeparche" / "agents"
+    _write_agent_preset(anchor, "contract_snap_before", "装配前")
+    rt = None
+    try:
+        with _fake_provider():
+            rt = ProductRuntime(
+                provider="fake", api_key="k", work_dir=str(work),
+                sandbox_mode="passthrough", load_env=False)
+            att = rt.attach("observer")
+            rows = _agent_candidate_rows(rt, att.attachment_id)
+            assert rows.get("contract_snap_before") == "装配前", rows
+            assert "contract_live_added" not in rows, rows
+
+            presets = rt.presets
+            snapshot = presets.snapshot
+            snapshot_names = sorted(presets)
+            active_before = rt._active_agent
+            caps_before = dict(rt.agent_presets)
+            caps_options_before = agent_options(caps_before)
+
+            _write_agent_preset(anchor, "contract_live_added", "装配后新增")
+            rows = _agent_candidate_rows(rt, att.attachment_id)
+            assert rows.get("contract_live_added") == "装配后新增", rows
+
+            shutil.rmtree(anchor / "contract_live_added")
+            _write_agent_preset(anchor, "contract_live_renamed", "已改名")
+            rows = _agent_candidate_rows(rt, att.attachment_id)
+            assert "contract_live_added" not in rows, rows
+            assert rows.get("contract_live_renamed") == "已改名", rows
+
+            shutil.rmtree(anchor / "contract_live_renamed")
+            rows = _agent_candidate_rows(rt, att.attachment_id)
+            assert "contract_live_renamed" not in rows, rows
+
+            write_config(
+                work, "deeparche.toml",
+                _TOML + '\n[agents]\ndirectories = ["outside"]\n'
+                        'directories_mode = "replace"\n',
+                encoding="utf-8")
+            _write_agent_preset(work / "outside", "contract_disk_only", "磁盘新配置")
+            rows = _agent_candidate_rows(rt, att.attachment_id)
+            assert "contract_disk_only" not in rows, rows
+            assert "contract_snap_before" in rows, rows
+
+            before_state = _file_state(work)
+            for _ in range(3):
+                _agent_candidate_rows(rt, att.attachment_id)
+            assert _file_state(work) == before_state, "候选调用不得写盘"
+
+            assert rt.presets is presets, "候选不得替换 AgentCatalog"
+            assert presets.snapshot is snapshot, "候选不得 refresh 快照"
+            assert sorted(presets) == snapshot_names
+            assert "contract_live_added" not in presets
+            assert rt._active_agent == active_before, "候选不得改变 active"
+            caps_after = dict(rt.agent_presets)
+            assert caps_after.keys() == caps_before.keys()
+            assert all(caps_after[name] is caps_before[name]
+                       for name in caps_before)
+            assert agent_options(caps_after) == caps_options_before, \
+                "caps.agent_options 快照投影不得改变"
+
+            rt._toml_config = {"agents": {"directories": "not-a-list"}}
+            assert _agent_candidate_rows(rt, att.attachment_id) == {}, \
+                "非法 [agents] 配置不得伪造候选"
+    finally:
+        if rt is not None:
+            rt.close()
+        shutil.rmtree(work, ignore_errors=True)
+    print("✅ API /agent 候选 live（增删改名；快照/active/caps/无写盘/非法不伪造）")
+
+
+def test_command_candidates_agents_api_settings_snapshot():
+    """真实装配：extend/replace 应用会话快照；磁盘配置不热读（D1=A）。"""
+    from deeparche.product.api import ProductRuntime
+
+    ext_work = Path(tempfile.mkdtemp(prefix="contract_agent_api_ext_"))
+    rep_work = Path(tempfile.mkdtemp(prefix="contract_agent_api_rep_"))
+    ext_rt = None
+    rep_rt = None
+    try:
+        ext_cfg = _TOML + '\n[agents]\ndirectories = ["extra"]\n'
+        write_config(ext_work, "deeparche.toml", ext_cfg, encoding="utf-8")
+        _write_agent_preset(ext_work / ".deeparche" / "agents",
+                            "contract_anchor_ext", "锚定")
+        _write_agent_preset(ext_work / "extra", "contract_extra", "声明")
+        _write_agent_preset(ext_work / "other", "contract_out", "未声明")
+        with _fake_provider():
+            ext_rt = ProductRuntime(
+                provider="fake", api_key="k", work_dir=str(ext_work),
+                sandbox_mode="passthrough", load_env=False)
+            att = ext_rt.attach("observer")
+            rows = _agent_candidate_rows(ext_rt, att.attachment_id)
+            assert "contract_anchor_ext" in rows, rows
+            assert "contract_extra" in rows, rows
+            assert "contract_out" not in rows, rows
+
+            write_config(
+                ext_work, "deeparche.toml",
+                _TOML + '\n[agents]\ndirectories = ["other"]\n'
+                        'directories_mode = "replace"\n',
+                encoding="utf-8")
+            _write_agent_preset(ext_work / "other", "contract_out_added",
+                                "磁盘追加")
+            rows = _agent_candidate_rows(ext_rt, att.attachment_id)
+            assert "contract_out_added" not in rows, \
+                "当前会话快照外目录不得因磁盘配置变化进入候选"
+            assert "contract_anchor_ext" in rows, rows
+            assert "contract_extra" in rows, rows
+
+            _write_agent_preset(ext_work / "extra", "contract_extra_live",
+                                "目录内新增")
+            rows = _agent_candidate_rows(ext_rt, att.attachment_id)
+            assert "contract_extra_live" in rows, "已配置目录内新增仍须 live"
+
+        rep_cfg = _TOML + ('\n[agents]\ndirectories = ["only"]\n'
+                           'directories_mode = "replace"\n')
+        write_config(rep_work, "deeparche.toml", rep_cfg, encoding="utf-8")
+        _write_agent_preset(rep_work / ".deeparche" / "agents",
+                            "contract_default_anchor", "默认锚定")
+        _write_agent_preset(rep_work / "only", "contract_only", "仅声明")
+        _write_agent_preset(rep_work / "extra", "contract_extra_ignored",
+                            "未声明")
+        with _fake_provider():
+            rep_rt = ProductRuntime(
+                provider="fake", api_key="k", work_dir=str(rep_work),
+                agent="contract_only",
+                sandbox_mode="passthrough", load_env=False)
+            att = rep_rt.attach("observer")
+            rows = _agent_candidate_rows(rep_rt, att.attachment_id)
+            assert set(rows) == {"contract_only"}, (
+                "replace 只扫显式目录（默认锚点/builtin code 均不追加）: "
+                f"{rows}")
+
+            shutil.rmtree(rep_work / "only" / "contract_only")
+            _write_agent_preset(rep_work / "only", "contract_only_renamed",
+                                "改名")
+            rows = _agent_candidate_rows(rep_rt, att.attachment_id)
+            assert set(rows) == {"contract_only_renamed"}, rows
+    finally:
+        if ext_rt is not None:
+            ext_rt.close()
+        if rep_rt is not None:
+            rep_rt.close()
+        shutil.rmtree(ext_work, ignore_errors=True)
+        shutil.rmtree(rep_work, ignore_errors=True)
+    print("✅ API /agent 候选应用会话 [agents] 快照（extend/replace；磁盘不热读）")
+
+
+def test_agent_candidates_api_cli_live_parity():
+    """T4：同一 work_dir/配置快照下 API 与真实 Harness/CLI 候选一致且 live。
+
+    真实装配 ProductRuntime + 真实 HarnessService（CLI getter 路径）：
+    - 已配置目录内新增/改名/删除 -> 三面下一次调用都反映；
+    - 每轮候选三面集合一致（值/描述；API detail = 菜单 footer 投影）；
+    - 不 refresh AgentCatalog、不改 active/caps 快照、不写盘/不建配置目录；
+    - replace 两边都不追加默认锚点；磁盘改 directories 不热读（会话快照为准）。
+    """
+    import shutil as _shutil
+
+    from deeparche.product.api import ProductRuntime
+    from deeparche.product.harness import HarnessService
+    from deeparche.product.orch.agents import agent_options
+    from deeparche.tests._test_bootstrap import scoped_user_config
+
+    with scoped_user_config(prefix="contract_agent_parity_home_"):
+        work = Path(tempfile.mkdtemp(prefix="contract_agent_parity_"))
+        rep_work = Path(tempfile.mkdtemp(prefix="contract_agent_parity_rep_"))
+        rt = None
+        rep_rt = None
+        try:
+            ext_cfg = _TOML + '\n[agents]\ndirectories = ["extra_agents"]\n'
+            write_config(work, "deeparche.toml", ext_cfg, encoding="utf-8")
+            anchor = work / ".deeparche" / "agents"
+            extra = work / "extra_agents"
+            _write_agent_preset(anchor, "parity_anchor", "锚定")
+            _write_agent_preset(extra, "parity_extra", "声明")
+            _write_agent_preset(work / "unconfigured", "parity_out", "未声明")
+            with _fake_provider():
+                rt = ProductRuntime(
+                    provider="fake", api_key="k", work_dir=str(work),
+                    sandbox_mode="passthrough", load_env=False)
+                att = rt.attach("observer")
+                cfg = rt._toml_config
+                assert cfg.get("agents", {}).get("directories") == [
+                    "extra_agents"], cfg
+                service = HarnessService(str(work))
+                rows = _agent_surfaces(
+                    rt, att.attachment_id, service, work, cfg)
+                assert ("parity_anchor", "锚定") in rows, rows
+                assert ("parity_extra", "声明") in rows, rows
+                assert "parity_out" not in [name for name, _ in rows], rows
+
+                presets = rt.presets
+                snapshot = presets.snapshot
+                snapshot_names = sorted(presets)
+                active_before = rt._active_agent
+                caps_before = dict(rt.agent_presets)
+                caps_options_before = agent_options(caps_before)
+
+                _write_agent_preset(extra, "parity_added", "新增")
+                rows = _agent_surfaces(
+                    rt, att.attachment_id, service, work, cfg)
+                assert ("parity_added", "新增") in rows, rows
+
+                _shutil.rmtree(extra / "parity_added")
+                _write_agent_preset(extra, "parity_renamed", "改名")
+                rows = _agent_surfaces(
+                    rt, att.attachment_id, service, work, cfg)
+                assert ("parity_renamed", "改名") in rows, rows
+                assert "parity_added" not in [name for name, _ in rows], rows
+
+                _shutil.rmtree(extra / "parity_renamed")
+                rows = _agent_surfaces(
+                    rt, att.attachment_id, service, work, cfg)
+                assert "parity_renamed" not in [name for name, _ in rows], rows
+
+                before_tree = _tree_state(work)
+                for _ in range(2):
+                    _agent_surfaces(
+                        rt, att.attachment_id, service, work, cfg)
+                assert _tree_state(work) == before_tree, \
+                    "候选调用不得写文件/新建配置目录"
+
+                write_config(
+                    work, "deeparche.toml",
+                    _TOML + ('\n[agents]\ndirectories = ["other_agents"]\n'
+                             'directories_mode = "replace"\n'),
+                    encoding="utf-8")
+                _write_agent_preset(work / "other_agents",
+                                    "parity_disk_only", "磁盘")
+                before_tree = _tree_state(work)
+                rows = _agent_surfaces(
+                    rt, att.attachment_id, service, work, cfg)
+                assert "parity_disk_only" not in [name for name, _ in rows], \
+                    "磁盘 directories 变更不得热读（当前会话 cfg 为准）"
+                assert "parity_anchor" in [name for name, _ in rows], rows
+                assert _tree_state(work) == before_tree, \
+                    "候选调用不得写文件/新建配置目录"
+
+                assert rt._toml_config is cfg, "候选不得重建配置快照"
+                assert rt.presets is presets, "候选不得替换 AgentCatalog"
+                assert presets.snapshot is snapshot, "候选不得 refresh 快照"
+                assert sorted(presets) == snapshot_names
+                assert "parity_added" not in presets
+                assert rt._active_agent == active_before, \
+                    "候选不得改变 active agent"
+                caps_after = dict(rt.agent_presets)
+                assert caps_after.keys() == caps_before.keys()
+                assert all(caps_after[name] is caps_before[name]
+                           for name in caps_before)
+                assert agent_options(caps_after) == caps_options_before, \
+                    "caps.agent_options 快照投影不得改变"
+
+            rep_cfg = _TOML + ('\n[agents]\ndirectories = ["only_agents"]\n'
+                               'directories_mode = "replace"\n')
+            write_config(rep_work, "deeparche.toml", rep_cfg,
+                         encoding="utf-8")
+            _write_agent_preset(rep_work / ".deeparche" / "agents",
+                                "parity_default_anchor", "默认锚定")
+            only = rep_work / "only_agents"
+            _write_agent_preset(only, "parity_only", "仅声明")
+            _write_agent_preset(rep_work / "extra_agents",
+                                "parity_ignored", "未声明")
+            with _fake_provider():
+                rep_rt = ProductRuntime(
+                    provider="fake", api_key="k", work_dir=str(rep_work),
+                    agent="parity_only",
+                    sandbox_mode="passthrough", load_env=False)
+                rep_att = rep_rt.attach("observer")
+                rep_snap = rep_rt._toml_config
+                rep_service = HarnessService(str(rep_work))
+                rows = _agent_surfaces(
+                    rep_rt, rep_att.attachment_id, rep_service,
+                    rep_work, rep_snap)
+                assert rows == [("parity_only", "仅声明")], (
+                    "replace 三面都只扫显式目录（默认锚点/code 不追加）: "
+                    f"{rows}")
+
+                _shutil.rmtree(only / "parity_only")
+                _write_agent_preset(only, "parity_only_renamed", "改名")
+                rows = _agent_surfaces(
+                    rep_rt, rep_att.attachment_id, rep_service,
+                    rep_work, rep_snap)
+                assert rows == [("parity_only_renamed", "改名")], rows
+                assert "code" not in [name for name, _ in rows], rows
+        finally:
+            if rt is not None:
+                rt.close()
+            if rep_rt is not None:
+                rep_rt.close()
+            _shutil.rmtree(work, ignore_errors=True)
+            _shutil.rmtree(rep_work, ignore_errors=True)
+    print("✅ API/Harness/CLI 候选一致（live 增删改名；replace 无锚点；"
+          "快照/active/caps 不变；无写盘；磁盘配置不热读）")
+
+
 def test_approval_presenter_compat():
     """CLI/API 共享 presenter=auto|local|bus；auto 只由宿主策略解析。"""
     from deeparche.product.orch import approval_presenters as p
@@ -1021,14 +1510,17 @@ if __name__ == "__main__":
         test_runtime_config_source_readonly,
         test_runtime_config_read_write_backups,
         test_runtime_approval_bridge_internal,
+        test_event_targets_full_journal_source,
         test_command_candidates_sessions_resume_view,
+        test_command_candidates_agents_api_live,
+        test_command_candidates_agents_api_settings_snapshot,
+        test_agent_candidates_api_cli_live_parity,
         test_approval_presenter_compat,
         test_runtime_min_smoke_mock_llm,
-        test_cli_import_baseline,
-        test_cli_new_api_imports_allowed,
-        test_cli_new_imports_are_display_or_api,
-        test_cli_orch_import_growth_synthetic,
-        test_cli_display_allowlist_synthetic,
+        test_cli_import_guard,
+        test_cli_channel_no_private_command_bypass,
+        test_cli_exception_categories,
+        test_cli_import_guard_synthetic,
     ]
     failed = 0
     for fn in tests:

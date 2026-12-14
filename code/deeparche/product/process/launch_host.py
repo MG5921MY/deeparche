@@ -1,60 +1,47 @@
-"""渠道宿主运行时组合根：`launch_host(options, registry=...)`。
+"""产品进程组合根：`launch_host(options, registry=...)`。
 
-职责：
+职责（E5 / DEC-000126 D4、D6）：
+
 - 只以 `ChannelHostOptions` 为输入（CLI 适配层负责 argparse -> options）；
-- `ProductRuntime` 是唯一 API host；`ChannelLauncher` 只激活/停止 Display；
+- process 创建 `HarnessService`（渠道公共面）并取得初始 `SessionHandle`；
+  Display 只经 `ChannelContext.harness` / `ChannelContext.session` 使用
+  turn/command/event/approval，不直接持有 `ProductRuntime`；
+- channel tools 的解析/安装/卸载/回滚归 process（`ChannelRuntimeHost`：
+  runtime 构造后安装、停止前卸载、失败回滚关闭）；
 - host 主线程是唯一关闭所有者（H2）：`host.wait()` 返回后，在 finally
-  依次 `launcher.stop(display)`（内含 Display.stop）、`runtime.close`
-  有界等待、`supervisor.uninstall`。
+  依次 `launcher.stop(display)`（内含 Display.stop）、卸载渠道工具、
+  `session.close` 有界等待、`supervisor.uninstall`。
 
-本模块不 import `product.cli`，也不调用 legacy `_do_assemble` /
-`ChannelHost.for_loop`。
+本模块属于 `product.process`（上层进程组合），不 import `product.cli`，
+也不 import `product.host`（低层运行时宿主只被 `product.harness` 使用），
+不调用 legacy `_do_assemble` / `ChannelHost.for_loop`。
 """
 
 from __future__ import annotations
 
 import sys
-import threading
 import time
 from typing import Any
 
+from .channel_runtime import ChannelRuntimeHost
+from .channel_tools import ChannelToolError
 from .lifecycle import ChannelHostLifecycle, ChannelInterruptSupervisor
 from .options import ChannelHostOptions
-
-
-def _close_runtime_bounded(runtime: Any, timeout: float = 3.0) -> None:
-    """runtime.close() 放 daemon 线程，最多等 timeout 秒；超时不阻塞退出。"""
-    done = threading.Event()
-
-    def _close() -> None:
-        try:
-            runtime.close()
-        except Exception as exc:  # noqa: BLE001 —— host 边界可见
-            print(f"Warning: runtime.close() 失败: {exc}", file=sys.stderr)
-        finally:
-            done.set()
-
-    worker = threading.Thread(
-        target=_close, name="channel-host-close", daemon=True)
-    worker.start()
-    if not done.wait(timeout):
-        print(f"Warning: runtime.close() 超过 {timeout:.1f}s 未完成；"
-              f"进程继续退出（daemon 线程）", file=sys.stderr)
 
 
 def launch_host(options: ChannelHostOptions, *, registry: Any = None) -> int:
     """按 ChannelRegistry 启动非 CLI 渠道并管理 Display 生命周期。
 
     Host 主线程是唯一关闭所有者（H2）：`host.wait()` 返回后，在 finally
-    依次 `launcher.stop(display)`（内含 Display.stop）、`runtime.close`
-    有界等待、`supervisor.uninstall`。
+    依次 `launcher.stop(display)`（内含 Display.stop）、卸载渠道工具、
+    `session.close` 有界等待、`supervisor.uninstall`。
     """
-    from deeparche.product.api import ProductRuntime
     from deeparche.product.channels import (
         ChannelLaunchError,
         ChannelLauncher,
         build_channel_registry,
     )
+    from deeparche.product.harness import HarnessService
 
     work_dir = str(options.work_dir or "")
     channel = str(options.channel or "cli")
@@ -73,24 +60,21 @@ def launch_host(options: ChannelHostOptions, *, registry: Any = None) -> int:
         presenter = "local"
 
     host = ChannelHostLifecycle()
-    runtime = None
+    runtime_host = None
+    harness = None
+    handle = None
     launcher = None
     display = None
     supervisor = None
     started = time.monotonic()
     try:
-        runtime = ProductRuntime(
-            work_dir=work_dir,
-            provider=options.provider,
-            model=options.model,
-            sandbox_mode=options.sandbox,
-            agent=options.agent,
-            load_env=False,
-            trust_policy="explicit",
-        )
-        launcher = ChannelLauncher(runtime, registry)
+        runtime_host = ChannelRuntimeHost(options, descriptor)
+        harness = HarnessService(
+            work_dir=work_dir, runtime_factory=runtime_host.create)
+        handle = harness.session.create()
+        launcher = ChannelLauncher(harness, registry)
         display = launcher.activate(
-            channel, config={}, approval_presenter=presenter)
+            channel, config={}, approval_presenter=presenter, session=handle)
         set_host_stop = getattr(display, "set_host_stop", None)
         if callable(set_host_stop):
             set_host_stop(host.request_stop)
@@ -103,7 +87,7 @@ def launch_host(options: ChannelHostOptions, *, registry: Any = None) -> int:
         return 0
     except KeyboardInterrupt:
         return 0
-    except ChannelLaunchError as exc:
+    except (ChannelLaunchError, ChannelToolError) as exc:
         print(f"Error: 渠道 {channel!r} 启动失败: {exc}", file=sys.stderr)
         return 1
     except Exception as exc:  # noqa: BLE001 —— host 边界 fail-visible
@@ -116,8 +100,9 @@ def launch_host(options: ChannelHostOptions, *, registry: Any = None) -> int:
                 launcher.stop(display)
             except Exception:  # noqa: BLE001
                 pass
-        if runtime is not None:
-            _close_runtime_bounded(runtime)
+        if runtime_host is not None:
+            runtime_host.uninstall()
+            runtime_host.close(harness, handle)
         if supervisor is not None:
             supervisor.uninstall()
         print(f"[channel-host] stopped reason={host.stop_reason or 'error'} "

@@ -209,6 +209,9 @@ class _RunFrame:
     step_pricing: list = field(default_factory=list)
     # provider 上报金额（可选；与 step 对齐，None = 未上报）。
     step_reported_cost: list = field(default_factory=list)
+    # step_ready 已通知到的 step_usages 下标（G1-G3 2026-12-13）：只做
+    # 通知去重——不参与成本计算；跨轮累计（begin_turn 不重置）。
+    announced_steps: int = 0
     # usage sink 已通知标记（A′2 2026-09-12——每回合恰一次）
     usage_notified: bool = False
     # ---- 单轮回合 ----
@@ -220,6 +223,9 @@ class _RunFrame:
     turn_usage: Any = None
     parsed_calls: list = field(default_factory=list)
     args_by_id: dict = field(default_factory=dict)
+    # 本批实际执行工具的统一耗时（call_id → execution_ms；sys_tool_timing
+    # 同一测量值——仅供 StreamEvent 展示，不进入模型消息）
+    tool_timings: dict = field(default_factory=dict)
     # 崩溃回收（跨轮累计——不随 begin_turn 重置）：本回合已回收-重发次数
     reclaim_count: int = 0
     # 413 历史清理（跨轮累计——每用户回合固定最多一次；不随 begin_turn 重置）
@@ -234,6 +240,7 @@ class _RunFrame:
         self.turn_usage = None
         self.parsed_calls = []
         self.args_by_id = {}
+        self.tool_timings = {}
 
 
 #: 序列化器版本（request_digest 可解释性；不随模型/配置变化）。
@@ -445,8 +452,8 @@ class AgentLoop:
         self._parent_turn_token: TurnToken | None = None
         self._turn_txn: TurnTransaction | None = None
         self._run_guard = threading.Lock()
-        # M1.2：side-effect/process 工具生命周期 start 时间（call_uid→monotonic）
-        self._lifecycle_started: dict[str, float] = {}
+        # M1.2：side-effect/process 工具生命周期 start 标记（call_uid→已启动）
+        self._lifecycle_started: set[str] = set()
         # 估算 usage 提示（0.8.0——端点无实计时压缩判定暂停；每 loop 提示一次）
         self._estimated_usage_warned = False
         # 崩溃回收（2026-09-14）：未送达内容回收 + 重发（参数=内核接口——
@@ -606,11 +613,11 @@ class AgentLoop:
                 "grant": grant.call_uid,
             }, critical=True)
             self.context.ensure_action_barriers("tool_effect")
-            self._lifecycle_started[grant.call_uid] = time.monotonic()
+            self._lifecycle_started.add(grant.call_uid)
             return
         if grant.call_uid not in self._lifecycle_started:
             return
-        started = self._lifecycle_started.pop(grant.call_uid, time.monotonic())
+        self._lifecycle_started.discard(grant.call_uid)
         _provided = (outcome if outcome in
                      ("applied", "not_applied", "unknown") else None)
         if _provided is None and isinstance(result, dict):
@@ -640,13 +647,29 @@ class AgentLoop:
                 "status": status, "outcome": outcome,
                 "side_effect": ("performed" if status == "completed"
                                 else "possible"),
-                "duration_ms": int((time.monotonic() - started) * 1000),
                 "error_code": (
                     "TOOL_TIMEOUT" if status in ("timeout", "unknown") else
                     (result.get("error_code")
                      if isinstance(result, dict) else None)),
             }, critical=True)
         except Exception:
+            pass
+
+    def _write_tool_timing(self, call_id: str, tool_name: str,
+                           duration_ms: int, read_only: bool) -> None:
+        """写统一工具执行耗时（唯一 canonical；不按 read_only 跳过）。
+
+        非 critical：先写本事件，再由紧随的 critical tool_result turn
+        的 fsync 一并落盘（D2——不为每个工具额外 fsync）。
+        """
+        try:
+            self.context.append_control("sys_tool_timing", {
+                "call_id": str(call_id or ""),
+                "tool_name": str(tool_name or ""),
+                "duration_ms": int(duration_ms),
+                "read_only": bool(read_only),
+            }, critical=False)
+        except Exception:  # noqa: BLE001 —— 展示/审计元数据不阻断回合
             pass
 
     def _emit_provider_error(self, *, exc: BaseException | None = None,
@@ -896,8 +919,11 @@ class AgentLoop:
     # _RunFrame 承载跨段共享累积量——方案共识豁免点之二。
     # ------------------------------------------------------------------
 
-    def _save_cancelled_partial(self, reasoning: str, content: str, fr) -> None:
-        """取消中断时把本轮已产出的思考/文本入库（取消数据保存语义）。"""
+    def _save_cancelled_partial(self, reasoning: str, content: str, fr):
+        """取消中断时把本轮已产出的思考/文本入库（取消数据保存语义）。
+
+        Returns: durable assistant 事件（无部分产物时 None——不伪造事件）。
+        """
         parts = []
         if reasoning:
             parts.append(Part(type="reasoning", text=reasoning))
@@ -905,12 +931,50 @@ class AgentLoop:
             parts.append(Part(type="text", text=content))
         if parts:
             # usage 与 assistant 事件同生共死（B++；不再独立 set_last_usage）
-            self.context.add_assistant(
+            # TG1（PLAN-000423）：取消 partial 也持久化**已知** turn 累计生成
+            # 耗时（当前未完成调用的生成段不猜——0 = 未记录）；与终态同一
+            # durable 事实（Usage.elapsed），不新增第二状态源。
+            if fr.total_usage is not None:
+                fr.total_usage.elapsed = float(fr.turn_gen_elapsed)
+            return self.context.add_assistant(
                 Turn(role="assistant", parts=parts),
                 usage=fr.total_usage, step_usages=fr.step_usages,
                 step_pricing=fr.step_pricing,
                 step_reported_cost=fr.step_reported_cost,
                 context_window=getattr(self.compaction, "max_tokens", None))
+        return None
+
+    def _step_ready_events(self, assistant_event, fr, *,
+                           turn_id: str | None):
+        """assistant 事件 durable 后产出的 step_ready 通知（只引用，不算成本）。
+
+        仅通知该事件 ``step_usages`` 中**尚未通知的新 step**（累计列表——
+        按 ``announced_steps`` 去重，不跨事件重复）。没有新 step 的终态/
+        取消 partial 不发通知：结束/取消由 ``done`` 表达，
+        不复制既有 step（避免同一 logical step 以新 step_id 重复计 usage）；
+        未收到 done usage 的 step 永不生成（不伪造 pending）。
+        """
+        if assistant_event is None:
+            return
+        event_id = str(getattr(assistant_event, "event_id", "") or "")
+        total = len(fr.step_usages)
+        start = int(fr.announced_steps)
+        for idx in range(start, total):
+            usage = fr.step_usages[idx]
+            if usage is None:
+                continue
+            yield StreamEvent(
+                type="step_ready",
+                usage=usage,
+                extra={
+                    "step_id": f"{event_id}:{idx}",
+                    "step_index": int(idx),
+                    "assistant_event_id": event_id,
+                    "turn_id": turn_id,
+                },
+            )
+        if total > start:
+            fr.announced_steps = total
 
     def _reclaim_after_rejection(self, *, extra: dict,
                                  error_text: str) -> dict | None:
@@ -1350,8 +1414,13 @@ class AgentLoop:
 
         # 取消即时中断后的合成完成（部分产物入库）
         if self._turn_token.cancelled:
-            self._save_cancelled_partial("".join(reasoning_parts),
-                                         "".join(content_parts), fr)
+            _partial_event = self._save_cancelled_partial(
+                "".join(reasoning_parts), "".join(content_parts), fr)
+            _partial_turn_id = (
+                str(getattr(_partial_event, "event_id", "") or "") or None
+                if _partial_event is not None else None)
+            yield from self._step_ready_events(
+                _partial_event, fr, turn_id=_partial_turn_id)
             self._notify_usage(fr)
             yield StreamEvent(type="done", content=CANCELLED_MARKER,
                               usage=fr.total_usage,
@@ -1619,6 +1688,13 @@ class AgentLoop:
         bg_calls = [c for c in parsed_calls if bg_flags.get(c["id"])]
 
         results: list[tuple[str, str, str, bool]] = []
+
+        def _timing_sink(call_id: str, name: str, duration_ms: int,
+                         read_only: bool) -> None:
+            """同步/降级执行：记录展示耗时并写 sys_tool_timing（同源）。"""
+            fr.tool_timings[call_id] = duration_ms
+            self._write_tool_timing(call_id, name, duration_ms, read_only)
+
         if sync_calls:
             # 等待期 tick：父线程等待期间回调——子代理待决审批可弹窗
             tick_cb = None
@@ -1628,13 +1704,15 @@ class AgentLoop:
                 sync_calls, self.max_parallel_tools, tick=tick_cb,
                 cancel_check=lambda: self._turn_token.cancelled,
                 lifecycle=self._tool_lifecycle,
-                turn_token=self._turn_token.child()))
+                turn_token=self._turn_token.child(),
+                timing=_timing_sink))
         for c in bg_calls:
             tool_def = self.tools.get(c["name"])
             if tool_def is None or self.background_runner is None:
                 # 无后台能力 → 降级同步执行（行为一致，不丢任务）
                 results.extend(self.tools.execute_parallel(
-                    [c], 1, turn_token=self._turn_token.child()))
+                    [c], 1, turn_token=self._turn_token.child(),
+                    timing=_timing_sink))
                 continue
             # F8/S2（2026-09-19）：声明式取消——工厂在 submit 时求值；返回
             # 槽作级联回调（取消/停滞超时）；执行期经 bind_cancel_slot 协作
@@ -1676,8 +1754,12 @@ class AgentLoop:
                 self._tool_lifecycle("end", _c, _g, _t, res, err,
                                      outcome=task.outcome)
 
-            def _run_tool(_c=c, **_ignored):
-                return self.tools.execute(_c["name"], _c["arguments"])
+            def _run_tool(_c=c, _t=tool_def, **_ignored):
+                return self.tools.execute(
+                    _c["name"], _c["arguments"],
+                    timing=lambda ms: self._write_tool_timing(
+                        _c["id"], _c["name"], ms,
+                        bool(getattr(_t, "read_only", False))))
 
             task_fn = bind_call_grant(_run_tool, _grant, _lease)
             cancel_cb = None
@@ -1779,6 +1861,7 @@ class AgentLoop:
                 tool_result=result,
                 tool_status=status,
                 error_code=error_code,
+                duration_ms=fr.tool_timings.pop(call_id, None),
             )
         return None
     def set_cache_observer(self, observer: Any) -> None:
@@ -2099,13 +2182,27 @@ class AgentLoop:
                 reasoning, content, tool_calls, fr.reasoning_blocks)
             # 中间 assistant（带 tool_calls）挂**单次** usage；终态挂本轮累计，
             # 使每条 assistant 事件都可独立解释，终态仍等于 turn 总账。
+            # TG1（PLAN-000423）：仅终态持久化 turn 级生成耗时（累计生成
+            # 阶段——排除工具等待；不是最后一步、不是 step 相加）。
+            if not tool_calls and fr.total_usage is not None:
+                fr.total_usage.elapsed = float(fr.turn_gen_elapsed)
             _usage = (fr.last_call_usage if tool_calls
                       else fr.total_usage)
-            self.context.add_assistant(
+            _assistant_event = self.context.add_assistant(
                 assistant_turn, usage=_usage, step_usages=fr.step_usages,
                 step_pricing=fr.step_pricing,
                 step_reported_cost=fr.step_reported_cost,
                 context_window=getattr(self.compaction, "max_tokens", None))
+            # G1-G3（2026-12-13）：assistant 事件 durable 后发 step_ready
+            # ——只引用 event_id/step_index + 单次 usage，不在 core 算成本。
+            # 中间 tool_calls 轮的 turn_id=None；终态轮 turn_id=本事件 id。
+            # 只发**新 step**：无新 step 的终态不发（结束由 done 表达）。
+            _step_turn_id = None
+            if not tool_calls:
+                _step_turn_id = str(
+                    getattr(_assistant_event, "event_id", "") or "") or None
+            yield from self._step_ready_events(
+                _assistant_event, fr, turn_id=_step_turn_id)
 
             # 行动：执行工具
             if tool_calls:

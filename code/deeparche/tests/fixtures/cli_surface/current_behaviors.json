@@ -1,0 +1,835 @@
+{
+  "_meta": {
+    "capture_script": "code/deeparche/tests/migration/capture_current_cli.py",
+    "deterministic": true,
+    "freeze_task": "OUT-000639 / REPORT-000640",
+    "frozen_at": "2026-12-09",
+    "interpreter_python": "3.12.9",
+    "legacy_reference": "code/deeparche/tests/fixtures/legacy_cli（历史参考；不覆盖）",
+    "normalized": [
+      "ansi",
+      "<SCRATCH>",
+      "<SCRATCH_ROOT>",
+      "<SCRATCH_NAME>",
+      "<SCRATCH_ROOT_NAME>",
+      "<WORK_RUNTIME>",
+      "<WORKDIR>",
+      "<HOME>",
+      "<TMP>",
+      "<CODE>",
+      "<REPO>",
+      "<SESSION_ID>",
+      "<ATTACHMENT_ID>",
+      "<TS>",
+      "<ELAPSED>",
+      "<EVENT_ID>",
+      "<LEASE_ID>",
+      "<GENERATION>",
+      "tok/s removed"
+    ],
+    "package_version": "0.50.7",
+    "probe": "code/deeparche/tests/support/current_cli_probe.py",
+    "runs_compared": 2,
+    "source": "current CLI surface（dev_self_maintain 冻结；临时 workdir + fake LLM/adapter，不触网）"
+  },
+  "approval": {
+    "format_args": {
+      "command_dict": "command: git status",
+      "none": "None",
+      "path_dict": "path: a.py",
+      "plain_string": "{}"
+    },
+    "non_tty_dialog": {
+      "decision": "deny",
+      "output": "  非交互环境：已拒绝（自动化审批需配置审批策略——permissions.toml / require_approval）\n"
+    },
+    "panel_output": "── 安全审批 ──────────────────────────────\n  工具：file_read\n  参数：{\"path\": \"a.py\"}\n  风险：read · 本机\n  原因：permission rule（系统判定）\n  简述：read file（模型提供——仅供参考）\n────────────────────────────────────────────\n",
+    "presenter_plans": {
+      "auto_non_tty": {
+        "describe": "auto → bus（非 TTY，走跨主体总线）（来源=default）",
+        "local_unavailable": null,
+        "plan": {
+          "declared": "auto",
+          "effective": "bus",
+          "source": "default",
+          "tty": false
+        }
+      },
+      "explicit_bus_tty": {
+        "describe": "bus（来源=cli）",
+        "local_unavailable": null,
+        "plan": {
+          "declared": "bus",
+          "effective": "bus",
+          "source": "cli",
+          "tty": true
+        }
+      },
+      "explicit_local_non_tty": {
+        "describe": "local（来源=cli）",
+        "local_unavailable": "已声明 approval-presenter=local，但当前环境不是 TTY（stdin/stdout 非终端）⇒ 无法本地终端交互。请改用 [approval].presenter = \"bus\"（或运行期 `/approval presenter bus`）——总线模式下任何进程/agent 可经 `/pending` + `/decide` 作答。",
+        "plan": {
+          "declared": "local",
+          "effective": "local",
+          "source": "cli",
+          "tty": false
+        }
+      }
+    },
+    "unverified": {
+      "tty_buttons": "TTY 按键 approve/deny/remember 未驱动（非 TTY 环境）；已覆盖面板渲染与非 TTY 安全拒绝"
+    }
+  },
+  "attachment": {
+    "current_behavior": {
+      "attachment_media_argument": "turn.submit/stream/run 当前均无 attachment_media 参数（DEC-000128 迁移目标尚未实现）",
+      "image": "当前实现 start_turn 自动为 image 附件生成 media_parts（base64 或路径引用，取决于模型 capabilities）；image 不生成文本路径块",
+      "non_image": "非图片附件生成文本路径块，不生成 media part",
+      "path_block": "文本路径块只在非图片附件时出现"
+    },
+    "last_user_message": {
+      "content": [
+        {
+          "text": "attachment probe\n\n[上传附件 2]\n显示名：note.txt\n类型：text/plain\n大小：16 B\n路径：.deeparche/uploads/<SESSION_ID>/<ATTACHMENT_ID>/note.txt",
+          "type": "text"
+        },
+        {
+          "media_base64": "<MEDIA_BASE64>",
+          "media_path": "<WORKDIR>\\.deeparche\\uploads\\<SESSION_ID>\\<ATTACHMENT_ID>\\photo.png",
+          "mime_type": "image/png",
+          "type": "media"
+        }
+      ],
+      "role": "user"
+    },
+    "model_messages_note": "只记录最后一条 user 消息投影（系统提示/工作区上下文随产品文档变化，不属于 CLI 附件语义）",
+    "public_signatures": {
+      "run": {
+        "has_attachment_media": false,
+        "parameters": [
+          "handle: 'SessionHandle'",
+          "text: 'str'",
+          "source: 'str' = 'api'",
+          "timeout: 'float | None' = None"
+        ]
+      },
+      "stream": {
+        "has_attachment_media": false,
+        "parameters": [
+          "handle: 'SessionHandle'",
+          "text: 'str'",
+          "attachments: 'list[str] | tuple[str, ...] | None' = None",
+          "media_parts: 'list | None' = None",
+          "on_event: 'Callable[[Any], None] | None' = None",
+          "on_confirm: 'Callable[..., str] | None' = None",
+          "user_ts: 'str | None' = None",
+          "emit: 'Callable[[str, str], None] | None' = None",
+          "notice: 'Callable[[str, str], None] | None' = None",
+          "source: 'str' = 'api'"
+        ]
+      },
+      "submit": {
+        "has_attachment_media": false,
+        "parameters": [
+          "handle: 'SessionHandle'",
+          "text: 'str'",
+          "attachments: 'list[str] | tuple[str, ...] | None' = None",
+          "source: 'str' = 'api'",
+          "idempotency_key: 'str | None' = None"
+        ]
+      }
+    },
+    "refs": [
+      {
+        "attachment_id": "<ATTACHMENT_ID>",
+        "created_at": "<TS>",
+        "display_name": "photo.png",
+        "media_type": "image/png",
+        "session_id": "<SESSION_ID>",
+        "sha256": "8c6806d8d6093084661ba908761d0bc076628c282907d140abe683606d5c0fdd",
+        "size_bytes": 72,
+        "status": "ready",
+        "workspace_relative_path": ".deeparche/uploads/<SESSION_ID>/<ATTACHMENT_ID>/photo.png"
+      },
+      {
+        "attachment_id": "<ATTACHMENT_ID>",
+        "created_at": "<TS>",
+        "display_name": "note.txt",
+        "media_type": "text/plain",
+        "session_id": "<SESSION_ID>",
+        "sha256": "f66fa852f548a204a05d3fbb46cf990e98c0586e9b154fafcfc85bc2876c583a",
+        "size_bytes": 16,
+        "status": "ready",
+        "workspace_relative_path": ".deeparche/uploads/<SESSION_ID>/<ATTACHMENT_ID>/note.txt"
+      }
+    ],
+    "storage_after_turn": {
+      "bound": 2,
+      "bytes": 88,
+      "files": 2,
+      "session_id": "<SESSION_ID>",
+      "unbound": 0
+    },
+    "storage_before_turn": {
+      "bound": 0,
+      "bytes": 88,
+      "files": 2,
+      "session_id": "<SESSION_ID>",
+      "unbound": 2
+    },
+    "turn_events": [
+      "compaction",
+      "compaction",
+      "text",
+      "done"
+    ]
+  },
+  "blocked": {
+    "current_attachment_auto_media": "当前实现（HEAD 5a34653c）仍在 start_turn 自动为图片生成 media_parts；DEC-000127/128 迁移目标尚未落地，fixture 记录现状而非目标态",
+    "current_fixture_immutable": "current fixture 是迁移后的无回归判据；不得为迁移通过而修改"
+  },
+  "business_commands": {
+    "cost": {
+      "output": "  成本统计：\n    用户轮次:        1  ·  API 请求: 1\n    本轮费用:        $0.0003\n    平均费用:        $0.0003/轮 · $0.0003/请求\n    累计输入:        1,234（含缓存命中 0——全局命中率 0.0%）\n    累计新增:        1,234（缓存未命中）\n    缓存写入:        0（miss 子集）\n    累计输出:        12\n    推理 tokens:     0\n    多模态:          图片 0 · 音频 0 · 视频 0\n    预估费用:        $0.0003\n    定价:            input=$0.27/M output=$1.1/M reasoning=$1.1/M cache=$0.07/M\n    当前上下文:      1,234 / 262,144 (0.5%)（最后一次调用的单次输入——API 实计）\n    校验:             input == cached + miss 通过 ✓\n  每轮明细:\n    [0] 1,234 in (hit 0) +1,234 new / 12 out ✓ · 1 次\n",
+      "returned": null
+    },
+    "unknown": {
+      "output": "  未知命令: /definitely-unknown。输入 /help 查看帮助。\n",
+      "returned": null
+    }
+  },
+  "channel": {
+    "boundary": "当前实现：ChannelLauncher 在 activate 时 install、stop 时 uninstall；Display 只 start/stop，不调用 install_channel_tools（DEC-000127 迁移后仍保持该归属）",
+    "host": {
+      "display_events": [
+        "init",
+        "start",
+        "host_stop_registered",
+        "stop"
+      ],
+      "return_code": 0,
+      "runtime_calls": [
+        {
+          "action": "install",
+          "config": {},
+          "name": "demo",
+          "root_path": "<WORKDIR>\\.deeparche\\channels\\demo\\tools\\probe"
+        },
+        {
+          "action": "uninstall",
+          "name": "demo"
+        },
+        {
+          "action": "close"
+        }
+      ],
+      "runtime_closed": true,
+      "stderr": "",
+      "stdout": "[channel-host] stopped reason=ui elapsed=<ELAPSED>\n"
+    },
+    "launcher": {
+      "after_activate": {
+        "api_calls": [
+          {
+            "action": "install",
+            "config": {
+              "role": "controller"
+            },
+            "name": "demo",
+            "root_path": "<WORKDIR>\\.deeparche\\channels\\demo\\tools\\probe"
+          }
+        ],
+        "context": {
+          "api_has_install_channel_tools": true,
+          "approval_presenter": "local",
+          "can_decide": true,
+          "capabilities": {
+            "approval_modal": false,
+            "approval_presenters": [
+              "local",
+              "bus"
+            ],
+            "image": false,
+            "queue_edit": false,
+            "roles": [
+              "controller"
+            ],
+            "session_switch": false,
+            "stream": false,
+            "text": true,
+            "tool_select": false
+          },
+          "descriptor": "demo",
+          "source": "demo"
+        },
+        "display_events": [
+          "init",
+          "start"
+        ]
+      },
+      "after_stop": {
+        "active": [],
+        "api_calls": [
+          {
+            "action": "install",
+            "config": {
+              "role": "controller"
+            },
+            "name": "demo",
+            "root_path": "<WORKDIR>\\.deeparche\\channels\\demo\\tools\\probe"
+          },
+          {
+            "action": "uninstall",
+            "name": "demo"
+          }
+        ],
+        "display_events": [
+          "init",
+          "start",
+          "stop"
+        ]
+      }
+    }
+  },
+  "cli_args": {
+    "empty_task": {
+      "code": 0,
+      "result": "--task 不能为空（空任务不进入 REPL/空回合）",
+      "stderr": "",
+      "stdout": ""
+    },
+    "help_choices_include_enabled_channel": {
+      "channel_lines": [
+        "[--channel {cli,demo}]",
+        "--channel {cli,demo}  启动渠道（缺省 cli；可选值由当前工作区 enabled 渠道动态给出）"
+      ],
+      "contains_cli_demo": true
+    },
+    "plan_order": {
+      "argv": [
+        "--task",
+        "first",
+        "--exec",
+        "/cost",
+        "--task",
+        "second",
+        "--session",
+        "sid-1",
+        "--work-dir",
+        "<WORKDIR>"
+      ],
+      "exec_texts": [
+        "/cost"
+      ],
+      "has_exec": true,
+      "has_task": true,
+      "steps": [
+        {
+          "kind": "TaskStep",
+          "text": "first"
+        },
+        {
+          "kind": "CommandStep",
+          "text": "/cost"
+        },
+        {
+          "kind": "TaskStep",
+          "text": "second"
+        }
+      ]
+    },
+    "removed_config_flag": {
+      "code": 2,
+      "stderr": "Error: unrecognized arguments: --model\n",
+      "stdout": ""
+    },
+    "task_exempts_removed_flag_token": {
+      "code": 0,
+      "result": null,
+      "stderr": "",
+      "stdout": ""
+    },
+    "whitespace_session": {
+      "code": 0,
+      "result": "--session 需要精确会话 ID（不得为空或含首尾空白）",
+      "stderr": "",
+      "stdout": ""
+    }
+  },
+  "cost": {
+    "report": {
+      "by_owner": {
+        "main": {
+          "USD": "0.00034638"
+        }
+      },
+      "diagnostics": [],
+      "entries": [
+        {
+          "components": [
+            {
+              "amount": {
+                "amount": "0.00",
+                "unit": "USD"
+              },
+              "kind": "cache_read",
+              "rate_per_million": "0.07",
+              "tokens": 0
+            },
+            {
+              "amount": {
+                "amount": "0.00",
+                "unit": "USD"
+              },
+              "kind": "cache_write",
+              "rate_per_million": "0.27",
+              "tokens": 0
+            },
+            {
+              "amount": {
+                "amount": "0.00033318",
+                "unit": "USD"
+              },
+              "kind": "input_uncached",
+              "rate_per_million": "0.27",
+              "tokens": 1234
+            },
+            {
+              "amount": {
+                "amount": "0.0000132",
+                "unit": "USD"
+              },
+              "kind": "output_non_reasoning",
+              "rate_per_million": "1.1",
+              "tokens": 12
+            },
+            {
+              "amount": {
+                "amount": "0.0",
+                "unit": "USD"
+              },
+              "kind": "reasoning_output",
+              "rate_per_million": "1.1",
+              "tokens": 0
+            }
+          ],
+          "entry_id": "<EVENT_ID>:0",
+          "event_id": "<EVENT_ID>",
+          "kind": "llm_call",
+          "owner": "main",
+          "priced": true,
+          "pricing": {
+            "captured_at": "<TS>",
+            "model": "current-fake-model",
+            "provider": "current_fake",
+            "rates": {
+              "cache": "0.07",
+              "cache_write": "0.27",
+              "input": "0.27",
+              "output": "1.1",
+              "reasoning": "1.1"
+            },
+            "reported": false,
+            "source": "configured",
+            "tier": null,
+            "unit": "USD"
+          },
+          "step_index": 0,
+          "total": {
+            "amount": "0.00034638",
+            "unit": "USD"
+          },
+          "turn_id": "<EVENT_ID>",
+          "usage": {
+            "audio_tokens": 0,
+            "cache_miss_tokens": 1234,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "calls": 1,
+            "elapsed": 0.0,
+            "estimated": false,
+            "image_tokens": 0,
+            "input_tokens": 1234,
+            "output_tokens": 12,
+            "reasoning_tokens": 0,
+            "video_tokens": 0
+          }
+        }
+      ],
+      "mixed_currency": false,
+      "partial": false,
+      "schema": 1,
+      "totals_by_unit": {
+        "USD": {
+          "amount": "0.00034638",
+          "unit": "USD"
+        }
+      },
+      "turn_costs": [
+        {
+          "diagnostics": [],
+          "entries": [
+            {
+              "components": [
+                {
+                  "amount": {
+                    "amount": "0.00",
+                    "unit": "USD"
+                  },
+                  "kind": "cache_read",
+                  "rate_per_million": "0.07",
+                  "tokens": 0
+                },
+                {
+                  "amount": {
+                    "amount": "0.00",
+                    "unit": "USD"
+                  },
+                  "kind": "cache_write",
+                  "rate_per_million": "0.27",
+                  "tokens": 0
+                },
+                {
+                  "amount": {
+                    "amount": "0.00033318",
+                    "unit": "USD"
+                  },
+                  "kind": "input_uncached",
+                  "rate_per_million": "0.27",
+                  "tokens": 1234
+                },
+                {
+                  "amount": {
+                    "amount": "0.0000132",
+                    "unit": "USD"
+                  },
+                  "kind": "output_non_reasoning",
+                  "rate_per_million": "1.1",
+                  "tokens": 12
+                },
+                {
+                  "amount": {
+                    "amount": "0.0",
+                    "unit": "USD"
+                  },
+                  "kind": "reasoning_output",
+                  "rate_per_million": "1.1",
+                  "tokens": 0
+                }
+              ],
+              "entry_id": "<EVENT_ID>:0",
+              "event_id": "<EVENT_ID>",
+              "kind": "llm_call",
+              "owner": "main",
+              "priced": true,
+              "pricing": {
+                "captured_at": "<TS>",
+                "model": "current-fake-model",
+                "provider": "current_fake",
+                "rates": {
+                  "cache": "0.07",
+                  "cache_write": "0.27",
+                  "input": "0.27",
+                  "output": "1.1",
+                  "reasoning": "1.1"
+                },
+                "reported": false,
+                "source": "configured",
+                "tier": null,
+                "unit": "USD"
+              },
+              "step_index": 0,
+              "total": {
+                "amount": "0.00034638",
+                "unit": "USD"
+              },
+              "turn_id": "<EVENT_ID>",
+              "usage": {
+                "audio_tokens": 0,
+                "cache_miss_tokens": 1234,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "calls": 1,
+                "elapsed": 0.0,
+                "estimated": false,
+                "image_tokens": 0,
+                "input_tokens": 1234,
+                "output_tokens": 12,
+                "reasoning_tokens": 0,
+                "video_tokens": 0
+              }
+            }
+          ],
+          "partial": false,
+          "total_by_unit": {
+            "USD": "0.00034638"
+          },
+          "turn_id": "<EVENT_ID>",
+          "unpriced_entries": 0
+        }
+      ],
+      "unpriced_usage": {
+        "entries": 0
+      }
+    },
+    "summary": "[本轮消耗]\n  费用/请求  $0.0003 · 单次均费 $0.0003 · 1 次 API 请求\n  生成表现   <GENERATION>\n  输入 Token 未缓存 1.2K / 总输入 1.2K · 命中率 0.0%\n[上下文状态]\n  窗口占用   1.2K / 262.1K (0.5%)\n[全局累计]\n  输入统计   API 总输入 1.2K（未缓存 1.2K · 缓存重读 0）\n  全局命中   0.0%\n  输出/请求  12 tok · 1 次 API 请求\n  平均费用   $0.0003/轮 · $0.0003/请求\n  累计费用   $0.0003"
+  },
+  "main_runs": {
+    "channel_task_rejected": {
+      "argv": [
+        "deeparche",
+        "--work-dir",
+        "<WORKDIR>",
+        "--channel",
+        "demo",
+        "--task",
+        "x"
+      ],
+      "code": 2,
+      "stderr": "Error: 非 CLI 渠道不支持 --task/--exec/--supervise/--session（这些是 CLI host 能力）\n",
+      "stdout": ""
+    },
+    "empty_task": {
+      "argv": [
+        "deeparche",
+        "--work-dir",
+        "<WORKDIR>",
+        "--task",
+        "   "
+      ],
+      "code": 2,
+      "stderr": "Error: --task 不能为空（空任务不进入 REPL/空回合）\n",
+      "stdout": ""
+    },
+    "exec_cost": {
+      "argv": [
+        "deeparche",
+        "--work-dir",
+        "<WORKDIR>",
+        "--exec",
+        "/cost"
+      ],
+      "code": 0,
+      "stderr": "",
+      "stdout": "DeepArche 0.50.7 · exec /cost · compatible\n  成本统计：\n    用户轮次:        0  ·  API 请求: 0\n    本轮费用:        未记录\n    平均费用:        N/A\n    累计输入:        0（含缓存命中 0——全局命中率 N/A（无缓存数据））\n    累计新增:        0（缓存未命中）\n    缓存写入:        0（miss 子集）\n    累计输出:        0\n    推理 tokens:     0\n    多模态:          图片 0 · 音频 0 · 视频 0\n    预估费用:        $0.0000\n    定价:            input=$0.27/M output=$1.1/M reasoning=$1.1/M cache=$0.07/M\n  会话已保存: <SESSION_ID>\n"
+    },
+    "exec_local_rejected": {
+      "argv": [
+        "deeparche",
+        "--work-dir",
+        "<WORKDIR>",
+        "--exec",
+        "/quit"
+      ],
+      "code": 2,
+      "stderr": "",
+      "stdout": "DeepArche 0.50.7 · exec /quit · compatible\nError: 展示层本地命令不支持 --exec: /quit——它是 退出（/exit、/q 同义）；交互式 CLI 内可用，等价能力见 /help\n"
+    },
+    "exec_unknown": {
+      "argv": [
+        "deeparche",
+        "--work-dir",
+        "<WORKDIR>",
+        "--exec",
+        "/definitely-unknown"
+      ],
+      "code": 2,
+      "stderr": "",
+      "stdout": "DeepArche 0.50.7 · exec /definitely-unknown · compatible\nError: 未知命令（--exec）: '/definitely-unknown'——业务命令与交互同源（/help 查看全部）\n"
+    },
+    "help": {
+      "argv": [
+        "deeparche",
+        "--work-dir",
+        "<WORKDIR>",
+        "--help"
+      ],
+      "code": 0,
+      "stderr": "",
+      "stdout": "usage: deeparche [-h] [--version] [--task 任务] [--exec 命令] [--session id]\n                 [--supervise] [--work-dir 路径] [--allow-workdir 路径]\n                 [--image 路径|URL] [--audio 路径|URL] [--video 路径|URL]\n                 [--channel {cli,demo}]\n                 {config} ...\n\nDeepArche CLI（命令面：交互输入 `/xxx` ≡ 启动参数 `--exec \"/xxx\"`——同一命令注册表）\n\npositional arguments:\n  {config}\n    config              配置初始化与认证（bootstrap 生命周期）\n\noptions:\n  -h, --help            show this help message and exit\n  --version             显示版本并退出\n\n任务与命令（--exec 与 /xxx 同源）:\n  --task 任务             执行任务步骤后退出（可重复——与 --exec 按 argv 顺序全部执行）\n  --exec 命令             启动即执行命令（可重复——按 argv 顺序执行；与交互输入 /xxx 同一命令注册表、同\n                        handler；可与 --task 混排按序执行；示例 --exec \"/sessions resume\n                        all <id>\"、--exec \"/cost\"；/help 查看全部命令）\n  --session id          启动前恢复精确会话 ID，再进入 REPL/--task/--exec\n  --supervise           P6.2 本地 supervisor：托管 --task 或 --exec \"/sessions\n                        resume <main|subagent|all> <id>\"\n                        子进程，崩溃/挂起后按预算重启（不自动重放任务；调参见 [supervisor]）\n\n模型参数（缺省 = 配置链：显式 > 智能体预设 > toml；命令 /provider /model /thinking /max-turns 可运行期切换）:\n  --work-dir 路径         工作目录（缺省 = 当前目录）。与运行时 /cd 同源（resolve_work_dir 单源，见\n                        product/orch/config.py）\n  --allow-workdir 路径    显式授权未登记的启动工作目录（本次启动生效——记入审计日志）。语义：'我确认允许 harness\n                        操作该目录'；路径须与实际工作目录一致（防复制粘贴误授权其他目录）\n  --image 路径|URL        图片附件（可多次；本地文件自动 base64，URL 直传）\n  --audio 路径|URL        音频附件（可多次；本地文件自动 base64，URL 直传）\n  --video 路径|URL        视频附件（可多次；本地文件自动 base64，URL 直传）\n\n渠道启动（来自当前工作区 ChannelRegistry）:\n  --channel {cli,demo}  启动渠道（缺省 cli；可选值由当前工作区 enabled 渠道动态给出）\n\n示例：\n  deeparche                                       # 交互模式\n  deeparche --task \"总结 README\"                   # 单轮任务\n  deeparche --exec \"/sessions resume main abc123\" --task \"继续\"\n  deeparche --exec \"/model mimo-v2.5-pro\" --exec \"/cost\"\n\n命令同源：--exec \"/xxx\" 与交互输入 /xxx 走同一 CommandRegistry（同 handler——无第二套语义）。\n旧平行参数已删除（直接替换，无弃用别名）：--session-id → --exec \"/sessions resume all <id>\"；--agent → --exec \"/agent <name>\"；--provider/--model（普通会话旗标）→ --exec \"/provider|/model …\"；--thinking → --exec \"/thinking …\"；--max-turns → --exec \"/max-turns …\"；--auto-title → 配置 [model_calls.title]。\n配置初始化/认证是独立生命周期：deeparche config init|auth。\n"
+    },
+    "removed_flag": {
+      "argv": [
+        "deeparche",
+        "--work-dir",
+        "<WORKDIR>",
+        "--model",
+        "x"
+      ],
+      "code": 2,
+      "stderr": "Error: unrecognized arguments: --model\n",
+      "stdout": ""
+    },
+    "session_missing": {
+      "argv": [
+        "deeparche",
+        "--work-dir",
+        "<WORKDIR>",
+        "--session",
+        "does-not-exist"
+      ],
+      "code": 2,
+      "stderr": "Error: 会话不存在（或缺少 events.jsonl）：does-not-exist\n",
+      "stdout": ""
+    },
+    "task_success": {
+      "argv": [
+        "deeparche",
+        "--work-dir",
+        "<WORKDIR>",
+        "--task",
+        "surface probe"
+      ],
+      "code": 0,
+      "stderr": "",
+      "stdout": "DeepArche 0.50.7 · session <SESSION_ID> · compatible\n  > surface probe\ncapture-ok\n  ──────────────────────────────────────\n  [本轮消耗]\n    费用/请求  $0.0003 · 单次均费 $0.0003 · 1 次 API 请求\n    生成表现   <GENERATION>\n    输入 Token 未缓存 1.2K / 总输入 1.2K · 命中率 0.0%\n  [上下文状态]\n    窗口占用   1.2K / 262.1K (0.5%)\n  [全局累计]\n    输入统计   API 总输入 1.2K（未缓存 1.2K · 缓存重读 0）\n    全局命中   0.0%\n    输出/请求  12 tok · 1 次 API 请求\n    平均费用   $0.0003/轮 · $0.0003/请求\n    累计费用   $0.0003\n  会话已保存: <SESSION_ID>\n"
+    },
+    "trust_refused": {
+      "argv": [
+        "deeparche",
+        "--work-dir",
+        "<SCRATCH>\\untrusted",
+        "--task",
+        "x"
+      ],
+      "code": 3,
+      "stderr": "",
+      "stdout": "Error: 未登记工作区，拒绝启动：<SCRATCH>\\untrusted\n  首次使用请显式授权：--allow-workdir \"<SCRATCH>\\untrusted\"（或在交互式启动确认）\n"
+    },
+    "version": {
+      "argv": [
+        "deeparche",
+        "--version"
+      ],
+      "code": 0,
+      "stderr": "",
+      "stdout": "deeparche 0.50.7\n"
+    }
+  },
+  "media": {
+    "direct_parts": {
+      "multimodal": [
+        {
+          "has_media_base64": true,
+          "has_media_url": false,
+          "media_path": "<WORKDIR>\\media\\probe.png",
+          "mime_type": "image/png",
+          "type": "media"
+        },
+        {
+          "has_media_base64": false,
+          "has_media_url": false,
+          "media_path": "<WORKDIR>\\media\\probe.wav",
+          "mime_type": "audio/wav",
+          "type": "media"
+        }
+      ],
+      "multimodal_errors": [],
+      "text_only": [
+        {
+          "has_media_base64": false,
+          "has_media_url": false,
+          "media_path": "<WORKDIR>\\media\\probe.png",
+          "mime_type": "image/png",
+          "type": "media"
+        },
+        {
+          "has_media_base64": false,
+          "has_media_url": false,
+          "media_path": "<WORKDIR>\\media\\probe.wav",
+          "mime_type": "audio/wav",
+          "type": "media"
+        }
+      ],
+      "text_only_errors": [],
+      "url": [
+        {
+          "has_media_base64": false,
+          "has_media_url": true,
+          "media_path": "",
+          "mime_type": "",
+          "type": "media"
+        }
+      ],
+      "url_errors": []
+    },
+    "note": "当前 CLI 直接媒体参数（--image/--audio/--video）仍按模型 capabilities 编码或路径化；与 InputAttachment 的自动 media_parts 行为分开记录",
+    "paste_markers": {
+      "cleaned_text": " describe",
+      "parts": [
+        {
+          "has_media_base64": true,
+          "has_media_url": false,
+          "media_path": "<WORKDIR>\\media\\probe.png",
+          "mime_type": "image/png",
+          "type": "media"
+        }
+      ]
+    }
+  },
+  "repl": {
+    "boundary": {
+      "output": "  ╭─ 系统通知 [background] ─────────────────────────────\n  │ background result ready\n  ╰────────────────────────────────────────────────\n  ╭─ 系统通知 [hot_reload] ─────────────────────────────\n  │ tools reloaded\n  ╰────────────────────────────────────────────────\n"
+    },
+    "continuation": {
+      "output": "⏱ capture reason：<ELAPSED> 后继续（Ctrl+C 暂停当前续跑）\n",
+      "removed": [
+        "in-cont"
+      ],
+      "returned": "CAPTURE-NEXT",
+      "slept": true
+    },
+    "force_exit": {
+      "output": "",
+      "prompt_calls": 1,
+      "turn_calls": [
+        "hello"
+      ]
+    },
+    "local_commands": {
+      "display_invalid": {
+        "output": "  未知显示模式: bogus（当前模式保持 verbose）\n  用法: /display compact|normal|verbose\n",
+        "returned": "handled"
+      },
+      "display_status": {
+        "output": "  当前模式: normal (预览 3 行)\n  用法: /display compact|normal|verbose\n",
+        "returned": "handled"
+      },
+      "display_verbose": {
+        "output": "  显示模式: verbose (预览 999 行)\n",
+        "returned": "handled"
+      },
+      "transcript_all": {
+        "output": "  所有输出 (1 条)：\n  #0 📋 工具结果 (file_read): line1\nline2\n",
+        "returned": "handled"
+      },
+      "transcript_last": {
+        "output": "  ━━━ #0 📋 工具结果 (file_read) ━━━\n  line1\nline2\n  ━━━━━━━━━━━━━━━━━━━━━━━━━━━\n",
+        "returned": "handled"
+      },
+      "transcript_shortcut": {
+        "output": "  ━━━ #0 📋 工具结果 (file_read) ━━━\n  line1\nline2\n  ━━━━━━━━━━━━━━━━━━━━━━━━━━━\n",
+        "returned": "handled"
+      },
+      "unknown_local": {
+        "output": "",
+        "returned": ""
+      }
+    },
+    "ordinary_turn": {
+      "output": "  ──────────────────────────────────────\n  （控制台 Ctrl+C 事件模式不可用——Ctrl+C 将按按键语义处理：双击退出）\ncapture-ok\n  ──────────────────────────────────────\n  ✓ <TS> · <ELAPSED> | stream\n  [本轮消耗]\n    费用/请求  $0.0003 · 单次均费 $0.0003 · 1 次 API 请求\n    生成表现   <GENERATION>\n    输入 Token 未缓存 1.2K / 总输入 1.2K · 命中率 0.0%\n  [上下文状态]\n    窗口占用   1.2K / 262.1K (0.5%)\n  [全局累计]\n    输入统计   API 总输入 1.2K（未缓存 1.2K · 缓存重读 0）\n    全局命中   0.0%\n    输出/请求  12 tok · 1 次 API 请求\n    平均费用   $0.0003/轮 · $0.0003/请求\n    累计费用   $0.0003\n  会话已保存: <SESSION_ID>\n再见\n",
+      "prompt_calls": 2,
+      "session_id": "<SESSION_ID>"
+    },
+    "quit": {
+      "close_calls": 1,
+      "output": "再见\n",
+      "prompt_calls": 1
+    }
+  },
+  "unverified": {
+    "approval_tty": "TTY 审批弹窗按键未驱动；覆盖面板渲染与非 TTY 安全拒绝",
+    "keyboard_interrupt": "KeyboardInterrupt 时序未驱动；记录 REPL 代码路径与 fake force_exit 结果",
+    "tty_repl": "真实 TTY 输入/Ctrl+C 按键未驱动；REPL 控制流用 fake prompt/control 驱动并标注"
+  }
+}

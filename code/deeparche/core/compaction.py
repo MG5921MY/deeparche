@@ -24,7 +24,8 @@
 保留策略（参考 Reasonix pinnedPrefixLen）：
 - 系统消息：始终保留
 - 小用户消息（≤1500 tokens）：逐字保留（用户事实不会因摘要丢失）
-- 之前的摘要：保留（不重新压缩）
+    - 之前的摘要：作为 previous summary 送入新摘要（活动视图只保留最新摘要；
+      旧事件保留可回放/回滚）
 - 最近尾部：逐字保留
 
 使用场景：
@@ -41,14 +42,22 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import hashlib
-import os
+import json
 import warnings
 from typing import Any, Iterable
 
 from deeparche.core.inject_texts import inject_text
-from deeparche.core.token_estimate import estimate_turn_tokens
+from deeparche.core.request_cleanup import (
+    CleanupPlan,
+    CleanupRule,
+    CleanupSettings,
+    ContextCleanupService,
+    apply_cleanup_overlay,
+)
+from deeparche.core.token_estimate import estimate_tokens, estimate_turn_tokens
 from deeparche.core.types import Part, StreamEvent, Turn
 
 
@@ -72,10 +81,19 @@ class LLMStreamError(RuntimeError):
 
 def collect_stream(
     events: Iterable[StreamEvent],
+    *,
+    reject_unknown_types: bool = False,
+    unknown_types: list[str] | None = None,
 ) -> tuple[str, list[dict], Any, str, str]:
     """同步收集事件 → `(content, tool_calls, usage, reasoning, finish_reason)`。
 
     与 `LLMClient.complete()` 返回形状一致（侧调用可直接替换）。
+
+    `reject_unknown_types`（PLAN-000428 C3）：摘要 text 契约使用——收到
+    未知流事件类型即 `LLMStreamError`（不静默吞掉未知内容）。默认 False，
+    主对话/既有调用零变化；已知的非文本事件（reasoning_signature）不报错。
+    `unknown_types`：提供列表时，未知类型**记录**到列表而不是抛错——供
+    调用方在流完成后按语义失败 fail-closed（不切换备用目标/不重试）。
 
     inactivity 计时的**执行点**在传输层：`llm` 层把
     `no_response_timeout_s` 作为**本次请求**的 SDK/httpx `timeout` 下发；
@@ -102,6 +120,9 @@ def collect_stream(
                 text.append(ev.delta or "")
             elif etype in ("reasoning", "thinking"):
                 reasoning.append(ev.delta or "")
+            elif etype == "reasoning_signature":
+                # 已知的非文本事件（思考签名）：摘要不消费，但不得视为未知。
+                continue
             elif etype == "tool_call" and ev.tool_call:
                 tool_calls.append(ev.tool_call)
             elif etype == "done":
@@ -116,6 +137,12 @@ def collect_stream(
                         "供应商无响应/连接挂起——已中止请求"
                         f"（{ev.delta or 'timeout'}）")
                 raise LLMStreamError(ev.delta or "LLM 流错误")
+            elif reject_unknown_types:
+                if unknown_types is not None:
+                    unknown_types.append(str(etype or ""))
+                    continue
+                raise LLMStreamError(
+                    f"未知流事件类型: {etype!r}——摘要 text 契约 fail-closed")
         if not done:
             raise LLMStreamError("LLM 流结束但缺少 done 终态")
     finally:
@@ -188,13 +215,362 @@ COMPACT_SKIP_TEXT = {
 #: 500 字符过短会把"关键片段"也切掉（摘要在后续所有回合复用，损失被放大）。
 SUMMARY_TOOL_RESULT_MAX_CHARS = 4000
 
-#: 摘要请求里**文本消息**（assistant 推理+正文、user 正文）的字符截断。
+#: 摘要请求里**文本消息**（assistant 最终文本、user 正文）的字符截断。
 #: 机制依据（为什么是 1000）：与工具结果保持 1:2——工具原文冗余度高（重复
-#: 内容、进度行、日志），助手推理与用户原话信息密度更高；1000 字符 ≈ 一段
-#: 完整推理或一个较长的问题描述，超出部分多为粘贴的代码/日志（摘要的价值
-#: 在于要点而非原文）。
+#: 内容、进度行、日志），助手最终文本与用户原话信息密度更高；1000 字符 ≈
+#: 一段完整推理或一个较长的问题描述，超出部分多为粘贴的代码/日志（摘要的
+#: 价值在于要点而非原文）。
 #: 2026-10-19（用户裁定）：1000 → 8000（与工具结果保持 1:2）。
 SUMMARY_TEXT_MAX_CHARS = 8000
+
+#: 摘要请求里**工具调用参数**的字符截断（只保留 name + 参数摘要——完整
+#: write/patch 参数可能与本任务无关且动辄数万字符）。
+SUMMARY_TOOL_ARGS_MAX_CHARS = 2000
+
+#: 上下文预算裁剪标记（PLAN-000428 C2）。**不是固定字符上限**：只有输入
+#: 超出模型上下文/输出预算时才在**中间**裁剪，首尾（Goal/约束/最近状态）
+#: 保留。
+SUMMARY_BUDGET_MARKER = "（中间内容因上下文预算省略：{count} 条）"
+
+#: 摘要**输出**预算的上下文安全余量（token；PLAN-000428 C3）。
+#: 用于 `min(model_max_output, context_window - estimated_input - 本余量)`
+#: ——**不是**摘要输出上限，也不是固定 4K；保留给消息框架/估算误差。
+SUMMARY_OUTPUT_SAFETY_TOKENS = 1024
+
+#: checkpoint 摘要的 8 段 heading（顺序固定；PLAN-000428 C2/C3）。
+#: 输出验证按**行首二级标题**逐项比对：缺一段/多一段/顺序错误都 fail-closed。
+SUMMARY_HEADINGS: tuple[str, ...] = (
+    "## Goal",
+    "## Constraints & Preferences",
+    "## Completed Work",
+    "## Current State",
+    "## Blockers",
+    "## Key Decisions",
+    "## Pending User Asks",
+    "## Critical Context & Files",
+)
+
+#: text 模式摘要输出中不允许出现的 tool-call 标记（模型把工具调用
+#: 误写成文本时 fail-closed；正常摘要不会以这些标记开头）。
+_SUMMARY_TOOLCALL_MARKERS: tuple[str, ...] = (
+    "<tool_call", "</tool_call>", "<tool_use", "</tool_use>",
+    "<function_call", "</function_call>",
+)
+
+#: finish_reason 的**非完整结束**集合（PLAN-000428 C3）：命中即 fail-closed，
+#: 不把截断/过滤输出当成完整摘要。`length`/`max_tokens` 是三种协议的截断值；
+#: `content_filter` 输出被过滤；`tool_calls` 说明模型尝试调用工具。
+_SUMMARY_INCOMPLETE_REASONS = frozenset({
+    "length", "max_tokens", "content_filter", "tool_calls",
+})
+
+#: `_compact` 传给摘要器的旧摘要标记（previous summary 采用 A：旧摘要进入
+#: 新摘要输入；活动视图仍只保留新 marker）。保持 `role="user"` 以兼容
+#: 自定义 Summarizer（避免引入非标准 role 被原样发给供应商），用显式键
+#: 区分“旧摘要”与普通用户消息。`_turn_to_dict` 不产生该键。
+SUMMARY_PREVIOUS_FLAG = "previous_summary"
+SUMMARY_PREVIOUS_LABEL = "[Previous summary]"
+
+
+def _summary_media_marker(part: Part) -> str:
+    """媒体只留 mime + 路径/URL 占位（base64 永不进入摘要）。
+
+    `media_url` 允许 data URL（`data:{mime};base64,...`）——其内容就是媒体
+    编码，不能作为“URL 占位”带入摘要；一律折叠为 `inline`。普通路径/URL
+    保持原语义（路径优先）。
+    """
+    target = part.media_path or part.media_url or "inline"
+    if str(target).lower().startswith("data:"):
+        target = "inline"
+    return f"[Attached {part.mime_type or 'media'}: {target}]"
+
+
+def _estimate_block_tokens(label: str, body: str) -> int:
+    """单个条目的估算 token（标签 + 正文 + 分隔开销）。"""
+    return estimate_tokens(label) + estimate_tokens(body) + 2
+
+
+def _slice_to_tokens(text: str, tokens: int, *, from_end: bool = False) -> str:
+    """按估算 token 截取 text 的前缀/后缀（二分；只用单源估算器）。"""
+    if tokens <= 0 or not text:
+        return ""
+    if estimate_tokens(text) <= tokens:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        probe = text[-mid:] if from_end else text[:mid]
+        if estimate_tokens(probe) <= tokens:
+            lo = mid
+        else:
+            hi = mid - 1
+    if lo <= 0:
+        return ""
+    return text[-lo:] if from_end else text[:lo]
+
+
+def _trim_text_middle(text: str, tokens: int) -> str:
+    """把单块文本裁剪到 token 预算内——保留首尾，裁中间。"""
+    if tokens <= 0 or not text:
+        return ""
+    if estimate_tokens(text) <= tokens:
+        return text
+    head_tokens = max(1, tokens // 2)
+    tail_tokens = max(1, tokens - head_tokens)
+    head = _slice_to_tokens(text, head_tokens)
+    tail = _slice_to_tokens(text, tail_tokens, from_end=True)
+    return f"{head}\n…[truncated]…\n{tail}"
+
+
+def _render_budgeted_blocks(blocks: list[tuple[str, str, bool]],
+                            max_tokens: int | None) -> str:
+    """条目列表 → 单块文本；超预算时保留首尾、裁中间。
+
+    `blocks` 元素 = `(label, body, pinned)`。pinned（旧摘要）优先保留，
+    最多占预算一半；其余条目从首尾两端按预算纳入，中间被省略的条数以
+    `SUMMARY_BUDGET_MARKER` 显式标记（不静默丢早期 Goal/约束）。
+    """
+    if not blocks:
+        return ""
+
+    def _join(items: list[tuple[str, str, bool]]) -> str:
+        return "\n".join(
+            f"{label} {body}".rstrip() for label, body, _ in items)
+
+    if max_tokens is None or max_tokens <= 0:
+        return _join(blocks)
+    total = sum(_estimate_block_tokens(label, body) + 1
+                for label, body, _ in blocks)
+    if total <= max_tokens:
+        return _join(blocks)
+
+    pinned = [b for b in blocks if b[2]]
+    rest = [b for b in blocks if not b[2]]
+    pinned_text = _join(pinned)
+    if pinned_text:
+        pinned_cap = max(1, max_tokens // 2)
+        pinned_text = _trim_text_middle(pinned_text, pinned_cap)
+    pinned_tokens = 0
+    if pinned_text:
+        pinned_tokens = estimate_tokens(pinned_text) + 1
+    remaining = max_tokens - pinned_tokens
+    if remaining <= 0:
+        return pinned_text
+
+    head_budget = remaining // 2
+    tail_budget = remaining - head_budget
+    head_texts: list[str] = []
+    used = 0
+    i = 0
+    while i < len(rest) and used < head_budget:
+        label, body, _ = rest[i]
+        text = f"{label} {body}".rstrip()
+        cost = estimate_tokens(text) + 1
+        if used + cost <= head_budget:
+            head_texts.append(text)
+            used += cost
+            i += 1
+            continue
+        label_cost = estimate_tokens(label) + 2
+        piece = _slice_to_tokens(
+            body, max(0, head_budget - used - label_cost))
+        if piece:
+            head_texts.append(f"{label} {piece} …[truncated]")
+        i += 1                          # 已部分消费，tail 不得重复同一块
+        used = head_budget
+        break
+
+    tail_texts: list[str] = []
+    j = len(rest) - 1
+    used_tail = 0
+    while j >= i and used_tail < tail_budget:
+        label, body, _ = rest[j]
+        text = f"{label} {body}".rstrip()
+        cost = estimate_tokens(text) + 1
+        if used_tail + cost <= tail_budget:
+            tail_texts.append(text)
+            used_tail += cost
+            j -= 1
+            continue
+        label_cost = estimate_tokens(label) + 2
+        piece = _slice_to_tokens(
+            body, max(0, tail_budget - used_tail - label_cost), from_end=True)
+        if piece:
+            tail_texts.append(f"{label} …[truncated] {piece}")
+        j -= 1                          # 已部分消费，不重复计入省略数
+        used_tail = tail_budget
+        break
+
+    omitted = j - i + 1 if j >= i else 0
+    parts: list[str] = []
+    if pinned_text:
+        parts.append(pinned_text)
+    parts.extend(head_texts)
+    if omitted > 0:
+        parts.append(SUMMARY_BUDGET_MARKER.format(count=omitted))
+    parts.extend(reversed(tail_texts))
+    return "\n".join(parts)
+
+
+def render_fold_turns(messages: list[dict], instructions: str = "",
+                      *, max_tokens: int | None = None) -> str:
+    """待折叠轮次 → 摘要输入文本。
+
+    输入边界（PLAN-000428 C2）：
+    - 只含传入的待折叠条目（selected head；调用方不传 recent tail）；
+    - assistant 显式序列化 **tool_calls**（name + 参数摘要）；
+    - tool 轮**全部** tool_result part 都保留（各自截断）；
+    - reasoning 默认不注入（`_turn_to_dict` 已不产出）；
+    - 媒体只留 mime + 路径/URL 占位，base64 永不进入；
+    - 有 `max_tokens` 时按 token 预算裁剪**中间**，保留首尾（早期 Goal/
+      约束与最近状态）；`None` = 不设固定字符上限。
+
+    Args:
+        messages: `CompactionPolicy._turn_to_dict` 产物列表；可含
+            `{"role": "previous_summary", ...}`（旧摘要，优先保留）。
+        instructions: 额外指令（Summarizer 协议参数——非空则附在末尾）
+        max_tokens: 输入 token 预算（None = 不裁剪）
+
+    Returns:
+        单块文本
+    """
+    blocks: list[tuple[str, str, bool]] = []
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user")
+        content = str(msg.get("content") or "")
+        if msg.get(SUMMARY_PREVIOUS_FLAG):
+            blocks.append((SUMMARY_PREVIOUS_LABEL, content, True))
+            continue
+        if role == "tool":
+            results = msg.get("tool_results")
+            if isinstance(results, list) and results:
+                for tr in results:
+                    if not isinstance(tr, dict):
+                        continue
+                    name = str(tr.get("name") or "tool")
+                    cid = str(tr.get("id") or "")
+                    label = (f"[Tool: {name} ({cid})]" if cid
+                             else f"[Tool: {name}]")
+                    body = str(tr.get("content") or "")[
+                        :SUMMARY_TOOL_RESULT_MAX_CHARS]
+                    blocks.append((label, body, False))
+                if content:
+                    blocks.append(("[Tool output]",
+                                   content[:SUMMARY_TEXT_MAX_CHARS], False))
+            else:
+                name = str(msg.get("name") or "tool")
+                blocks.append((f"[Tool: {name}]",
+                               content[:SUMMARY_TOOL_RESULT_MAX_CHARS], False))
+            continue
+        if role == "assistant":
+            if content:
+                blocks.append(
+                    ("[Assistant]", content[:SUMMARY_TEXT_MAX_CHARS], False))
+            calls = msg.get("tool_calls") or []
+            if isinstance(calls, list):
+                for call in calls:
+                    if not isinstance(call, dict):
+                        continue
+                    name = str(call.get("name") or "tool")
+                    cid = str(call.get("id") or "")
+                    args = call.get("arguments")
+                    try:
+                        args_text = json.dumps(
+                            args, ensure_ascii=False, sort_keys=True)
+                    except (TypeError, ValueError):
+                        args_text = str(args)
+                    label = (f"[Tool call: {name} ({cid})]" if cid
+                             else f"[Tool call: {name}]")
+                    blocks.append((label,
+                                   args_text[:SUMMARY_TOOL_ARGS_MAX_CHARS],
+                                   False))
+            continue
+        body = content[:SUMMARY_TEXT_MAX_CHARS]
+        if body:
+            blocks.append((f"[{role}]", body, False))
+    if instructions:
+        blocks.append(("[Additional instructions]",
+                       str(instructions)[:SUMMARY_TEXT_MAX_CHARS], False))
+    return _render_budgeted_blocks(blocks, max_tokens)
+
+
+#: summary-only 清理策略（**固定内置**——不读取用户 `[context.cleanup]`）。
+#: 只作用于待摘要 `foldable` 的内存副本；不写 `sys_context_cleanup/restore`、
+#: 不改 activity turns / EventLog / 投影 / rollback。
+#: 当前只清 reasoning（整块删除——签名 thinking 残缺会 400）；媒体 base64
+#: 本来就不进摘要请求（`_turn_to_dict` 只留 `[Attached ...]` 路径标记），
+#: 因此不需要额外的 media overlay 占位。
+SUMMARY_CLEANUP_CATEGORIES: tuple[str, ...] = ("reasoning",)
+SUMMARY_CLEANUP_REASON = "summary"
+
+#: summary-only 轮次副本的**内存身份前缀**。只用于复用 cleanup 的
+#: `event_id + part_index` 目标定位；不写入事件、不进入模型序列化。
+_SUMMARY_ID_PREFIX = "summary-only:"
+
+
+def _summary_cleanup_turns(turns: list[Turn]) -> list[Turn]:
+    """对 `foldable` 轮的**内存副本**执行 summary-only cleanup。
+
+    设计边界（PLAN-000429 T3 / PLAN-000428 C2）：
+    - 复用 `core.request_cleanup` 的纯 `plan` / `apply_cleanup_overlay`；
+    - **不**调用 `ContextManager.cleanup_plan/apply_cleanup_plan`；
+    - **不**写 `sys_context_cleanup/restore`；
+    - **不**读取/复用用户 `[context.cleanup]` 的 manual/auto 配置；
+    - 原 `Turn/Part` 零修改（只读原文 + copy-on-write overlay）；
+    - reasoning 整块删除（不保留空 signature/半块），tool_call/tool_result/
+      assistant 最终文本保持原样。
+    """
+    if not turns:
+        return []
+    # 显式 copy（Turn 与 parts 列表），避免 overlay 之外的任何路径共享
+    # 可变列表；Part 内容只读，overlay 自身也 copy-on-write。
+    copies: list[Turn] = []
+    for i, turn in enumerate(turns):
+        clone = copy.copy(turn)
+        clone.parts = list(turn.parts)
+        if not clone.event_id:
+            # 手工构造/测试 fixture 可能没有 event_id；cleanup 目标定位需要
+            # 一个稳定身份。该身份只在本函数内存生命周期内存在。
+            clone.event_id = f"{_SUMMARY_ID_PREFIX}{i}"
+        copies.append(clone)
+    # cleanup selector 的 `before_current` 保护当前用户回合。摘要侧没有
+    # "当前回合"，追加一个空 user 哨兵让扫描范围覆盖全部待摘要轮次；
+    # 哨兵无 event_id/parts，不会产生任何 target。
+    guard = Turn(role="user", parts=[])
+    scan = copies + [guard]
+    settings = CleanupSettings(
+        enabled=True,
+        manual_categories=SUMMARY_CLEANUP_CATEGORIES,
+        auto_categories=(),
+        auto_mode="off",
+    )
+    service = ContextCleanupService(settings)
+    targets = service.plan(
+        turns=scan,
+        delivered_ids={str(turn.event_id) for turn in copies},
+        user_turn_indices=[
+            i for i, turn in enumerate(scan) if turn.role == "user"],
+        existing_targets=set(),
+        categories=SUMMARY_CLEANUP_CATEGORIES,
+        scope="before_current",
+        reason=SUMMARY_CLEANUP_REASON,
+    )
+    if not targets:
+        return copies
+    plan = CleanupPlan(
+        op_id="summary-only",
+        rule=CleanupRule(
+            op_id="summary-only",
+            categories=SUMMARY_CLEANUP_CATEGORIES,
+            scope="before_current",
+            reason=SUMMARY_CLEANUP_REASON,
+        ),
+        targets=targets,
+    )
+    cleaned = apply_cleanup_overlay(scan, [plan])
+    return cleaned[:-1]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -289,19 +665,34 @@ def _rounds_start(turns: list[Turn], rounds: int) -> int:
     return len(turns)
 
 
-# 摘要系统提示词（0.43.0 PLAN-000004：标签化摘要模板）
-# `[GOAL]` / `[TODO]` 是**摘要标签**，不是 goal/todo 工具状态；本提示词只从
-# 待压缩对话内容提取，不读取、不注入任何工具状态。
+# 摘要系统提示词（PLAN-000428 C2：8 段 Markdown 骨架 + 现有标签条目语义）
+# `[GOAL]` / `[TODO]` 是**摘要条目标签**，不是 goal/todo 工具状态；本提示词
+# 只从待压缩对话内容提取，不读取、不注入任何工具状态。
 SUMMARY_SYSTEM_PROMPT = """你在压缩一个编程 Agent 的早期对话，以便节省上下文。
 摘要会与按策略逐字保留的用户发言、最近尾部一起继续使用；你只需覆盖被折叠的早期内容。
 
 输出规则：
-- 只输出有内容的标签；空标签必须省略；
-- 标签放在行首，格式严格为 [TAG]；
+- 输出 Markdown；固定使用以下 8 个二级标题作为骨架（顺序不变；空 section 写 (none)，不得省略）：
+## Goal
+## Constraints & Preferences
+## Completed Work
+## Current State
+## Blockers
+## Key Decisions
+## Pending User Asks
+## Critical Context & Files
+- 8 个 section 是骨架；下列 [TAG] 是 section 内条目的语义标记，不是一级标题；
+- 只输出有内容的标签；空标签省略；
+- 标签放在行首，格式严格为 [TAG]；同一 section 内可有多条；
 - 用短句和条目，不要写散文；保留原始路径、ID、数字、错误码和命令原文；
 - 事实、推测、建议、未验证不得混写；已执行、执行失败、未执行不得混写；
 - 不确定的内容标为 [推测] 或 [未验证]，不得伪装成 [事实]；
-- 不得虚构对话中没有出现的动作、文件、命令、测试或结果。
+- 不得虚构对话中没有出现的动作、文件、命令、测试或结果；
+- [执行失败]/[错误] 优先放 Blockers；已解决的放 Completed Work 并标 [已执行]；
+- [TODO] 只表示对话中尚未完成的工作（放 Current State），不是 todo 工具状态；
+- 摘要语言与对话主要语言一致；
+- 输入若含 [Previous summary]，必须把旧摘要与新内容合并为一份新摘要，
+  保留旧 Goal/约束/决策/未完成项，不得丢弃。
 
 可用标签（按优先级排列；不要求全部出现）：
 [GOAL] 当前目标/意图（只从对话内容提取；不是 goal 工具状态）
@@ -333,6 +724,70 @@ SUMMARY_SYSTEM_PROMPT = """你在压缩一个编程 Agent 的早期对话，以�
 - 没有证据的信息写 [推测] 或 [未验证]，不要写 [事实]。
 - 保留原始路径、ID、数字、错误码和命令，不要改写。
 """
+
+
+def validate_summary_output(text: Any, *, finish_reason: str = "",
+                            tool_calls: Any = None) -> str | None:
+    """校验 checkpoint 摘要输出（PLAN-000428 C3；单源）。
+
+    校验项（任一不满足 → `None`，调用方 fail-closed）：
+
+    - 输出为非空字符串（纯空白/只有 reasoning → 空文本）；
+    - finish_reason 不是截断/过滤/工具调用（`length` / `max_tokens` /
+      `content_filter` / `tool_calls`）；
+    - 流中未出现 toolCall；
+    - 8 段 `SUMMARY_HEADINGS` 按固定顺序各出现一次（行首二级标题）；
+    - 正文不含 `<tool_call>` / `<tool_use>` / `<function_call>` 标记。
+
+    本函数**不截断、不重试、不做 JSON fallback**：验证失败 = 语义失败，
+    由调用方按 fail-closed 处理；已生成文本原样返回（仅 strip 首尾空白）。
+    """
+    reason = str(finish_reason or "").strip().lower()
+    if reason in _SUMMARY_INCOMPLETE_REASONS:
+        return None
+    if tool_calls:
+        return None
+    if not isinstance(text, str):
+        return None
+    body = text.strip()
+    if not body:
+        return None
+    headings = [
+        line.strip() for line in body.splitlines()
+        if line.strip().startswith("## ")
+    ]
+    if headings != list(SUMMARY_HEADINGS):
+        return None
+    lowered = body.lower()
+    if any(marker in lowered for marker in _SUMMARY_TOOLCALL_MARKERS):
+        return None
+    return body
+
+
+def summary_output_budget(*, context_window: int, output_cap: int | None,
+                          input_text: str) -> int | None:
+    """checkpoint 摘要输出预算（PLAN-000428 C3；core 单源）。
+
+    `max_tokens = min(model_max_output, context_window - estimated_input
+    - SUMMARY_OUTPUT_SAFETY_TOKENS)`。
+
+    Args:
+        context_window: 目标模型上下文窗口（0/未知 = 不做上下文约束）
+        output_cap: 模型/显式配置的输出上限（None = 端点默认，不发明上限）
+        input_text: 本次请求的完整 prompt 文本（估算输入 token）
+
+    Returns:
+        - `None`：无模型/显式输出上限——沿用端点默认（不把 4096 当硬上限）；
+        - `0`：上下文放不下本次输入——调用方 fail-closed（不截断摘要）；
+        - `>0`：本次请求的 `max_tokens` 上限。
+    """
+    if output_cap is None or int(context_window or 0) <= 0:
+        return output_cap
+    available = (int(context_window) - estimate_tokens(input_text)
+                 - SUMMARY_OUTPUT_SAFETY_TOKENS)
+    if available <= 0:
+        return 0
+    return min(int(output_cap), available)
 
 
 def _fold_weight(turn: Turn) -> int:
@@ -487,30 +942,15 @@ class LLMSummarizer(Summarizer):
             摘要文本，失败时返回 None
         """
         try:
-            # 构建摘要请求
+            # 构建摘要请求：system（checkpoint 提示词）+ 单条 user（待折叠
+            # 数据）。序列化单源 = `render_fold_turns`（tool_calls/多工具结果/
+            # 媒体占位/去 reasoning 与产品通道完全一致；reasoning 不再进入）。
+            text = render_fold_turns(messages, instructions)
             summary_messages = [
                 {"role": "system", "content": self._summary_prompt},
             ]
-            # 添加待压缩的消息
-            for msg in messages:
-                role = msg.get("role", "user")
-                content = msg.get("content", "")
-                if role == "tool":
-                    # 简化工具结果
-                    name = msg.get("name", "tool")
-                    summary_messages.append({"role": "user", "content": f"[Tool: {name}] {content[:SUMMARY_TOOL_RESULT_MAX_CHARS]}"})
-                elif role == "assistant":
-                    # 助手消息包含推理 + 内容
-                    reasoning = msg.get("reasoning_content", "")
-                    text = content or ""
-                    combined = f"{reasoning}\n{text}".strip()
-                    if combined:
-                        summary_messages.append({"role": "assistant", "content": combined[:SUMMARY_TEXT_MAX_CHARS]})
-                else:
-                    summary_messages.append({"role": role, "content": content[:SUMMARY_TEXT_MAX_CHARS]})
-
-            if instructions:
-                summary_messages.append({"role": "user", "content": f"Additional instructions: {instructions}"})
+            if text.strip():
+                summary_messages.append({"role": "user", "content": text})
 
             # 0.43.1：event_context 由 _compact 按调用传入（不存实例状态，
             # 避免 clone/并发共享旧 context）；缺省 None 不写审计事件。
@@ -527,7 +967,8 @@ class LLMSummarizer(Summarizer):
             content, _tool_calls, usage, _reasoning, _finish = collect_stream(
                 self._llm.stream(
                     summary_messages,
-                    no_response_timeout_s=self.no_response_timeout_s))
+                    no_response_timeout_s=self.no_response_timeout_s),
+                reject_unknown_types=True)
             if _ctx is not None and _req is not None:
                 _ctx.append_model_result(
                     request_id=str(_req.get("call_id") or ""),
@@ -535,7 +976,16 @@ class LLMSummarizer(Summarizer):
                     model=str(getattr(getattr(self._llm, "adapter", None),
                                       "model", "") or ""),
                     usage=usage)
-            return content or None
+            summary = validate_summary_output(
+                content, finish_reason=_finish, tool_calls=_tool_calls)
+            if summary is None:
+                warnings.warn(
+                    "[压缩] 摘要输出不符合 checkpoint 契约"
+                    "（空/缺 8 段 heading/顺序错误/toolCall/未知内容/截断）"
+                    f"——finish_reason={_finish!r}；本次压缩 fail-closed",
+                    RuntimeWarning)
+                return None
+            return summary
         except NoResponseTimeout as exc:
             # 无响应/挂起：请求已中止；不写 result、不更新 ledger、不改上下文
             warnings.warn(
@@ -642,7 +1092,7 @@ class CompactionPolicy:
     - 系统消息：始终保留
     - 小用户消息（`[compaction] pinned_user_tokens` 限额内；**默认 0 = 不限**）：
       逐字保留（用户事实不会因摘要丢失）
-    - 之前的摘要：保留（不重新压缩）
+- 之前的摘要：作为 previous summary 送入新摘要（活动视图只保留最新摘要；旧事件保留可回放/回滚）
     - 最近尾部：逐字保留
 
     侧加载：用户可以传递自定义 Summarizer 替换默认 LLM 摘要。
@@ -980,7 +1430,25 @@ class CompactionPolicy:
         # 尝试 LLM 摘要（**摘要本身就是模型响应**——2026-10-16 用户裁定）
         summary = None
         source = "model"
-        fold_dicts = [self._turn_to_dict(t) for t in foldable]
+        # summary-only cleanup（PLAN-000429 T3）：只在 foldable 的内存副本上
+        # 清 reasoning，复用 core cleanup 的纯 plan/overlay；不写事件/不改
+        # 活动上下文，也不读取用户 [context.cleanup] 配置。
+        summary_turns = _summary_cleanup_turns(foldable)
+        # previous summary 采用 A（PLAN-000428 C2）：旧摘要作为输入送给新
+        # 摘要，成功后活动视图只保留新 marker；旧 sys_compaction 事件/旧
+        # Turn 不删除、不重写（append-only，可 replay/revert）。旧 marker
+        # 已从 `other_turns` 剔除，故这里显式取最近一个。
+        previous_summary = ""
+        for turn in reversed(turns):
+            if _is_compaction_turn(turn):
+                previous_summary = str(turn.text or "").strip()
+                break
+        fold_dicts: list[dict] = []
+        if previous_summary:
+            fold_dicts.append({"role": "user",
+                               "content": previous_summary,
+                               SUMMARY_PREVIOUS_FLAG: True})
+        fold_dicts.extend(self._turn_to_dict(t) for t in summary_turns)
         # D1 注入式压缩（2026-10-16）：把**会话真前缀**交给摘要器 ⇒ 请求复用
         # 已缓存前缀（修 B1 的"隔离请求 ⇒ 缓存零命中"）。取不到（未绑定 /
         # 回调异常）⇒ None ⇒ 摘要器退回隔离请求（**不阻断压缩**）。
@@ -1195,6 +1663,14 @@ class CompactionPolicy:
     def _turn_to_dict(turn: Turn) -> dict:
         """将 Turn 转换为字典（用于传递给 Summarizer）。
 
+        PLAN-000428 C2 序列化契约：
+        - 文本：user/assistant 最终可见文本；reasoning **默认不注入**
+          （summary-only cleanup 仍保留为纵深防御——本函数不再产出该键）；
+        - 媒体：只留 `[Attached mime: path/url]` 占位，base64 永不进入；
+        - assistant：`tool_calls` 显式保留（render 侧序列化 name + 参数）；
+        - tool：**全部** tool_result part 进入结构化 `tool_results`（不取
+          第一条、不互相覆盖），名字/调用 id/结果均保留。
+
         Args:
             turn: 对话轮次
 
@@ -1202,26 +1678,30 @@ class CompactionPolicy:
             字典格式的轮次数据
         """
         result = {"role": turn.role}
+        content_parts: list[str] = []
         text = turn.text
         if text:
-            result["content"] = text
-        if turn.reasoning_text:
-            result["reasoning_content"] = turn.reasoning_text
+            content_parts.append(text)
+        # 媒体留痕：媒体内容不进入摘要请求（base64 巨大），只记 [Attached] 标记
+        # （对齐 Kilo compaction 媒体剥离语义：media → [Attached <mime>: <path>]）
+        for p in turn.parts:
+            if p.media_base64 or p.media_url or (
+                    p.type == "media" and p.media_path):
+                content_parts.append(_summary_media_marker(p))
+        if content_parts:
+            result["content"] = "\n".join(content_parts)
         if turn.has_tool_calls:
             result["tool_calls"] = turn.tool_calls
-        # 媒体留痕：媒体内容不进入摘要请求（base64 巨大），只记 [Attached] 标记
-        # （对齐 Kilo compaction 媒体剥离语义：media → [Attached <mime>: <name>]）
-        for p in turn.parts:
-            if p.media_base64 or p.media_url:
-                mark = f"[Attached {p.mime_type or 'media'}: {os.path.basename(p.media_path) if p.media_path else 'inline'}]"
-                result["content"] = (result.get("content") or "") + f"\n{mark}"
-        # 工具结果
-        for p in turn.parts:
-            if p.type == "tool_result":
-                result["content"] = p.tool_result or ""
-                result["name"] = p.tool_name or ""
-                result["tool_call_id"] = p.tool_call_id or ""
-                break
+        tool_results = [
+            {
+                "id": p.tool_call_id or "",
+                "name": p.tool_name or "",
+                "content": p.tool_result or "",
+            }
+            for p in turn.parts if p.type == "tool_result"
+        ]
+        if tool_results:
+            result["tool_results"] = tool_results
         return result
 
     @property

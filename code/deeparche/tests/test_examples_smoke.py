@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import ast
 import os
 import py_compile
 import subprocess
@@ -30,8 +31,11 @@ from deeparche.tests._test_bootstrap import (  # noqa: E402
 )
 
 _EXAMPLES = code_dir / "deeparche" / "examples" / "dev"
+_README = code_dir / "deeparche" / "examples" / "README.md"
+_PLATFORM_DIR = _EXAMPLES / "platform"
 _SAFE = (
     "product/quickstart_headless.py",
+    "product/quickstart_harness.py",
     "product/quickstart_resume.py",
     "platform/quickstart_kernel.py",
     "platform/quickstart_core_kb.py",
@@ -107,6 +111,42 @@ def _run(rel: str, *, arg: str | None = None):
     return proc, cwd
 
 
+def _non_docstring_strings(tree: ast.AST):
+    """模块/类/函数 docstring 之外的字符串常量（实际代码路径规则）。"""
+    docstrings: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef,
+                             ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = getattr(node, "body", [])
+            if (body
+                    and isinstance(body[0], ast.Expr)
+                    and isinstance(body[0].value, ast.Constant)
+                    and isinstance(body[0].value.value, str)):
+                docstrings.add(id(body[0].value))
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                and id(node) not in docstrings):
+            yield node
+
+
+def _product_imports(tree: ast.AST):
+    """`deeparche.product` 的静态 import（含 from deeparche import product）。"""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if (alias.name == "deeparche.product"
+                        or alias.name.startswith("deeparche.product.")):
+                    yield node.lineno, alias.name
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if (module == "deeparche.product"
+                    or module.startswith("deeparche.product.")):
+                yield node.lineno, module
+            elif module == "deeparche" and any(
+                    alias.name == "product" for alias in node.names):
+                yield node.lineno, "deeparche.product"
+
+
 def test_py_compile_and_static_guard():
     """全部当前示例可编译；当前 py/toml 示例无退役 token。"""
     room = Path(scratch_path("examples_f23_compile_"))
@@ -132,6 +172,48 @@ def test_py_compile_and_static_guard():
         for token in _OLD_TOKENS:
             assert token not in text, f"{path} 残留退役 token：{token!r}"
     print(f"✅ F23：py_compile {n} 个示例；当前 examples 无退役 token")
+
+
+def test_readme_product_surface_guard():
+    """README 层地图必须公开 product.harness 与 quickstart_harness。"""
+    readme = _README.read_text(encoding="utf-8")
+    assert "product.harness" in readme, "README 未声明 product.harness 公共面"
+    assert "quickstart_harness.py" in readme, "README 未收录 quickstart_harness.py"
+    lines = readme.splitlines()
+    start = next((i for i, line in enumerate(lines)
+                  if line.lstrip().startswith("公共面 =")), None)
+    assert start is not None, "README 缺少“公共面 =”说明"
+    block: list[str] = []
+    for line in lines[start:]:
+        if not line.strip():
+            break
+        block.append(line)
+    surface = "\n".join(block)
+    assert "product.harness" in surface, (
+        "README 公共面说明仍只列 product + product.api，未含 product.harness")
+    assert "`deeparche.product` 与 `deeparche.product.api`" not in surface, (
+        "README 回退为“product + product.api”唯一公共面的旧措辞")
+    print("✅ F23：README 层地图含 product.harness/quickstart_harness")
+
+
+def test_platform_examples_static_guard():
+    """platform 组零约定：不 import product、不实际读写 .deeparche。"""
+    sources = sorted(_PLATFORM_DIR.glob("*.py"))
+    assert sources, "platform 示例为空"
+    for path in sources:
+        rel = path.relative_to(_EXAMPLES)
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        imports = list(_product_imports(tree))
+        assert not imports, f"{rel} 不得 import deeparche.product：{imports}"
+        for node in _non_docstring_strings(tree):
+            text = node.value
+            assert ".deeparche" not in text, (
+                f"{rel}:{node.lineno} 出现实际 .deeparche 路径"
+                f"（平台组零约定；生产提示可放注释/docstring）：{text!r}")
+            assert "deeparche.product" not in text, (
+                f"{rel}:{node.lineno} 出现动态 product import 字符串：{text!r}")
+    print(f"✅ F23：{len(sources)} 个 platform 示例无 product import / "
+          ".deeparche 实读写")
 
 
 def test_mock_safe_examples():
@@ -171,6 +253,8 @@ if __name__ == "__main__":
     setup_stdout()
     isolate_user_config()
     test_py_compile_and_static_guard()
+    test_readme_product_surface_guard()
+    test_platform_examples_static_guard()
     test_mock_safe_examples()
     test_real_config_examples_fail_without_config()
     print("examples 隔离 smoke 全部通过 ✅")

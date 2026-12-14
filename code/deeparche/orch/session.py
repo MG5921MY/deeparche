@@ -404,6 +404,29 @@ class SessionMeta:
     depth: int = 0
     #: 智能体/预设名（checkpoint.agent）。
     agent: str = ""
+    #: 对话分支来源（session.json `fork` 块；普通会话全空——不复用
+    #: subagent 的 parent/root 身份字段）。
+    fork_parent_session_id: str = ""
+    fork_root_session_id: str = ""
+    forked_from_event_id: str = ""
+    forked_at_seq: int = 0
+    fork_name: str = ""
+
+
+def _session_fork_from_index(idx: Any) -> dict[str, Any]:
+    """从 `session.json` 的 `fork` 块派生分支元数据（旧索引无块 = 普通会话）。"""
+    fork = idx.get("fork") if isinstance(idx, dict) else None
+    if not isinstance(fork, dict) or not fork:
+        return {"fork_parent_session_id": "", "fork_root_session_id": "",
+                "forked_from_event_id": "", "forked_at_seq": 0,
+                "fork_name": ""}
+    return {
+        "fork_parent_session_id": str(fork.get("parent_session_id") or ""),
+        "fork_root_session_id": str(fork.get("root_session_id") or ""),
+        "forked_from_event_id": str(fork.get("from_event_id") or ""),
+        "forked_at_seq": int(fork.get("from_seq") or 0),
+        "fork_name": str(fork.get("name") or ""),
+    }
 
 
 def _session_identity_from_index(idx: Any) -> dict[str, Any]:
@@ -464,7 +487,9 @@ class SessionStore(Protocol):
                    checkpoint: dict | None = None,
                    system_spec: dict | None = None,
                    message_count: int = 0,
-                   count_is_estimate: bool | None = None) -> None: ...
+                   count_is_estimate: bool | None = None,
+                   fork: dict | None = None,
+                   created_at: float | None = None) -> None: ...
     def update_checkpoint(self, session_id: str,
                           checkpoint: dict) -> bool: ...
     def list_sessions(self) -> list[SessionMeta]: ...
@@ -519,12 +544,21 @@ class SessionEntry:
     path: Path
 
 
-def _cost_from_events(cost_data: dict, events: list[dict]) -> dict:
+def _cost_from_events(cost_data: dict, events: list[dict], *,
+                      preserve_cache_on_empty: bool = True,
+                      include_keepalive: bool = True) -> dict:
     """从 turn 事件重建 cost_data（schema=2；旧 schema 不加载）。
 
     事件是成本事实；cost_data 只是缓存。顶层不再有 `turn_costs`：展示行由
     `structured.turn_costs` 派生。terminal tool_call 回合（max_turns/abort）
     也会进入成本（B5）。
+
+    `preserve_cache_on_empty=True`（默认）：无 terminal 事件时保留当前 schema
+    的缓存（resume/取消回合的恢复语义）；fork 的 event 前缀必须传 False——
+    空 prefix 不得携带父会话 total/per_turn/structured。
+    `include_keepalive=True`（默认）：保留 keepalive/last_ctx_input 会话级
+    状态；fork 的 event 前缀传 False——keepalive 无事件坐标，不能按
+    boundary 裁切，不得伪造前缀内的 keepalive。
     """
     from deeparche.core.types import Usage
     from deeparche.llm.pricing import (
@@ -567,22 +601,29 @@ def _cost_from_events(cost_data: dict, events: list[dict]) -> dict:
         total.add(usage)
         per_turn.append(usage.to_dict())
     report = SessionCostReport.from_events(events, owner="main")
+    empty_keepalive = {"usage": Usage().to_dict(), "cost": 0.0, "pings": 0}
+    keepalive = (old.get("keepalive")
+                 if cache_ok and include_keepalive else empty_keepalive)
+    last_ctx_input = (int(old.get("last_ctx_input", 0) or 0)
+                      if cache_ok and include_keepalive else 0)
     if not terminals:
         # 当前 schema 的索引若无 usage 事件（取消/手工 tracker）保留缓存；
         # 旧/未知 schema 仍不加载，只返回空 schema 2。
-        if cache_ok:
+        # fork event 前缀显式关闭缓存保留：空 prefix 必须是空成本。
+        if cache_ok and preserve_cache_on_empty:
             out = dict(old)
             out["schema"] = 2
             out.pop("turn_costs", None)
+            out["keepalive"] = keepalive
+            out["last_ctx_input"] = last_ctx_input
             out.setdefault("structured", report.to_dict())
             return out
         return {
             "schema": 2,
             "total": Usage().to_dict(),
             "per_turn": [],
-            "keepalive": {
-                "usage": Usage().to_dict(), "cost": 0.0, "pings": 0},
-            "last_ctx_input": 0,
+            "keepalive": keepalive,
+            "last_ctx_input": last_ctx_input,
             "last_call_usage": None,
             "pricing": pricing_cache,
             "structured": report.to_dict(),
@@ -593,10 +634,8 @@ def _cost_from_events(cost_data: dict, events: list[dict]) -> dict:
         "schema": 2,
         "total": total.to_dict(),
         "per_turn": per_turn,
-        "keepalive": (old.get("keepalive") if cache_ok else
-                      {"usage": Usage().to_dict(), "cost": 0.0, "pings": 0}),
-        "last_ctx_input": (int(old.get("last_ctx_input", 0) or 0)
-                           if cache_ok else 0),
+        "keepalive": keepalive,
+        "last_ctx_input": last_ctx_input,
         "last_call_usage": (last_call.to_dict() if last_call is not None
                             else None),
         "pricing": pricing_cache,
@@ -618,9 +657,36 @@ def _current_cost_data(cost_data: Any) -> dict:
     return out
 
 
-def rebuild_cost_data(cost_data: dict, events: list[dict]) -> dict:
-    """公开的事件投影缓存重建入口（供恢复/渠道查询；不读当前 pricing）。"""
-    return _cost_from_events(cost_data, events)
+def rebuild_cost_data(cost_data: dict, events: list[dict], *,
+                      preserve_cache_on_empty: bool = True,
+                      include_keepalive: bool = True) -> dict:
+    """公开的事件投影缓存重建入口（供恢复/渠道查询；不读当前 pricing）。
+
+    fork 的 event 前缀必须显式传
+    `preserve_cache_on_empty=False, include_keepalive=False`：
+    空/无 terminal 前缀返回空成本，且不复制父会话 keepalive。
+    """
+    return _cost_from_events(
+        cost_data, events,
+        preserve_cache_on_empty=preserve_cache_on_empty,
+        include_keepalive=include_keepalive)
+
+
+def _cost_from_archive(journal: Any, cost_data: dict | None, *,
+                       events: list[dict] | None = None) -> dict:
+    """旧会话缺 cost_data：从完整 EventArchive 重建（T5 2026-12-10）。
+
+    - 只读事件真源（不按窗口 usage_ledger 推断历史）；
+    - **完整会话会计**：revert/reset 只影响模型/展示视图，不抹除已经发生
+      的真实 API 花费（与 CostTracker 口径一致）；
+    - fork 是物理复制/前缀快照：新会话事件日志内的 prefix 事件属于当前
+      会话，成本按**全部**现有事件重建；`fork.from_seq` 只是 lineage 坐标，
+      不是成本归属边界（不得按它丢弃物理复制进来的 prefix）；
+    - 投影/读取失败向上抛（fail-visible，不静默归零）。
+    - `events` 已在内存时直接复用（避免 UNBOUNDED 恢复重复全量读取）。
+    """
+    raw = list(events) if events is not None else list(journal.iter_events())
+    return _cost_from_events(cost_data or {}, raw)
 
 
 def _sha256(path: Path) -> str:
@@ -878,18 +944,24 @@ class FileSessionStore:
                    checkpoint: dict | None = None,
                    system_spec: dict | None = None,
                    message_count: int = 0,
-                   count_is_estimate: bool | None = None) -> None:
+                   count_is_estimate: bool | None = None,
+                   fork: dict | None = None,
+                   created_at: float | None = None) -> None:
         """写 UI 索引；保存与 finalize 走同一 per-session RMW 锁。
 
         `count_is_estimate=None` 仅对**已存在当前索引**有效（保留旧 flag）；
         新建索引必须显式传 bool，未知计数不默认 False。
+        `fork=None` = 保留索引既有 fork 块（普通会话/旧索引为空）。
+        `created_at` 只对**新建索引**生效（fork 物理复制源 created_at；
+        既有索引仍保留原值——创建时间不可改）。
         """
         with self._index_lock_for(session_id):
             self._save_index_locked(
                 session_id, name=name, system_prompt=system_prompt,
                 cost_data=cost_data, checkpoint=checkpoint,
                 system_spec=system_spec, message_count=message_count,
-                count_is_estimate=count_is_estimate)
+                count_is_estimate=count_is_estimate, fork=fork,
+                created_at=created_at)
 
     def _write_index_payload(self, session_id: str, payload: dict) -> None:
         """原子写 session.json（save_index / update_checkpoint 共用）。"""
@@ -925,7 +997,9 @@ class FileSessionStore:
                            system_prompt: str, cost_data: dict | None,
                            checkpoint: dict | None, system_spec: dict | None,
                            message_count: int,
-                           count_is_estimate: bool | None) -> None:
+                           count_is_estimate: bool | None,
+                           fork: dict | None = None,
+                           created_at: float | None = None) -> None:
         old = self._read_current_index(session_id)
         if old is None and count_is_estimate is None:
             raise SessionIndexUnsupported(
@@ -934,7 +1008,8 @@ class FileSessionStore:
         if count_is_estimate is None:
             count_is_estimate = bool(old_meta["count_is_estimate"])
         now = time.time()
-        created = float(old_meta.get("created_at") or now)
+        created = float(old_meta.get("created_at")
+                        or (created_at if created_at is not None else now))
         # 名称未显式传入 ⇒ 保留索引既有名（自动标题/手动 /name 不被逐轮
         # save_index 清空）。
         _name = name or str(old_meta.get("name") or "")
@@ -943,6 +1018,9 @@ class FileSessionStore:
                        if checkpoint is None else checkpoint)
         _spec = ((old or {}).get("system_spec")
                  if system_spec is None else system_spec)
+        # fork=None ⇒ 保留既有分支元数据；{} = 明确普通会话。
+        _fork = ((old or {}).get("fork") or {}
+                 if fork is None else dict(fork or {}))
         payload = {
             "format": "session-index",
             "meta": {"session_id": session_id, "role": "default",
@@ -955,6 +1033,8 @@ class FileSessionStore:
             "cost_data": cost_data or {},
             "checkpoint": _checkpoint,
         }
+        if _fork:
+            payload["fork"] = _fork
         self._write_index_payload(session_id, payload)
 
     def recover_window(self, session_id: str) -> dict | None:
@@ -1581,16 +1661,23 @@ class FileSessionStore:
             name=str(im.get("name") or ""),
             count_is_estimate=estimate,
             **_session_identity_from_index(idx),
+            **_session_fork_from_index(idx),
         )
         compaction_payload = (data["compaction_ev"].get("payload") or {})
+        # T5（2026-12-10）：cost_data 缺失/invalid ⇒ 从完整 EventArchive 重建；
+        # 不做窗口 usage_ledger 推断，也不静默归零。
+        _cost_data = _current_cost_data(idx.get("cost_data"))
+        if not _cost_data:
+            _cost_data = _cost_from_archive(data["journal"], {})
         return {
             "meta": meta,
             "system_prompt": epoch_system or str(
                 idx.get("system_prompt") or ""),
             "system_spec": idx.get("system_spec"),
             "transcript": records,
-            "cost_data": _current_cost_data(idx.get("cost_data")),
+            "cost_data": _cost_data,
             "checkpoint": dict(idx.get("checkpoint") or {}),
+            "fork": dict(idx.get("fork") or {}),
             "events": events,
             "windowed": True,
             "branch": None,
@@ -1678,18 +1765,29 @@ class FileSessionStore:
             name=str(im.get("name") or ""),
             count_stale=bool(idx_count and idx_count != count),
             **_session_identity_from_index(idx),
+            **_session_fork_from_index(idx),
         )
         checkpoint = data.get("checkpoint")
         compaction_ev = data.get("compaction_ev") or {}
         compaction_payload = compaction_ev.get("payload") or {}
+        # T5：分支/窗口会话缺 cost_data ⇒ 从完整 archive（同 visible 语义）
+        # 重建；缓存存在时直接使用（不重算历史）。
+        _cost_data = _current_cost_data(idx.get("cost_data"))
+        if not _cost_data:
+            _journal = data.get("journal")
+            if _journal is None:
+                raise RuntimeError(
+                    "会话缺少 cost_data 且 EventArchive 不可用——无法重建成本")
+            _cost_data = _cost_from_archive(_journal, {})
         return {
             "meta": meta,
             "system_prompt": epoch_system or str(
                 idx.get("system_prompt") or ""),
             "system_spec": idx.get("system_spec"),
             "transcript": records,
-            "cost_data": _current_cost_data(idx.get("cost_data")),
+            "cost_data": _cost_data,
             "checkpoint": dict(idx.get("checkpoint") or {}),
+            "fork": dict(idx.get("fork") or {}),
             "events": evs,
             "windowed": bool(data.get("windowed")),
             "unbounded": False,
@@ -1751,13 +1849,17 @@ class FileSessionStore:
             message_count=count,
             name=str(im.get("name") or ""),
             count_stale=bool(idx_count and idx_count != count),
-            **_session_identity_from_index(idx))
+            **_session_identity_from_index(idx),
+            **_session_fork_from_index(idx))
+        _fork = idx.get("fork") if isinstance(idx, dict) else None
+        _fork = _fork if isinstance(_fork, dict) else {}
         return {"meta": meta, "system_prompt": system,
                 "system_spec": idx.get("system_spec"),
                 "transcript": records,
-                "cost_data": _cost_from_events(
-                    idx.get("cost_data") or {}, evs),
+                "cost_data": _cost_from_archive(
+                    journal, idx.get("cost_data") or {}, events=evs),
                 "checkpoint": cp,
+                "fork": dict(_fork),
                 "events": evs, "half_lines": int(half_lines),
                 "event_journal": True,
                 "windowed": False,
@@ -1811,6 +1913,7 @@ class FileSessionStore:
                 has_index = False
                 # S1：身份标签从 session.json 索引读取（不加载 events）。
                 identity: dict[str, Any] = {}
+                fork_meta: dict[str, Any] = {}
                 idx_path = d / "session.json"
                 if idx_path.is_file():
                     # 旧索引缺 flag = unsupported；不能让外层通用 except 静默降级。
@@ -1824,6 +1927,7 @@ class FileSessionStore:
                         idx_count = int(im.get("message_count") or 0)
                         estimate = bool(im.get("count_is_estimate", False))
                         identity = _session_identity_from_index(idx)
+                        fork_meta = _session_fork_from_index(idx)
                         has_index = True
                     except Exception:
                         estimate = True
@@ -1835,7 +1939,7 @@ class FileSessionStore:
                     session_id=d.name, role="default",
                     created_at=created, last_active=last,
                     message_count=count, name=name,
-                    count_is_estimate=estimate, **identity))
+                    count_is_estimate=estimate, **identity, **fork_meta))
             except SessionIndexUnsupported:
                 raise
             except Exception:

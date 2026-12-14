@@ -12,7 +12,7 @@
 用法（服务/批处理——无终端）：
 
     rt = ProductRuntime(work_dir=".", provider="deepseek")
-    result = rt.run("分析当前目录", on_confirm=lambda *a: "approve")
+    result = rt.run("分析当前目录", on_approval=lambda info: "approve")
     print(result.final_content, rt.cost_summary())
     for ev in rt.stream("继续"):          # 增量渲染（DisplayEvent 流）
         ...
@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any
 
 from deeparche.core.event_window import DEFAULT_PAGE_LIMIT
 from deeparche.product.api.display import (
+    ApprovalInfo,
     Attachment,
     AttachmentError,
     AttachConflict,
@@ -54,10 +55,19 @@ from deeparche.product.api.display import (
 from deeparche.product.orch.input_queue import (
     KIND_CONFIRM,
     KIND_USER_TEXT,
+    InputHandlers,
+    InputQueue,
 )
 
 if TYPE_CHECKING:  # 注解用（运行期经函数内导入——保持模块导入轻量）
     from deeparche.product.orch.config import SessionOverrides
+    from deeparche.product.orch.session_branch import (
+        BranchInfo,
+        ForkResult,
+        RevertPlan,
+        RevertResult,
+        UndoResult,
+    )
 
 #: `events_since` 是 API 批量语义（不是展示缓存/分页配置）——默认/上限为
 #: 明确常量，不读取 `[display]`。
@@ -67,6 +77,16 @@ EVENTS_SINCE_MAX_LIMIT = 2000
 __all__ = [
     "ProductRuntime", "EVENTS_SINCE_DEFAULT_LIMIT", "EVENTS_SINCE_MAX_LIMIT",
 ]
+
+
+def _branch_api_error(exc: BaseException) -> BaseException:
+    """分支领域错误 → 产品 API 稳定错误（target 错误原样透传）。"""
+    from deeparche.product.orch.session_branch import (
+        BranchSessionInactive,
+    )
+    if isinstance(exc, BranchSessionInactive):
+        return SessionNotOpen(str(exc))
+    return exc
 
 
 def _args_display(arguments: Any) -> str:
@@ -135,9 +155,11 @@ _ASSEMBLY_STATE_FIELDS = (
     "_active_model", "_active_agent", "_render_ctx", "assembly", "components",
     "session_mgr", "_messages", "_runtime", "_session_id_override",
     "last_content", "_closed", "_active_decider", "_subagent_mgr",
-    "_providers", "_cost_presets", "_provider", "_model",
-    "_pending_restore_plan", "work_dir",
+    "_session_decider",
+    "_providers", "_cost_presets", "_pricing_source", "_provider", "_model",
+    "_pending_restore_plan", "_restore_info", "work_dir",
     "_display_page_size", "_display_page_cache_pages", "_command_visibility",
+    "_input_history", "_branch_plans",
 )
 
 #: 重装配生命周期报告顺序（P2-2；`rebuilt` 只列实际执行的项）。
@@ -147,6 +169,11 @@ _ASSEMBLY_REBUILT_ORDER = (
 )
 
 _MISSING = object()
+
+#: 子代理运行状态提示节流（旧 CLI `runner.tick` 每 10s `⟳ 子代理运行中`）。
+#: R5b（2026-12-09）：只在既有审批 tick 内调用（同一 0.1s 轮询——不新增
+#: tick/扫描源），输出经交互面注入的 `notice` 即时通道（服务面静默）。
+_SUBAGENT_STATUS_INTERVAL_S = 10.0
 
 
 def _snapshot_assembly_state(runtime: Any) -> dict[str, Any]:
@@ -232,6 +259,27 @@ def _discard_new_assembly(result: Any) -> None:
             pass
 
 
+def live_thinking_state(components: Any) -> tuple[bool, str] | None:
+    """live adapter thinking 投影（F0/PLAN-000422 T1 单一真源）。
+
+    `/thinking` 的写入点是 `components.adapter`（与 `llm.adapter` 同一实例，
+    见 `orch/providers.rebuild_llm`）——命令上下文、startup、restore_info
+    都从这里派生，不重算模型配置、不另存状态。
+
+    Returns:
+        `(enabled, effort)`；`None` = adapter/thinking 不可用（未装配或测试
+        替身）——调用方回退 args。
+    """
+    adapter = getattr(getattr(components, "llm", None), "adapter", None)
+    if adapter is None:
+        adapter = getattr(components, "adapter", None)
+    cfg = getattr(adapter, "thinking", None)
+    if cfg is None:
+        return None
+    return (bool(getattr(cfg, "enabled", True)),
+            str(getattr(cfg, "effort", "") or ""))
+
+
 class WorkspaceAssembler:
     def __init__(self, manager):
         self._manager = manager
@@ -301,6 +349,16 @@ class WorkspaceAssembler:
             # 会话级配置（唯一解析入口——2026-09-13 配置加载语义重设计：
             # 服务面消费配置 + 显式覆盖；展示层不再拍平/注入默认值）
             session_defaults = resolve_session_config(toml_config)
+            # 输入历史 API（workspace-scoped；路径/读写/上限/原子性单源在
+            # product/orch/input_history；重装配按新 work_dir/配置重建）。
+            from deeparche.product.api.input_history import InputHistoryAPI
+            input_history = InputHistoryAPI(
+                work_dir,
+                max_entries=session_defaults.display_input_history_max,
+                max_bytes=session_defaults.display_input_history_max_bytes,
+                lock_timeout=(
+                    session_defaults.display_input_history_lock_timeout),
+            )
 
             # 活动供应商解析（2026-09-16 U1——单源 resolve_active_provider：
             # 与 CLI 同一实现；服务面差异仅"缺省链含 session_defaults.agent_provider"
@@ -322,9 +380,9 @@ class WorkspaceAssembler:
             media_exts = resolve_media_exts(toml_config.get("tools"))
             tools_cfg = toml_config.get("tools", {})
 
-            # P0-1（REFACTOR-001）：不得在此重置 `on_confirm`——它是 Display/
-            # 宿主的活绑定（Display.start 注入 `_ask_tool_confirm`），由 Display.stop
-            # 负责恢复 `_prev_on_confirm`。装配只消费 `self.on_confirm`（如 run）。
+            # P0-1（REFACTOR-001）：不得在此重置 `on_approval`——它是 Display/
+            # 宿主的活绑定（Display.start 注入审批回调），由 Display.stop
+            # 负责恢复旧绑定。装配只消费 `self.on_approval`（如 run）。
             # [hooks] paths 接线（0.6.1 修复——此前仅 CLI 消费；显式 hooks 参数优先）
             hooks = self._ctor["hooks"]
             if hooks is None:
@@ -600,6 +658,12 @@ class WorkspaceAssembler:
             self._closed = False
             # 当前回合审批回调（事件签名——子代理审批 tick 复用；见下）
             self._active_decider: Callable[[Any], str] | None = None
+            # R5（2026-12-09）：**会话级**审批回调（tick 的唯一真源）——
+            # 回合结束 `_active_decider` 清空后，子代理待批仍须可推进
+            # （旧 CLI `runner.tick` live `loop.resolve_confirm` 同语义）。
+            # 由 `_make_decider` 在每次入队回合决策时写回（展示层注入）；
+            # `on_approval` 构造默认参与兜底（无回合回调时的 session 级来源）。
+            self._session_decider: Callable[[Any], str] | None = None
             # 子代理管理器引用（装配结果字段——tick 收集待决审批用）
             self._subagent_mgr = getattr(result, "subagent_mgr", None)
             # 产品语义恢复（2026-09-14）：开关 + 恢复计划所需引用（providers/
@@ -607,11 +671,15 @@ class WorkspaceAssembler:
             self._providers = providers
             self._toml_config = toml_config
             self._cost_presets = cost_presets
+            self._pricing_source = str(_resolved.pricing_source or "")
             # 活动供应商 id（U1 2026-09-16：经单源解析结果的 spec.id——原 pid 局部
             # 变量随内联解析一并移除）
             self._provider = spec.id
             self._model = model_name
             self._pending_restore_plan: Any = None
+            #: 最近一次 **resume** 的配置恢复结果（只读投影给 harness
+            #: `session.restore_info`；open/新会话保持 None = source "none"）。
+            self._restore_info: dict[str, Any] | None = None
             self.hooks = hooks
             self.skill_manager = skill_manager
             self.presets = presets
@@ -636,6 +704,8 @@ class WorkspaceAssembler:
             # 命令展示可见性（产品展示投影；只影响 Snapshot/history_page 的
             # 面向用户记录，不改 EventLog/DisplayProjector/模型上下文）。
             self._command_visibility = session_defaults.command_visibility
+            # 输入历史（不进入 EventLog/session/模型上下文；仅 workspace 文件）
+            self._input_history = input_history
             self._active_provider = spec.id
             self._active_model = model_name
             self._active_agent = active_agent
@@ -650,7 +720,7 @@ class WorkspaceAssembler:
                     if name in rebuilt_set
                 ],
                 "not_rebuilt": not_rebuilt,
-                "preserved": [{"item": "on_confirm", "state": "live"}],
+                "preserved": [{"item": "on_approval", "state": "live"}],
             }
         except BaseException:
             _discard_new_assembly(result)
@@ -701,6 +771,9 @@ class WorkspaceAssembler:
         - `ToolDef.scope = "channel:<name>"` 语义保持不变（仅作用域标记）；
         - 引用计数按 **ProductRuntime 作用域**：跨 `ChannelLauncher` 实例
           （controller/observer 各自 launcher）重复 install 也只增计数；
+        - `tools_config=None` 默认使用本 runtime 已加载的根 `[tools]`
+          （与产品/用户/agent pack 同一 scoped 契约，不读取第二份 TOML）；
+          显式 dict（含 `{}`）完全接管，不合并根 `[tools]`；
         - 失败不上半成品：加载失败直接抛出（plan 原子回退）。
         """
         name = str(channel_name or "").strip()
@@ -713,6 +786,10 @@ class WorkspaceAssembler:
         root = Path(tool_root)
         if not root.is_dir():
             raise ValueError(f"渠道 {name!r} tools 目录不存在: {root}")
+        if tools_config is None:
+            # DEC-000132/000133：渠道工具默认配置源 = 本 runtime 已加载的
+            # 根 [tools] 快照；显式 dict（含 {}）完全接管、不合并。
+            tools_config = dict(getattr(self, "_tools_cfg", None) or {})
         from deeparche.product.tools.namespace import PackageCatalog
         record = {
             "names": [], "root": str(root), "refs": 1,
@@ -783,7 +860,8 @@ class WorkspaceAssembler:
             record["catalog"] = catalog
         # 渠道 scope 的 effective 策略 = 全局策略 + 渠道自身 [tools.policy]；
         # 不把渠道 unit 放进全局 catalog。
-        # 渠道 config 不是根 `[tools]` 表：只读取其 `policy` 子表，未知渠道键
+        # 渠道 config：默认 = 本 runtime 根 [tools] 快照（policy 与全局同源，
+        # merge 幂等）；显式渠道 config 只读取其 `policy` 子表，未知渠道键
         # 交给渠道/工具 pack handler（不按 [tools] owned 顶层校验）。
         channel_cfg = record.get("config")
         if channel_cfg is not None and not isinstance(channel_cfg, dict):
@@ -957,6 +1035,19 @@ class WorkspaceAssembler:
         # 即使最后一个 channel 已卸载也要重建，否则旧视图会残留 channel 名。
         self._rebuild_tool_view_from_master(
             registry=registry, components=components, assembly=assembly)
+
+    # ---------------------------------------------------------- 输入历史（API）
+    def input_history(self, *, limit: int | None = None) -> list[str]:
+        """读取当前工作区输入历史（最近 `limit` 条；不进入模型上下文）。"""
+        return self._input_history.input_history(limit=limit)
+
+    def record_input_history(self, text: str) -> None:
+        """记录一条输入历史（空输入忽略；不写 EventLog/session）。"""
+        self._input_history.record_input_history(text)
+
+    def clear_input_history(self) -> None:
+        """清空当前工作区输入历史。"""
+        self._input_history.clear_input_history()
 
     def config_source(self) -> dict[str, str | None]:
         """当前配置来源（只读；返回渠道安全的结构化 DTO）。
@@ -1347,7 +1438,10 @@ class WorkspaceAssembler:
         )
         records = filter_display_records(
             page.records, getattr(self, "_command_visibility", None))
-        state = {"transcript": [r.to_dict() for r in records]}
+        state = {
+            "transcript": [r.to_dict() for r in records],
+            "tool_timings": [dict(t) for t in page.tool_timings],
+        }
         return Snapshot(
             session_ref=session_ref,
             cursor=int(page.end_seq),
@@ -1443,6 +1537,7 @@ class WorkspaceAssembler:
                 after_cursor=None,
                 has_more=False,
                 records=[],
+                tool_timings=[],
                 view_epoch=window.base.view_epoch,
             )
         from deeparche.product.orch.transcript_view import (
@@ -1456,6 +1551,7 @@ class WorkspaceAssembler:
             has_more=bool(page.has_more),
             records=[r.to_dict() for r in filter_display_records(
                 page.records, getattr(self, "_command_visibility", None))],
+            tool_timings=[dict(t) for t in page.tool_timings],
             view_epoch=int(page.view_epoch),
         )
 
@@ -1659,10 +1755,11 @@ class WorkspaceAssembler:
 
         result = _seq(target=target, rebuild=_rebuild, current=self.work_dir)
         # P2-3（2026-11-12）：切换工作区 = 新会话——旧会话的待消费输入不得
-        # 跨 workspace 执行。只清 pending，保留 in_flight（正在执行的 /cd
-        # 本身）；幂等 noop 没有换会话，pending 仍然有效，不清。
+        # 跨 workspace 执行。PLAN-000417 T1：统一走会话队列所有权切换
+        # （旧队列 close 只丢 pending；in_flight 的 /cd 由执行层完成）；
+        # 幂等 noop 没有换会话，pending 仍有效。
         if result.get("ok") and not result.get("noop"):
-            self.input_queue.clear_pending()
+            self._sync_input_queue_owner()
             result["queue"] = "cleared"
         else:
             result["queue"] = "preserved"
@@ -1851,7 +1948,7 @@ class WorkspaceAssembler:
                     or getattr(ctx, "approval_port", None))
 
     def _make_decider(self, cb: Callable[..., str] | None) -> Callable[[Any], str]:
-        """审批回调适配：5 参门面签名 → 事件签名（非法值/异常 → deny）。
+        """审批回调适配：单参 `ApprovalInfo` 门面 → 事件签名（非法值/异常 → deny）。
 
         2026-09-14（审计补齐——服务面审批审计）：每次决策落审计——
         含"无回调自动拒绝"（approver="policy"）与"回调异常/非法值拒绝"
@@ -1863,6 +1960,9 @@ class WorkspaceAssembler:
         = Python repr 单引号——WebUI/飞书确认卡直接展示，观感/可复制性差）。
         2026-11-08（OUT-000159）：有 ApprovalPort 时 terminal 是业务 audit
         owner；API callback 只决策、不重复落审。
+        2026-12-09（DEC-000126 D2）：五参门面一步替换为
+        `on_approval(info: ApprovalInfo)`——身份随信息对象直达回调，
+        不再依赖展示字符串反查或线程局部透传。
         """
         from deeparche.product.orch.approval_pending import audit_decision
         owned_by_port = self._approval_owned_by_port()
@@ -1881,14 +1981,40 @@ class WorkspaceAssembler:
             return lambda event: _audit(event, "deny", "policy")
 
         def _decide(event: Any) -> str:
+            # DEC-000126 D2：身份随 `ApprovalInfo` 直达回调（与 confirm_request
+            # 事件同一 ticket）；展示字段只是展示，不反向解析。
+            from deeparche.product.orch.approval_identity import take_source
+            tool_name = getattr(event, "tool_name", "") or ""
+            tool_arguments = getattr(event, "tool_arguments", "")
+            risk_line_text = ""
             try:
-                decision = cb(
-                    getattr(event, "tool_name", "") or "",
-                    _args_display(getattr(event, "tool_arguments", "")),
-                    getattr(event, "risk", "") or "",
-                    getattr(event, "reason", "") or "",
-                    getattr(event, "model_reason", "") or "",
-                )
+                from deeparche.product.orch.tool_risk import risk_line
+                _tools = getattr(self, "tools", None)
+                risk_line_text = risk_line(
+                    _tools.get(tool_name) if _tools is not None else None)
+            except Exception:                            # noqa: BLE001
+                risk_line_text = ""
+            model_reason = ""
+            if isinstance(tool_arguments, dict):
+                _mr = str(tool_arguments.get("reason", "") or "").strip()
+                model_reason = (_mr[:80] + "...") if len(_mr) > 80 else _mr
+            info = ApprovalInfo(
+                request_id=str(getattr(event, "request_id", "") or ""),
+                session_id=str(
+                    getattr(self, "session_id", "")
+                    or getattr(event, "session_id", "") or ""),
+                call_id=str(getattr(event, "tool_call_id", "") or ""),
+                args_hash=str(getattr(event, "args_hash", "") or ""),
+                source=take_source(),
+                tool_name=tool_name,
+                args_display=_args_display(tool_arguments),
+                risk_line=risk_line_text,
+                model_reason=model_reason,
+                system_reason=str(getattr(event, "reason", "") or ""),
+                status="requested",
+            )
+            try:
+                decision = cb(info)
                 if decision not in ("approve", "deny", "remember"):
                     return _audit(event, "deny", "error")
                 return _audit(event, decision, "api")
@@ -1942,7 +2068,7 @@ class SessionRuntime:
         return getattr(self.assembly, "master_tools", None) or self.tools
 
     def run(self, task: str, *,
-            on_confirm: Callable[..., str] | None = None,
+            on_approval: Callable[[ApprovalInfo], str] | None = None,
             on_event: Callable[[Any], None] | None = None,
             emit: Callable[[str, str], None] | None = None) -> Any:
         """执行一个完整回合（同步）——返回 TurnResult（含 final_content）。
@@ -1953,7 +2079,7 @@ class SessionRuntime:
         """
         r = self.input_queue.enqueue(
             KIND_USER_TEXT,
-            {"task": task, "on_confirm": on_confirm,
+            {"task": task, "on_approval": on_approval,
              "on_event": on_event, "emit": emit},
             source="api")
         if not r.accepted:
@@ -1966,7 +2092,8 @@ class SessionRuntime:
                                               drain=self.auto_continue)
 
     def stream(self, task: str, *,
-               on_confirm: Callable[..., str] | None = None) -> Iterator[Any]:
+               on_approval: Callable[[ApprovalInfo], str] | None = None
+               ) -> Iterator[Any]:
         """执行一个完整回合（流式）——产出 api DisplayEvent 事件流。
 
         回合在后台线程驱动（run_turn 同步链），事件经队列转发——调用方
@@ -1979,7 +2106,7 @@ class SessionRuntime:
         # 内经 process_until 消费自己那条——事件流机制不变）
         _r = self.input_queue.enqueue(
             KIND_USER_TEXT,
-            {"task": task, "on_confirm": on_confirm, "on_event": q.put},
+            {"task": task, "on_approval": on_approval, "on_event": q.put},
             source="api")
         if not _r.accepted:
             raise RuntimeError(f"输入未被受理：{_r.error}")
@@ -2024,8 +2151,27 @@ class SessionRuntime:
         展示层键）由 payload 透传；平台/服务层只做透传与合并（零约定）。
         0.26.1：`user_ts`（入队时刻）透传——用户消息 ts 单源（队列打点）。
         """
+        # R4（2026-12-08）：交互来源标记（`turn.stream(source=...)` 透传）——
+        # `cli` = 用户新输入；`continuation` = 续跑驱动的回合；`task` =
+        # `--task` 单任务（非 REPL 输入）；缺省（api/run）= 程序化面。
+        # R4c（2026-12-09）：B7 用户活动通知由**交互面在读取输入后、分发前**
+        # 统一发出一次（旧 CLI `repl.py:394` 同位置）；运行时不再按 source
+        # 重复通知——否则 CLI 回合会双通知（来源两次暂停/两行提示）。
+        _origin = str(payload.get("source") or "")
+        _emit_origin = payload.get("emit")
+        # R4b（2026-12-08）：即时展示通道——节奏提示（`⏱ …`）必须在
+        # interval 睡眠**之前**可见；`emit` 是回合边界行（CLI 收尾才打印）。
+        _notice_origin = payload.get("notice")
+        if not callable(_notice_origin):
+            _notice_origin = _emit_origin
+        # R5b（2026-12-09）：子代理运行状态提示复用同一即时通道——只接受
+        # 显式 `notice`（`emit` 是回合边界收集器，不能承载等待中的进度行）；
+        # 之后由既有 `_tick_subagent_approvals` 节流调用（不新增扫描源）。
+        _status_notice = payload.get("notice")
+        if callable(_status_notice):
+            self._status_notice = _status_notice
         result = self._run_turn(payload["task"],
-                                on_confirm=payload.get("on_confirm"),
+                                on_approval=payload.get("on_approval"),
                                 on_event=payload.get("on_event"),
                                 emit=payload.get("emit"),
                                 media_parts=payload.get("media_parts"),
@@ -2039,26 +2185,13 @@ class SessionRuntime:
         # 展示经**既有 emit 通道**（CLIENT 文本面——与回合内输出同一条路）。
         _emit = payload.get("emit")
         try:
-            from deeparche.product.orch.turn_boundary import flush_turn_boundary
-            _lines = flush_turn_boundary(
-                background_runner=getattr(self.assembly, "background_runner", None),
-                context=self.components.context, messages_log=self._messages,
-                components=self.components, work_dir=self.work_dir,
-                subagent_mgr=self._subagent_mgr,
-                # D2（2026-10-16）：注入文案表（能力变更通知 `skills_updated` /
-                # `mcp_updated` + 热重载行）——从装配产物取（真源唯一；
-                # 服务面**不自己读 toml**：原始全局节 ≠ 并层结果）
-                inject_messages=getattr(self.components, "inject_messages", None))
+            _lines = self.flush_boundary()
             if _lines and callable(_emit):
                 # 结构化行 `(kind, text)`：`apply` = 机制提示（热重载已应用），
                 # 其余 = 用户可见文本（后台结果 / 能力变更）——两者都经既有 emit
                 # 通道推给客户端（level 统一 "info"；细分交由展示层按 kind 决定）
                 for _kind, _line in _lines:
                     _emit(_line, "info")
-            # 边界注入的 notice 事件 → 派生展示缓存（单一写者=事件）。
-            from deeparche.product.orch.transcript_view import (
-                refresh_messages_log)
-            refresh_messages_log(self.components.context, self._messages)
         except Exception as exc:     # noqa: BLE001 —— 刷新失败不改变回合结果
             warnings.warn(f"[runtime] 回合边界刷新失败: {exc}", RuntimeWarning)
         # 回合结束的 goal 生命周期已在装配层 `components.after_turn` 内执行
@@ -2076,6 +2209,12 @@ class SessionRuntime:
         # 节奏：服务面**无** `interval_s` 等待（`interval_wait=False`）——间隔是
         # **交互面**语义（给用户反应时间 + 可 Ctrl+C 中断）；程序化面在回合处理
         # 内 sleep 只会拖长调用方等待，节奏由调用方/队列自身决定。
+        # R4c（2026-12-09）：`task`（`--task` 单任务）不是交互输入，也不得
+        # 生成续跑条目——旧 CLI task 路径直接 `run_turn` 后就退出（无
+        # `next_turn_input`/interval/入队）；否则 pending 会被后续 REPL
+        # `_maybe_continue` 消费成非预期回合。
+        if _origin == "task":
+            return result
         try:
             from deeparche.product.orch import continuation as _cont
 
@@ -2088,11 +2227,16 @@ class SessionRuntime:
             _nxt = _cont.next_turn_input(
                 work_dir=self.work_dir, context=self.components.context,
                 session_id=self.session_id, cost_total=_cost,
-                interval_wait=False,     # 服务面：**下一次驱动**本身就是间隔
+                # 服务面**无** interval 等待（下一次驱动本身就是间隔）；交互
+                # 来源（cli / continuation 回合）恢复旧 CLI 节奏：⏱ 提示 +
+                # interval_s 睡眠（R4 2026-12-08——由来源自持 interval_s）。
+                interval_wait=_origin in ("cli", "continuation"),
                 # D2（2026-10-16）：注入文案表（续跑段 `goal_inject`）从装配产物取
                 inject_messages=getattr(self.components, "inject_messages", None),
-                on_notice=(lambda line: _emit(line, "info"))
-                if callable(_emit) else None)
+                # R4b：节奏提示走即时通道（区间睡眠之前可见）；续跑正文
+                # （注入文案）不是必须立即展示的内容，仍走回合边界 emit。
+                on_notice=(lambda line: _notice_origin(line, "info"))
+                if callable(_notice_origin) else None)
             if _nxt:
                 self.input_queue.enqueue(KIND_USER_TEXT, {"task": _nxt},
                                          source="continuation")
@@ -2100,15 +2244,64 @@ class SessionRuntime:
             warnings.warn(f"[runtime] 回合间续跑失败: {exc}", RuntimeWarning)
         return result
 
+    def notify_user_activity(self, *, reason: str = "") -> list[str]:
+        """告知续跑来源"用户有新输入/命令"（B7）——委托 continuation 单源。
+
+        Returns:
+            展示行（来源自持文案；通常 0/1 行）。空表 = 无来源接管/已暂停。
+        """
+        try:
+            _cost = float(getattr(
+                self.components.cost_tracker, "total_cost", None))
+        except (TypeError, ValueError):
+            _cost = None
+        from deeparche.product.orch import continuation as _cont
+        return list(_cont.notify_user_activity(
+            work_dir=self.work_dir, context=self.components.context,
+            session_id=self.session_id, cost_total=_cost,
+            reason=reason or "检测到用户新输入/命令"))
+
+    def flush_boundary(self) -> list[tuple[str, str]]:
+        """空闲/回合边界 drain（幂等——无待收内容即空表）。
+
+        单源委托 `flush_turn_boundary`（后台结果 / 能力变更 / 热重载）——
+        交互面在**下一提示前**调用（旧 CLI `_drain_background_events`），
+        也由回合内 `_queue_user_text` 回合收口调用（既有语义）。
+        """
+        from deeparche.product.orch.turn_boundary import flush_turn_boundary
+        lines = flush_turn_boundary(
+            background_runner=getattr(self.assembly, "background_runner", None),
+            context=self.components.context, messages_log=self._messages,
+            components=self.components, work_dir=self.work_dir,
+            subagent_mgr=self._subagent_mgr,
+            # D2（2026-10-16）：注入文案表（能力变更通知 `skills_updated` /
+            # `mcp_updated` + 热重载行）——从装配产物取（真源唯一；
+            # 服务面**不自己读 toml**：原始全局节 ≠ 并层结果）
+            inject_messages=getattr(self.components, "inject_messages", None))
+        if lines:
+            # 边界注入的 notice 事件 → 派生展示缓存（单一写者=事件）。
+            from deeparche.product.orch.transcript_view import (
+                refresh_messages_log)
+            refresh_messages_log(self.components.context, self._messages)
+        return list(lines)
+
     def cancel(self) -> None:
         """取消当前回合/后台任务（批4——与 CLI Ctrl+C 同一回路：loop.cancel）。
 
         幂等；无回合在途时无操作（异常吞没——取消路径不阻断调用方）。
+        R4（2026-12-08）：级联取消子代理（旧 CLI Ctrl+C 语义）——主回合
+        取消后不得留下自行运行/等待审批的子代理。
         """
         try:
             self.loop.cancel()
         except Exception:
             pass
+        _mgr = getattr(self, "_subagent_mgr", None)
+        if _mgr is not None:
+            try:
+                _mgr.cancel_all_subagents()
+            except Exception:
+                pass
 
     def submit(self, attachment_id: str, kind: str,
                payload: dict | None = None, *, source: str = "api"):
@@ -2122,7 +2315,7 @@ class SessionRuntime:
         return self.input_queue.enqueue(kind, payload, source=source)
 
     def _run_turn(self, task: str,
-                  on_confirm: Callable[..., str] | None = None,
+                  on_approval: Callable[[ApprovalInfo], str] | None = None,
                   on_event: Callable[[Any], None] | None = None,
                   emit: Callable[[str, str], None] | None = None,
                   *,
@@ -2131,7 +2324,21 @@ class SessionRuntime:
                   user_extra: dict | None = None) -> Any:
         """经 SessionRuntime 单源驱动回合（与无头路径同一入口）。"""
         rt = self._ensure_runtime()
-        cb = on_confirm if on_confirm is not None else self.on_confirm
+        # PLAN-000418 T1：新会话（延迟物化）的**首次用户输入**——在既有
+        # 回合落盘路径（persist_turn/save_index）之前把 active 配置写进
+        # 内存 checkpoint；无输入时不会走到这里（不改变落盘时机）。
+        _ctx = getattr(self.components, "context", None)
+        if _ctx is not None and getattr(_ctx, "event_journal", None) is None:
+            from deeparche.product.orch.model_state import snapshot_active_config
+            snapshot_active_config(
+                getattr(self.components.session, "checkpoint", None),
+                provider=str(getattr(self, "_active_provider", "")
+                             or getattr(self, "_provider", "") or ""),
+                model=str(getattr(self, "_active_model", "")
+                          or getattr(self, "_model", "") or ""),
+                agent=str(getattr(self, "_active_agent", "") or ""))
+        cb = (on_approval if on_approval is not None
+              else self.on_approval)
         _decider = self._make_decider(cb)
 
         # 批4：确认回复经队列（控制消息即时派发——既有 decider 原样执行；
@@ -2145,6 +2352,9 @@ class SessionRuntime:
             return r.result or "deny"
 
         self._active_decider = decider  # 子代理审批 tick 同源复用（本回合）
+        # R5：session 级回调与回合回调**同源**（同一 `_decider` 包装）；
+        # 回合结束后不清空——子代理待批在回合间仍需同一决策方推进。
+        self._session_decider = decider
         try:
             result = rt.run(task, on_confirm=decider,
                             on_event=on_event, emit=emit,
@@ -2165,10 +2375,29 @@ class SessionRuntime:
         if (ctx_generation is not None
                 and ctx_generation != self._generation):
             return
+        # 展示开关回写（2026-12-08 R4）：命令上下文是可变状态真源；
+        # `/cost-display` `/verbose` 修改后必须跨命令持久（每次 execute 新建
+        # 上下文），否则开关下一次命令即失效。CLI 经 CommandOutcome 读取
+        # 本状态做打印门控；服务面保持一致语义。
+        if hasattr(ctx, "cost_display"):
+            self._cost_display = bool(ctx.cost_display)
+        if hasattr(ctx, "verbose"):
+            self._verbose = bool(ctx.verbose)
+            _args_obj = getattr(self, "args", None)
+            if _args_obj is not None and hasattr(_args_obj, "verbose"):
+                _args_obj.verbose = self._verbose
         if getattr(ctx, "messages_log", None) is not None:
             self._messages = ctx.messages_log
         if getattr(ctx, "current_session_id", None):
             self._session_id_override = ctx.current_session_id
+        # 恢复结果只属于被 resume 的那个会话；命令切走会话（/new、/sessions
+        # resume 到别的 id）后不得继续暴露旧会话的 restore 状态。
+        _info = getattr(self, "_restore_info", None)
+        if (isinstance(_info, dict)
+                and getattr(ctx, "current_session_id", None)
+                and str(ctx.current_session_id)
+                != str(_info.get("session_id") or "")):
+            self._restore_info = None
         # H1 2026-09-25：渲染上下文 live 事实同步（/provider /model /agent）
         if getattr(ctx, "provider", None):
             self._active_provider = ctx.provider
@@ -2176,6 +2405,46 @@ class SessionRuntime:
             self._active_model = ctx.model
         if getattr(ctx, "start_preset", None) is not None:
             self._active_agent = str(getattr(ctx.start_preset, "name", "") or "")
+            # PLAN-000419：`/agent` 成功后的新预设必须回写装配投影——下一次
+            # `/model` `/provider` 的 command_context 从 assembly 读 start_preset/
+            # agent_prompt_text；不回写会用回启动默认并重置 _active_agent。
+            self.assembly.start_preset = ctx.start_preset
+            _prompt_text = getattr(ctx, "agent_prompt_text", "")
+            if _prompt_text:
+                self.assembly.agent_prompt_text = _prompt_text
+        # F0（PLAN-000422 T1）：thinking 投影镜像——live adapter.thinking 是
+        # `/thinking` 的写入点，args 只作 startup/restore fallback 的镜像。
+        # 此前回写门控在 `_restore_info` dict 分支内 ⇒ 新会话（None）永远
+        # 停在启动默认；现移出，并在 adapter 不可用（测试替身/未装配）时
+        # 采用本命令已解析的 ctx 值——非配置命令两者都为空，不覆盖现有值。
+        _live = live_thinking_state(getattr(self, "components", None))
+        _thinking: bool | None = None
+        _effort = ""
+        if _live is not None:
+            _thinking, _effort = _live
+        elif getattr(ctx, "thinking_effort", None):
+            _thinking = bool(getattr(ctx, "thinking", True))
+            _effort = str(ctx.thinking_effort)
+        _args_obj = getattr(self, "args", None)
+        if _args_obj is not None:
+            if _thinking is not None and hasattr(_args_obj, "thinking"):
+                _args_obj.thinking = bool(_thinking)
+            # 非 /thinking 命令不得把已有 effort 覆盖为 None。
+            if _effort and hasattr(_args_obj, "thinking_effort"):
+                _args_obj.thinking_effort = str(_effort)
+        # R1（REVIEW-000688）：同会话配置切换（/provider /model /agent
+        # /thinking）后，restore_info.active_* 必须跟随当前运行时；saved/
+        # source/restored/fallback_reason 保持恢复来源语义，不因切配置改写。
+        _info = getattr(self, "_restore_info", None)
+        if isinstance(_info, dict):
+            _info["active_provider"] = str(
+                getattr(self, "_active_provider", "") or "")
+            _info["active_model"] = str(
+                getattr(self, "_active_model", "") or "")
+            _info["active_agent"] = str(
+                getattr(self, "_active_agent", "") or "")
+            if _effort:
+                _info["active_effort"] = str(_effort)
         if getattr(ctx, "loop", None) is not None:
             self.components.loop = ctx.loop
         if getattr(ctx, "context", None) is not None:
@@ -2211,25 +2480,248 @@ class SessionRuntime:
         if getattr(self, "_channel_tools", None):
             self._reapply_channel_tools_view()
 
+    # ----------------------------------------------- 会话时间线分支（API）
+    def _branch_context(self) -> Any:
+        ctx = self.command_context()
+        ctx._runtime_generation = int(self._generation)
+        return ctx
+
+    def _ensure_branch_idle(self) -> None:
+        """fork/revert plan/commit/undo 的并发闸门（流式/排队/待批拒绝）。"""
+        from deeparche.orch.session_lock import SessionBusy
+
+        in_flight = getattr(self.input_queue, "in_flight", None)
+        if in_flight is not None:
+            raise SessionBusy(str(self.session_id), None)
+        pending = getattr(self.input_queue, "list_pending", None)
+        if callable(pending) and list(pending() or []):
+            raise SessionBusy(str(self.session_id), None)
+        service = self._local_approval_service()
+        pending = getattr(service, "list_pending", None)
+        if callable(pending):
+            try:
+                if list(pending() or []):
+                    raise SessionBusy(str(self.session_id), None)
+            except SessionBusy:
+                raise
+            except Exception:                             # noqa: BLE001
+                pass
+
+    def fork_session(self, attachment_id: str, *,
+                     event_id: str | None = None) -> ForkResult:
+        """API：从当前时间线分叉（只复制对话；无文件/after/include-target）。
+
+        `event_id` 必须是可见 user turn start（目标 user event 不进入新分支）；
+        assistant/tool/control 一律拒绝（`target_not_user_turn`）。
+        成功后旧 attachment/generation 失效，返回新 controller attachment。
+        """
+        from deeparche.product.orch.session_branch import (
+            SessionBranchService,
+        )
+
+        self._require_attachment(attachment_id, write=True)
+        self._ensure_branch_idle()
+        ctx = self._branch_context()
+        service = SessionBranchService(ctx)
+        try:
+            plan = (service.plan_fork_event(service.session_ref, event_id)
+                    if event_id else service.plan_fork_head(service.session_ref))
+            result = service.commit_fork(plan)
+        except Exception as exc:                          # noqa: BLE001
+            raise _branch_api_error(exc) from exc
+        self.sync_from_context(ctx)
+        self.detach_all()
+        self._generation += 1
+        attachment = self.attach("controller")
+        # PLAN-000417 T1：fork 成功 = 会话切换——旧队列关闭、新会话空队列。
+        self._sync_input_queue_owner()
+        return replace(result, new_attachment_id=attachment.attachment_id,
+                       cursor=int(attachment.cursor))
+
+    def revert_plan(self, attachment_id: str, *, event_id: str | None = None,
+                    turn: int | None = None,
+                    checkpoint: str | None = None,
+                    scope: str) -> RevertPlan:
+        """API：生成只读回退计划（plan_id 留给 revert_commit 校验）。
+
+        `event_id` 必须是可见 user turn start；计划同时报告
+        `target_event_id`（实际 cut boundary）与 `target_user_event_id`
+        （用户选择的 user turn），两者不互相代偿。
+        """
+        from deeparche.product.orch.session_branch import (
+            SessionBranchService,
+        )
+
+        self._require_attachment(attachment_id, write=True)
+        self._ensure_branch_idle()
+        given = [x for x in (event_id, turn, checkpoint) if x is not None]
+        if len(given) != 1:
+            raise ValueError("revert_plan 必须且只能给 event_id/turn/checkpoint 之一")
+        ctx = self._branch_context()
+        service = SessionBranchService(ctx)
+        try:
+            if event_id is not None:
+                plan = service.plan_revert_event(
+                    service.session_ref, str(event_id), str(scope))
+            elif turn is not None:
+                plan = service.plan_revert_turn(
+                    service.session_ref, int(turn), str(scope))
+            else:
+                plan = service.plan_revert_checkpoint(
+                    service.session_ref, str(checkpoint), str(scope))
+        except Exception as exc:                          # noqa: BLE001
+            raise _branch_api_error(exc) from exc
+        self._branch_plans[plan.plan_id] = plan
+        return service.public_revert_plan(plan)
+
+    def revert_commit(self, attachment_id: str,
+                      plan_id: str) -> RevertResult:
+        """API：提交由同会话 revert_plan 生成的计划（view/head 变化拒绝）。"""
+        from deeparche.product.orch.session_branch import (
+            BranchPlanStale, SessionBranchService,
+        )
+
+        self._require_attachment(attachment_id, write=True)
+        self._ensure_branch_idle()
+        plan = self._branch_plans.pop(str(plan_id), None)
+        if plan is None:
+            raise ValueError(f"回退计划不存在或已被消费: {plan_id!r}")
+        if plan.session_ref != self.session_id:
+            raise StaleGeneration("stale_view_epoch: 计划与会话不匹配")
+        ctx = self._branch_context()
+        service = SessionBranchService(ctx)
+        try:
+            result = service.commit_revert(plan)
+        except BranchPlanStale as exc:
+            raise StaleGeneration(f"stale_view_epoch: {exc}") from exc
+        except Exception as exc:                          # noqa: BLE001
+            raise _branch_api_error(exc) from exc
+        self.sync_from_context(ctx)
+        return result
+
+    def revert_undo(self, attachment_id: str,
+                    steps: int | str = 1) -> UndoResult:
+        """API：撤销已有回退；空栈 no-op / performed=False。"""
+        from deeparche.product.orch.session_branch import (
+            SessionBranchService,
+        )
+
+        self._require_attachment(attachment_id, write=True)
+        self._ensure_branch_idle()
+        ctx = self._branch_context()
+        service = SessionBranchService(ctx)
+        try:
+            result = service.undo_revert(service.session_ref, steps)
+        except Exception as exc:                          # noqa: BLE001
+            raise _branch_api_error(exc) from exc
+        self.sync_from_context(ctx)
+        return result
+
+    def branch_info(self, attachment_id: str) -> BranchInfo:
+        """API：当前会话的分支/成本/回退栈只读信息。"""
+        from deeparche.product.orch.session_branch import (
+            SessionBranchService,
+        )
+
+        self._require_attachment(attachment_id)
+        ctx = self._branch_context()
+        service = SessionBranchService(ctx)
+        try:
+            return service.branch_info(service.session_ref)
+        except Exception as exc:                          # noqa: BLE001
+            raise _branch_api_error(exc) from exc
+
     def _tick_subagent_approvals(self) -> None:
         """子代理审批 tick（与 CLI `_subagent_approval_tick` 同源语义）。
 
         工具等待循环（BackgroundRunner.wait_one）定期调用：递归收集全部
-        层待决审批 → 当前回合 on_confirm 回调决策 → `resolve_approval`
-        回传（无回调/无待决 = 零成本空转）。回调异常/非法值按拒绝处理
+        层待决审批 → **会话级** on_approval 回调决策 → `resolve_approval`
+        回传（无待决 = 零成本空转）。回调异常/非法值按拒绝处理
         （`_make_decider` 已归一化——三值透传与 CLI 一致）。
+
+        R5（2026-12-09）：决策方**不是**回合内 `_active_decider`（回合结束
+        即清空 ⇒ 回合间子代理待批永久挂起——旧缺陷）。单源：
+        `_session_decider`（`_make_decider` 在回合/构造默认回调处写回；
+        回合结束不清空）> 回合内 decider（回合内 tick 最快路径）> 构造
+        `on_approval`（惰性适配一次）。**无任何决策方 ⇒ 显式拒绝**（全部待批
+        deny + 内部事件可见）——不静默挂起（验收 A3）。
         """
         mgr = self._subagent_mgr
-        decider = self._active_decider
-        if mgr is None or decider is None:
+        if mgr is None:
             return
         from deeparche.product.orch.approval_pending import run_pending_tick
+        decider = self._session_decider or self._active_decider
+        if decider is None:
+            default_cb = getattr(self, "on_approval", None)
+            if default_cb is not None:
+                decider = self._make_decider(default_cb)
+                self._session_decider = decider
+        if decider is None:
+            # 无决策方：显式拒绝（安全默认；不静默挂起）。
+            # 可见性经 `internal_events`（回合边界统一落盘/展示——与审批
+            # 结果同通道），不是 print（服务面无 stdout 约定）。
+            try:
+                pending = mgr.collect_pending_approvals()
+            except Exception:                          # noqa: BLE001
+                return
+            if not pending:
+                self._notify_subagent_running(mgr)
+                return
+            from deeparche.product.orch.internal_events import queue
+            queue("approval",
+                  "子代理审批无决策方（on_approval 未接线/无回合回调）"
+                  "——已按拒绝收口")
+            for amgr, aid, _aev, _source in pending:
+                try:
+                    amgr.resolve_approval(aid, "deny")
+                except Exception:                      # noqa: BLE001
+                    pass
+            self._notify_subagent_running(mgr)
+            return
+        from deeparche.product.orch.approval_identity import set_source
         run_pending_tick(
             mgr,
-            decide=lambda aev, _source: decider(aev),
+            # 来源标签（"第 N 个 agent…"）随本条同步回调透传——展示层把它当
+            # `source`（A3：子代理审批 source 可见；不是审批身份）。
+            decide=lambda aev, _source: (
+                set_source(_source), decider(aev))[1],
             resolve=lambda amgr, aid, decision:
                 amgr.resolve_approval(aid, decision),
         )
+        self._notify_subagent_running(mgr)
+
+    def _notify_subagent_running(self, mgr: Any) -> None:
+        """旧 CLI `runner.tick` 的 `⟳ 子代理运行中` 提示（R5b 恢复）。
+
+        只在**既有**审批 tick 内调用（同一 `background_runner.tick` 0.1s
+        轮询——不新增第二 tick/manager 扫描源）；10s 节流；无活跃子代理
+        不输出；展示经交互面注入的 `notice` 即时回调（回合等待中与回合
+        间边界 tick 均可见）。未接线（服务面/无头）⇒ 静默——不在
+        service 层 print。文案与旧 CLI 一致（`id（type）` 列表）。
+        """
+        notice = getattr(self, "_status_notice", None)
+        if not callable(notice):
+            return
+        now = time.monotonic()
+        if now - float(getattr(self, "_status_at", 0.0) or 0.0) < (
+                _SUBAGENT_STATUS_INTERVAL_S):
+            return
+        # 旧 CLI 同序：窗口到点先记时（无活跃时也把扫描频率限制在 10s
+        # 一次——等待循环 0.1s tick 不得每拍 list_active）。
+        self._status_at = now
+        try:
+            active = mgr.list_active()
+        except Exception:                              # noqa: BLE001
+            return
+        if not active:
+            return
+        desc = ", ".join(
+            f"{a.get('subagent_id', '?')}（{a.get('type', '?')}）"
+            for a in active)
+        try:
+            notice(f"  ⟳ 子代理运行中: {desc}", "dim")
+        except Exception:                              # noqa: BLE001
+            pass
 
 
 class CommandRuntime:
@@ -2298,6 +2790,30 @@ class CommandRuntime:
         # 命令展示可见性（只作用于历史/重放视图；live 输出始终显示）。
         overrides.setdefault(
             "command_visibility", getattr(self, "_command_visibility", None))
+        # 展示开关（/cost-display /verbose）：命令上下文每次新建 ⇒ 会话内
+        # 可变状态由运行时持有；命令后 `sync_from_context` 回写（CLI 读取
+        # `CommandOutcome.cost_display/verbose` 做打印门控）。
+        overrides.setdefault(
+            "cost_display", bool(getattr(self, "_cost_display", True)))
+        _args_obj = getattr(self, "args", None)
+        overrides.setdefault(
+            "verbose",
+            bool(getattr(self, "_verbose",
+                         getattr(_args_obj, "verbose", False))))
+        # F0（PLAN-000422 T1）：thinking 显式契约注入——此前未注入 ⇒ ctx 默认
+        # None，/config 回落模型配置、/thinking 无参从列表首档开始，与实际
+        # adapter 不同源。真源 = live adapter.thinking（cmd_thinking 写入点）；
+        # adapter 不可用才回退 args，再回退 CommandContext 默认。
+        _live = live_thinking_state(getattr(self, "components", None))
+        if _live is not None:
+            overrides.setdefault("thinking", _live[0])
+            overrides.setdefault("thinking_effort", _live[1] or None)
+        else:
+            overrides.setdefault(
+                "thinking", bool(getattr(_args_obj, "thinking", True)))
+            overrides.setdefault(
+                "thinking_effort",
+                getattr(_args_obj, "thinking_effort", None) or None)
         # OUT-000312：/agent 预设目录与发现根同源（CLI/API/命令面一致）
         from deeparche.product.orch.config_compose import (
             resolve_agent_directory_settings,
@@ -2324,10 +2840,40 @@ class CommandRuntime:
             type(_sandbox).__name__ if _sandbox is not None else "")
         overrides.setdefault("sandbox_source",
                              str(getattr(self, "_sandbox_source", "") or ""))
-        return command_context_from(
+        ctx = command_context_from(
             self.assembly, session_mgr=self.session_mgr,
             emit=emit, confirm=confirm, select=select,
             render_history=render_history, **overrides)
+        # F3（PLAN-000422 T3）：`/cd` / `/workspace use` 会重装配并换 session
+        # （generation 递增）；旧 ctx 的 Context/journal 已随旧会话收口。命令
+        # 审计在 handler 之后必须写入**新当前 session**，但**不复用/不原地修改**
+        # 旧 CommandContext（旧 title 异步线程仍持有旧 Context/session_id）。
+        # 该解析器只在 generation 变化（=重装配）时返回新建上下文；其他命令
+        # 返回 None（继续用原 ctx）。
+        from deeparche.product.orch.actions.base import CommandContext
+        if isinstance(ctx, CommandContext):
+            ctx._resolve_command_context = (
+                lambda: self._command_context_after_rebuild(ctx))
+        return ctx
+
+    def _command_context_after_rebuild(self, old_ctx: Any) -> Any | None:
+        """重装配换 session 后为命令审计新建 CommandContext（旧 ctx 不变）。
+
+        仅 generation 变化（`reload_workspace` 成功提交）时生效：为新的当前
+        session 重新走官方 `command_context()` 桥接，并沿用原展示回调（emit/
+        confirm/select/render_history）。返回 None = 未换会话，继续用原 ctx。
+        """
+        generation = getattr(old_ctx, "_runtime_generation", None)
+        if generation is None or int(generation) == int(self._generation):
+            return None
+        new_ctx = self.command_context(
+            emit=getattr(old_ctx, "emit", None),
+            confirm=getattr(old_ctx, "_confirm_impl", None),
+            select=getattr(old_ctx, "select", None),
+            render_history=getattr(old_ctx, "render_history", None),
+        )
+        new_ctx._runtime_generation = int(self._generation)
+        return new_ctx
 
     def execute_command(self, attachment_id: str, text: str, *,
                         ctx: Any = None, **ctx_kwargs: Any) -> bool:
@@ -2338,6 +2884,7 @@ class CommandRuntime:
     def _execute_command_internal(self, text: str, *, ctx: Any = None,
                                   **ctx_kwargs: Any) -> bool:
         """内部/CLI 命令执行（不暴露为公共展示契约）。"""
+        self._last_command_cancelled = False
         spec = self._command_registry().find_command(text)
         if spec is None:
             return False
@@ -2346,8 +2893,16 @@ class CommandRuntime:
         # generation guard：/cd 重装配后旧 ctx 不得回写新 components。
         ctx._runtime_generation = int(self._generation)
         from deeparche.product.api.commands import dispatch_command
-        result = dispatch_command(ctx, spec, text,
-                                  after_sync=self.sync_from_context)
+        try:
+            result = dispatch_command(ctx, spec, text,
+                                      after_sync=self.sync_from_context)
+        finally:
+            # PLAN-000417 T1/T2：命令边界后的**唯一**队列所有权同步点。
+            # 命令改变了 session_ref（成功切换）⇒ 旧队列 close + 新会话
+            # 新空队列；取消/失败（session_ref 未变）⇒ 旧队列保持。
+            self._last_command_cancelled = bool(
+                getattr(ctx, "cancelled", False))
+            self._sync_input_queue_owner()
         return bool(getattr(result, "ok", False))
 
     def command_candidates(self, attachment_id: str, text: str,
@@ -2418,6 +2973,31 @@ class CommandRuntime:
             return tokens[1].lower()
         return ""
 
+    def _full_events_for_targets(self) -> list:
+        """fork/revert event 目标的完整事件源（与成本完整源同一时间线）。
+
+        `context.events` 在压缩/窗口裁剪后只含当前窗口，不能作为唯一源；
+        完整来源由 `_full_events()`（EventJournal 全量 + 未落盘尾部）给出。
+        """
+        return self._full_events()
+
+    def event_targets(self, limit: int = 100,
+                      before_seq: int | None = None) -> dict:
+        """当前会话可见 user turn target 分页（fork/revert event 单源）。
+
+        - 完整事件时间线（不是 `context.events` 当前窗口）；
+        - 可见性/安全过滤复用 `visible_event_page`（TimelineIndex 单源）；
+        - `limit<=0` = 全部（CLI 不截断）；`before_seq` 取更旧一页；
+        - 返回 `{"rows": [(event_id, label, footer)], "has_more": bool,
+          "next_before_seq": int|None}`。
+        """
+        from deeparche.product.orch.completion_view import (
+            visible_event_page,
+        )
+        return visible_event_page(
+            self._full_events_for_targets(), limit=limit,
+            before_seq=before_seq)
+
     def _candidate_arg_data(self, source: str, text: str) -> dict:
         """按候选源注入**仅需的**数据（与 CLI 补全器数据面同源）。"""
         from types import SimpleNamespace
@@ -2433,8 +3013,12 @@ class CommandRuntime:
                     "active_provider": str(
                         getattr(self, "_active_provider", "") or "")}
         if source == "agents":
-            from deeparche.product.orch.agents import agent_options
-            return {"agents": agent_options(getattr(self, "presets", {}) or {})}
+            # DEC-000138：候选面 live discovery（当前 work_dir + 当前会话
+            # [agents] 配置快照）；不读 self.presets/caps、不 refresh、不写盘。
+            from deeparche.product.orch.agents import discover_agent_options
+            return {"agents": discover_agent_options(
+                str(self.work_dir),
+                getattr(self, "_toml_config", {}) or {})}
         if source == "thinking_args":
             from deeparche.product.orch.actions.helpers import (
                 _current_model_efforts,
@@ -2447,10 +3031,13 @@ class CommandRuntime:
                     getattr(self, "_active_provider", "")),
             )
             return {"efforts": list(_current_model_efforts(view))}
-        if source in ("checkpoints", "revert_undo"):
+        if source in ("checkpoints", "checkpoint_labels", "revert_undo"):
             return {"checkpoint": dict(
                 getattr(getattr(self, "session", None), "checkpoint", {})
                 or {})}
+        if source == "event_ids":
+            return {"event_ids": self._safe_candidates(
+                lambda: self.event_targets(limit=100)["rows"])}
         if source == "subagent_tasks":
             mgr = getattr(self, "_subagent_mgr", None)
             return {"subagent_tasks": self._safe_candidates(
@@ -2570,32 +3157,176 @@ class CostRuntime:
         """成本报告（完整——/cost 语义）。"""
         return self.cost_tracker.format_full(context_window=context_window)
 
-    def cost_report(self):
-        """事件投影的结构化成本报告（历史/渠道新契约）。
+    def _full_events(self) -> list:
+        """完整事件源（EventJournal 全量 + 未落盘尾部；窗口外历史不丢）。
 
-        只读 turn event 的 step_pricing；旧事件无快照时不猜测、不伪造 0。
-        keepalive 仍由现有 cost_tracker 持有（本报告不把旧展示账本当事实）。
+        - 有 EventJournal（resume/回合挂载）⇒ 全量 `iter_events` + 内存中
+          尚未落盘的尾部事件；
+        - 无 journal（纯内存/测试）⇒ 当前 Context 事件集；
+        - fork 是物理复制/前缀快照：事件日志内的 prefix 事件属于当前会话，
+          不得按 `forked_at_seq` 过滤（它只是 lineage 坐标，不是归属边界）。
+
+        本方法是成本报告与 fork/revert event target 的**同一**完整时间线源；
+        `context.events` 在压缩后只是当前窗口，不能作为唯一事件源。
         """
+        context = getattr(self, "context", None)
+        journal = (getattr(context, "event_journal", None)
+                   if context is not None else None)
+        raw: list[dict] = []
+        if journal is not None and callable(getattr(journal, "iter_events", None)):
+            raw = list(journal.iter_events())
+            last_seq = max((int(ev.get("seq") or 0) for ev in raw), default=0)
+            for ev in (getattr(context, "events", ()) or ()):
+                seq = int(getattr(ev, "seq", 0) or 0)
+                if seq > last_seq:
+                    raw.append(ev.to_dict() if hasattr(ev, "to_dict") else ev)
+        elif context is not None:
+            raw = [ev.to_dict() if hasattr(ev, "to_dict") else ev
+                   for ev in (getattr(context, "events", ()) or ())]
+        return raw
+
+    def _full_cost_events(self) -> list:
+        """成本报告的完整事件源（与 `_full_events` 同一时间线口径）。
+
+        会计口径 = 完整会话实际 API 花费——revert/reset 只改模型/展示视图，
+        不抹除已发生成本（与 CostTracker 同口径）。
+        """
+        return self._full_events()
+
+    def cost_report(self):
+        """完整事件真源 + CostLedger 校验的结构化成本报告（T3 2026-12-10）。
+
+        EventLog 是唯一真源：优先从完整 EventArchive 重建 SessionCostReport
+        （窗口外历史、revert/reset 后段、fork 物理复制/前缀快照均按现有
+        全部事件处理）；
+        `cost_data/structured` 是已校验物化缓存——两者不一致时事件为准并
+        写入 diagnostics（partial=True），缓存缺失而事件在时直接重建。
+        keepalive/child/model_calls 按 owner 合并（不写入父 cost_data）。
+        """
+        from dataclasses import replace
+
         from deeparche.llm.pricing import (
             SessionCostReport,
+            TurnCost,
             model_call_cost_entries,
         )
-        context = getattr(self, "context", None)
-        events = getattr(context, "events", ()) if context is not None else ()
+        events = self._full_cost_events()
         tracker = getattr(self, "cost_tracker", None)
+        cached_turns = tuple(
+            t for t in (getattr(tracker, "structured_turns", ()) or ())
+            if isinstance(t, TurnCost))
+        cached_report = SessionCostReport.from_turn_costs(cached_turns)
+        event_report = SessionCostReport.from_events(events, owner="main")
+
+        diagnostics: list[dict] = []
+        mismatch = False
+        event_turns = len(event_report.turn_costs)
+        if event_turns == 0 and cached_turns:
+            diagnostics.append({
+                "kind": "cost_data_ledger_used",
+                "message": "完整事件源无 turn 成本事件——使用 cost_data 物化账本",
+            })
+            event_report = cached_report
+        elif event_turns and cached_turns:
+            _ev_totals = {u: m.amount for u, m in
+                          event_report.totals_by_unit.items()}
+            _ca_totals = {u: m.amount for u, m in
+                          cached_report.totals_by_unit.items()}
+            _same = (_ev_totals == _ca_totals
+                     and len(event_report.entries) == len(cached_report.entries)
+                     and event_report.unpriced_usage ==
+                     cached_report.unpriced_usage)
+            if not _same:
+                mismatch = True
+                diagnostics.append({
+                    "kind": "cost_data_mismatch",
+                    "message": "cost_data 与完整事件投影不一致——以事件为准",
+                    "event_totals": {u: format(a, "f")
+                                     for u, a in _ev_totals.items()},
+                    "cost_data_totals": {u: format(a, "f")
+                                         for u, a in _ca_totals.items()},
+                    "event_entries": len(event_report.entries),
+                    "cost_data_entries": len(cached_report.entries),
+                })
+
+        # keepalive/child/model_calls 按 owner 合并（父 cost_data 不含它们）。
         extra = list(getattr(tracker, "keepalive_entries", ())
                      if tracker else ())
         mgr = getattr(self, "_subagent_mgr", None)
         if mgr is not None:
             extra.extend(mgr.child_cost_entries())
-        # model_calls 默认 independent_line：独立 owner/tokens，不并入主 total。
         svc = (getattr(self, "_model_calls", None)
                or getattr(getattr(self, "assembly", None),
                           "model_calls", None))
         if svc is not None and callable(getattr(svc, "cost_lines", None)):
             extra.extend(model_call_cost_entries(svc.cost_lines()))
-        return SessionCostReport.from_events(
-            events, owner="main", extra_entries=extra)
+        report = SessionCostReport.from_turn_costs(
+            event_report.turn_costs, extra_entries=extra)
+        if diagnostics or mismatch:
+            report = replace(
+                report,
+                diagnostics=tuple(report.diagnostics) + tuple(diagnostics),
+                partial=bool(report.partial or mismatch))
+        return report
+
+    def cost_steps(self, limit: int = 50, turn_id: str | None = None,
+                   before_step_id: str | None = None,
+                   owner: str = "main", event_id: str | None = None,
+                   step_id: str | None = None) -> dict:
+        """只读 step 成本投影（EventLog assistant step_usages 真源）。
+
+        - ``event_id``/``step_id``（= ``event_id:step_index``）只查**当前
+          Context 热窗口**并只投影该 assistant 事件——不调用
+          ``_full_cost_events``；热窗口未命中显式返回 ``not_in_hot_context``，
+          不自动全量扫描。
+        - ``turn_id``/无 event 参数：与 cost_report 共用**同一完整事件时间线**
+          （窗口外/resume/fork 前缀均按当前可见事件源）；默认最近 ``limit``
+          个 completed/cancelled step + 当前 partial；``turn_id`` 过滤
+          finalized 轮次（partial 仍可见）；``before_step_id`` 为更旧一页游标。
+        - 只读：不写盘、不 refresh、不修改 active/cost_data/cost_tracker。
+        """
+        from deeparche.product.orch.cost_view import build_step_cost_view
+        from deeparche.product.orch.cost_view import build_hot_step_cost_view
+
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            raise ValueError(f"非法 step limit={limit!r}")
+        session_id = str(getattr(self, "session_id", "") or "")
+        owner = str(owner or "main")
+
+        step_index: int | None = None
+        if step_id is not None:
+            if not isinstance(step_id, str) or ":" not in step_id:
+                raise ValueError(
+                    f"非法 step_id={step_id!r}（应为 event_id:step_index）")
+            parsed_event, _, index_raw = step_id.rpartition(":")
+            if not parsed_event or not index_raw.isdigit():
+                raise ValueError(
+                    f"非法 step_id={step_id!r}（应为 event_id:step_index）")
+            if event_id is not None and str(event_id) != parsed_event:
+                raise ValueError(
+                    "step_id 与 event_id 指向不同事件——拒绝歧义查询")
+            event_id = parsed_event
+            step_index = int(index_raw)
+        elif event_id is not None and (
+                not isinstance(event_id, str) or not event_id):
+            raise ValueError(f"非法 event_id={event_id!r}")
+
+        if event_id is not None:
+            if turn_id is not None or before_step_id is not None:
+                raise ValueError(
+                    "event_id/step_id 查询不接受 turn_id/before_step_id")
+            context = getattr(self, "context", None)
+            events = (tuple(getattr(context, "events", ()) or ())
+                      if context is not None else ())
+            view = build_hot_step_cost_view(
+                events, event_id=event_id, step_index=step_index,
+                session_id=session_id, owner=owner)
+            return view.to_dict()
+
+        view = build_step_cost_view(
+            self._full_cost_events(), session_id=session_id, owner=owner,
+            limit=limit, turn_id=turn_id, before_step_id=before_step_id)
+        return view.to_dict()
 
     @property
     def model_calls(self):
@@ -2755,6 +3486,8 @@ class SessionLifecycle:
         # 预设重设视图）——渠道工具必须重新并入当前视图与 schema。
         if getattr(self, "_channel_tools", None):
             self._rebuild_tool_view_from_master()
+        # PLAN-000417 T1：resume 改变会话坐标（构造期尚无队列——guard 内跳过）。
+        self._sync_input_queue_owner()
 
     def _on_loaded_product_restore(self, loaded: dict) -> None:
         """SessionRuntime.open 的 on_loaded 钩子（restore_product_state=True）。
@@ -2794,17 +3527,63 @@ class SessionLifecycle:
             media_exts=self._media_exts)
         self._provider = _st.provider or self._provider
         self._model = _st.model
+        # T2（PLAN-000418）：resume 后 active 三源同步——startup/capabilities/
+        # command_context/cost pricing 都从这三个字段派生（components 已由
+        # apply_llm_settings → apply_to_components 指向目标模型）。
+        self._active_provider = self._provider
+        self._active_model = self._model
+        self.args.thinking = bool(_st.thinking)
         if _st.effort:
             self.args.thinking_effort = _st.effort
+        if _st.spec is not None:
+            from deeparche.orch.providers import resolve_pricing
+            self._pricing_source = resolve_pricing(
+                _st.spec, _st.model, self._cost_presets)[1]
         tools_view, _prompt, _activated = apply_agent_identity(
             plan, loop=self.components.loop, components=self.components,
             master_tools=getattr(self.components, "definition_pool", None) or self.tools, presets=self.presets,
             default_preset=getattr(self.assembly, "default_preset", None),
             work_dir=self.work_dir,
             tools_config=self._toml_config.get("tools"))
+        if _activated is not None:
+            self._active_agent = str(
+                getattr(_activated, "name", "") or self._active_agent)
+            # command_context 的 start_preset 来自 assembly——不跟随会让
+            # resume 后的命令面/后续 sync 用回启动预设。
+            self.assembly.start_preset = _activated
+        if _prompt:
+            self.assembly.agent_prompt_text = _prompt
         if tools_view is not None:
             self.components.tools = tools_view
             self.components.loop.tools = tools_view
+        # T3（PLAN-000418）：resume 恢复结果只读快照（harness session.restore_info）。
+        _saved_provider = str(plan.checkpoint.get("provider") or "")
+        _saved_model = str(plan.checkpoint.get("model") or "")
+        if _st.restored:
+            _source = "checkpoint"
+        elif _saved_provider or _saved_model:
+            _source = "fallback"
+        else:
+            _source = "none"
+        self._restore_info = {
+            "session_id": str(self._session_id_override or ""),
+            "saved_provider": _saved_provider,
+            "saved_model": _saved_model,
+            "saved_agent": str(plan.checkpoint.get("agent") or ""),
+            "saved_effort": str(plan.checkpoint.get("thinking_effort") or ""),
+            "active_provider": str(self._provider or ""),
+            "active_model": str(self._model or ""),
+            "active_agent": str(self._active_agent or ""),
+            "active_effort": str(
+                getattr(self.args, "thinking_effort", "") or ""),
+            "restored": bool(_st.restored),
+            "fallback_reason": str(_st.fallback_reason or ""),
+            "source": _source,
+        }
+        if _st.fallback_reason:
+            warnings.warn(
+                f"[runtime] 会话配置快照恢复失败：{_st.fallback_reason}"
+                "（按启动配置继续）", RuntimeWarning, stacklevel=2)
         # 目标重启保护（2026-10-13）：与 CLI /sessions resume、--task 同一 apply 单源
         # （服务面恢复既有会话时，被上个进程留在 active 的会话级目标按
         # `[tools.goal].on_restart` 自动暂停——防恢复后立即自动续跑烧预算）
@@ -2897,9 +3676,8 @@ class ProductRuntime:
         session_id: 续接既有会话（None = 新建）
         hooks: AgentHook 列表（观测/注入——可选）
         register_tools: 工具注册回调 (registry) -> None（None = 内置工具全集）
-        on_confirm: 默认审批回调 (tool_name, args_display, risk, system_reason,
-            model_reason) -> "approve" | "deny" | "remember"
-            （None = 拒绝——安全默认；run/stream 可逐次覆盖）
+        on_approval: 默认审批回调 `ApprovalInfo -> "approve" | "deny" |
+            "remember"`（None = 拒绝——安全默认；run/stream 可逐次覆盖）
         sandbox_mode: 沙箱模式（"auto"/"subprocess"/"passthrough"/"docker"/
             "capability_guard"；None = 读 `[sandbox].mode`，缺省 "auto"
             ——与 CLI 同源。Docker 不可用的降级由 create_sandbox 显式告警
@@ -2924,7 +3702,7 @@ class ProductRuntime:
                  api_key: str | None = None, work_dir: str | None = None,
                  session_id: str | None = None, hooks: list | None = None,
                  register_tools: Callable[[Any], None] | None = None,
-                 on_confirm: Callable[..., str] | None = None,
+                 on_approval: Callable[[ApprovalInfo], str] | None = None,
                  sandbox_mode: str | None = None,
                  session_overrides: SessionOverrides | None = None,
                  llm: Any = None,
@@ -2975,17 +3753,17 @@ class ProductRuntime:
         self._ctor = {
             "provider": provider, "model": model, "api_key": api_key,
             "hooks": hooks, "register_tools": register_tools,
-            "on_confirm": on_confirm, "sandbox_mode": sandbox_mode,
+            "on_approval": on_approval, "sandbox_mode": sandbox_mode,
             "session_overrides": session_overrides, "llm": llm,
             "load_env": load_env, "agent": agent,
             "extra_dirs": list(extra_dirs or []),
         }
         self.agent = agent
         self.extra_dirs = list(extra_dirs or [])
-        # P0-1（REFACTOR-001）：构造默认审批回调单独留档；`on_confirm`
+        # P0-1（REFACTOR-001）：构造默认审批回调单独留档；`on_approval`
         # 本身是**展示/宿主的活绑定**（Display.start 注入）——重装配不得重置。
-        self._default_on_confirm = on_confirm
-        self.on_confirm = on_confirm
+        self._default_on_approval = on_approval
+        self.on_approval = on_approval
         self._restore_product_state = restore_product_state
         # 常驻进程归属（B2 2026-10-21）：同一进程可有多个 ProductRuntime；
         # owner 让 close/status/stop 不跨 runtime 误伤（work_dir 仍可共享）。
@@ -2995,6 +3773,14 @@ class ProductRuntime:
         self._attachments: dict[str, Attachment] = {}
         self._controller_attachment_id: str | None = None
         self._stale_attachments: dict[str, SessionRef] = {}
+        # 回退 plan 注册表（plan_id → BranchPlan；commit 后消费）。
+        self._branch_plans: dict[str, Any] = {}
+        # R5b（2026-12-09）：子代理运行状态提示的展示通道——CLI 在回合
+        # `notice` 回调注入（回合内即时可见；回合间边界 tick 复用同一
+        # 通道）；服务面未接线 ⇒ 静默（不在 service 层 print）。
+        # `_status_at` = 上次提示时刻（10s 节流）。
+        self._status_notice: Callable[..., None] | None = None
+        self._status_at = 0.0
         # 工作区装配（**单源**——构造期与运行期重载同一段代码）。业务命令
         # 注册在 `_assemble_workspace` 末尾完成（每次装配成功后重放一次）。
         # 2026-12-05（统一延迟会话物化）：初始装配只创建内存 pending 会话，
@@ -3009,16 +3795,11 @@ class ProductRuntime:
         # run/stream 的业务输入经队列（单会话串行——FIFO）；confirm/cancel
         # 为控制消息（即时派发——进行中回合的延续）；handlers 全部指向本类
         # **既有路径**（零第二套业务）。
-        from deeparche.product.orch.input_queue import (
-            InputHandlers,
-            InputQueue,
-        )
-        self.input_queue = InputQueue(InputHandlers(
-            user_text=self._queue_user_text,
-            command=self._queue_command,
-            confirm=self._queue_confirm,
-            cancel=self._queue_cancel,
-        ))
+        # PLAN-000417 T1：队列属于**当前会话**；owner 变更后经
+        # `_sync_input_queue_owner` 关闭旧队列并换新空队列（不迁移 pending）。
+        self.input_queue = self._new_input_queue()
+        self._input_queue_owner_key = self._input_queue_owner()
+        self._last_command_cancelled = False
 
     def __getattr__(self, name):
         """组合委托：未命中自身属性时，按服务顺序查找（原始描述符，无递归）。"""
@@ -3030,6 +3811,39 @@ class ProductRuntime:
                 if name in base.__dict__:
                     return base.__dict__[name].__get__(svc, cls)
         raise AttributeError(name)
+
+    # ---- 输入队列所有权（PLAN-000417 T1：queue = 当前会话的输入） -------
+
+    def _new_input_queue(self) -> InputQueue:
+        """当前运行时的唯一 InputQueue（handlers 指向既有路径）。"""
+        return InputQueue(InputHandlers(
+            user_text=self._queue_user_text,
+            command=self._queue_command,
+            confirm=self._queue_confirm,
+            cancel=self._queue_cancel,
+        ))
+
+    def _input_queue_owner(self) -> tuple[str, str, int]:
+        """queue 所属会话坐标（work_dir/session/generation 单源）。"""
+        return (str(self.work_dir or ""), str(self.session_id or ""),
+                int(getattr(self, "_generation", 1) or 1))
+
+    def _sync_input_queue_owner(self) -> bool:
+        """会话坐标变化后切换队列（失败/取消路径不调用）。
+
+        成功切换语义：旧队列 close（只丢 pending；in_flight 由执行层完成、
+        不取消），新会话得到新的空队列。幂等：坐标不变 = False。
+        """
+        queue_obj = getattr(self, "input_queue", None)
+        if queue_obj is None:
+            return False
+        owner = self._input_queue_owner()
+        if getattr(self, "_input_queue_owner_key", None) == owner:
+            return False
+        queue_obj.close(drop_pending=True)
+        self.input_queue = self._new_input_queue()
+        self._input_queue_owner_key = owner
+        return True
 
     # ---- 引用面（展示层/测试读取——与既有门面兼容） ---------------------
 

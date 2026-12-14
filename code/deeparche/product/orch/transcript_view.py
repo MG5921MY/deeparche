@@ -17,6 +17,7 @@ from collections import OrderedDict
 from typing import Any, Iterable, Iterator, Mapping
 
 from deeparche.core.event_window import DEFAULT_PAGE_LIMIT, validate_page_limit
+from deeparche.core.tool_timing import project_tool_timings
 from deeparche.core.types import Turn
 from deeparche.orch.transcript import (
     ROLE_ASSISTANT, ROLE_CONTROL, ROLE_TOOL, ROLE_USER, DisplayPage,
@@ -72,8 +73,10 @@ def _assistant_message(turn: Turn, rec: TranscriptRecord) -> dict:
             "function": {"name": part.tool_name or "",
                          "arguments": _plain(part.tool_arguments or {})},
         })
-    msg: dict[str, Any] = {"role": "assistant", "content": content,
-                           "event_id": rec.event_id, "id": rec.event_id, "ts": meta.get("ui_ts") or rec.ts}
+    msg: dict[str, Any] = {
+        "role": "assistant", "content": content,
+        "event_id": rec.event_id, "id": rec.event_id,
+        "ts": meta.get("completed_at") or rec.ts}
     thinking = turn.reasoning_text or ""
     if thinking or tool_calls:
         msg["reasoning_content"] = thinking
@@ -97,7 +100,8 @@ def _user_message(turn: Turn, rec: TranscriptRecord) -> dict:
     return msg
 
 
-def _tool_messages(turn: Turn, rec: TranscriptRecord) -> list[dict]:
+def _tool_messages(turn: Turn, rec: TranscriptRecord,
+                   tool_timings: Mapping[str, int] | None = None) -> list[dict]:
     out: list[dict] = []
     for part in turn.parts:
         if part.type != "tool_result":
@@ -109,6 +113,10 @@ def _tool_messages(turn: Turn, rec: TranscriptRecord) -> list[dict]:
                "event_id": rec.event_id, "id": rec.event_id, "ts": rec.ts}
         if part.error_code:
             msg["error_code"] = part.error_code
+        if tool_timings is not None:
+            duration = tool_timings.get(part.tool_call_id or "")
+            if isinstance(duration, int):
+                msg["duration_ms"] = duration
         out.append(msg)
     return out
 
@@ -153,7 +161,8 @@ def _control_messages(rec: TranscriptRecord) -> list[dict]:
     return []
 
 
-def to_messages(records: Iterable[TranscriptRecord]) -> list[dict]:
+def to_messages(records: Iterable[TranscriptRecord], *,
+                tool_timings: Mapping[str, int] | None = None) -> list[dict]:
     """中性 records → legacy UI messages（仅 visible；不写盘）。"""
     out: list[dict] = []
     for rec in records:
@@ -176,7 +185,7 @@ def to_messages(records: Iterable[TranscriptRecord]) -> list[dict]:
         elif rec.role == ROLE_ASSISTANT:
             out.append(_assistant_message(turn, rec))
         elif rec.role == ROLE_TOOL:
-            out.extend(_tool_messages(turn, rec))
+            out.extend(_tool_messages(turn, rec, tool_timings))
     return out
 
 
@@ -365,6 +374,7 @@ class TranscriptWindow:
             before_cursor=first if has_more else None,
             after_cursor=last if last < base.last_seq else None,
             view_epoch=base.view_epoch,
+            tool_timings=[t.to_dict() for t in project_tool_timings(events)],
         )
 
     def _read_before(self, cursor: int, limit: int) -> tuple[list, bool]:
@@ -497,7 +507,14 @@ class TranscriptWindow:
 
 def messages_from_page(page: DisplayPage) -> list[dict]:
     """一页展示记录 → legacy UI messages（只读派生）。"""
-    return to_messages(page.records)
+    timings = {
+        str(row.get("call_id") or ""): int(row.get("duration_ms"))
+        for row in page.tool_timings
+        if isinstance(row, Mapping)
+        and str(row.get("call_id") or "")
+        and isinstance(row.get("duration_ms"), int)
+    }
+    return to_messages(page.records, tool_timings=timings)
 
 
 def refresh_messages_log(context: Any, messages_log: list[dict]) -> list[dict]:
@@ -523,8 +540,10 @@ def refresh_messages_log(context: Any, messages_log: list[dict]) -> list[dict]:
     return msgs
 
 
-def messages_from_transcript(records: Iterable[TranscriptRecord]) -> list[dict]:
-    return to_messages(records)
+def messages_from_transcript(
+        records: Iterable[TranscriptRecord], *,
+        tool_timings: Mapping[str, int] | None = None) -> list[dict]:
+    return to_messages(records, tool_timings=tool_timings)
 
 
 __all__ = [

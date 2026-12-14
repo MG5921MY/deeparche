@@ -30,13 +30,16 @@ from deeparche.core.types import Part, Turn
 KIND_CLEANUP = "sys_context_cleanup"
 KIND_CLEANUP_RESTORE = "sys_context_restore"
 
-#: 清理类别（配置值名称；`tool_results` 不是 `tools`——避免与工具 schema 混淆）。
-CATEGORIES: tuple[str, ...] = ("media", "tool_results")
+#: 清理类别（配置值名称；`tool_results` 不是 `tools`——避免与工具 schema 混淆；
+#: `reasoning` 只清历史投影，整块省略，不产生占位文本）。
+CATEGORIES: tuple[str, ...] = ("media", "tool_results", "reasoning")
 AUTO_MODES: tuple[str, ...] = ("off", "on_413", "older_than_turns")
 SCOPES: tuple[str, ...] = ("before_current", "older_than_turns")
 
 MEDIA_PLACEHOLDER_PREFIX = "[media omitted:"
 TOOL_PLACEHOLDER_PREFIX = "[tool result cleaned:"
+#: reasoning 整块删除（Claude 签名 thinking 残缺块会 400）：不插入任何可见占位。
+REASONING_PLACEHOLDER = ""
 
 #: 413 清理后至少降低 5% 才允许重试一次（PLAN-000073 §10.2）。
 MIN_RETRY_REDUCTION = 0.95
@@ -74,7 +77,9 @@ class CleanupSettings:
     """
 
     enabled: bool = False
-    manual_categories: tuple[str, ...] = ("media", "tool_results")
+    #: 手动清理白名单默认三类；auto 仍只有 media（reasoning 不默认自动清理）。
+    manual_categories: tuple[str, ...] = (
+        "media", "tool_results", "reasoning")
     auto_mode: str = "on_413"
     auto_categories: tuple[str, ...] = ("media",)
     auto_older_than_turns: int = 12
@@ -400,6 +405,7 @@ class ContextCleanupService:
         end = _eligible_end(turns, user_turn_indices, scope, older_than_turns)
         media_entries: list[tuple[int, int, Part]] = []
         tool_entries: list[tuple[int, int, Part]] = []
+        reasoning_entries: list[tuple[int, int, Part]] = []
         for i in range(end):
             turn = turns[i]
             eid = str(turn.event_id or "")
@@ -408,6 +414,7 @@ class ContextCleanupService:
             for j, part in enumerate(turn.parts):
                 key_media = f"{eid}:{j}:media"
                 key_tool = f"{eid}:{j}:tool_results"
+                key_reasoning = f"{eid}:{j}:reasoning"
                 if part.media_url or part.media_base64:
                     if key_media in existing_targets or _is_cleaned_media(part):
                         continue
@@ -418,6 +425,11 @@ class ContextCleanupService:
                         continue
                     if "tool_results" in cats:
                         tool_entries.append((i, j, part))
+                elif part.type == "reasoning":
+                    if key_reasoning in existing_targets:
+                        continue
+                    if "reasoning" in cats:
+                        reasoning_entries.append((i, j, part))
 
         targets: list[CleanupTarget] = []
         if "media" in cats and media_entries:
@@ -472,6 +484,17 @@ class ContextCleanupService:
                 tool_name=str(part.tool_name or ""),
                 tool_call_id=str(part.tool_call_id or ""),
                 original_chars=len(part.tool_result or ""),
+            ))
+        for i, j, part in sorted(
+                reasoning_entries, key=lambda item: (item[0], item[1])):
+            targets.append(CleanupTarget(
+                event_id=str(turns[i].event_id or ""),
+                part_index=j,
+                category="reasoning",
+                reason=reason,
+                original_bytes=len((part.text or "").encode("utf-8")),
+                placeholder=REASONING_PLACEHOLDER,
+                original_chars=len(part.text or ""),
             ))
         # 去重（防御：同一目标不得出现两次）
         unique: list[CleanupTarget] = []
@@ -575,6 +598,27 @@ def apply_cleanup_overlay(
         # 旧事件没有稳定字段：只在原 part 缺失时退回首块（兼容旧规则）。
         return next((i for i, p in enumerate(edit.parts)
                      if p.media_url or p.media_base64), None)
+
+    def reasoning_index(edit: _TurnEdit, target: CleanupTarget) -> int | None:
+        part = edit.find_original(target.part_index)
+        if part is None or part.type != "reasoning":
+            return None
+        return edit.current_index(part)
+
+    # 先删除完整 reasoning Part（签名 thinking 整块省略，不保留空签名/半块）。
+    for plan in active:
+        for target in plan.targets:
+            if target.category != "reasoning":
+                continue
+            edit = edit_for(target.event_id)
+            if edit is None:
+                continue
+            idx = reasoning_index(edit, target)
+            if idx is None:
+                continue
+            if edit.parts[idx].type != "reasoning":
+                continue
+            del edit.parts[idx]
 
     # 先处理 tool_result（媒体占位会追加到同一 tool 消息的内容尾部）。
     for plan in active:

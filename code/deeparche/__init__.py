@@ -24,7 +24,7 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING
 
-__version__ = "0.50.6"  # 版本单一来源（2026-08-17）：hatchling 动态版本
+__version__ = "0.50.9"  # 版本单一来源（2026-08-17）：hatchling 动态版本
 # 读取本字段（pyproject [tool.hatch.version]）——构建/运行时同源；
 # 升级只改本字段 + CHANGELOG 追加一节（此前双维护曾漏改漂移）
 # 版本历史（0.3.0 起全量）迁移至 CHANGELOG.md（D2 2026-09-18——本文件只留
@@ -37,7 +37,7 @@ __version__ = "0.50.6"  # 版本单一来源（2026-08-17）：hatchling 动态�
 #   `/sessions resume` 的 **work_dir 语义对齐**（`state.workspace` / Changes / revert 基准 /
 #   侧栏 `contains_current` 全部跟随目标目录——修"切到工作区但运行目录未同步"）·
 #   侧栏「＋添加工作区」（接线既有 `POST /api/workspaces`）· 回合尾栏动作
-#   （`/revert`・`/fork`・复制）· 窄屏标题栏 JS 折叠（修 `<details>` 在 Chrome 下
+#   （`/sessions revert`・`/sessions fork`・复制）· 窄屏标题栏 JS 折叠（修 `<details>` 在 Chrome 下
 #   语言按钮消失）· 紧凑密度真正生效 · `/name <前缀> <名称>` · 侧栏投影缓存陈旧
 #   修复（`sidebar_view(force=True)`）· **WebUI 分层重构**（`static/core.js` +
 #   `static/panes/*.js` 六块；`app.js` 4614→4189 行；守卫扩为递归静态扫描 +
@@ -168,6 +168,7 @@ _LAZY: dict[str, tuple[str, str]] = {
     "TYPE_ERROR": ("deeparche.orch.service", "TYPE_ERROR"),
     "TYPE_WARN": ("deeparche.orch.service", "TYPE_WARN"),
     "TYPE_COMPACTION": ("deeparche.orch.service", "TYPE_COMPACTION"),
+    "TYPE_STEP_READY": ("deeparche.orch.service", "TYPE_STEP_READY"),
     "StreamSession": ("deeparche.orch.service", "StreamSession"),
     "escape_markup": ("deeparche.orch.service", "escape_markup"),
     "truncate": ("deeparche.orch.service", "truncate"),
@@ -243,6 +244,7 @@ if TYPE_CHECKING:  # 静态分析/IDE 补全（运行时不执行——与 _LAZY
         TYPE_ERROR,
         TYPE_REASONING,
         TYPE_REASONING_END,
+        TYPE_STEP_READY,
         TYPE_TEXT,
         TYPE_TOOL_CALL,
         TYPE_TOOL_RESULT,

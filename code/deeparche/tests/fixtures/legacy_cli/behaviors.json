@@ -1,0 +1,263 @@
+{
+  "_meta": {
+    "capture_script": "code/deeparche/tests/migration/capture_legacy_cli.py",
+    "deterministic": true,
+    "interpreter_python": "3.12.9",
+    "legacy_commit": "e6a2b5eeb79dd53dea65e48784250caf120b7268",
+    "legacy_version": "0.50.7",
+    "normalized": [
+      "ansi",
+      "<SCRATCH>",
+      "<SCRATCH_ROOT>",
+      "<SCRATCH_NAME>",
+      "<SCRATCH_ROOT_NAME>",
+      "<WORK_RUNTIME>",
+      "<WORKDIR>",
+      "<HOME>",
+      "<TMP>",
+      "<LEGACY_CODE>",
+      "<LEGACY>",
+      "<REPO>",
+      "<SESSION_ID>",
+      "<TS>"
+    ],
+    "probe": "code/deeparche/tests/support/legacy_cli_probe.py",
+    "runs_compared": 2,
+    "source": "legacy CLI oracle（只读旧树，临时 workdir + fake LLM/adapter）"
+  },
+  "blocked": {
+    "repl_interactive": "真实 REPL/TTY 循环未驱动；/quit 退出与 Ctrl+C 双击仅记录命令集与源码分支事实"
+  },
+  "boundary": {
+    "call_sites": [
+      {
+        "file": "deeparche/product/cli/repl.py",
+        "function": "_drain_background_events",
+        "line": 1140
+      },
+      {
+        "file": "deeparche/product/api/runtime.py",
+        "function": "_queue_user_text",
+        "line": 2091
+      }
+    ],
+    "inject_calls": [
+      {
+        "kind": "hot_reload",
+        "text": "<system_notice kind=\"hot_reload\">\n工具面已应用变更：capture-tools（下一回合生效）\n</system_notice>"
+      },
+      {
+        "kind": "background",
+        "text": "<system_notice kind=\"background\">\nCAPTURE-BG\n</system_notice>"
+      }
+    ],
+    "internal_events": [],
+    "lines": [
+      {
+        "kind": "apply",
+        "text": "<system_notice kind=\"hot_reload\">\n工具面已应用变更：capture-tools（下一回合生效）\n</system_notice>"
+      },
+      {
+        "kind": "background",
+        "text": "<system_notice kind=\"background\">\nCAPTURE-BG\n</system_notice>"
+      }
+    ]
+  },
+  "interval_wait": {
+    "call_sites": [
+      {
+        "file": "deeparche/product/cli/repl.py",
+        "function": "_maybe_continue",
+        "interval_wait": true,
+        "line": 328
+      },
+      {
+        "file": "deeparche/product/api/runtime.py",
+        "function": "_queue_user_text",
+        "interval_wait": false,
+        "line": 2136
+      }
+    ],
+    "cli_path": {
+      "inject_persistent": [
+        {
+          "level": "user",
+          "text": "<system_notice kind=\"continuation\">\nCAPTURE-CONTINUATION\n</system_notice>"
+        }
+      ],
+      "internal_events": [
+        {
+          "kind": "continuation",
+          "reason": "capture reason",
+          "source": "capture_probe",
+          "text": "续跑触发（来源: capture_probe）"
+        }
+      ],
+      "notices": [
+        "⏱ capture reason：0.05s 后继续（Ctrl+C 暂停当前续跑）",
+        "CAPTURE-CONTINUATION"
+      ],
+      "remove_persistent_matched": [
+        true
+      ],
+      "returned": "CAPTURE-NEXT",
+      "sleep_seconds_observed": [
+        0.05
+      ]
+    },
+    "continuation_defaults": {
+      "inject": true,
+      "interval_s": 0.0,
+      "on_interrupt": null,
+      "reason": "",
+      "replace_marker": "",
+      "source": "<required>",
+      "text": "<required>",
+      "user_input": ""
+    },
+    "service_style": {
+      "inject_persistent": [
+        {
+          "level": "user",
+          "text": "<system_notice kind=\"continuation\">\nCAPTURE-CONTINUATION\n</system_notice>"
+        }
+      ],
+      "internal_events": [
+        {
+          "kind": "continuation",
+          "reason": "capture reason",
+          "source": "capture_probe",
+          "text": "续跑触发（来源: capture_probe）"
+        }
+      ],
+      "notices": [
+        "CAPTURE-CONTINUATION"
+      ],
+      "returned": "CAPTURE-NEXT",
+      "sleep_seconds_observed": []
+    },
+    "signature_default": true
+  },
+  "quit": {
+    "branches": [
+      {
+        "file": "deeparche/product/cli/repl.py",
+        "function": "_repl_loop",
+        "line": 447,
+        "values": [
+          "/exit",
+          "/q",
+          "/quit"
+        ]
+      }
+    ],
+    "local_commands": {
+      "/clear": "清屏",
+      "/display": "切换显示模式（compact/normal/verbose）",
+      "/exit": "退出",
+      "/q": "退出",
+      "/quit": "退出（/exit、/q 同义）",
+      "/t": "查看输出转录（/t N | /t all | /N 快捷）"
+    }
+  },
+  "source": {
+    "builtin_cli_source": "cli",
+    "call_sites": [
+      {
+        "expression": "BUILTIN_CLI_SOURCE",
+        "file": "deeparche/product/cli/repl.py",
+        "function": "_repl_loop",
+        "line": 478,
+        "resolved": "cli"
+      },
+      {
+        "expression": "BUILTIN_CLI_SOURCE",
+        "file": "deeparche/product/cli/queue_wiring.py",
+        "function": "_command",
+        "line": 55,
+        "resolved": "cli"
+      },
+      {
+        "expression": "BUILTIN_CLI_SOURCE",
+        "file": "deeparche/product/cli/queue_wiring.py",
+        "function": "_confirm_router",
+        "line": 96,
+        "resolved": "cli"
+      },
+      {
+        "expression": "BUILTIN_CLI_SOURCE",
+        "file": "deeparche/product/cli/queue_wiring.py",
+        "function": "_cancel_router",
+        "line": 103,
+        "resolved": "cli"
+      },
+      {
+        "expression": "'api'",
+        "file": "deeparche/product/api/runtime.py",
+        "function": "run",
+        "line": 2002,
+        "resolved": "api"
+      },
+      {
+        "expression": "'api'",
+        "file": "deeparche/product/api/runtime.py",
+        "function": "stream",
+        "line": 2028,
+        "resolved": "api"
+      },
+      {
+        "expression": "'continuation'",
+        "file": "deeparche/product/api/runtime.py",
+        "function": "_queue_user_text",
+        "line": 2145,
+        "resolved": "continuation"
+      },
+      {
+        "expression": "source",
+        "file": "deeparche/product/api/runtime.py",
+        "function": "submit",
+        "line": 2165,
+        "resolved": null
+      },
+      {
+        "expression": "source",
+        "file": "deeparche/product/api/runtime.py",
+        "function": "_submit_internal",
+        "line": 2170,
+        "resolved": null
+      },
+      {
+        "expression": "'api'",
+        "file": "deeparche/product/api/runtime.py",
+        "function": "decider",
+        "line": 2188,
+        "resolved": "api"
+      }
+    ],
+    "enqueue": {
+      "accepted": true,
+      "item_id": "in-1",
+      "queued": true
+    },
+    "queue_events": [
+      {
+        "depth": 1,
+        "event": "enqueue",
+        "kind": "user_text",
+        "source": "cli"
+      },
+      {
+        "depth": null,
+        "event": "start",
+        "kind": "user_text",
+        "source": "cli"
+      },
+      {
+        "depth": null,
+        "event": "consumed",
+        "kind": "user_text",
+        "source": "cli"
+      }
+    ]
+  }
+}
