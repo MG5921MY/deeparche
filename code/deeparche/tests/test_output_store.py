@@ -33,7 +33,8 @@ def test_store_and_preview():
         dump = os.path.join(work, ".deeparche", "tmp")
         text = "A" * 30000
         r = store_preview(text, "grep", dump, 20000, work)
-        assert "完整内容已保存" in r and "file_read/file_grep" in r
+        assert "完整内容已保存" in r and "read/grep" in r
+        assert "file_read" not in r and "file_grep" not in r, r
         assert len(r) <= 20000, f"预览+引用应 ≤ 预算: {len(r)}"
         files = sorted(Path(dump).glob("grep-*.txt"))
         assert len(files) == 1, files

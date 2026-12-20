@@ -17,7 +17,50 @@ from typing import Any
 
 from deeparche.product.orch import workspaces as _workspaces
 from deeparche.product.orch.paths import sessions_dir
+from deeparche.product.orch.session_service import (
+    SESSION_LIST_DEFAULT_LIMIT,
+    SessionListPage,
+    SessionService,
+    cursor_scope,
+    decode_page_cursor,
+    encode_page_cursor,
+)
 from deeparche.product.orch.session_store import make_session_store
+
+WORKSPACE_LIST_DEFAULT_LIMIT = 50
+WORKSPACE_LIST_MAX_LIMIT = 500
+
+
+def validate_workspace_list_limit(limit: Any) -> int:
+    """工作区列表 limit 校验（正整数 + 硬上限；<=0/非法类型拒绝）。"""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError(f"limit 必须是正整数：{limit!r}")
+    if limit > WORKSPACE_LIST_MAX_LIMIT:
+        raise ValueError(
+            f"limit 不能超过 {WORKSPACE_LIST_MAX_LIMIT}：{limit}")
+    return int(limit)
+
+
+def _workspace_sort_key(entry: Any) -> tuple[int, str]:
+    """稳定排序键：置顶优先 + 工作区路径（workspace_id）唯一 tie-break。"""
+    return (0 if bool(getattr(entry, "pinned", False)) else 1,
+            str(getattr(entry, "path", "") or ""))
+
+
+def _decode_workspace_cursor(
+        cursor: Any, *, scope: str) -> tuple[int, str] | None:
+    if cursor is None:
+        return None
+    data = decode_page_cursor(cursor, kind="workspace_list", scope=scope)
+    key = data.get("k")
+    if len(key) != 2:
+        raise ValueError("非法 cursor")
+    rank, workspace_id = key
+    if isinstance(rank, bool) or rank not in (0, 1):
+        raise ValueError("非法 cursor")
+    if not isinstance(workspace_id, str) or not workspace_id:
+        raise ValueError("非法 cursor")
+    return (int(rank), workspace_id)
 
 
 class WorkspacePathMissing(ValueError):
@@ -48,12 +91,12 @@ class WorkspaceCreateResult:
 
 
 @dataclass(frozen=True)
-class WorkspaceTreeRow:
-    """`tree` 行（会话元数据现算；readable=False = 会话目录不可读）。"""
+class WorkspaceListPage:
+    """工作区登记分页（置顶优先 + 路径 tie-break；不构造会话树）。"""
 
-    entry: _workspaces.WorkspaceEntry
-    sessions: tuple[Any, ...] = ()
-    readable: bool = True
+    entries: tuple[_workspaces.WorkspaceEntry, ...]
+    next_cursor: str | None = None
+    has_more: bool = False
 
 
 @dataclass(frozen=True)
@@ -75,9 +118,35 @@ class WorkspaceService:
 
     # ---- 查询 ----
 
-    def list(self) -> list[_workspaces.WorkspaceEntry]:
-        """登记条目（本地 > 用户合并视图，保持 `entries_for` 的声明语义）。"""
+    def _all_entries(self) -> list[_workspaces.WorkspaceEntry]:
+        """合并视图全量条目（内部解析/去重严格单源；不暴露为无界公开列表）。"""
         return _workspaces.entries_for(self.work_dir)
+
+    def list(self, *, limit: int = WORKSPACE_LIST_DEFAULT_LIMIT,
+             cursor: str | None = None) -> WorkspaceListPage:
+        """工作区登记分页（置顶优先 + 路径 tie-break；不扫描会话）。"""
+        size = validate_workspace_list_limit(limit)
+        scope = cursor_scope(self.work_dir)
+        after_key = _decode_workspace_cursor(cursor, scope=scope)
+        rows = sorted(self._all_entries(), key=_workspace_sort_key)
+        if after_key is not None:
+            rows = [e for e in rows if _workspace_sort_key(e) > after_key]
+        has_more = len(rows) > size
+        page_rows = rows[:size]
+        next_cursor = None
+        if has_more and page_rows:
+            key = _workspace_sort_key(page_rows[-1])
+            next_cursor = encode_page_cursor({
+                "v": 1,
+                "kind": "workspace_list",
+                "scope": scope,
+                "k": [key[0], key[1]],
+            })
+        return WorkspaceListPage(
+            entries=tuple(page_rows),
+            next_cursor=next_cursor,
+            has_more=has_more,
+        )
 
     def path_candidate(self, ref: str) -> str:
         """输入路径按 work_dir 锚定并 realpath 归一（绝对路径不组合）。"""
@@ -89,7 +158,7 @@ class WorkspaceService:
     def get(self, ref: str) -> _workspaces.WorkspaceEntry | None:
         """按**精确路径**取条目（相对引用按 work_dir 锚定；不查别名/名称）。"""
         key = _workspaces.path_key(self.path_candidate(ref))
-        for entry in self.list():
+        for entry in self._all_entries():
             if _workspaces.path_key(entry.path) == key:
                 return entry
         return None
@@ -125,7 +194,7 @@ class WorkspaceService:
         if not os.path.isdir(path):
             raise WorkspacePathMissing(path)
         key = _workspaces.path_key(path)
-        for entry in self.list():
+        for entry in self._all_entries():
             if _workspaces.path_key(entry.path) == key:
                 return WorkspaceCreateResult(path=path, entry=entry,
                                              created=False)
@@ -141,7 +210,7 @@ class WorkspaceService:
         key = _workspaces.alias_key(alias)
         if key:
             conflicts = [
-                e.path for e in self.list()
+                e.path for e in self._all_entries()
                 if e.alias and _workspaces.alias_key(e.alias) == key
                 and e.path != entry.path
             ]
@@ -156,28 +225,19 @@ class WorkspaceService:
             return None
         return _workspaces.remove_workspace(entry.path)
 
-    # ---- 会话树 ----
+    # ---- 会话目录（与 Harness 共用 SessionService 单源） ----
 
-    def sessions(self, path: str) -> list[Any]:
-        """按工作区读取会话元数据（存储构造单源 `make_session_store`）。"""
-        store = make_session_store(sessions_dir(self.path_candidate(path)))
-        return store.list_sessions()
+    def catalog(self, path: str) -> SessionService:
+        """按工作区构造会话目录服务（`make_session_store` 构造单源）。"""
+        root = self.path_candidate(path)
+        return SessionService(
+            make_session_store(sessions_dir(root)), work_dir=root)
 
-    def tree(self) -> list[WorkspaceTreeRow]:
-        """按工作区组织会话树（置顶优先，其余按路径——现算、零机写状态）。"""
-        rows = sorted(self.list(), key=lambda e: (not e.pinned, str(e.path)))
-        out: list[WorkspaceTreeRow] = []
-        for entry in rows:
-            if not os.path.isdir(entry.path):
-                out.append(WorkspaceTreeRow(entry=entry))
-                continue
-            try:
-                sessions = tuple(self.sessions(entry.path))
-            except Exception:  # noqa: BLE001 —— 会话目录损坏不阻断其它工作区
-                out.append(WorkspaceTreeRow(entry=entry, readable=False))
-                continue
-            out.append(WorkspaceTreeRow(entry=entry, sessions=sessions))
-        return out
+    def sessions(self, path: str, *, view: str = "main",
+                 limit: int = SESSION_LIST_DEFAULT_LIMIT,
+                 cursor: str | None = None) -> SessionListPage:
+        """按工作区读取会话元数据页（与 `session.list` 同一 SessionService 单源）。"""
+        return self.catalog(path).list(view=view, limit=limit, cursor=cursor)
 
     # ---- 内部 ----
 

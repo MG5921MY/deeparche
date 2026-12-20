@@ -42,7 +42,7 @@ PERM_OFF = """\
 enabled = false
 """
 # 未命中规则时审批开启 → ask 的实测可靠对（fs 写——0.29.1 安装版闸门实证）
-ASK_PAIR = ("file_write", "fs")
+ASK_PAIR = ("write", "fs")
 
 
 def _ask(checker, ws: Path) -> tuple[str, str]:

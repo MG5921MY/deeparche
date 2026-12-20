@@ -25,6 +25,7 @@ import os
 import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from deeparche.core.compaction import (
     DEFAULT_ECONOMY_MIN_TOKENS,
@@ -60,6 +61,9 @@ from deeparche.product.orch.transcript_view import (
     DEFAULT_EVENT_PAGE_CACHE_PAGES,
     MAX_EVENT_PAGE_CACHE_PAGES,
 )
+
+if TYPE_CHECKING:
+    from deeparche.product.harness.state_watch import StateWatchConfig
 
 # ============================================================
 # 默认配置（脚手架）
@@ -180,6 +184,12 @@ DEFAULTS = {
     # [mcp].servers（列表；每项字段）
     #   name / command / cwd / environment / timeout / tool_timeout /
     #   url / headers（见 deeparche.example.toml [[mcp.servers]]）
+    #
+    # [state_watch]（**进程级** StateWatchHub；只从用户级配置文件读取——
+    #   见 load_state_watch_config；work_dir 本地配置不是第二真源）
+    #   max_subscriptions int   8192  进程级订阅总数保护线（>= 1）
+    #   max_sessions      int   1024  进程级 distinct session 保护线（>= 1）
+    #   poll_interval_s   float 0.5   共享轮询间隔（秒；有限正数）
     #
     # [tools.goal]（全局目标——默认预算/续跑/重启处置；读取单源在 goal.resolve_goal_config）
     #   max_rounds           int    0       默认轮次上限（**0 = 不限**；2026-10-19 用户
@@ -748,6 +758,37 @@ def resolve_effective_session(
     return session
 
 
+def resolve_state_watch_config(toml_config: dict | None) -> "StateWatchConfig":
+    """解析 `[state_watch]`（进程级 StateWatchHub 配置）——**唯一 TOML 入口**。
+
+    默认值单源 = `product.harness.state_watch` 的具名常量；范围校验单点 =
+    `StateWatchConfig.__post_init__`。本函数只负责按节取键并转交构造
+    （缺省/类型错误在这里 fail-visible）。
+
+    Raises:
+        ValueError: 类型或范围非法（文案含 `[state_watch].<键>`）。
+    """
+    from deeparche.product.harness.state_watch import (
+        DEFAULT_MAX_SESSIONS,
+        DEFAULT_MAX_SUBSCRIPTIONS,
+        DEFAULT_POLL_INTERVAL_S,
+        StateWatchConfig,
+    )
+
+    section = _section(toml_config, "state_watch")
+    return StateWatchConfig(
+        max_subscriptions=_int_value(
+            section, "max_subscriptions", "[state_watch]",
+            DEFAULT_MAX_SUBSCRIPTIONS),
+        max_sessions=_int_value(
+            section, "max_sessions", "[state_watch]",
+            DEFAULT_MAX_SESSIONS),
+        poll_interval_s=_float_value(
+            section, "poll_interval_s", "[state_watch]",
+            DEFAULT_POLL_INTERVAL_S),
+    )
+
+
 def resolve_input_attachments_config(
         toml_config: dict | None) -> InputAttachmentConfig:
     """解析 `[input.attachments]`（默认值单源 + 非法值 fail-visible）。
@@ -910,6 +951,22 @@ def find_user_config() -> Path | None:
     """
     candidate = user_config_dir() / config_filename()
     return candidate if candidate.exists() else None
+
+
+def load_state_watch_config() -> "StateWatchConfig":
+    """加载进程级 StateWatchHub 配置（**只读用户级**配置文件）。
+
+    为什么不用 `load_config(work_dir)`：Hub 是进程级、可覆盖多个 work_dir，
+    把 work_dir 本地配置当进程级限制的第二真源会让"同一进程不同工作区"
+    各自写出不同上限。因此 `[state_watch]` 只认用户级
+    `~/.deeparche/deeparche.toml`；本地级同名节不生效。
+
+    显式注入（测试/嵌入宿主）直接构造 `StateWatchConfig` 传给 Hub，不经过
+    本函数；解析/校验仍走 `resolve_state_watch_config` 单点。
+    """
+    path = find_user_config()
+    toml_config = load_toml(path) if path is not None else {}
+    return resolve_state_watch_config(toml_config)
 
 
 @dataclass(frozen=True)

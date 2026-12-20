@@ -8,7 +8,7 @@
 3. 换行：LF 文件编辑后仍 LF；CRLF 文件编辑后仍 CRLF（且 `old_string` 用 LF 也能命中）；
 4. BOM：utf-8-sig 文件编辑后仍带 BOM；UTF-16LE 文件读取正常且编辑保真；
 5. 二进制：含 NUL 的文件 read/write/edit 三者都**可见拒绝**；
-6. 新建：`file_write` 新文件 = UTF-8 + LF（无 BOM）；
+6. 新建：`write` 新文件 = UTF-8 + LF（无 BOM）；
 7. glob：工作区**祖先段**含 skip_dirs 名（build）⇒ `**/*.py` 仍返回结果；
 8. read：首行超预算的单行文件 ⇒ 返回受预算约束且带截断标记；
 9. 落盘：原子写不留临时文件；页脚含编码/换行/大小事实；
@@ -64,7 +64,7 @@ def test_gbk_edit_keeps_chinese_bytes():
         original = "ascii_line\n中文内容\n第三行\n".encode("gbk")
         p.write_bytes(original)
         reg = _reg(t, text_encodings=["gbk"])
-        out = _call(reg, "file_edit", {"path": "gbk.txt", "old_string": "ascii_line",
+        out = _call(reg, "edit", {"path": "gbk.txt", "old_string": "ascii_line",
                                        "new_string": "ASCII_LINE"})
         assert "Replaced" in out["text"], out
         got = p.read_bytes()
@@ -79,12 +79,12 @@ def test_unknown_encoding_refused_with_hint():
         p = Path(t) / "gbk.txt"
         p.write_bytes("中文\n".encode("gbk"))
         reg = _reg(t)                      # 未声明 text_encodings
-        out = _call(reg, "file_read", {"path": "gbk.txt"})
+        out = _call(reg, "read", {"path": "gbk.txt"})
         assert out["error_code"], out
         assert "text_encodings" in out["text"], out
         # 声明后即可读（显式、可见）
         reg2 = _reg(t, text_encodings=["gbk"])
-        ok = _call(reg2, "file_read", {"path": "gbk.txt"})
+        ok = _call(reg2, "read", {"path": "gbk.txt"})
         assert "中文" in ok["text"], ok
         print("✅ 编码：未声明 ⇒ 可见拒绝 + 指路；声明后可用")
 
@@ -145,7 +145,7 @@ def test_gbk_declared_still_readable():
         p = Path(t) / "gbk.txt"
         p.write_bytes("中文内容\n".encode("gbk"))
         reg = _reg(t, text_encodings=["gbk"])
-        out = _call(reg, "file_read", {"path": "gbk.txt"})
+        out = _call(reg, "read", {"path": "gbk.txt"})
         assert not out["error_code"], out
         assert "中文内容" in out["text"], out
         assert "gbk" in out["text"], out["text"][-160:]
@@ -161,10 +161,10 @@ def test_newline_preserved_both_ways():
         crlf.write_bytes(b"a\r\nb\r\n")
         reg = _reg(t)
 
-        _call(reg, "file_edit", {"path": "lf.txt", "old_string": "b", "new_string": "B"})
+        _call(reg, "edit", {"path": "lf.txt", "old_string": "b", "new_string": "B"})
         assert lf.read_bytes() == b"a\nB\n", lf.read_bytes()
 
-        _call(reg, "file_edit", {"path": "crlf.txt", "old_string": "b", "new_string": "B"})
+        _call(reg, "edit", {"path": "crlf.txt", "old_string": "b", "new_string": "B"})
         assert crlf.read_bytes() == b"a\r\nB\r\n", crlf.read_bytes()
         print("✅ 换行：LF/CRLF 双向保持（跨平台不再漂移）")
 
@@ -179,16 +179,16 @@ def test_bom_and_utf16_roundtrip():
         u16.write_bytes(b"\xff\xfe" + "第一行\n第二行\n".encode("utf-16-le"))
         reg = _reg(t)
 
-        r = _call(reg, "file_read", {"path": "sig.txt"})
+        r = _call(reg, "read", {"path": "sig.txt"})
         assert "hello" in r["text"], r["text"][:60]
         assert "\ufeff" not in r["text"], "BOM 不得泄漏进内容（行号前缀下仍须为纯文本）"
-        _call(reg, "file_edit", {"path": "sig.txt", "old_string": "world",
+        _call(reg, "edit", {"path": "sig.txt", "old_string": "world",
                                  "new_string": "WORLD"})
         assert sig.read_bytes() == b"\xef\xbb\xbfhello\nWORLD\n", sig.read_bytes()
 
-        r2 = _call(reg, "file_read", {"path": "u16.txt"})
+        r2 = _call(reg, "read", {"path": "u16.txt"})
         assert "第一行" in r2["text"], r2
-        _call(reg, "file_edit", {"path": "u16.txt", "old_string": "第二行",
+        _call(reg, "edit", {"path": "u16.txt", "old_string": "第二行",
                                  "new_string": "改过了"})
         back = u16.read_bytes()
         assert back.startswith(b"\xff\xfe"), back[:4]             # BOM 保留
@@ -204,9 +204,9 @@ def test_binary_refused_on_all_write_paths():
         blob.write_bytes(payload)
         reg = _reg(t)
         for name, args in (
-            ("file_read", {"path": "blob.bin"}),
-            ("file_write", {"path": "blob.bin", "content": "x\n"}),
-            ("file_edit", {"path": "blob.bin", "old_string": "a", "new_string": "b"}),
+            ("read", {"path": "blob.bin"}),
+            ("write", {"path": "blob.bin", "content": "x\n"}),
+            ("edit", {"path": "blob.bin", "old_string": "a", "new_string": "b"}),
         ):
             out = _call(reg, name, args)
             assert out["error_code"], (name, out)
@@ -219,7 +219,7 @@ def test_new_file_is_utf8_lf():
     """新建文件 = UTF-8 + LF（三端一致；不随平台翻译成 CRLF）。"""
     with tempfile.TemporaryDirectory() as t:
         reg = _reg(t)
-        out = _call(reg, "file_write", {"path": "new.txt", "content": "中文\n第二行\n"})
+        out = _call(reg, "write", {"path": "new.txt", "content": "中文\n第二行\n"})
         assert "新建" in out["text"], out
         got = (Path(t) / "new.txt").read_bytes()
         assert got == "中文\n第二行\n".encode("utf-8"), got
@@ -246,9 +246,9 @@ def test_ignore_file_uses_text_encodings():
         else:
             raise AssertionError("未声明的 GBK ignore 应 fail-visible")
 
-        # 声明后：file_grep 与 list_tree 都不再暴露被 ignore 文件。
+        # 声明后：grep 与 list_tree 都不再暴露被 ignore 文件。
         reg = _reg(t, text_encodings=["gbk"])
-        out = _call(reg, "file_grep", {"path": ".", "pattern": "needle"})
+        out = _call(reg, "grep", {"path": ".", "pattern": "needle"})
         assert "ok.py" in out["text"], out
         assert "忽略" not in out["text"], out
         tree = list_tree(t, ignore_files=[".gitignore"],
@@ -266,7 +266,7 @@ def test_glob_survives_skip_named_ancestor():
         (ws / "sub").mkdir()
         (ws / "sub" / "b.py").write_text("y = 2\n", encoding="utf-8")
         reg = _reg(str(ws))
-        out = _call(reg, "file_glob", {"pattern": "**/*.py"})
+        out = _call(reg, "glob", {"pattern": "**/*.py"})
         assert "未找到文件" not in out["text"], out
         assert "a.py" in out["text"] and "b.py" in out["text"], out
         # 真在 skip_dirs 目录内的文件仍应被跳过（未削弱过滤）
@@ -274,7 +274,7 @@ def test_glob_survives_skip_named_ancestor():
         d = ws / "dist"
         d.mkdir()
         (d / "c.py").write_text("z = 3\n", encoding="utf-8")
-        out2 = _call(reg, "file_glob", {"pattern": "**/*.py"})
+        out2 = _call(reg, "glob", {"pattern": "**/*.py"})
         assert "c.py" not in out2["text"], out2
         print("✅ glob：祖先段名不再误伤；真 skip 目录仍过滤")
 
@@ -285,7 +285,7 @@ def test_read_clips_oversized_first_line():
         big = Path(t) / "oneline.txt"
         big.write_text("A" * 100000 + "\n" + "B" * 10 + "\n", encoding="utf-8")
         reg = _reg(t)
-        out = _call(reg, "file_read", {"path": "oneline.txt"})
+        out = _call(reg, "read", {"path": "oneline.txt"})
         text = out["text"]
         assert len(text) < 60000, len(text)
         assert "截断" in text, text[-120:]
@@ -321,7 +321,7 @@ def test_read_large_cjk_beyond_sniff_window():
         }
         for name, body in cases.items():
             (Path(t) / name).write_bytes(body.encode("utf-8"))
-            out = _call(reg, "file_read", {"path": name, "limit": 1})
+            out = _call(reg, "read", {"path": name, "limit": 1})
             assert not out["error_code"], (name, out["text"][:200])
             assert "中" in out["text"], (name, out)
         print("✅ 编码：8KB+ CJK 文件可读（取样截断不再误判）")
@@ -371,9 +371,9 @@ def test_nul_scan_is_whole_file_not_window():
             p = Path(t) / name
             p.write_bytes(payload)
             for tool, args in (
-                ("file_read", {"path": name}),
-                ("file_write", {"path": name, "content": "x\n"}),
-                ("file_edit", {"path": name, "old_string": "a", "new_string": "b"}),
+                ("read", {"path": name}),
+                ("write", {"path": name, "content": "x\n"}),
+                ("edit", {"path": name, "old_string": "a", "new_string": "b"}),
             ):
                 out = _call(reg, tool, args)
                 assert out["error_code"], (name, tool, out)
@@ -399,7 +399,7 @@ def test_bom_outranks_nul_so_utf16_stays_readable():
             p = Path(t) / name
             p.write_bytes(payload)
             assert b"\x00" in payload, f"{name} 构造必须含 NUL（否则本用例失去意义）"
-            out = _call(reg, "file_read", {"path": name, "limit": 1})
+            out = _call(reg, "read", {"path": name, "limit": 1})
             assert not out["error_code"], (name, out["text"][:200])
             assert "第" in out["text"], (name, out["text"][:120])
         print("✅ 二进制：BOM 优先于 NUL（UTF-16/32 含大量 NUL 仍可读）")
@@ -416,7 +416,7 @@ def test_broken_bytes_beyond_window_still_refused():
         p = Path(t) / "broken.txt"
         p.write_bytes(b"a" * 8191 + b"\xe4\xb8" + b"\xff\xff" + b"b" * 100)
         reg = _reg(t)
-        out = _call(reg, "file_read", {"path": "broken.txt"})
+        out = _call(reg, "read", {"path": "broken.txt"})
         assert out["error_code"], out
         assert "无法解码" in out["text"], out["text"][:200]
         assert "text_encodings" in out["text"], out["text"][:200]
@@ -429,12 +429,12 @@ def test_atomic_write_leaves_no_temp_and_reports_facts():
         p = Path(t) / "f.txt"
         p.write_bytes(b"one\ntwo\n")
         reg = _reg(t)
-        out = _call(reg, "file_edit", {"path": "f.txt", "old_string": "two",
+        out = _call(reg, "edit", {"path": "f.txt", "old_string": "two",
                                        "new_string": "TWO"})
         assert "utf-8" in out["text"] and "B" in out["text"], out
         leftovers = [n for n in os.listdir(t) if n.startswith(".f.txt.")]
         assert not leftovers, leftovers
-        r = _call(reg, "file_read", {"path": "f.txt"})
+        r = _call(reg, "read", {"path": "f.txt"})
         assert "utf-8" in r["text"] and "共 2 行" in r["text"], r["text"][-160:]
         print("✅ 落盘：无临时残留；元信息（编码/换行/大小）可见")
 

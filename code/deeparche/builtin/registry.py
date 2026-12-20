@@ -36,8 +36,7 @@ class BuiltinPackageSpec:
 #: builtin 包顺序即传统注册顺序（schema 最终按名称排序，顺序不影响哈希）。
 BUILTIN_PACKAGES: tuple[BuiltinPackageSpec, ...] = (
     BuiltinPackageSpec(
-        "file", ("file_read", "file_write", "file_edit", "file_grep",
-                 "file_glob")),
+        "file", ("read", "write", "edit", "grep", "glob")),
     BuiltinPackageSpec("shell", ("shell_execute", "shell_manual")),
     BuiltinPackageSpec(
         "process", ("process_start", "process_status", "process_output",

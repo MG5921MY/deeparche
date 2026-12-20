@@ -147,7 +147,7 @@ def _make_parent(**overrides) -> SubAgentManager:
                      capabilities={})
     configs = {"research": SubAgentConfig(
         name="research", description="检索类",
-        tool_policy={"only_tools": ["file_read"]})}
+        tool_policy={"only_tools": ["read"]})}
     spec = ProviderSpec(id="inherit-guard", name="守卫供应商",
                         base_url="https://example.invalid/v1",
                         api_key="${INHERIT_GUARD_KEY}",

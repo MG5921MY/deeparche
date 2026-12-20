@@ -26,12 +26,16 @@ import json
 import time
 import uuid
 import warnings
+from contextlib import contextmanager
 from types import MappingProxyType
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
-from deeparche.core.compaction import (COMPACTION_KIND, inflight_start,
+from deeparche.core.compaction import (COMPACTION_KIND,
+                                       COMPACTION_STAGE_PERSIST,
+                                       COMPACTION_STAGE_PROJECTION,
+                                       inflight_start,
                                        normalize_compaction_source)
 from deeparche.core.errors import TOOL_CANCELLED
 from deeparche.core.event_window import (DEFAULT_PAGE_LIMIT, ContextWindow,
@@ -329,7 +333,7 @@ class ConversationEvent:
     def from_dict(cls, data: dict) -> "ConversationEvent":
         return cls(event_id=str(data["event_id"]), seq=int(data["seq"]),
                    kind=str(data["kind"]),
-                   payload=copy.deepcopy(data.get("payload") or {}),
+                   payload=data.get("payload") or {},
                    ts=str(data.get("ts") or ""))
 
 
@@ -797,6 +801,17 @@ class TimelineWriter:
             self._log._commit(ev)
             return ev
 
+    @contextmanager
+    def transaction(self):
+        """在写入序列化域内执行复合操作（校验+追加同锁，禁止两段式）。
+
+        PLAN-000455 T1：session generation/fence/token 的校验与事件 append
+        必须共享同一把 writer 锁——否则“先检查再追加”之间存在窗口。
+        RLock 可重入：本域内继续调用 `append` 不会自锁。
+        """
+        with self._lock:
+            yield
+
     def append(self, kind: str, payload: dict,
                event_id: str | None = None, *,
                critical: bool | None = None) -> ConversationEvent:
@@ -916,6 +931,86 @@ class _ProjectionState:
         self.project = None
 
 
+def _tag_compaction_failure(exc: BaseException, stage: str,
+                            event_id: str | None = None) -> None:
+    """给 `apply_compaction` 的真实失败阶段打标（T2/PLAN-000454）。
+
+    不改异常类型、不改错误文本、不改 fail-closed 语义（既有 `except` 与
+    测试仍按原类型捕获）；Loop 只读取两个附加属性决定 end 事实：
+    - `compaction_stage`：apply（写入前校验）/ persist（durable 写失败）/
+      projection（durable 后 evict/投影失败）；
+    - `compaction_event_id`：durable `sys_compaction` 已写时的事件 id。
+    """
+    try:
+        setattr(exc, "compaction_stage", stage)
+        if event_id is not None:
+            setattr(exc, "compaction_event_id", event_id)
+    except Exception:  # noqa: BLE001 —— 打标失败不得掩盖原异常
+        pass
+
+
+class SessionMutationError(RuntimeError):
+    """会话写栅栏协议错误基类（core；与 orch.SessionLeaseLost 独立）。"""
+
+
+class SessionMutationBusy(SessionMutationError):
+    """已有 active session mutation fence（不排队、不等待、不重试）。"""
+
+
+class SessionWriteFenced(SessionMutationError):
+    """后台 token 已过期或属于其它 Context：拒绝写入（不写事件/journal）。"""
+
+    def __init__(self, *, operation_id: str, owner: str, reason: str,
+                 expected_generation: int, current_generation: int) -> None:
+        self.operation_id = str(operation_id)
+        self.owner = str(owner)
+        self.reason = str(reason)
+        self.expected_generation = int(expected_generation)
+        self.current_generation = int(current_generation)
+        super().__init__(
+            "后台写入已被会话栅栏拒绝"
+            f"（{self.reason}）：operation={self.operation_id} "
+            f"owner={self.owner} "
+            f"expected_generation={self.expected_generation} "
+            f"current_generation={self.current_generation}")
+
+
+@dataclass(frozen=True)
+class SessionWriteFence:
+    """短会话结构写栅栏（PLAN-000455 T1；运行时生命周期，不持久化）。
+
+    `release()` 只能释放签发它的 Context 的 active fence：
+    - 同一 fence 重复 release 幂等；
+    - 外部/手工构造的 fence 无释放者 ⇒ `SessionMutationError`。
+    """
+
+    fence_id: str
+    owner: str
+    generation: int
+    context_id: str
+    _release: Callable[["SessionWriteFence"], None] | None = field(
+        default=None, repr=False, compare=False)
+
+    def release(self) -> None:
+        if self._release is None:
+            raise SessionMutationError(
+                f"外部/未知 SessionWriteFence 不能释放：{self.fence_id}")
+        self._release(self)
+
+
+@dataclass(frozen=True)
+class BackgroundOperationToken:
+    """后台派生操作令牌（PLAN-000455 T1；有效 = context_id + generation）。
+
+    不持久化、不跨 Context/会话/进程复用；fence begin 使既有 token 永久失效。
+    """
+
+    operation_id: str
+    owner: str
+    context_id: str
+    generation: int
+
+
 class ContextManager:
     """Event Log 薄门面：turns/build 都是从事件日志计算的纯投影。
 
@@ -933,6 +1028,12 @@ class ContextManager:
         self._spec = spec
         self._system_message = system_message
         self._writer = TimelineWriter()
+        #: 会话写栅栏（PLAN-000455 T1）：运行时生命周期，不持久化/不跨恢复。
+        #: context_id 是实例身份——from_events/from_window/from_branch/fork
+        #: 都会得到新身份，旧 token 因 context_id 不同而失效。
+        self._context_id = f"ctx-{uuid.uuid4().hex}"
+        self._session_generation = 0
+        self._active_fence: SessionWriteFence | None = None
         self._persistent: list[dict] = []
         self._sent_ids: set[str] = set()
         self._delivered_ids: set[str] = set()
@@ -993,6 +1094,111 @@ class ContextManager:
         journal = self.event_journal
         if journal is not None:
             journal.flush()
+
+    # ------------------------------------------------------------------
+    # 会话写栅栏 / 后台操作 token（PLAN-000455 T1）
+    # ------------------------------------------------------------------
+    @property
+    def session_generation(self) -> int:
+        """会话 generation：只在 begin_session_mutation() 成功时 +1。"""
+        with self._writer.transaction():
+            return self._session_generation
+
+    @property
+    def active_session_fence(self) -> SessionWriteFence | None:
+        """当前 active session mutation fence（只读；PLAN-000455 T3）。
+
+        plan→commit 校验用：commit 要求 plan 的 fence 仍是当前 active fence
+        且 generation 未再推进；只读，不泄露 release 之外的状态。
+        """
+        with self._writer.transaction():
+            return self._active_fence
+
+    def begin_session_mutation(self, owner: str) -> SessionWriteFence:
+        """取得短会话结构写栅栏；成功即推进 generation（不回退）。
+
+        同一 Context 同时最多一个 active fence；已有 ⇒ SessionMutationBusy
+        （不排队、不等待）。generation 推进与 append/token 校验共用
+        TimelineWriter 序列化域。
+        """
+        owner = str(owner or "")
+        if not owner:
+            raise ValueError("SessionWriteFence owner 不能为空")
+        with self._writer.transaction():
+            if self._active_fence is not None:
+                raise SessionMutationBusy(
+                    "已有 active session mutation fence："
+                    f"{self._active_fence.fence_id} "
+                    f"owner={self._active_fence.owner}")
+            self._session_generation += 1
+            released = False
+
+            def _release(fence: SessionWriteFence) -> None:
+                nonlocal released
+                with self._writer.transaction():
+                    if released:
+                        return
+                    if self._active_fence is not fence:
+                        raise SessionMutationError(
+                            "释放外部/未知 SessionWriteFence："
+                            f"{fence.fence_id}")
+                    self._active_fence = None
+                    released = True
+
+            fence = SessionWriteFence(
+                fence_id=f"fence-{uuid.uuid4().hex}",
+                owner=owner,
+                generation=self._session_generation,
+                context_id=self._context_id,
+                _release=_release,
+            )
+            self._active_fence = fence
+            return fence
+
+    def acquire_background_token(self, owner: str) -> BackgroundOperationToken:
+        """取得后台派生操作 token；active fence 期间不可取得（不等待）。"""
+        owner = str(owner or "")
+        if not owner:
+            raise ValueError("BackgroundOperationToken owner 不能为空")
+        with self._writer.transaction():
+            if self._active_fence is not None:
+                raise SessionMutationBusy(
+                    "active session mutation fence 期间不能取得后台 token："
+                    f"{self._active_fence.fence_id} "
+                    f"owner={self._active_fence.owner}")
+            return BackgroundOperationToken(
+                operation_id=f"bg-{uuid.uuid4().hex}",
+                owner=owner,
+                context_id=self._context_id,
+                generation=self._session_generation,
+            )
+
+    def validate_background_token(
+            self, token: BackgroundOperationToken) -> bool:
+        """token 是否仍属于当前 Context 且 generation 未推进。"""
+        with self._writer.transaction():
+            return (token.context_id == self._context_id
+                    and token.generation == self._session_generation)
+
+    def _fenced_background_payload(
+            self, payload: dict,
+            token: BackgroundOperationToken) -> dict:
+        """校验 token 并写入 background 标记（调用方必须持 writer 锁）。"""
+        if token.context_id != self._context_id:
+            reason = "foreign_context"
+        elif token.generation != self._session_generation:
+            reason = "stale_generation"
+        else:
+            reason = ""
+        if reason:
+            raise SessionWriteFenced(
+                operation_id=token.operation_id, owner=token.owner,
+                reason=reason, expected_generation=token.generation,
+                current_generation=self._session_generation)
+        data = dict(payload or {})
+        data["background_sidecall"] = True
+        data["background_owner"] = token.owner
+        return data
 
     def ensure_action_barriers(self, action: str) -> None:
         """动作前屏障：该动作相关事件已出现则 flush 到 durable。
@@ -1105,7 +1311,8 @@ class ContextManager:
 
     @classmethod
     def from_branch(cls, system_message: str, events: list[dict], *,
-                    next_seq: int, usage_ledger: dict | None = None,
+                    next_seq: int, generation: int = 0,
+                    usage_ledger: dict | None = None,
                     spec: SystemPromptSpec | None = None,
                     cleanup: CleanupSettings | None = None,
                     persistent: Sequence[Mapping[str, Any]] = (),
@@ -1116,14 +1323,22 @@ class ContextManager:
         坐标（`next_seq` = 事件日志 `max(seq)+1`），保证分支上的新事件
         （如 `sys_branch`）不会复用日志中已存在的 seq。
 
+        `generation`（PLAN-000455 T1）：同一会话的结构性 Context 替换
+        （revert/undo 的 from_branch）必须传旧 Context 已推进后的
+        `session_generation`，不得更低；旧 token 仍因 context_id 不同而
+        失效。fork 产生的新会话用默认 0。
+
         `events` 必须由调用方按目标分支显式选取（最近 prior window +
         through..target）；本方法不做窗口补读、不读全量历史。
         `persistent` 是分支继承的持久注入（顺序/id/level/managed_by 原样保留；
         不写事件，只重建模型前缀）——分支不得丢失 `_persistent`（P1-5）。
         """
+        if int(generation) < 0:
+            raise ValueError("from_branch generation 不能为负")
         new = cls._assemble_from_events(
             system_message, events, usage_ledger,
             spec=spec, cleanup=cleanup)
+        new._session_generation = int(generation)
         restore_persistent_entries(new, persistent)
         new._writer.set_next_seq(int(next_seq))
         return new
@@ -1161,6 +1376,13 @@ class ContextManager:
             last = None
             if isinstance(last_raw, (list, tuple)) and last_raw:
                 last = Usage.from_dict(last_raw[-1])
+            # 事件未携带 step_usages 时不得用 None 覆盖 checkpoint ledger
+            # 已有的 last（无 step_usages 的边界/旧事件——resume 仍需真实
+            # 单次 usage 作为种子；事件 total 仍是权威累计口径）。
+            prev = new._usage.get(ev.event_id)
+            if (last is None and isinstance(prev, Mapping)
+                    and prev.get("last") is not None):
+                last = prev.get("last")
             _record = {"total": Usage.from_dict(raw), "last": last}
             if "context_window" in payload:
                 _record["context_window"] = payload.get("context_window")
@@ -1207,6 +1429,18 @@ class ContextManager:
         self._project_turns()
         checkpoint = self._window_checkpoint
         return int(checkpoint.through_seq) if checkpoint is not None else None
+
+    @property
+    def usage_floor_seq(self) -> int:
+        """压缩 usage 边界：当前窗口 checkpoint 的 through_seq（纯投影）。
+
+        没有 durable compaction window（初始/reset/revert-all）⇒ 0。
+        window 之后追加的 assistant 事件 seq 必然 > 本边界；窗口内保留的
+        tail/pinned usage 不得作为下一次自动压缩的种子。
+        """
+        self._project_turns()
+        checkpoint = self._window_checkpoint
+        return int(checkpoint.through_seq) if checkpoint is not None else 0
 
     @property
     def system_message(self) -> str:
@@ -1529,10 +1763,25 @@ class ContextManager:
         最后一次请求的 input（与 live 路径的 `event.usage.input_tokens`
         同口径）。旧 ledger 无 `last` 时只尝试 `step_usages[-1]`；两者都
         没有则返回 None——绝不能把 total 当上下文占用。
+
+        边界（PLAN-000466）：只接受**当前活动视图**中 seq > 当前窗口
+        `through_seq` 的 assistant usage。压缩前保留的 tail assistant 旧
+        usage（seq ≤ 边界）不得作为压缩后新窗口的自动决策种子；无新
+        usage 时返回 None（不猜）。无窗口时边界为 0，行为与原先一致。
         """
+        turns = self._project_turns()
+        checkpoint = self._window_checkpoint
+        floor = int(checkpoint.through_seq) if checkpoint is not None else 0
+        seq_by_id = ({ev.event_id: int(ev.seq) for ev in self._writer.events}
+                     if floor > 0 else {})
         with self._meta_lock:
-            for turn in reversed(self._project_turns()):
-                rec = self._usage.get(str(turn.event_id or ""))
+            for turn in reversed(turns):
+                if turn.role != "assistant":
+                    continue
+                eid = str(turn.event_id or "")
+                if floor > 0 and seq_by_id.get(eid, 0) <= floor:
+                    continue
+                rec = self._usage.get(eid)
                 if not rec:
                     continue
                 last = rec.get("last")
@@ -2120,21 +2369,43 @@ class ContextManager:
         return reports
 
     def append_control(self, kind: str, payload: dict, *,
-                       critical: bool | None = None) -> ConversationEvent:
-        """控制/通知事件唯一入口（`sys_` 前缀；不进 turns/模型字节）。"""
+                       critical: bool | None = None,
+                       background_token: BackgroundOperationToken | None = None
+                       ) -> ConversationEvent:
+        """控制/通知事件唯一入口（`sys_` 前缀；不进 turns/模型字节）。
+
+        `background_token`（PLAN-000455 T1）存在时，在同一 TimelineWriter
+        序列化域内校验 token 再 append：无效/过期/外部 Context ⇒
+        `SessionWriteFenced`（不写事件/journal、不推进 seq）；有效 ⇒ 正常
+        append，并由 core 顶层写入 `background_sidecall`/`background_owner`。
+        token 为 None 时保持既有前台写入语义（不推断 background）。
+        """
         if not isinstance(kind, str) or not kind.startswith("sys_"):
             raise ValueError(
                 f"控制事件 kind 必须以 'sys_' 开头：{kind!r}")
-        return self._writer.append(kind, payload, critical=critical)
+        if payload and ("background_sidecall" in payload
+                        or "background_owner" in payload):
+            raise ValueError(
+                "background_sidecall/background_owner 仅由 core 按有效 "
+                "BackgroundOperationToken 写入，调用方不得伪造")
+        if background_token is None:
+            return self._writer.append(kind, payload, critical=critical)
+        with self._writer.transaction():
+            marked = self._fenced_background_payload(payload, background_token)
+            return self._writer.append(kind, marked, critical=critical)
 
     def append_request_intent(self, messages: list[dict], tools: list | None, *,
                               model: str, step_index: int = 0,
                               generation: dict | None = None,
                               messages_digest: str | None = None,
-                              call_id: str | None = None) -> dict:
+                              call_id: str | None = None,
+                              background_token: BackgroundOperationToken | None = None
+                              ) -> dict:
         """写 `sys_request`（发送前 durable；主循环/side call 共用语义）。
 
         `messages_digest` 可由主循环增量计算；side call 省略时现场全量。
+        `background_token` 只用于生命周期可能超出回合的后台派生 sidecall
+        （主循环不传；PLAN-000455 T2 接线）。
         """
         tools_list = list(tools or [])
         gen = dict(generation or {})
@@ -2158,14 +2429,17 @@ class ContextManager:
             "tool_count": len(tools_list),
             "epoch_id": self.epoch_id,
         }
-        self.append_control("sys_request", payload, critical=True)
+        self.append_control("sys_request", payload, critical=True,
+                            background_token=background_token)
         return payload
 
     def append_model_result(self, *, request_id: str, name: str,
                             model: str = "", provider: str = "",
                             usage: Any = None,
                             step_usages: list | None = None,
-                            cost_line: dict | None = None) -> ConversationEvent:
+                            cost_line: dict | None = None,
+                            background_token: BackgroundOperationToken | None = None
+                            ) -> ConversationEvent:
         """side-call 结果事实（`sys_model_result`；模型不可见）。"""
         payload = {
             "request_id": str(request_id or ""),
@@ -2177,7 +2451,8 @@ class ContextManager:
             "cost_line": dict(cost_line) if cost_line else None,
         }
         return self.append_control("sys_model_result", payload,
-                                   critical=True)
+                                   critical=True,
+                                   background_token=background_token)
 
     def _append_turns_atomic(self, turns: list[Turn], *,
                              critical: bool | None = True
@@ -2219,13 +2494,20 @@ class ContextManager:
         self._window = None
         self._window_checkpoint = None
 
-    def apply_compaction(self, info: dict) -> None:
+    def apply_compaction(self, info: dict) -> str:
         """CMP-2A：压缩 = typed CompactionEvent（纯摘要 + source + 视图锚点）。
 
         事件只存纯摘要正文与结构化字段；展示/识别不解析任何 XML 标签。
         Phase 3a：同一次压缩必须落下 durable `sys_context_window` 窗口边界；
         只有该边界成功后才允许旧模型事件离开热缓存。引用缺失/活动回合
         被切开/未闭合工具批次 ⇒ `ContextWindowError`（不写半套窗口）。
+
+        返回：durable `sys_compaction` 的 event_id（T2/PLAN-000454——供
+        Loop finalize end 的 `summary_event_id` 引用；不复制摘要正文）。
+
+        失败阶段标注（T2）：异常对象附加 `compaction_stage`（apply/persist/
+        projection）与 durable 已写时的 `compaction_event_id`——异常类型与
+        错误语义不变，Loop 据此给出 end 的真实 stage/context_changed。
         """
         turns = self._project_turns()
         by_id = {t.event_id: t for t in turns if t.event_id}
@@ -2339,11 +2621,12 @@ class ContextManager:
             return payload
 
         try:
-            self._writer.append_with_coordinates(
+            _compaction_event = self._writer.append_with_coordinates(
                 KIND_COMPACTION, _build_compaction, critical=True)
         except Exception as exc:  # noqa: BLE001 —— 无 durable 事件即无半窗口
             self._degraded = (
                 f"context window write failed: {type(exc).__name__}: {exc}")
+            _tag_compaction_failure(exc, COMPACTION_STAGE_PERSIST)
             raise
         try:
             # durable 窗口落盘后才允许收缩热事件；无 journal = 非 durable，
@@ -2354,6 +2637,8 @@ class ContextManager:
         except Exception as exc:  # noqa: BLE001 —— evict 失败必须可见
             self._degraded = (
                 f"context window evict failed: {type(exc).__name__}: {exc}")
+            _tag_compaction_failure(
+                exc, COMPACTION_STAGE_PROJECTION, _compaction_event.event_id)
             raise
         try:
             self._project_turns()
@@ -2361,7 +2646,10 @@ class ContextManager:
             self._degraded = (
                 f"context window projection failed: "
                 f"{type(exc).__name__}: {exc}")
+            _tag_compaction_failure(
+                exc, COMPACTION_STAGE_PROJECTION, _compaction_event.event_id)
             raise
+        return _compaction_event.event_id
 
     def _load_window_ref(self, event_id: str) -> ConversationEvent:
         """按 event_id 从 EventJournal 读取窗口引用（缺失 fail-visible）。

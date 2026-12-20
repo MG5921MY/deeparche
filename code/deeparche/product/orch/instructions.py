@@ -7,14 +7,14 @@
 - baseline：新会话时把 AGENTS.md 等指令文件**完整渲染注入 system**
   （"Instructions from: {path}\n{content}"，会话内字节固定 → 缓存安全）
 - update：会话中检测到文件变更 → **轻量提醒注入对话流**（一次性，
-  不注入内容、不修改 system）→ 模型主动用 file_read 读取最新内容
+  不注入内容、不修改 system）→ 模型主动用 read 读取最新内容
   （变更监视器 FileWatcher 为平台通用能力——见 orch/watcher.py；
   本模块只负责产品的发现与渲染约定）
 - removed：文件消失时提醒
 
 与 Kilo 的差异（更省 token）：
 - Kilo 变更时注入"完整替换文本"（模型无需读文件，但 token 重）
-- 本实现变更时只注入一行提醒（模型依赖现有 file_read 工具按需读取）
+- 本实现变更时只注入一行提醒（模型依赖现有 read 工具按需读取）
 
 缓存安全：
 - system 基线会话内不变（前缀缓存永远命中）
@@ -23,7 +23,7 @@
 记忆约定（对齐 MiMo-Code data/memory 文件方式）：
 - 记忆 = 普通 md 文件（默认目录 .deeparche/memory/——两级 project/+
     timeline/——2026-08-19 注释修正），模型用现有文件工具读写
-  （file_read/file_edit/file_write/shell 搜索），人类可读、易维护
+  （read/edit/write/shell 搜索），人类可读、易维护
 - 记忆文件同样被监视：变更时提醒（不注入内容），模型按需读取
 - 后续如有需要可新增向量化检索工具，不需要时零复杂度
 """
@@ -163,7 +163,7 @@ def render_memory_note(memory_dir: Path, template: str | None = None) -> str:
         f"Memory: 记忆目录位于 {memory_dir}（跨会话持久，人类可读，两级结构）：\n"
         f"- project/ 项目全局记忆：跨会话稳定的项目事实与约定（用户偏好、项目约定、架构决策）\n"
         f"- timeline/YYYY-MM-DD/ 时间流记忆：当日工作记录（任务进展、结论），按日期检索\n"
-        "维护方式：用 file_write 创建文件、file_edit 更新、file_read 读取、"
+        "维护方式：用 write 创建文件、edit 更新、read 读取、"
         "shell ls 列出目录；记忆文件变更时会收到提醒（内容不自动注入）。"
     )
 

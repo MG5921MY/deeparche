@@ -295,7 +295,8 @@ class SessionRuntime:
         context, loop = rebuild_core(
             loaded, transcript, visible_count(transcript),
             loop=old_loop, tools=self.components.tools,
-            require_spec=True, lease=lease)
+            require_spec=True, lease=lease,
+            session_store=self.session_mgr)
         # 0.45.8 单 owner：Session 只读投影从 Context/M 规格同步（唯一写路径
         # 的投影回调之外，恢复入口也只经此绑定）。
         if context.spec is not None:
@@ -338,15 +339,21 @@ class SessionRuntime:
             title_prompt: str | None = None,
             media_parts: list | None = None,
             user_ts: str | None = None,
-            user_extra: dict | None = None) -> TurnResult:
-        """一轮完整回合（同一 session 串行；interrupt 等 cleanup）。"""
+            user_extra: dict | None = None,
+            queue_wait_ms: int | None = None) -> TurnResult:
+        """一轮完整回合（同一 session 串行；interrupt 等 cleanup）。
+
+        T4（PLAN-000454）：`queue_wait_ms` 由产品 InputQueue 用单调时钟计算后
+        传入（None = unknown）；本层只透传给 run_turn，不反向依赖队列。
+        """
         key = (id(self.session_mgr), str(self.session_id or ""))
         cancel = getattr(self.components.loop, "cancel", None)
         with DEFAULT_TURN_COORDINATOR.run(key, cancel=cancel):
             return self._run_locked(
                 task, on_confirm=on_confirm, on_event=on_event, emit=emit,
                 title_prompt=title_prompt, media_parts=media_parts,
-                user_ts=user_ts, user_extra=user_extra)
+                user_ts=user_ts, user_extra=user_extra,
+                queue_wait_ms=queue_wait_ms)
 
     def interrupt(self, *, timeout: float | None = None) -> bool:
         """取消当前 turn，等待 close_turn/cleanup 完成。"""
@@ -359,7 +366,8 @@ class SessionRuntime:
             title_prompt: str | None = None,
             media_parts: list | None = None,
             user_ts: str | None = None,
-            user_extra: dict | None = None) -> TurnResult:
+            user_extra: dict | None = None,
+            queue_wait_ms: int | None = None) -> TurnResult:
         """一轮完整回合（消费 + 落盘）——多轮重复调用同一实例即可。
 
         Args:
@@ -371,6 +379,7 @@ class SessionRuntime:
             media_parts: 媒体附件（可选）
             user_ts: user 消息 ts（0.26.1——发送/入队时刻；None = run_turn 收到时刻）
     user_extra: user 消息附加键（展示层扩展位——如 images；平台零约定）
+            queue_wait_ms: 入队等待毫秒（产品单调时钟计算；None = unknown）
 
         Returns:
             TurnResult（final_content/reasoning_text/tool_msgs/cancelled/dropped）
@@ -385,7 +394,8 @@ class SessionRuntime:
             media_parts=media_parts, user_ts=user_ts,
         user_extra=user_extra, emit=emit, title_prompt=title_prompt,
             context=self.components.context, subagent_mgr=self.subagent_mgr,
-            snapshot=self.snapshot, revert_finalize=self.revert_finalize)
+            snapshot=self.snapshot, revert_finalize=self.revert_finalize,
+            queue_wait_ms=queue_wait_ms)
         # 平台层展示缓存：事件直投的展示投影（T3——压缩前历史不折叠）。
         # 产品 after_turn 会再刷新为含 command/internal 的完整展示流。
         # 只投影当前 ContextManager.events（有界窗口或显式 UNBOUNDED）；

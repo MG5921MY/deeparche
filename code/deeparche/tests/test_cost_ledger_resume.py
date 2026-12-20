@@ -40,6 +40,9 @@ from deeparche.product.orch.transcript_view import to_messages  # noqa: E402
 from deeparche.tests.support.context_fixture import prompt_spec_dict  # noqa: E402
 
 PRICING = ModelPricing(input_price=1.0, output_price=2.0, symbol="$")
+PRICING_CACHE = ModelPricing(
+    input_price=1.0, output_price=2.0, reasoning_price=3.0,
+    cache_read_price=0.1, cache_write_price=0.5, symbol="$")
 
 
 def _root() -> Path:
@@ -50,32 +53,36 @@ def _usage(i: int) -> Usage:
     return Usage(input_tokens=1000 + i, output_tokens=10, calls=1)
 
 
-def _snapshot(u: Usage, at: float) -> dict:
+def _snapshot(u: Usage, at: float, pricing: ModelPricing = PRICING) -> dict:
     return PricingSnapshot.capture(
-        PRICING, u, at=at, provider="p", model="m",
+        pricing, u, at=at, provider="p", model="m",
         source="configured").to_dict()
 
 
 def _build_store(*, pairs: int = 12, compact_at: int = 8,
                  save_cost: bool = True, with_pricing: bool = True,
-                 drop_cached_turns: int = 0) -> dict:
+                 drop_cached_turns: int = 0,
+                 pricing: ModelPricing = PRICING,
+                 usage_factory=None) -> dict:
     store = FileSessionStore(_root())
     compact_at = min(compact_at, pairs - 1)
     ctx = ContextManager("SYS")
     journal = EventJournal(store.sessions_dir, "s1")
     ctx.attach_event_journal(journal)
     ctx.ensure_epoch("SYS", [])
-    tracker = CostTracker(pricing=PRICING)
+    tracker = CostTracker(pricing=pricing)
     user_ids: dict[str, str] = {}
     assistant_ids: list[str] = []
+    make_usage = usage_factory or _usage
     for i in range(pairs):
         ctx.add_user(f"u{i}")
         user_ids[f"u{i}"] = str(ctx.turns[-1].event_id)
-        u = _usage(i)
+        u = make_usage(i)
         ev = ctx.add_assistant(
             Turn(role="assistant", parts=[Part(type="text", text=f"a{i}")]),
             usage=u, step_usages=[u],
-            step_pricing=([_snapshot(u, 1000.0 + i)] if with_pricing else None),
+            step_pricing=([_snapshot(u, 1000.0 + i, pricing)]
+                          if with_pricing else None),
             context_window=200_000)
         assistant_ids.append(ev.event_id)
         tracker.add(u, at=1000.0 + i, elapsed=1.0, context_sample=True,
@@ -318,7 +325,9 @@ def test_unverified_when_ledger_cannot_map():
 
 
 def test_cost_report_full_archive_and_cache_mismatch():
-    """T3：cost_report 用完整事件真源；cost_data 校验不一致可见。"""
+    """T3/U3：默认读派生账本；verify=True 完整事件校验；不一致可观测。"""
+    from deeparche.product.harness import CostReportInfo
+
     built = _build_store(pairs=10, compact_at=7)
     pulled = EventJournal(built["store"].sessions_dir, "s1")
     try:
@@ -326,28 +335,49 @@ def test_cost_report_full_archive_and_cache_mismatch():
         host = _host(loaded, loaded["cost_data"], journal=pulled)
         view = CostRuntime(host)
         report = view.cost_report()
-        assert len(report.turn_costs) == 10, len(report.turn_costs)
+        assert isinstance(report, CostReportInfo)
+        assert report.turn_count == 10, report.turn_count
+        assert report.source == "derived" and report.verified is False
         expected = built["tracker"].total_cost
-        assert abs(float(report.totals_by_unit["USD"].amount) - expected) < 1e-12
+        assert abs(float(report.totals_by_unit["USD"]) - expected) < 1e-12
+        assert report.usage.input_tokens == built["tracker"].total.input_tokens
+        assert report.usage.output_tokens == built["tracker"].total.output_tokens
         again = view.cost_report()
         assert again.totals_by_unit == report.totals_by_unit
-        assert len(again.entries) == len(report.entries)
+        assert again.usage == report.usage
+        assert again.turn_count == report.turn_count
+        verified = view.cost_report(verify=True)
+        assert verified.source == "events" and verified.verified is True
+        assert verified.turn_count == 10
+        assert verified.totals_by_unit == report.totals_by_unit
+        assert verified.by_owner == report.by_owner
+        assert "cost_data_mismatch" not in [
+            d.get("kind") for d in verified.diagnostics]
+        assert report.to_dict()["schema"] == 1
+        json.dumps(report.to_dict())
     finally:
         pulled.close()
-    # cost_data 被截断（少 3 轮）：事件为准 + mismatch 诊断
+    # cost_data 被截断（少 3 轮）：默认派生 + 诊断；verify 以事件为准 + mismatch
     bad = _build_store(pairs=10, compact_at=7, drop_cached_turns=3)
     pulled2 = EventJournal(bad["store"].sessions_dir, "s1")
     try:
         loaded2 = bad["store"].load_window("s1")
-        report2 = CostRuntime(
-            _host(loaded2, loaded2["cost_data"], journal=pulled2)).cost_report()
-        assert len(report2.turn_costs) == 10, len(report2.turn_costs)
-        kinds = [d.get("kind") for d in report2.diagnostics]
-        assert "cost_data_mismatch" in kinds, kinds
+        host2 = _host(loaded2, loaded2["cost_data"], journal=pulled2)
+        report2 = CostRuntime(host2).cost_report()
+        assert report2.turn_count == 7, report2.turn_count
+        kinds2 = [d.get("kind") for d in report2.diagnostics]
+        assert "cost_ledger_inconsistent" in kinds2, kinds2
         assert report2.partial is True
+        verified2 = CostRuntime(host2).cost_report(verify=True)
+        assert verified2.turn_count == 10, verified2.turn_count
+        kinds = [d.get("kind") for d in verified2.diagnostics]
+        assert "cost_data_mismatch" in kinds, kinds
+        assert verified2.partial is True
+        expected = bad["tracker"].total_cost
+        assert abs(float(verified2.totals_by_unit["USD"]) - expected) < 1e-12
     finally:
         pulled2.close()
-    print("✅ T3：完整事件真源 + cost_data 校验（mismatch 可见）")
+    print("✅ T3/U3：默认派生账本 + verify 事件校验（mismatch 可见）")
 
 
 def _append_completed_metas(journal, assistant_ids: list[str]) -> None:
@@ -379,33 +409,37 @@ def test_cost_steps_projection_same_source_json_readonly():
         events_before = list(host.context.events)
 
         data = view.cost_steps(limit=100)
-        assert data["schema"] == 1 and data["session_id"] == "s1", data
-        assert len(data["steps"]) == len(built["assistant_ids"]) == 6, data
-        assert all(s["state"] == "completed" for s in data["steps"]), data
-        assert [s["turn_id"] for s in data["steps"]] == \
+        assert data.schema == 1 and data.session_id == "s1", data
+        assert len(data.steps) == len(built["assistant_ids"]) == 6, data
+        assert all(s.state == "completed" for s in data.steps), data
+        assert [s.turn_id for s in data.steps] == \
             list(built["assistant_ids"]), data
 
         report = view.cost_report()
-        assert len(report.turn_costs) == 6, report
+        assert report.turn_count == 6, report
         assert "cost_data_mismatch" not in [
             d.get("kind") for d in report.diagnostics], report.diagnostics
         totals: dict[str, Decimal] = {}
-        for step in data["steps"]:
-            if step["total"]:
-                unit = step["total"]["unit"]
+        for step in data.steps:
+            if step.total:
+                unit = step.total.unit
                 totals[unit] = (totals.get(unit, Decimal(0))
-                                + Decimal(step["total"]["amount"]))
-        assert totals == {u: m.amount
-                          for u, m in report.totals_by_unit.items()}, totals
-        entries = {(e.turn_id, e.step_index): e for e in report.entries}
-        for step in data["steps"]:
-            entry = entries[(step["turn_id"], step["step_index"])]
-            assert step["pricing_snapshot"] == entry.pricing.to_dict(), step
-            assert step["total"] == (entry.total.to_dict()
-                                     if entry.total else None), step
+                                + Decimal(step.total.amount))
+        assert {u: format(a, "f") for u, a in totals.items()} == \
+            report.totals_by_unit, totals
+        from deeparche.llm.pricing import TurnCost
+        raw_by_id = {str(e["event_id"]): e for e in built["events"]}
+        for step in data.steps:
+            raw = raw_by_id[step.turn_id]
+            entry = TurnCost.from_event(raw, owner="main").entries[
+                step.step_index]
+            assert step.pricing_snapshot.to_dict() == \
+                entry.pricing.to_dict(), step
+            assert (step.total.to_dict() if step.total else None) == \
+                (entry.total.to_dict() if entry.total else None), step
 
         # JSON 可序列化（Usage/Money/Decimal 全部 DTO 化）。
-        payload = json.dumps(data)
+        payload = json.dumps(data.to_dict())
         assert '"schema": 1' in payload and '"steps"' in payload
 
         # 只读：tracker/cost_data 视图与事件源不被改写。
@@ -415,7 +449,7 @@ def test_cost_steps_projection_same_source_json_readonly():
         # keepalive 不属于 step（不读 tracker 账本，不混入）。
         host.cost_tracker.add_keepalive(
             Usage(input_tokens=1, output_tokens=1, calls=1), cost=0.1)
-        assert len(view.cost_steps(limit=100)["steps"]) == 6
+        assert len(view.cost_steps(limit=100).steps) == 6
 
         # 压缩窗口外历史仍完整（journal 全量），重复查询稳定。
         assert view.cost_steps(limit=100) == view.cost_steps(limit=100)
@@ -436,19 +470,24 @@ def test_cost_steps_projection_same_source_json_readonly():
                      "step_pricing": [_snapshot(u, 3000.0)]}, ts=""),
             critical=True)
         part = view.cost_steps(limit=1)
-        assert len(part["steps"]) == 2, part
-        assert part["steps"][-1]["state"] == "partial", part
-        assert part["steps"][0]["state"] == "completed", part
-        assert part["partial"]["assistant_event_id"] == "a-part", part
+        assert len(part.steps) == 2, part
+        assert part.steps[-1].state == "partial", part
+        assert part.steps[0].state == "completed", part
+        assert part.partial["assistant_event_id"] == "a-part", part
 
         filtered = view.cost_steps(
             limit=100, turn_id=built["assistant_ids"][1])
-        assert {s["turn_id"] for s in filtered["steps"]} == {
+        assert {s.turn_id for s in filtered.steps} == {
             built["assistant_ids"][1], None}, filtered
         older = view.cost_steps(
-            limit=100, before_step_id=part["steps"][0]["step_id"])
-        assert older["steps"] and all(
-            s["state"] == "completed" for s in older["steps"]), older
+            limit=100, before_step_id=part.steps[0].step_id)
+        assert older.steps and all(
+            s.state == "completed" for s in older.steps), older
+        older_partial = view.cost_steps(
+            limit=100, before_step_id="a-part:0")
+        assert len(older_partial.steps) == 6
+        assert all(s.state == "completed" for s in older_partial.steps)
+        assert older_partial.partial["assistant_event_id"] == "a-part"
         print("✅ P1：cost_steps/cost_report 同源 + JSON + 只读 + "
               "resume/压缩 + partial 分页")
     finally:
@@ -500,60 +539,61 @@ def test_cost_steps_hot_context_event_query():
 
     # 命中：不调用全量；只投影该 assistant 事件。
     hot = _NoFull(host).cost_steps(event_id=a0.event_id)
-    assert hot["source"] == STEP_COST_SOURCE_HOT_CONTEXT, hot
-    assert [s["step_id"] for s in hot["steps"]] == [
+    assert hot.source == STEP_COST_SOURCE_HOT_CONTEXT, hot
+    assert [s.step_id for s in hot.steps] == [
         f"{a0.event_id}:0", f"{a0.event_id}:1"], hot
-    assert all(s["state"] == "completed" for s in hot["steps"]), hot
+    assert all(s.state == "completed" for s in hot.steps), hot
 
     # step_id 精确过滤单 step。
     one = _NoFull(host).cost_steps(step_id=f"{a0.event_id}:1")
-    assert [s["step_id"] for s in one["steps"]] == [
+    assert [s.step_id for s in one.steps] == [
         f"{a0.event_id}:1"], one
-    assert one["steps"][0]["step_index"] == 1
+    assert one.steps[0].step_index == 1
 
     # 历史页与 hot 结果一致（同一事件行；历史页含 partial 行不参与比较）。
     full = CostRuntime(host).cost_steps(limit=100)
-    assert full["source"] == STEP_COST_SOURCE_HISTORY, full
-    hist_rows = [s for s in full["steps"]
-                 if s["assistant_event_id"] == a0.event_id]
-    assert hist_rows == hot["steps"], (hist_rows, hot["steps"])
+    assert full.source == STEP_COST_SOURCE_HISTORY, full
+    hist_rows = [s for s in full.steps
+                 if s.assistant_event_id == a0.event_id]
+    assert hist_rows == list(hot.steps), (hist_rows, hot.steps)
     by_turn = CostRuntime(host).cost_steps(limit=100, turn_id=a0.event_id)
-    turn_rows = [s for s in by_turn["steps"]
-                 if s["assistant_event_id"] == a0.event_id]
-    assert turn_rows == hot["steps"], (turn_rows, hot["steps"])
+    turn_rows = [s for s in by_turn.steps
+                 if s.assistant_event_id == a0.event_id]
+    assert turn_rows == list(hot.steps), (turn_rows, hot.steps)
 
     # done.cost.entries 契约：当前轮 entries 与 hot step 一一对应。
     raw = next(ev.to_dict() for ev in ctx.events
                if ev.event_id == a0.event_id)
     turn_cost = TurnCost.from_event(raw, owner="main")
     assert [e.entry_id for e in turn_cost.entries] == [
-        s["step_id"] for s in hot["steps"]]
+        s.step_id for s in hot.steps]
     assert [e.usage.to_dict() for e in turn_cost.entries] == [
-        s["usage"] for s in hot["steps"]]
+        s.usage.to_dict() for s in hot.steps]
     assert [(e.total.to_dict() if e.total else None)
-            for e in turn_cost.entries] == [s["total"] for s in hot["steps"]]
+            for e in turn_cost.entries] == [
+        (s.total.to_dict() if s.total else None) for s in hot.steps]
 
     # 无 meta 的中间/当前 assistant ⇒ partial（turn_id=None）。
     part = _NoFull(host).cost_steps(event_id=a1.event_id)
-    assert [s["state"] for s in part["steps"]] == ["partial"], part
-    assert part["steps"][0]["turn_id"] is None, part
-    assert part["partial"]["assistant_event_id"] == a1.event_id, part
-    assert part["partial"]["user_event_id"] == u1_ev.event_id, part
+    assert [s.state for s in part.steps] == ["partial"], part
+    assert part.steps[0].turn_id is None, part
+    assert part.partial["assistant_event_id"] == a1.event_id, part
+    assert part.partial["user_event_id"] == u1_ev.event_id, part
 
     # 缺 pricing ⇒ UNVERIFIED（step 可见，金额不伪造）。
     unpriced = _NoFull(host).cost_steps(event_id=a2.event_id)
-    step = unpriced["steps"][0]
-    assert step["pricing_snapshot"] is None and step["total"] is None, step
-    assert step["unpriced"] is True and step["state"] == "partial", step
-    assert unpriced["partial"]["user_event_id"] == u2_ev.event_id, unpriced
-    assert [d["kind"] for d in unpriced["diagnostics"]] == [
+    step = unpriced.steps[0]
+    assert step.pricing_snapshot is None and step.total is None, step
+    assert step.unpriced is True and step.state == "partial", step
+    assert unpriced.partial["user_event_id"] == u2_ev.event_id, unpriced
+    assert [d["kind"] for d in unpriced.diagnostics] == [
         "pricing_missing"], unpriced
 
     # 未命中：显式 not_in_hot_context；不自动全量扫描（_NoFull 不抛）。
     miss = _NoFull(host).cost_steps(event_id="evt-not-in-window")
-    assert miss["steps"] == [], miss
-    assert miss["source"] == STEP_COST_SOURCE_HOT_CONTEXT, miss
-    assert [d["kind"] for d in miss["diagnostics"]] == [
+    assert miss.steps == (), miss
+    assert miss.source == STEP_COST_SOURCE_HOT_CONTEXT, miss
+    assert [d["kind"] for d in miss.diagnostics] == [
         "not_in_hot_context"], miss
 
     # 无效 ID：格式/歧义/不存在的 step_index 全部 fail-visible。
@@ -571,16 +611,426 @@ def test_cost_steps_hot_context_event_query():
         else:
             raise AssertionError(f"必须 ValueError: {kwargs}")
     missing = CostRuntime(host).cost_steps(step_id=f"{a0.event_id}:9")
-    assert missing["steps"] == [], missing
-    assert [d["kind"] for d in missing["diagnostics"]] == [
+    assert missing.steps == (), missing
+    assert [d["kind"] for d in missing.diagnostics] == [
         "step_index_not_found"], missing
 
     # 只读：热查询不改写事件源；结果可 JSON 序列化。
     assert tuple(ctx.events) == events
-    json.dumps(hot)
-    json.dumps(miss)
+    json.dumps(hot.to_dict())
+    json.dumps(miss.to_dict())
     print("✅ P1：hot event/step 查询不扫全量 + 历史一致 + done entries + "
           "无效 ID 显式")
+
+
+def test_cost_report_dto_default_no_full_events_and_turns():
+    """U3：公共冻结 DTO；默认不重放全量事件；turns/steps 分页无重复漏项。"""
+    import dataclasses
+    from dataclasses import FrozenInstanceError
+
+    from deeparche.core.types import Usage as InternalUsage
+    from deeparche.llm.pricing import (
+        CostEntry,
+        CostTracker as InternalTracker,
+        Money as InternalMoney,
+        PricingSnapshot as InternalSnapshot,
+        SessionCostReport as InternalReport,
+        TurnCost as InternalTurnCost,
+    )
+    from deeparche.product.harness import (
+        CostReportInfo,
+        CostStepsPage,
+        CostTurnsPage,
+        TurnCostInfo,
+        UsageInfo,
+    )
+    from deeparche.product.orch.cost_presenter import present_turn_cost_info
+    from deeparche.product.orch.cost_view import build_step_cost_view
+
+    built = _build_store(pairs=6, compact_at=4)
+    journal = EventJournal(built["store"].sessions_dir, "s1")
+    try:
+        loaded = built["store"].load_window("s1")
+        hit = _host(loaded, loaded["cost_data"], journal=journal)
+        hit.session_id = "s1"
+        _append_completed_metas(journal, list(built["assistant_ids"]))
+
+        class _NoFull(CostRuntime):
+            def _full_cost_events(self):
+                raise AssertionError("默认 cost API 不得调用 _full_cost_events")
+
+            def _full_events(self):
+                raise AssertionError("默认 cost API 不得调用 _full_events")
+
+        view = _NoFull(hit)
+        report = view.cost_report()
+        assert isinstance(report, CostReportInfo)
+        assert dataclasses.is_dataclass(report)
+        try:
+            report.source = "x"
+        except FrozenInstanceError:
+            pass
+        else:
+            raise AssertionError("CostReportInfo 必须冻结")
+        assert report.source == "derived" and report.verified is False
+        assert report.session_id == "s1"
+        assert report.turn_count == 6
+        assert report.partial is False and report.diagnostics == ()
+        assert report.turn_rows == ()
+        assert abs(float(report.totals_by_unit["USD"])
+                   - built["tracker"].total_cost) < 1e-12
+        assert report.by_owner["main"]["USD"] == report.totals_by_unit["USD"]
+        assert report.usage.input_tokens == \
+            built["tracker"].total.input_tokens
+        assert report.usage.calls == built["tracker"].total.calls
+        assert report.unpriced == 0
+        payload = report.to_dict()
+        assert "entries" not in payload
+        json.dumps(payload)
+
+        def _no_internal(value):
+            if isinstance(value, (InternalTracker, InternalReport,
+                                  InternalTurnCost, InternalUsage,
+                                  InternalMoney, InternalSnapshot, CostEntry)):
+                raise AssertionError(f"公共 DTO 泄漏内部对象: {type(value)}")
+            if dataclasses.is_dataclass(value):
+                for fld in dataclasses.fields(value):
+                    _no_internal(getattr(value, fld.name))
+            elif isinstance(value, dict):
+                for item in value.values():
+                    _no_internal(item)
+            elif isinstance(value, (list, tuple)):
+                for item in value:
+                    _no_internal(item)
+
+        _no_internal(report)
+        _no_internal(report.to_dict())
+
+        rows_report = view.cost_report(include_turn_rows=True)
+        assert len(rows_report.turn_rows) == 6
+        assert rows_report.turn_rows_has_more is False
+        assert [r.turn_id for r in rows_report.turn_rows] == \
+            list(built["assistant_ids"])
+        assert all(isinstance(r, TurnCostInfo) and r.text
+                   for r in rows_report.turn_rows)
+        vis_msgs = _visible_msgs(loaded["events"])
+        cli_rows = _cost_rows(hit, vis_msgs)
+        for row in rows_report.turn_rows:
+            assert isinstance(row.usage, UsageInfo)
+            assert row.step_ids and all(":" in sid for sid in row.step_ids)
+            if row.event_id in cli_rows:
+                assert row.text == cli_rows[row.event_id], (
+                    row.event_id, row.text, cli_rows[row.event_id])
+
+        turns = view.cost_turns(limit=2)
+        assert isinstance(turns, CostTurnsPage)
+        assert len(turns.turns) == 2 and turns.has_more is True
+        assert [r.turn_id for r in turns.turns] == \
+            list(built["assistant_ids"])[-2:]
+        for row in turns.turns:
+            if row.event_id in cli_rows:
+                assert row.text == cli_rows[row.event_id], (
+                    row.event_id, row.text, cli_rows[row.event_id])
+        pages = [turns]
+        cursor = turns.next_before_turn_id
+        while cursor is not None:
+            page = view.cost_turns(limit=2, before_turn_id=cursor)
+            pages.append(page)
+            cursor = page.next_before_turn_id
+            assert len(pages) < 10
+        collected_ids: list[str] = []
+        for page in reversed(pages):
+            collected_ids.extend(r.turn_id for r in page.turns)
+        assert collected_ids == list(built["assistant_ids"]), collected_ids
+        assert len(collected_ids) == len(set(collected_ids))
+        unknown_turn = view.cost_turns(
+            limit=2, before_turn_id="evt-does-not-exist")
+        assert unknown_turn.turns == () and unknown_turn.has_more is False
+        assert [d["kind"] for d in unknown_turn.diagnostics] == [
+            "before_turn_id_unknown"]
+        for bad_limit in (0, -1, True, "2"):
+            try:
+                view.cost_turns(limit=bad_limit)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"必须 ValueError: limit={bad_limit!r}")
+
+        full_steps = build_step_cost_view(
+            list(journal.iter_events()), session_id="s1", owner="main",
+            limit=3)
+
+        def _sig(row):
+            return (
+                row.step_id, row.turn_id, row.assistant_event_id,
+                row.step_index, row.state, row.usage.to_dict(),
+                row.total.to_dict() if row.total else None,
+                bool(row.priced), bool(row.unpriced))
+
+        steps = view.cost_steps(limit=3)
+        assert isinstance(steps, CostStepsPage)
+        assert all(s.text == present_turn_cost_info(s)
+                   for s in steps.steps)
+        assert [_sig(s) for s in steps.steps] == \
+            [_sig(s) for s in full_steps.steps]
+        assert steps.next_before_step_id == full_steps.next_before_step_id
+        assert steps.has_more == full_steps.has_more
+        assert steps.partial == full_steps.partial
+        step_pages = [steps]
+        step_cursor = steps.steps[0].step_id if steps.steps else None
+        while step_cursor is not None:
+            page = view.cost_steps(limit=2, before_step_id=step_cursor)
+            if not page.steps:
+                break
+            step_pages.append(page)
+            step_cursor = page.steps[0].step_id
+            assert len(step_pages) < 20
+        step_ids: list[str] = []
+        for page in reversed(step_pages):
+            step_ids.extend(s.step_id for s in page.steps)
+        assert len(step_ids) == len(set(step_ids))
+        assert set(step_ids) == {f"{eid}:0"
+                                 for eid in built["assistant_ids"]}
+        filtered = view.cost_steps(
+            limit=100, turn_id=built["assistant_ids"][1])
+        full_filtered = build_step_cost_view(
+            list(journal.iter_events()), session_id="s1", owner="main",
+            limit=100, turn_id=built["assistant_ids"][1])
+        assert [_sig(s) for s in filtered.steps] == \
+            [_sig(s) for s in full_filtered.steps]
+
+        verified = CostRuntime(hit).cost_report(verify=True)
+        assert verified.source == "events" and verified.verified is True
+        assert verified.turn_count == report.turn_count == 6
+        assert verified.usage == report.usage
+        assert verified.totals_by_unit == report.totals_by_unit
+        assert verified.by_owner == report.by_owner
+        assert verified.unpriced == report.unpriced
+        assert "cost_data_mismatch" not in [
+            d.get("kind") for d in verified.diagnostics]
+
+        # include_turn_rows 超限有界（不隐式返回全部历史 turns）。
+        many = CostTracker(pricing=PRICING)
+        for i in range(60):
+            u = _usage(i)
+            many.add(u, at=1000.0 + i, elapsed=1.0, last_call=u, steps=[u])
+        many_host = SimpleNamespace(
+            context=SimpleNamespace(events=(), event_journal=None,
+                                    usage_records=lambda: {}),
+            cost_tracker=many, components=SimpleNamespace(
+                compaction=SimpleNamespace(max_tokens=200_000)),
+            loop=SimpleNamespace(capabilities={}), _subagent_mgr=None,
+            _model_calls=None, assembly=None, session_id="many")
+        bounded = CostRuntime(many_host).cost_report(include_turn_rows=True)
+        assert len(bounded.turn_rows) == 50
+        assert bounded.turn_rows_has_more is True
+        assert bounded.turn_rows_next_before_turn_id
+        assert bounded.turn_count == 60
+        print("✅ U3：DTO 冻结/无内部泄漏 + 默认不重放全量 + turns/steps "
+              "游标分页无重复漏项 + presenter 单源")
+    finally:
+        journal.close()
+
+
+def test_cost_report_ledger_missing_corrupt_diagnostics():
+    """U3：派生账本缺失/损坏/不一致 fail-visible；verify 事件权威。"""
+    import copy
+
+    from deeparche.core.context import ConversationEvent
+    from deeparche.product.harness import CostReportInfo
+
+    built = _build_store(pairs=4, compact_at=2)
+    journal = EventJournal(built["store"].sessions_dir, "s1")
+    try:
+        loaded = built["store"].load_window("s1")
+        good_host = _host(loaded, loaded["cost_data"], journal=journal)
+        good_report = CostRuntime(good_host).cost_report()
+        assert good_report.turn_count == 4 and good_report.partial is False
+
+        # 1) 缺失账本：host 只有空 tracker，但事件有 usage。
+        missing_host = _host(loaded, {}, journal=journal)
+        missing = CostRuntime(missing_host).cost_report()
+        assert isinstance(missing, CostReportInfo)
+        assert missing.turn_count == 0 and missing.partial is True
+        kinds = [d.get("kind") for d in missing.diagnostics]
+        assert "cost_ledger_missing" in kinds, kinds
+        missing_v = CostRuntime(missing_host).cost_report(verify=True)
+        assert missing_v.turn_count == 4 and missing_v.partial is True
+        vkinds = [d.get("kind") for d in missing_v.diagnostics]
+        assert "cost_data_mismatch" in vkinds, vkinds
+        assert missing_v.totals_by_unit == good_report.totals_by_unit
+
+        # 2) structured 损坏：malformed 可见；verify 仍以事件为准。
+        corrupt_data = copy.deepcopy(built["cost_data"])
+        corrupt_data["structured"] = {"turn_costs": "bad", "entries": []}
+        corrupt_host = _host(loaded, corrupt_data, journal=journal)
+        corrupt = CostRuntime(corrupt_host).cost_report()
+        assert corrupt.turn_count == 0 and corrupt.partial is True
+        ckinds = [d.get("kind") for d in corrupt.diagnostics]
+        assert "cost_ledger_malformed" in ckinds, ckinds
+        corrupt_v = CostRuntime(corrupt_host).cost_report(verify=True)
+        assert corrupt_v.turn_count == 4 and corrupt_v.partial is True
+        assert "cost_data_mismatch" in [
+            d.get("kind") for d in corrupt_v.diagnostics]
+        assert corrupt_v.totals_by_unit == good_report.totals_by_unit
+
+        # 3) total 与 per_turn 不一致：inconsistent 可见。
+        bad_total = copy.deepcopy(built["cost_data"])
+        bad_total["total"]["input_tokens"] = 1
+        total_host = _host(loaded, bad_total, journal=journal)
+        total_report = CostRuntime(total_host).cost_report()
+        assert total_report.partial is True
+        tkinds = [d.get("kind") for d in total_report.diagnostics]
+        assert "cost_ledger_inconsistent" in tkinds, tkinds
+
+        # 4) 旧式未绑定轮次：默认不可声称事件校验通过。
+        unbound_tracker = CostTracker(pricing=PRICING)
+        u = _usage(9)
+        unbound_tracker.add(u, at=1.0, elapsed=1.0, last_call=u, steps=[u])
+        unbound_host = SimpleNamespace(
+            context=SimpleNamespace(events=[], event_journal=journal,
+                                    usage_records=lambda: {}),
+            cost_tracker=unbound_tracker, components=SimpleNamespace(
+                compaction=SimpleNamespace(max_tokens=200_000)),
+            loop=SimpleNamespace(capabilities={}), _subagent_mgr=None,
+            _model_calls=None, assembly=None, session_id="s1")
+        unbound = CostRuntime(unbound_host).cost_report()
+        assert unbound.turn_count == 1 and unbound.partial is True
+        assert "cost_ledger_unbound_turns" in [
+            d.get("kind") for d in unbound.diagnostics]
+        assert CostRuntime(unbound_host).cost_report(verify=True).turn_count \
+            == 4
+        print("✅ U3：派生账本缺失/损坏/不一致/未绑定诊断可见；verify 事件权威")
+    finally:
+        journal.close()
+
+
+def test_cost_verify_parity_fork_revert_reset_child_compaction_cache():
+    """U3：fork/revert/reset/child/compaction/cache token 默认 vs verify 等价。"""
+    import copy
+
+    from deeparche.core.context import ConversationEvent
+    from deeparche.llm.pricing import CostEntry, SessionCostReport
+    from deeparche.orch.session import rebuild_cost_data
+    from deeparche.product.harness import CostReportInfo
+
+    def _cache_usage(i: int) -> Usage:
+        return Usage(
+            input_tokens=1000 + i, output_tokens=50, reasoning_tokens=10,
+            cache_read_tokens=600, cache_miss_tokens=400 + i,
+            cache_write_tokens=10, calls=1)
+
+    def _canonical(report: CostReportInfo):
+        return (report.turn_count, report.usage.to_dict(),
+                report.totals_by_unit,
+                {k: dict(v) for k, v in report.by_owner.items()},
+                report.unpriced_usage, report.mixed_currency)
+
+    built = _build_store(pairs=8, compact_at=5, pricing=PRICING_CACHE,
+                         usage_factory=_cache_usage)
+    journal = EventJournal(built["store"].sessions_dir, "s1")
+    try:
+        loaded = built["store"].load_window("s1")
+        assert loaded.get("windowed") is True
+        host = _host(loaded, built["cost_data"], journal=journal)
+        host.session_id = "s1"
+        view = CostRuntime(host)
+        derived = view.cost_report()
+        assert derived.turn_count == 8 and derived.partial is False
+        assert derived.usage.cache_read_tokens == 8 * 600
+        assert derived.usage.cache_miss_tokens == sum(400 + i for i in range(8))
+        assert derived.usage.cache_write_tokens == 8 * 10
+        assert derived.usage.reasoning_tokens == 8 * 10
+        verified = view.cost_report(verify=True)
+        assert verified.verified is True and verified.partial is False
+        assert _canonical(verified) == _canonical(derived)
+        assert "cost_data_mismatch" not in [
+            d.get("kind") for d in verified.diagnostics]
+
+        # revert/reset 控制事件不改变已发生成本（事件真源与派生账本均不变）。
+        max_seq = max(int(ev.get("seq") or 0)
+                      for ev in journal.iter_events())
+        journal.append(ConversationEvent(
+            event_id="rev-1", seq=max_seq + 1, kind="sys_revert",
+            payload={"target_event_id": built["assistant_ids"][-1]},
+            ts=""), critical=True)
+        journal.append(ConversationEvent(
+            event_id="reset-1", seq=max_seq + 2, kind="sys_reset",
+            payload={"reason": "test"}, ts=""), critical=True)
+        after_controls = view.cost_report()
+        after_controls_v = view.cost_report(verify=True)
+        assert _canonical(after_controls) == _canonical(derived)
+        assert _canonical(after_controls_v) == _canonical(derived)
+        assert after_controls_v.partial is False
+
+        # fork：event 前缀物理裁切后 cost_data 重建，默认与 verify 等价。
+        all_events = list(journal.iter_events())
+        cutoff_id = built["assistant_ids"][3]
+        cutoff_seq = next(int(ev["seq"]) for ev in all_events
+                          if ev["event_id"] == cutoff_id)
+        prefix = [ev for ev in all_events if int(ev["seq"]) <= cutoff_seq]
+        fork_cost = rebuild_cost_data(
+            built["cost_data"], prefix, preserve_cache_on_empty=False,
+            include_keepalive=False)
+        fork_host = SimpleNamespace(
+            context=SimpleNamespace(events=prefix, event_journal=None,
+                                    usage_records=lambda: {}),
+            cost_tracker=CostTracker.from_dict(
+                fork_cost, pricing=PRICING_CACHE),
+            components=SimpleNamespace(
+                compaction=SimpleNamespace(max_tokens=200_000)),
+            loop=SimpleNamespace(capabilities={}), _subagent_mgr=None,
+            _model_calls=None, assembly=None, session_id="fork")
+        fork_default = CostRuntime(fork_host).cost_report()
+        fork_verify = CostRuntime(fork_host).cost_report(verify=True)
+        assert fork_default.turn_count == 4
+        assert fork_verify.turn_count == 4
+        assert fork_default.partial is False and fork_verify.partial is False
+        assert _canonical(fork_verify) == _canonical(fork_default)
+        assert fork_default.usage.cache_read_tokens == 4 * 600
+
+        # child/keepalive/model_calls 独立 owner：默认/verify 合并口径一致。
+        child_usage = Usage(input_tokens=123, output_tokens=45,
+                            cache_read_tokens=20, calls=1)
+        child_snap = PricingSnapshot.capture(
+            PRICING_CACHE, child_usage, at=3000.0, provider="p", model="m",
+            source="configured")
+        child_entry = CostEntry.from_step(
+            child_usage, child_snap, entry_id="child:1",
+            owner="subagent:sa-1", turn_id="child-turn",
+            event_id="child-evt", step_index=0)
+        host._subagent_mgr = SimpleNamespace(
+            child_cost_entries=lambda: (child_entry,))
+        host._model_calls = SimpleNamespace(cost_lines=lambda: {
+            "title": {"input_tokens": 10, "output_tokens": 5,
+                      "cache_read_tokens": 2, "calls": 1}})
+        ka_usage = Usage(input_tokens=7, output_tokens=3, calls=1)
+        host.cost_tracker.add_keepalive(
+            ka_usage, at=3500.0,
+            pricing_snapshot=_snapshot(ka_usage, 3500.0, PRICING_CACHE))
+        extra_default = view.cost_report()
+        extra_verify = view.cost_report(verify=True)
+        assert extra_default.partial is False and extra_verify.partial is False
+        assert _canonical(extra_verify) == _canonical(extra_default)
+        for owner in ("main", "subagent:sa-1", "keepalive",
+                      "model_calls:title"):
+            assert owner in extra_default.by_owner, extra_default.by_owner
+        assert extra_default.unpriced_usage == {"entries": 1}
+        assert extra_default.by_owner["main"] == derived.by_owner["main"]
+        child_turns = view.cost_turns(limit=10, owner="subagent:sa-1")
+        assert len(child_turns.turns) == 1
+        child_row = child_turns.turns[0]
+        assert child_row.owner == "subagent:sa-1"
+        assert child_row.turn_id == "child-turn"
+        assert child_row.event_id == "child-evt"
+        assert child_row.usage.input_tokens == 123
+        assert child_row.usage.output_tokens == 45
+        assert child_row.usage.cache_read_tokens == 20
+        assert child_row.text
+        print("✅ U3：fork/revert/reset/child/keepalive/model_calls/"
+              "compaction/cache token 成本口径默认与 verify 等价")
+    finally:
+        journal.close()
 
 
 def test_cli_startup_banner_before_history():
@@ -616,6 +1066,9 @@ def main() -> int:
         test_cost_report_full_archive_and_cache_mismatch,
         test_cost_steps_projection_same_source_json_readonly,
         test_cost_steps_hot_context_event_query,
+        test_cost_report_dto_default_no_full_events_and_turns,
+        test_cost_report_ledger_missing_corrupt_diagnostics,
+        test_cost_verify_parity_fork_revert_reset_child_compaction_cache,
         test_cli_startup_banner_before_history,
     ]
     failed = 0

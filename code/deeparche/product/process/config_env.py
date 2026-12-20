@@ -3,6 +3,8 @@
 职责：CLI 启动与 `config init|auth` 所需的**配置读取/来源/写入目标**入口。
 全部复用既有单源，不新增配置源、不复制解析或写入实现：
 
+- `product.config_path`：安装期/产品公共配置目录投影（`resolve_config_dir`
+  → 公开 `ConfigDirInfo`；内部复用 orch.config 单源）；
 - `orch.config`：work_dir 归一、来源判定（本地级 > 用户级，首个有配置者）、
   会话配置解析、bootstrap 目标解析/展示、类型错误；
 - `orch.env`：来源层 `.env` 加载（精确 > 模糊）；
@@ -18,13 +20,16 @@ auth 的凭证/TOML 写入事务在 `process.auth`；CLI 只负责交互、输�
 
 from __future__ import annotations
 
+from deeparche.product.config_path import (
+    ConfigDirInfo,
+    resolve_config_dir,
+)
 from deeparche.product.orch.config import (
     BootstrapTargetError,
     SessionConfig,
     describe_bootstrap_target,
     load_config,
     resolve_bootstrap_target,
-    resolve_config_source,
     resolve_session_config,
     resolve_work_dir,
 )
@@ -32,13 +37,14 @@ from deeparche.product.orch.env import load_env
 
 __all__ = [
     "BootstrapTargetError",
+    "ConfigDirInfo",
     "SessionConfig",
     "describe_bootstrap_target",
     "init_config",
     "load_config",
     "load_env",
     "resolve_bootstrap_target",
-    "resolve_config_source",
+    "resolve_config_dir",
     "resolve_session_config",
     "resolve_work_dir",
 ]

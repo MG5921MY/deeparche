@@ -59,7 +59,7 @@ class MultiTurnLLM:
             self._gate.wait(timeout=10)
         if self._turn < self._calls:
             yield SE(type="tool_call", tool_call={
-                "id": f"tc{self._turn}", "name": "file_read",
+                "id": f"tc{self._turn}", "name": "read",
                 "arguments": {"path": f"f{self._turn}.py"}})
         else:
             yield SE(type="text", delta="终答")
@@ -69,7 +69,7 @@ class MultiTurnLLM:
 
 def _make(llm_factory, type_max_turns=None):
     reg = ToolRegistry()
-    reg.add(name="file_read", description="读文件",
+    reg.add(name="read", description="读文件",
             parameters={"type": "object",
                         "properties": {"path": {"type": "string"}},
                         "required": ["path"]},
@@ -186,7 +186,7 @@ def test_text_path_unchanged():
 def test_progress_unit_and_thread_safety():
     """`_SubAgentProgress` 单元：字段/成本单源/并发安全。"""
     p = _SubAgentProgress(subagent_id="s", max_turns=0)
-    p.note_action("file_read()")
+    p.note_action("read()")
     p.note_turn(Usage(input_tokens=5, output_tokens=2))
     p.set_max_turns(20)
     assert p.snapshot()["cost"] is None, "运行中 cost 应 null"

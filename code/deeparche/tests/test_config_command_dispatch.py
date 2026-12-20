@@ -288,7 +288,7 @@ def test_config_restore_outside_is_visible_failure():
     assert handled is not None and not handled.ok, "restore 失败必须非 ok"
     assert handled.status == "user_error" and handled.exit_code == 2, handled
     out = "\n".join(sink)
-    assert "失败" in out, out
+    assert "失败" in out or "备份不存在" in out, out
     assert open(target, "rb").read() == before, "失败不得改动目标配置"
     print("✅ /config restore ../outside：user_error(exit2)、目标不变")
 
@@ -298,8 +298,10 @@ def test_config_restore_missing_or_invalid_backup_is_user_error():
     ctx, sink, wd = _fresh()
     missing = run_config(ctx, "restore definitely-missing.bak")
     assert (missing.status, missing.code, missing.exit_code) == (
-        "user_error", "config_failed", 2), missing
-    assert "配置操作失败" in "\n".join(sink), sink[-3:]
+        "user_error", "missing_backup", 2), missing
+    out_missing = "\n".join(sink)
+    assert "备份不存在：definitely-missing.bak" in out_missing, sink[-3:]
+    assert "配置操作失败" not in out_missing, out_missing
 
     from deeparche.product.orch.config import config_write_target
     from deeparche.product.orch.config_manager import backup_path
@@ -316,6 +318,36 @@ def test_config_restore_missing_or_invalid_backup_is_user_error():
     after = target.read_bytes() if target.is_file() else None
     assert after == before, "非法备份失败不得改动目标配置"
     print("✅ /config restore 缺失/非法备份：user_error(exit2)，目标不变")
+
+
+def test_config_list_show_file_not_found_not_misreported():
+    """P4：FileNotFound 只在 restore 分支转换；list/show 保持配置失败语义。"""
+    from unittest import mock
+
+    from deeparche.product.orch.config_manager import ConfigManager
+
+    ctx, sink, wd = _fresh()
+    os.makedirs(os.path.join(wd, ".deeparche"), exist_ok=True)
+    for text, method in (("list", "keys"),
+                         ("show display.verbose", "get")):
+        sink.clear()
+        with mock.patch.object(ConfigManager, method,
+                               side_effect=FileNotFoundError("模拟配置文件缺失")):
+            handled = run_config(ctx, text)
+        out = "\n".join(sink)
+        assert handled is not None and handled.status == "user_error", (
+            text, handled, out)
+        assert handled.code == "config_failed", (text, handled, out)
+        assert "配置操作失败" in out, (text, out)
+        assert "备份不存在" not in out, (text, out)
+
+    # 目标文件真缺失：load 语义视为空配置（正常读取，不是备份缺失）。
+    sink.clear()
+    handled = run_config(ctx, "list")
+    out = "\n".join(sink)
+    assert handled is not None and handled.status == "ok", (handled, out)
+    assert "备份不存在" not in out, out
+    print("✅ /config list/show 的 FileNotFound 保持配置失败（不误报备份不存在）")
 
 
 def test_phase3_init_generated_modes():
@@ -383,8 +415,9 @@ def test_config_summary_shows_declared_modalities_and_status() -> None:
     print("✅ /config：declared modalities + 协议状态；切换后不残留旧能力")
 
 
-def test_config_backups_remainder_hint_and_ids_full():
-    """`/config backups`：默认最多 10 条 + 剩余数量/--ids 提示；--ids 全量。"""
+def test_config_backups_cursor_paging_and_errors():
+    """`/config backups`：游标分页渲染/--ids 有界/非法参数可见/跨目标拒绝。"""
+    import re
     from deeparche.product.orch.config_manager import backup_path
 
     ctx, sink, wd = _fresh()
@@ -395,25 +428,144 @@ def test_config_backups_remainder_hint_and_ids_full():
         fh.write('[display]\nverbose = false\n')
     backup_dir = backup_path(target, kind="deeparche").parent
     backup_dir.mkdir(parents=True, exist_ok=True)
-    names = [f"deeparche.toml.bak.2026-01-01-00-00-{i:02d}"
-             for i in range(12)]
-    for name in names:
-        (backup_dir / name).write_text("x", encoding="utf-8")
+    spec = [("b0", 100.0), ("b1", 200.0), ("b2", 200.0), ("b3", 150.0),
+            ("b4", 300.0), ("b5", 50.0), ("b6", 250.0)]
+    names = []
+    for index, (stem, mtime) in enumerate(spec):
+        name = f"deeparche.toml.bak.{stem}"
+        names.append(name)
+        f = backup_dir / name
+        f.write_text("x" * (index + 1), encoding="utf-8")
+        os.utime(f, (mtime, mtime))
+    expected = [f"deeparche.toml.bak.{stem}"
+                for stem in ("b4", "b6", "b2", "b1", "b3", "b0", "b5")]
 
-    handled = run_config(ctx, "backups")
+    # 第一页 2 条 + 下一页 cursor 提示；按 cursor 翻完无重复无漏项。
+    handled = run_config(ctx, "backups --limit 2")
     out = "\n".join(sink)
     assert handled is not None and handled.status == "ok", handled
     shown = [line.strip() for line in sink if line.strip() in names]
-    assert len(shown) == 10, sink[-12:]
-    assert "还有 2 个未显示" in out, out
-    assert "/config backups --ids" in out, out
+    assert shown == expected[:2], shown
+    assert "本页 2 个" in out, out
+    match = re.search(r"--cursor\s+(\S+)", out)
+    assert match, out
+    collected = list(shown)
+    cursor = match.group(1)
+    while cursor:
+        sink.clear()
+        handled = run_config(ctx, f"backups --limit 2 --cursor {cursor}")
+        out = "\n".join(sink)
+        assert handled is not None and handled.status == "ok", (handled, out)
+        collected.extend(line.strip() for line in sink
+                         if line.strip() in names)
+        match = re.search(r"--cursor\s+(\S+)", out)
+        cursor = match.group(1) if match else None
+    assert collected == expected, collected
+    assert len(set(collected)) == len(expected)
 
+    # --ids 同样分页（不隐式全量）：首页只给 2 条 + 下一页提示。
     sink.clear()
-    handled = run_config(ctx, "backups --ids")
+    handled = run_config(ctx, "backups --ids --limit 2")
     out = "\n".join(sink)
     assert handled is not None and handled.status == "ok", handled
-    assert all(name in out for name in names), out
-    print("✅ /config backups：默认 10 条 + 剩余提示；--ids 全量 12 条")
+    shown_ids = [line.strip() for line in sink if line.strip() in names]
+    assert shown_ids == expected[:2], shown_ids
+    assert "--cursor" in out, out
+
+    # 非法 limit/cursor/选项：可见 user_error，不静默。
+    for arg, code in (
+            ("backups --limit 0", "invalid_argument"),
+            ("backups --limit -1", "invalid_argument"),
+            ("backups --limit abc", "invalid_argument"),
+            ("backups --limit 501", "invalid_argument"),
+            ("backups --limit", "unexpected_argument"),
+            ("backups --cursor", "unexpected_argument"),
+            ("backups --cursor bogus", "invalid_argument"),
+            ("backups --bogus", "unexpected_argument")):
+        sink.clear()
+        handled = run_config(ctx, arg)
+        out = "\n".join(sink)
+        assert handled is not None and handled.status == "user_error", (
+            arg, handled, out)
+        assert handled.code == code, (arg, handled, out)
+
+    # 空目录：本地存在干净配置使目标落在工作区，默认显示 0 个。
+    ctx2, sink2, wd2 = _fresh()
+    os.makedirs(os.path.join(wd2, ".deeparche"), exist_ok=True)
+    with open(os.path.join(wd2, ".deeparche", "deeparche.toml"), "w",
+              encoding="utf-8") as fh:
+        fh.write('[display]\nverbose = false\n')
+    handled = run_config(ctx2, "backups")
+    out2 = "\n".join(sink2)
+    assert handled is not None and handled.status == "ok", handled
+    assert "（0 个）" in out2, out2
+
+    # --file permissions 的 cursor 不适用于 deeparche。
+    pdir = backup_path(os.path.join(d, "permissions.toml"),
+                       kind="permissions").parent
+    pdir.mkdir(parents=True, exist_ok=True)
+    for stem, mtime in (("p0", 10.0), ("p1", 20.0)):
+        f = pdir / f"permissions.toml.bak.{stem}"
+        f.write_text("x", encoding="utf-8")
+        os.utime(f, (mtime, mtime))
+    sink.clear()
+    handled = run_config(ctx, "--file permissions backups --limit 1")
+    out = "\n".join(sink)
+    assert handled is not None and handled.status == "ok", handled
+    match = re.search(r"--cursor\s+(\S+)", out)
+    assert match, out
+    perm_cursor = match.group(1)
+    sink.clear()
+    handled = run_config(ctx, f"backups --cursor {perm_cursor}")
+    out = "\n".join(sink)
+    assert handled is not None and handled.status == "user_error", handled
+    assert handled.code == "invalid_argument", (handled, out)
+    print("✅ /config backups：游标分页/--ids 有界/空/非法参数/跨目标 cursor 拒绝")
+
+
+def test_config_completion_pages_explicitly():
+    """`/config` 补全显式分页循环：不因首页截断漏掉后续备份候选。"""
+    from types import SimpleNamespace
+    from deeparche.product.cli.repl import _config_completion_data
+    from deeparche.product.harness import (
+        CONFIG_BACKUPS_MAX_LIMIT, BackupsPage)
+
+    calls: list[tuple] = []
+
+    class _ConfigAPI:
+        def keys(self, handle, *, target="deeparche"):
+            return [f"{target}.k"]
+
+        def sections(self, handle, *, target="deeparche"):
+            return [target]
+
+        def backups(self, handle, *, limit=50, cursor=None,
+                    target="deeparche"):
+            calls.append((target, limit, cursor))
+            if cursor is None:
+                return BackupsPage(
+                    items=({"name": "b1"},), next_cursor="cur-1", has_more=True)
+            assert cursor == "cur-1"
+            return BackupsPage(
+                items=({"name": "b2"},), next_cursor=None, has_more=False)
+
+    service = SimpleNamespace(config=_ConfigAPI())
+    control = SimpleNamespace(
+        require_handle=lambda: "handle", service=service)
+    env = SimpleNamespace(control=control)
+    data = _config_completion_data(env, "permissions")
+    assert data["config_keys"] == ["permissions.k"], data
+    assert data["config_sections"] == ["permissions"], data
+    assert data["config_backups"] == ["b1", "b2"], data
+    assert calls == [
+        ("permissions", CONFIG_BACKUPS_MAX_LIMIT, None),
+        ("permissions", CONFIG_BACKUPS_MAX_LIMIT, "cur-1"),
+    ], calls
+    # 异常/缺 handle 时保持只读空投影（补全不阻断输入）。
+    empty = _config_completion_data(SimpleNamespace(control=None))
+    assert empty == {"config_keys": [], "config_sections": [],
+                     "config_backups": []}, empty
+    print("✅ /config 补全显式分页遍历（完整候选/不隐式全量单次）")
 
 
 def main() -> None:
@@ -430,8 +582,10 @@ def main() -> None:
         test_phase3_workspace_modes_and_backup,
         test_config_restore_outside_is_visible_failure,
         test_config_restore_missing_or_invalid_backup_is_user_error,
+        test_config_list_show_file_not_found_not_misreported,
         test_phase3_init_generated_modes,
-        test_config_backups_remainder_hint_and_ids_full,
+        test_config_backups_cursor_paging_and_errors,
+        test_config_completion_pages_explicitly,
     ]
     failed = 0
     for fn in tests:

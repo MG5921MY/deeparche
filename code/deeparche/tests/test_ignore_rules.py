@@ -10,7 +10,7 @@
 6. 字符类（`[abc].txt`）；
 7. `load_ignore_rules` 从工作区文件加载（含否定叠加）；
 8. `IgnoreRules.empty()` 全放行（`no_ignore` 的实现基础）；
-9. **工具层**：`file_grep` 默认遵守 `.gitignore`；`no_ignore=true` 时能搜到被忽略文件；
+9. **工具层**：`grep` 默认遵守 `.gitignore`；`no_ignore=true` 时能搜到被忽略文件；
 10. **点号开头条目**（`.tmp` / `.env` / `.idea/`）生效——回归 `lstrip` 缺陷。
 
 运行：python tests/test_ignore_rules.py
@@ -147,7 +147,7 @@ def test_ignore_file_encoding_fidelity():
         # 声明后规则生效：被 ignore 的文件不出现在搜索结果。
         reg = ToolRegistry()
         register_file_tools(reg, t, file_config={"text_encodings": ["gbk"]})
-        out = reg.execute("file_grep", {"path": ".", "pattern": "needle"})
+        out = reg.execute("grep", {"path": ".", "pattern": "needle"})
         assert "open.py" in out, out
         assert "忽略" not in out, out
         print("✅ ignore 编码：声明后生效；未声明/非法 codec fail-visible（不暴露）")
@@ -177,11 +177,11 @@ def test_tool_layer_default_and_no_ignore():
         reg = ToolRegistry()
         register_file_tools(reg, str(ws))
 
-        default = reg.execute("file_grep", {"path": ".", "pattern": "needle"})
+        default = reg.execute("grep", {"path": ".", "pattern": "needle"})
         assert "open.py" in default, default
         assert "ignored_dir" not in default, default      # 默认遵守 ignore
 
-        forced = reg.execute("file_grep", {"path": ".", "pattern": "needle",
+        forced = reg.execute("grep", {"path": ".", "pattern": "needle",
                                           "no_ignore": True})
         assert "ignored_dir/a.py" in forced, forced       # 显式绕过 ⇒ 可见
         print("✅ 工具层：默认遵守 ignore + no_ignore 显式绕过")

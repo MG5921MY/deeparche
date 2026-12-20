@@ -50,7 +50,7 @@ enabled = true
 
 [permissions]
 rules = [
-  { action = "file_read", resource = "fs:**", effect = "allow" },
+  { action = "read", resource = "fs:**", effect = "allow" },
   { action = "shell_execute", resource = "cmd:forbidden*", effect = "deny" },
 ]
 """
@@ -185,7 +185,7 @@ def test_rules_never_reach_reviewer():
         work = _workdir(PERMS_RULES_ONLY)
         with _isolated_user_config():
             checker = make_checker(str(work), include_user=False)
-            d1, _ = checker("file_read", [Resource("fs", str(work / "a.txt"))])
+            d1, _ = checker("read", [Resource("fs", str(work / "a.txt"))])
             assert d1 == "allow", d1                      # 规则允许——不进
             d2, _ = checker("shell_execute", [Resource("cmd", "forbidden-x")])
             assert d2 == "deny", d2                       # 规则拒绝——不进
@@ -350,7 +350,7 @@ def test_reviewer_provider_inherited_from_session():
 def test_reviewer_receives_tool_risk_and_policy():
     """reviewer 的输入含**工具声明的风险行** + 默认提示词含明确策略（2026-10-03）。
 
-    用户实测：reviewer 模式下 `file_read ..`（只读·低危）被**拒绝**——因为
+    用户实测：reviewer 模式下 `read ..`（只读·低危）被**拒绝**——因为
     reviewer 只拿到 工具名 + 参数摘要 + 系统原因，**无从判断"只读还是破坏性"**，
     于是按本能保守拒绝；而默认提示词本身也没有任何策略（只说"判断是否放行"）。
     本用例锁两侧：① 风险行（只读/写/网/执行 + 等级）进入模型输入；
@@ -387,7 +387,7 @@ def test_reviewer_receives_tool_risk_and_policy():
             yield {"type": "done", "usage": None, "finish_reason": "stop"}
 
     class _FakeTool:
-        name = "file_read"
+        name = "read"
         read_only = True
         writes_local = False
         network_access = False
@@ -403,7 +403,7 @@ def test_reviewer_receives_tool_risk_and_policy():
             checker = make_checker(
                 str(work), include_user=False, provider_getter=lambda: "fake",
                 tool_getter=lambda name: _FakeTool())
-            d, reason = checker("file_read", [Resource("fs", "../..")])
+            d, reason = checker("read", [Resource("fs", "../..")])
     finally:
         providers_mod.build_adapter = real
         os.environ.pop("REV_FAKE_KEY", None)

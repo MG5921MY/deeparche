@@ -591,6 +591,127 @@ def test_f2_completion_contract_edges():
     print("✅ F2 completion：中间光标/flag 复用/后置 --file/完整 id/只读 approvals")
 
 
+def test_resolve_completion_full_token_span_contract():
+    """U4：完整 raw + cursor 解析；span 覆盖完整 token，prefix/过滤只看 cursor 前。"""
+    from deeparche.core.command_grammar import quote_token
+    from deeparche.product.orch.command_completion import resolve_completion
+    from deeparche.product.orch.completion_view import CompletionView
+    from deeparche.product.orch.workspaces import WorkspaceEntry
+
+    reg = _master_registry()
+    path_a = "C:\\中文 路径\\工作区 A"
+    path_b = "C:\\A B"
+    view = CompletionView.from_mapping({"workspaces": [
+        WorkspaceEntry(path=path_b, alias="AB"),
+        WorkspaceEntry(path=path_a, alias="中文 别名"),
+    ]})
+
+    def non_span(result):
+        return (result.mode, result.command, result.position, result.prefix,
+                result.rows, result.unknown_command)
+
+    def check(text, cursor):
+        new = resolve_completion(text, cursor, reg, view)
+        old = resolve_completion(text[:cursor], None, reg, view)
+        assert non_span(new) == non_span(old), (
+            text, cursor, non_span(new), non_span(old))
+        return new
+
+    base = "/workspace use "
+    token_a = quote_token(path_a)
+    assert token_a.startswith('"') and token_a.endswith('"'), token_a
+    full = base + token_a
+    start, end = len(base), len(full)
+
+    # 引号/反斜杠字面/中文/空格：cursor 在末尾。
+    r_end = check(full, end)
+    assert r_end.mode == "args" and r_end.command == "/workspace"
+    assert (r_end.token_start, r_end.token_end) == (start, end)
+    assert r_end.raw_prefix == token_a
+    assert r_end.prefix == path_a
+    assert path_a in [row[0] for row in r_end.rows]
+
+    # cursor 在 token 中间：span 仍是完整 token，prefix/过滤只到 cursor。
+    zh_at = token_a.index("中文")
+    mid_offset = zh_at + len("中文")
+    cursor = start + mid_offset
+    mid_inner = token_a[1:mid_offset]
+    r_mid = check(full, cursor)
+    assert (r_mid.token_start, r_mid.token_end) == (start, end)
+    assert r_mid.raw_prefix == token_a[:mid_offset]
+    assert r_mid.prefix == mid_inner and "中" in r_mid.prefix
+    assert "\\" in r_mid.prefix, "反斜杠字面必须保留"
+    assert path_a in [row[0] for row in r_mid.rows]
+
+    # cursor 在 token 起点：prefix 为空，span 仍为完整 token。
+    r_start = check(full, start)
+    assert (r_start.token_start, r_start.token_end) == (start, end)
+    assert r_start.raw_prefix == "" and r_start.prefix == ""
+    assert path_a in [row[0] for row in r_start.rows]
+
+    # 单引号完整 token。
+    single = base + f"'{path_a}'"
+    r_single = check(single, len(single))
+    assert (r_single.token_start, r_single.token_end) == (start, len(single))
+    assert r_single.raw_prefix == f"'{path_a}'"
+    assert r_single.prefix == path_a
+    assert path_a in [row[0] for row in r_single.rows]
+
+    # 未闭合引号：末尾与中间 cursor 都覆盖完整（到文本末尾）token。
+    unclosed = base + f'"{path_a}'
+    r_un = check(unclosed, len(unclosed))
+    assert (r_un.token_start, r_un.token_end) == (start, len(unclosed))
+    assert r_un.raw_prefix == f'"{path_a}'
+    assert r_un.prefix == path_a
+    assert path_a in [row[0] for row in r_un.rows]
+    partial = path_a[:3]
+    unclosed_mid = start + 1 + len(partial)
+    r_un_mid = check(unclosed, unclosed_mid)
+    assert (r_un_mid.token_start, r_un_mid.token_end) == (
+        start, len(unclosed))
+    assert r_un_mid.prefix == partial
+    assert r_un_mid.raw_prefix == f'"{partial}'
+
+    # 多 token：cursor 在第一个参数词中间/末尾，后续 token 不影响 span 与候选。
+    rename_base = "/workspace rename "
+    multi = f'{rename_base}{token_a} "新 别名"'
+    r_multi = check(multi, len(rename_base) + mid_offset)
+    assert (r_multi.token_start, r_multi.token_end) == (
+        len(rename_base), len(rename_base) + len(token_a))
+    assert r_multi.prefix == mid_inner
+    assert path_a in [row[0] for row in r_multi.rows]
+    r_multi_end = check(multi, len(rename_base) + len(token_a))
+    assert (r_multi_end.token_start, r_multi_end.token_end) == (
+        len(rename_base), len(rename_base) + len(token_a))
+    assert r_multi_end.prefix == path_a
+
+    # 命令名内中间 cursor：命令模式行为/span 保持既有（不误入 args）。
+    r_cmd = check(full, len("/wor"))
+    assert r_cmd.mode == "command"
+    assert (r_cmd.token_start, r_cmd.token_end, r_cmd.raw_prefix) == (0, 0, "")
+
+    # prefix/filter 只看 cursor 前：传入 source/data_for 的文本必须是 cursor 前缀，
+    # 不得泄露 cursor 后的完整 token（否则 session view/--file 等会被提前过滤）。
+    seen_texts: list[tuple[str, str]] = []
+
+    def _data_for(source, text):
+        seen_texts.append((source, text))
+        if source == "workspaces":
+            return {"workspaces": view.data.get("workspaces", [])}
+        return {}
+
+    view_filter = CompletionView(data_for=_data_for)
+    multi_cursor = len(rename_base) + mid_offset
+    old_multi = resolve_completion(
+        multi[:multi_cursor], None, reg, view_filter)
+    seen_texts.clear()
+    new_multi = resolve_completion(multi, multi_cursor, reg, view_filter)
+    assert non_span(new_multi) == non_span(old_multi)
+    assert seen_texts and all(
+        text == multi[:multi_cursor] for _, text in seen_texts), seen_texts
+    print("✅ 完整 raw token span 契约（引号/反斜杠/中文/空格/多token/未闭合/光标中间与末尾）")
+
+
 def test_path_completion_quote_and_rebind():
     """OUT-424：含空格路径插入自动引号；/cd 重装配后 resume 候选跟随新 mgr。"""
     import tempfile
@@ -732,9 +853,9 @@ def test_visible_event_rows_filters_unsafe_events():
     ctx = ContextManager("SYS")
     u1 = ctx.add_user("hello")
     tool_call = ctx.add_assistant(Turn(role="assistant", parts=[Part(
-        type="tool_call", tool_call_id="c1", tool_name="file_read",
+        type="tool_call", tool_call_id="c1", tool_name="fake_read",
         tool_arguments={"path": "a.txt"})]))
-    tool_result = ctx.add_tool_result("c1", "file_read", "ok")
+    tool_result = ctx.add_tool_result("c1", "fake_read", "ok")
     if tool_result is None:
         tool_result = ctx.events[-1]
     final = ctx.add_assistant(Turn(
@@ -756,7 +877,7 @@ def test_visible_event_rows_filters_unsafe_events():
 
 
 def test_visible_event_page_pagination():
-    """event target 分页：limit/before_seq/has_more/next_before_seq；limit=0 全量。"""
+    """event target 分页：limit/before_seq/has_more/next_before_seq；非法拒绝。"""
     from deeparche.core.context import ContextManager
     from deeparche.product.orch.completion_view import (
         visible_event_page, visible_event_rows)
@@ -783,14 +904,28 @@ def test_visible_event_page_pagination():
     assert first["has_more"] is False, first
     assert first["next_before_seq"] is None, first
 
-    all_page = visible_event_page(ctx.events, limit=0)
+    all_page = visible_event_page(ctx.events)
     assert [row[0] for row in all_page["rows"]] == full_ids, all_page
     assert all_page["has_more"] is False, all_page
     assert all_page["next_before_seq"] is None, all_page
+    for bad in (0, -1, 501, True, "x"):
+        try:
+            visible_event_page(ctx.events, limit=bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"非法 limit 未拒绝: {bad!r}")
+    for bad_cursor in (-1, True, "x"):
+        try:
+            visible_event_page(ctx.events, before_seq=bad_cursor)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"非法 before_seq 未拒绝: {bad_cursor!r}")
     # 兼容：旧入口复用同一分页实现
     assert visible_event_rows(ctx.events, limit=2) == page["rows"]
     assert visible_event_rows(ctx.events) == all_page["rows"]
-    print("✅ event target 分页（limit=2 游标翻页 + limit=0 全量）")
+    print("✅ event target 分页（limit=2 游标翻页 + 非法参数拒绝）")
 
 
 def test_event_ids_getter_harness_wiring():
@@ -818,7 +953,7 @@ def test_event_ids_getter_harness_wiring():
 
     env = SimpleNamespace(control=_Control())
     assert _event_ids_getter(env) == rows
-    assert calls == [(0, None)], calls
+    assert calls == [(500, None)], calls
 
     reg = ToolRegistry()
     register_commands(reg)
@@ -840,7 +975,27 @@ def test_event_ids_getter_harness_wiring():
 
     assert _event_ids_getter(SimpleNamespace(control=_Broken())) == []
     assert _event_ids_getter(SimpleNamespace(control=None)) == []
-    print("✅ 真实 event_ids getter 接线（fork/revert event 候选；异常空候选）")
+
+    newer = [
+        ("evt-cccc3333", "evt-cccc user: newer", "seq 5 · user"),
+        ("evt-dddd4444", "evt-dddd user: newest", "seq 7 · user"),
+    ]
+    older = rows
+    paged_calls: list[tuple[int, object]] = []
+
+    class _Paged:
+        def event_targets(self, *, limit=100, before_seq=None):
+            paged_calls.append((limit, before_seq))
+            if before_seq is None:
+                return {"rows": list(newer), "has_more": True,
+                        "next_before_seq": 5}
+            return {"rows": list(older), "has_more": False,
+                    "next_before_seq": None}
+
+    assert _event_ids_getter(SimpleNamespace(control=_Paged())) == [
+        *older, *newer]
+    assert paged_calls == [(500, None), (500, 5)], paged_calls
+    print("✅ 真实 event_ids getter 接线（显式分页循环/异常空候选）")
 
 
 def test_thinking_display_completion():
@@ -1140,7 +1295,7 @@ def test_harness_candidates_used_for_business_args():
 
 
 def test_harness_candidates_middle_cursor_replaces_full_token():
-    """方案 B：API 按 cursor 截断时，CLI 仍按完整 raw token 替换。"""
+    """方案 B：API 返回完整 token_end，CLI 直接消费 span（不再自算 tokenizer）。"""
     from prompt_toolkit.document import Document
     from deeparche.product.cli.main import DeepArcheCompleter
 
@@ -1150,7 +1305,7 @@ def test_harness_candidates_middle_cursor_replaces_full_token():
     payload = {
         "mode": "args", "command": "/workspace", "position": 0,
         "prefix": r'C:\A', "token_start": len("/workspace use "),
-        "token_end": cursor, "raw_prefix": r'"C:\A',
+        "token_end": len(text), "raw_prefix": r'"C:\A',
         "candidates": [{"value": value, "label": r"C:\A B",
                         "detail": "目录"}],
     }
@@ -1161,8 +1316,8 @@ def test_harness_candidates_middle_cursor_replaces_full_token():
         Document(text, cursor_position=cursor), None))
     assert [it.text for it in items] == [value]
     assert items[0].start_position == -len(value), (
-        items[0].start_position, "中间光标必须替换完整 raw token")
-    print("✅ Harness 候选中间光标替换完整 raw token")
+        items[0].start_position, "中间光标必须按完整 raw token span 替换")
+    print("✅ Harness 候选中间光标替换完整 raw token（直接消费 API span）")
 
 
 def test_local_command_completion_skips_harness_candidates():

@@ -3,13 +3,13 @@
 语义边界（**不是文件管理器**）：
 
 - `InputAttachmentRef` 是附件身份；用户文本不是身份，也**不反向解析**；
-- 落盘 `<work_dir>/.deeparche/uploads/<session_id>/<attachment_id>/<safe_name>`；
+- 落盘 `<sessions>/<session_id>/attachments/uploads/<attachment_id>/<safe_name>`；
 - `TurnInput.attachments` 的顺序就是用户选择顺序；
 - 模型可见文本路径块只由结构化 ref 渲染一次（所有附件默认路径块）；
 - `attachment_media="auto"` 时在 turn 组装期按模型 capabilities 生成
   media_parts（路径块保留；不支持的 modality 回退路径块，不伪造 media part）；
 - 默认不自动清理（`auto_cleanup=false`、TTL/大小/数量 0 = 不设限）；
-- bound 永不自动删；`session.delete` 默认保留附件；
+- bound 永不自动删；附件位于会话目录内，`session.delete` 随会话产物一并清理；
 - `cleanup` 显式、默认 dry_run、`confirm=True` 才执行。
 
 本模块只依赖 core 与产品配置/路径单源；不 import product.api / product.cli，
@@ -40,7 +40,7 @@ from deeparche.product.orch.config import (
     load_config,
     resolve_input_attachments_config,
 )
-from deeparche.product.orch.paths import uploads_dir
+from deeparche.product.orch import paths as _paths
 
 __all__ = [
     "CleanupInfo",
@@ -472,9 +472,8 @@ class InputAttachmentService:
     def storage(self, session_id: str) -> InputStorageInfo:
         """只读统计（不创建 session 目录；不跟随 symlink）。"""
         sid = _component(session_id, "session_id")
-        root = uploads_dir(self.work_dir)
-        sdir = root / sid
-        if not sdir.exists():
+        sdir = self._existing_uploads_dir(sid)
+        if sdir is None:
             return InputStorageInfo(session_id=sid)
         _assert_plain_dir(sdir, label="附件 session 目录")
         files = 0
@@ -610,10 +609,6 @@ class InputAttachmentService:
                 if str(meta.get("session_id") or "") != sid:
                     raise InputAttachmentError(
                         f"附件不属于当前会话：{raw_id!r}",
-                        code="attachment_not_found")
-                if str(meta.get("work_dir") or "") != self.work_dir:
-                    raise InputAttachmentError(
-                        f"附件不属于当前工作区：{raw_id!r}",
                         code="attachment_not_found")
                 if str(meta.get("status") or "") == "bound":
                     raise InputAttachmentError(
@@ -763,29 +758,57 @@ class InputAttachmentService:
                 f"附件锁失败：{sdir}: {exc}",
                 code="attachment_storage_error") from exc
 
-    def _ensure_session_dir(self, session_id: str) -> Path:
-        root = uploads_dir(self.work_dir)
+    def _ensure_child_plain(self, parent: Path, child: Path,
+                            label: str) -> None:
         try:
-            root.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            raise InputAttachmentError(
-                f"附件根目录创建失败：{root}: {exc}",
-                code="attachment_storage_error") from exc
-        _assert_plain_dir(root, label="附件根目录")
-        sdir = root / session_id
-        try:
-            sdir.mkdir()
+            child.mkdir()
         except FileExistsError:
             pass
         except OSError as exc:
             raise InputAttachmentError(
-                f"附件 session 目录创建失败：{sdir}: {exc}",
+                f"{label}创建失败：{child}: {exc}",
                 code="attachment_storage_error") from exc
-        _assert_plain_dir(sdir, label="附件 session 目录")
-        if not _is_within(os.path.realpath(sdir), os.path.realpath(root)):
+        _assert_plain_dir(child, label=label)
+        if not _is_within(os.path.realpath(child), os.path.realpath(parent)):
             raise InputAttachmentError(
-                f"附件 session 目录越界：{sdir}", code="invalid_attachment")
-        return sdir
+                f"{label}越界：{child}", code="invalid_attachment")
+
+    def _existing_uploads_dir(self, session_id: str) -> Path | None:
+        """只读解析会话内 uploads 目录；任一级不存在返回 None（不建目录）。"""
+        work = Path(self.work_dir)
+        local_root = work / _paths.LOCAL_DIR
+        sessions_root = _paths.sessions_dir(self.work_dir)
+        session_dir = sessions_root / session_id
+        attachments = session_dir / _paths.ATTACHMENTS_DIRNAME
+        uploads = attachments / _paths.UPLOADS_DIRNAME
+        for parent, child, label in (
+                (work, local_root, "本地状态目录"),
+                (local_root, sessions_root, "会话根目录"),
+                (sessions_root, session_dir, "会话目录"),
+                (session_dir, attachments, "会话附件目录"),
+                (attachments, uploads, "附件 session 目录")):
+            if not child.exists() and not child.is_symlink():
+                return None
+            _assert_plain_dir(child, label=label)
+            if not _is_within(os.path.realpath(child),
+                              os.path.realpath(parent)):
+                raise InputAttachmentError(
+                    f"{label}越界：{child}", code="invalid_attachment")
+        return uploads
+
+    def _ensure_session_dir(self, session_id: str) -> Path:
+        uploads = _paths.session_uploads_dir(self.work_dir, session_id)
+        attachments = uploads.parent
+        session_dir = attachments.parent
+        sessions_root = session_dir.parent
+        local_root = sessions_root.parent
+        self._ensure_child_plain(Path(self.work_dir), local_root,
+                                 "本地状态目录")
+        self._ensure_child_plain(local_root, sessions_root, "会话根目录")
+        self._ensure_child_plain(sessions_root, session_dir, "会话目录")
+        self._ensure_child_plain(session_dir, attachments, "会话附件目录")
+        self._ensure_child_plain(attachments, uploads, "附件 session 目录")
+        return uploads
 
     def _new_attachment_dir(self, sdir: Path) -> tuple[str, Path]:
         for _ in range(8):

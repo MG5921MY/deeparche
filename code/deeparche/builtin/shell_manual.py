@@ -23,13 +23,13 @@ SHELL_MANUAL = """# Shell 操作手册（按需阅读）
 |--------------|------------------------------------------|--------------------------------|
 | 目录树/递归  | Get-ChildItem -Recurse -Depth N          | tree（外部程序，GBK 乱码）      |
 | 内容搜索     | rg / Select-String                       | grep / findstr（跨平台不一致） |
-| 文件读写     | 专用工具 file_read / file_write / file_edit | cat / Get-Content 管道        |
+| 文件读写     | 专用工具 read / write / edit | cat / Get-Content 管道        |
 | JSON 处理    | jq / ConvertFrom-Json                    | —                              |
 | 列目录       | Get-ChildItem                            | dir /b（cmd 专有参数不兼容）   |
 
 ## 通用原则
 - 优先使用三端互通命令（Windows/macOS/Linux 均可用）：rg（搜索）、git（版本控制）、python、node
-- 文件读写/搜索优先用专用工具：file_read / file_write / file_edit / repo_map
+- 文件读写/搜索优先用专用工具：read / write / edit / repo_map
 - 不确定路径/命令是否存在时，先验证再执行（见各端"目录验证"）
 
 ## 三端互通命令表（优先）

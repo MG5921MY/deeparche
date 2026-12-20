@@ -73,7 +73,7 @@ class FakeAnthropicClient:
             content=[
                 SimpleNamespace(type="thinking", thinking="推理中"),
                 SimpleNamespace(type="text", text="回答"),
-                SimpleNamespace(type="tool_use", id="t1", name="file_write", input={"path": "a.py"}),
+                SimpleNamespace(type="tool_use", id="t1", name="fake_write", input={"path": "a.py"}),
             ],
             usage=FakeUsage(input_tokens=100, output_tokens=40, cache_read_input_tokens=25),
         )

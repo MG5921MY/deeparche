@@ -233,6 +233,145 @@ def test_base_zero_step_cost_product_pollution():
           "orch 展示无产品成本 / product 承接 StepCostView")
 
 
+def test_product_contract_protocols_and_storage_symbols():
+    """protocols 正则覆盖 + 公开存储符号契约（负向/正向；PLAN-000453 P3）。"""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        _mk(root, "product/api/ok.py",
+            "import deeparche\n"
+            "from deeparche import __version__\n"
+            "from deeparche.protocols.decision import DecisionClient\n"
+            "from deeparche.protocols.vector import EmbeddingClient\n"
+            "from deeparche.orch.session import (\n"
+            "    SessionMetaWrite, EventTransform, derive_session_identity)\n"
+            "from deeparche.orch.sqlite_session import SqliteSessionStore\n"
+            "from deeparche.orch.session_lock import SessionBusy\n")
+        ok, probs = cd.check_product_contract(root)
+        assert ok, probs
+        private_ok, private_probs = cd.check_product_private_symbols(root)
+        assert private_ok, private_probs
+
+        _mk(root, "product/api/bad_protocols.py",
+            "from deeparche.protocols.unknown import Thing\n")
+        ok2, probs2 = cd.check_product_contract(root)
+        assert not ok2 and any(
+            "deeparche.protocols.unknown" in p for p in probs2), probs2
+
+        _mk(root, "product/api/bad_private.py",
+            "from deeparche.orch.session import "
+            "_session_identity_from_index\n")
+        ok3, probs3 = cd.check_product_private_symbols(root)
+        assert not ok3 and any(
+            "_session_identity_from_index" in p for p in probs3), probs3
+
+        _mk(root, "product/api/bad_symbol.py",
+            "from deeparche.orch.sqlite_session import DB_SCHEMA_VERSION\n")
+        ok4, probs4 = cd.check_product_contract(root)
+        assert not ok4 and any(
+            "DB_SCHEMA_VERSION" in p for p in probs4), probs4
+
+        _mk(root, "product/api/bad_top.py",
+            "from deeparche import _private_symbol\n")
+        ok5, probs5 = cd.check_product_contract(root)
+        assert not ok5 and any("顶层符号" in p for p in probs5), probs5
+    print("✅ 产品契约面：protocols/公开存储符号/私有符号/顶层符号（正负向）")
+
+
+def test_product_storage_guard_negative_and_positive():
+    """product 直接物理存储：sqlite3/PRAGMA/会话表/File staging 直写 fail；
+    旧 0.50.10 File 只读解析不误伤。"""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        _mk(root, "product/orch/legacy_read.py",
+            "from pathlib import Path\n"
+            "def read_legacy(directory):\n"
+            "    index = Path(directory) / 'session.json'\n"
+            "    events = Path(directory) / 'events.jsonl'\n"
+            "    return index.open('rb').read(), events.open('rb').read()\n")
+        ok, probs = cd.check_product_storage_guard(root)
+        assert ok, probs
+
+        _mk(root, "product/orch/bad_sqlite.py",
+            "import sqlite3\n")
+        _mk(root, "product/orch/bad_pragma.py",
+            "def f(conn):\n    conn.execute('PRAGMA user_version')\n")
+        _mk(root, "product/orch/bad_sql.py",
+            "SQL = 'DELETE FROM session_meta'\n")
+        _mk(root, "product/orch/bad_db.py",
+            "def f(staged):\n"
+            "    db = staged / 'session.db'\n"
+            "    return open(db, 'wb')\n")
+        _mk(root, "product/orch/bad_events.py",
+            "def f(staged):\n"
+            "    events = staged / 'events.jsonl'\n"
+            "    with events.open('a', encoding='utf-8') as fh:\n"
+            "        fh.write('x')\n")
+        ok2, probs2 = cd.check_product_storage_guard(root)
+        assert not ok2, probs2
+        for name in ("bad_sqlite.py", "bad_pragma.py", "bad_sql.py",
+                     "bad_db.py", "bad_events.py"):
+            assert any(name in p for p in probs2), (name, probs2)
+    print("✅ 产品物理存储守卫：sqlite3/PRAGMA/表 SQL/File 直写 fail；旧读解析 pass")
+
+
+def test_purity_whitelist_empty_guard():
+    """purity_whitelist 必须为空（不得用白名单掩盖边界违规）。"""
+    ok, probs = cd.check_purity_whitelist_empty()
+    assert ok, probs
+    bad = {"deeparche_literals": {"orch/a.py": 1},
+           "platform_imports_product": {}}
+    ok2, probs2 = cd.check_purity_whitelist_empty(bad)
+    assert not ok2 and any("纯度白名单非空" in p for p in probs2), probs2
+    print("✅ 纯度白名单：空表通过；非空 fail")
+
+
+def test_product_import_inventory_soft_ratchet():
+    """253/151 口径 inventory：未锁模块新公开符号只入 inventory，不硬阻断。"""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        _mk(root, "product/api/a.py",
+            "from deeparche.orch.transcript import DisplayProjector\n"
+            "from deeparche.orch.providers import load_providers\n"
+            "from deeparche.orch.providers import a_brand_new_public_symbol\n")
+        ok, probs = cd.check_product_contract(root)
+        assert ok, probs        # 未锁模块：soft inventory，不做全量硬白名单
+        inventory = cd.product_platform_import_inventory(root)
+        assert inventory["product_files"] == 1, inventory
+        assert inventory["import_pairs"] == 3, inventory
+        assert inventory["platform_modules"] == 2, inventory
+        assert inventory["categories"].get("orch") == 3, inventory
+    repo_root = Path(__file__).parent.parent
+    repo_inventory = cd.product_platform_import_inventory(repo_root)
+    assert repo_inventory["import_pairs"] >= 240, repo_inventory
+    assert repo_inventory["private_symbols"] == 0, repo_inventory
+    print(f"✅ product→platform inventory（soft）：{repo_inventory['import_pairs']} "
+          f"pairs / {repo_inventory['platform_modules']} modules / "
+          f"{repo_inventory['private_symbols']} private")
+
+
+def test_storage_symbol_contracts_registered():
+    """公开存储符号契约必须与平台模块真实属性一致（防登记漂移）。"""
+    import importlib
+    for module, symbols in cd.PRODUCT_PLATFORM_SYMBOL_CONTRACTS.items():
+        mod = importlib.import_module(module)
+        missing = sorted(name for name in symbols if not hasattr(mod, name))
+        assert not missing, (module, missing)
+    print("✅ 公开存储符号契约与平台模块一致")
+
+
+def test_boundary_guards_repo_state():
+    """仓库现状：产品契约/私有符号/物理存储/白名单守卫全部通过。"""
+    repo_root = Path(__file__).parent.parent
+    for label, check in (
+            ("产品契约面", lambda: cd.check_product_contract(repo_root)),
+            ("产品私有符号", lambda: cd.check_product_private_symbols(repo_root)),
+            ("产品物理存储", lambda: cd.check_product_storage_guard(repo_root)),
+            ("纯度白名单", cd.check_purity_whitelist_empty)):
+        ok, probs = check()
+        assert ok, f"{label} 未通过：\n" + "\n".join(probs)
+    print("✅ 仓库现状：产品边界守卫全绿")
+
+
 if __name__ == "__main__":
     setup_stdout()
     test_purity_guard_literals()
@@ -243,4 +382,10 @@ if __name__ == "__main__":
     test_examples_contract_guard()
     test_purity_repo_current_state()
     test_base_zero_step_cost_product_pollution()
+    test_product_contract_protocols_and_storage_symbols()
+    test_product_storage_guard_negative_and_positive()
+    test_purity_whitelist_empty_guard()
+    test_product_import_inventory_soft_ratchet()
+    test_storage_symbol_contracts_registered()
+    test_boundary_guards_repo_state()
     print("平台纯度守卫测试全部通过 ✅")

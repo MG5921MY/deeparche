@@ -12,6 +12,52 @@
 > 2. **每版必打 tag**（`v<版本号>`，annotated）并随推送一起推到远端——tag 自
 >    `v0.38.2` 起恢复（此前 `v0.32.3` 之后停过一段时间）。
 
+## 0.53.0（2026-12-20 公开发布）
+
+> 状态：**公开发布**。本版为 0.50.10 之后的累积版本：会话存储与生命周期、
+> 展示与读取模型、文件工具命名、工具状态只读访问与进程级状态观察、
+> 迁移管理面。
+
+### 能力变更
+
+- 会话存储：每会话 SQLite 存储；平台统一 `SessionStore` /
+  `EventJournalPort`，`FileSessionStore` 保留为文件后端；新增显式会话迁移
+  工具，`.state` / `uploads` 归入会话目录，fork / copy / move / delete 使用
+  同一存储契约。
+- 会话写栅栏与分支：generation / fence 与后台操作 token；fork、revert、
+  undo 接入会话 mutation fence；fork 使用 head / 事件前缀物理复制。
+- 展示与读取：以完整问答对为最小展示单位，8 MiB 页预算，媒体与长内容按需
+  `event.detail`；历史、状态、事件与配置备份支持游标分页；只读会话视图
+  使用 durable `SessionReadHandle` 与 Host live observer。
+- 计时与通知：回合/步骤计时聚合为 `TurnTiming` 写入 `sys_turn_meta.timing`；
+  自动压缩以 `sys_internal` start/end 通知。
+- 文件工具：模型面向名称统一为 `read` / `write` / `edit` / `grep` / `glob`；
+  Python handler、配置与 `builtin:file` 保持不变；旧名称不再接受。
+- 工具状态访问：`HarnessService.state` 提供只读 `list` / `read` / `watch`；
+  `StateWatchHub` 以进程级单轮询线程观察会话 `.state/`，支持 revision 去重与
+  可见的生命周期错误；不写入 EventLog 或上下文。
+- 会话删除：主 writer EventJournal 生命周期归入会话作用域；删除失败显式
+  返回，不静默吞掉占用或 I/O 错误。
+- 迁移管理：`deeparche.product.migrations` 提供稳定 registry 与
+  `deeparche-migrate-sessions` 入口；迁移只显式执行，不自动迁移。
+- 0.52.1 修复：能力快照并发、FileLock 初始化重试、压缩 usage 边界。
+- 文档与致谢同步；测试覆盖存储、展示、状态访问、删除与迁移路径。
+
+### 验证
+
+- L1 249/249；L2 `DACH_SLOW_CACHE=1` 200 轮 + `projection_bench_10k`；
+  L3 `stress_300 --turns 3000` `prefix_breaks=0` + `recovery_bench_3000`。
+- 两档 wheel + sdist；`check_dist_manifest`；干净 venv wheel smoke。
+- 公开面导出检查 P0/P1=0；公开 suite 249/249（WSL 原生副本，81.9s）。
+
+### 缓存纪元
+
+| 项 | 0.50.10 | **0.53.0** |
+|---|---|---|
+| 工具数 | 39 | **39** |
+| `system_norm_sha256` | `c4e932604d074776…` | **`c4e932604d074776…`** |
+| `tools_sha256` | `ccf9aafdfc4de2d0…` | **`3c2720145cb25272…`** |
+
 ## 0.50.10（2026-12-14 公开发布）
 
 > 状态：**公开发布**。本版为 0.50.9 之后的增量版本：CLI 补全统一候选链与完整候选数据、

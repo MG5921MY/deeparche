@@ -14,7 +14,7 @@
 | 工具 | 能力 | 适用 |
 |------|------|------|
 | `repo_map` | 结构（文件/符号地图） | "这个项目有哪些文件/入口" |
-| `file_grep` | 文本精确匹配 | "这个名字/字符串在哪出现" |
+| `grep` | 文本精确匹配 | "这个名字/字符串在哪出现" |
 | **`code_index`** | **语义近似** | "处理重试逻辑的代码在哪"（不知道确切命名） |
 
 ## 2. 配置（`deeparche.toml`）
@@ -54,7 +54,7 @@ api_key = "${SILICONFLOW_API_KEY}"          # 凭证环境变量（只从环境�
   `vectors.f32` float32 行主序）——零新依赖、可整目录删除、可被 `reset` 清理；
 - 扫描范围：`include/exclude` glob + 产品 skip 目录约定 + **工作区 ignore 文件**
   （`.gitignore` / `.deeparcheignore`——`[tools].ignore_files` 单源，
-  **与 `file_grep`/`file_glob`/`file_list` 同一套语义**）；命中 ignore 的目录
+  **与 `grep`/`glob`/`file_list` 同一套语义**）；命中 ignore 的目录
   **整树跳过** ⇒ 用 `.gitignore` 表达"这不是项目内容"即可控制索引范围；
 - 上限：`max_chunks`（默认 8000，超出**报错**不静默截断）、
   `max_file_bytes`（默认 200 KB，超出跳过——计数在 index 结果可见）、

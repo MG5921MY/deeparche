@@ -12,7 +12,7 @@ mode = "primary"
 # 写/执行工具黑名单（精确表达"只读问答"——与 plan 同款边界）。
 # 注意：工具名必须与实际注册名一致（todo 工具的注册名是 "todo"）。
 [tools.policy]
-exclude_tools = ["file_write", "file_edit", "shell_execute", "shell_manual", "todo"]
+exclude_tools = ["write", "edit", "shell_execute", "shell_manual", "todo"]
 # 0.50.0 Phase 3：只读智能体不物化 MCP 运行时包（不连接外部服务器）；
 # 拒绝整包 => 无 mcp_list/mcp_find/mcp__* 与 /mcp 命令。
 exclude_packages = ["builtin:mcp"]

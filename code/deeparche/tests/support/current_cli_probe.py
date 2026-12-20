@@ -561,15 +561,26 @@ class _FakeReplControl:
     def close(self):
         self.close_calls += 1
 
-    def queue_pending(self):
-        return tuple(self.queue)
+    def iter_queue_items(self):
+        return iter(
+            SimpleNamespace(**row) if isinstance(row, dict) else row
+            for row in self.queue)
+
+    def queue_page(self, *, limit=50, cursor=None):
+        return SimpleNamespace(
+            items=tuple(self.iter_queue_items()), next_cursor=None,
+            has_more=False, depth=len(self.queue))
 
     def queue_remove(self, item_id):
         self.removed.append(item_id)
         return True
 
-    def approvals(self):
-        return ()
+    def iter_approvals(self):
+        return iter(())
+
+    def approval_page(self, *, limit=50, cursor=None):
+        return SimpleNamespace(
+            items=(), next_cursor=None, has_more=False)
 
     def user_activity(self, *, reason=""):
         self.activity.append(reason)
@@ -578,8 +589,11 @@ class _FakeReplControl:
     def boundary(self):
         return self.boundary_rows
 
-    def sessions(self, *, view="all", limit=0):
+    def sessions(self, *, view="all", limit=50, cursor=None):
         return ()
+
+    def iter_sessions(self, *, view="all", limit=500):
+        return iter(())
 
 
 def _repl_probes(work: Path, real_turn: dict | None = None):
@@ -1230,16 +1244,48 @@ class _ControlAdapter:
         return self.service.cost.summary(
             self.handle, context_window=context_window)
 
-    def sessions(self, *, view="all", limit=0):
-        page = self.service.session.list(
-            self.work_dir, view=view, limit=limit)
+    def session_page(self, *, view="all", limit=50, cursor=None):
+        return self.service.session.list(
+            self.work_dir, view=view, limit=limit, cursor=cursor)
+
+    def sessions(self, *, view="all", limit=50, cursor=None):
+        page = self.session_page(view=view, limit=limit, cursor=cursor)
         return tuple(page.sessions)
 
-    def approvals(self):
-        return tuple(self.service.approval.list(self.handle))
+    def iter_sessions(self, *, view="all", limit=500):
+        cursor = None
+        while True:
+            page = self.session_page(view=view, limit=limit, cursor=cursor)
+            yield from page.sessions
+            if not page.has_more:
+                break
+            cursor = page.next_cursor
 
-    def queue_pending(self):
-        return tuple(self.service.queue.list(self.handle))
+    def approval_page(self, *, limit=50, cursor=None):
+        return self.service.approval.list(
+            self.handle, limit=limit, cursor=cursor)
+
+    def iter_approvals(self, *, limit=500):
+        cursor = None
+        while True:
+            page = self.approval_page(limit=limit, cursor=cursor)
+            yield from page.items
+            if not page.has_more:
+                break
+            cursor = page.next_cursor
+
+    def queue_page(self, *, limit=50, cursor=None):
+        return self.service.queue.list(
+            self.handle, limit=limit, cursor=cursor)
+
+    def iter_queue_items(self, *, limit=500):
+        cursor = None
+        while True:
+            page = self.queue_page(limit=limit, cursor=cursor)
+            yield from page.items
+            if not page.has_more:
+                break
+            cursor = page.next_cursor
 
     def queue_remove(self, item_id):
         return self.service.queue.remove(self.handle, item_id)

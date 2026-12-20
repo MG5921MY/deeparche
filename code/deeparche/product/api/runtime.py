@@ -25,6 +25,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import queue
 import time
@@ -43,20 +44,38 @@ from deeparche.product.api.display import (
     Attachment,
     AttachmentError,
     AttachConflict,
+    CostReportInfo,
+    CostStepsPage,
+    CostTurnsPage,
     EventBatch,
     EventEnvelope,
+    EVENTS_SINCE_DEFAULT_LIMIT,
+    EVENTS_SINCE_MAX_LIMIT,
     HistoryPage,
     PermissionDenied,
     SessionNotOpen,
     SessionRef,
     Snapshot,
     StaleGeneration,
+    event_detail_from_journal,
+    events_since_from_journal,
+    history_page_from_window,
+    snapshot_from_window,
+)
+from deeparche.product.orch.approval_api import (
+    APPROVAL_LIST_DEFAULT_LIMIT,
+    validate_approval_list_limit,
+)
+from deeparche.product.orch.config_manager import (
+    CONFIG_BACKUPS_DEFAULT_LIMIT,
 )
 from deeparche.product.orch.input_queue import (
     KIND_CONFIRM,
     KIND_USER_TEXT,
+    QUEUE_LIST_DEFAULT_LIMIT,
     InputHandlers,
     InputQueue,
+    validate_queue_list_limit,
 )
 
 if TYPE_CHECKING:  # 注解用（运行期经函数内导入——保持模块导入轻量）
@@ -68,11 +87,6 @@ if TYPE_CHECKING:  # 注解用（运行期经函数内导入——保持模块�
         RevertResult,
         UndoResult,
     )
-
-#: `events_since` 是 API 批量语义（不是展示缓存/分页配置）——默认/上限为
-#: 明确常量，不读取 `[display]`。
-EVENTS_SINCE_DEFAULT_LIMIT = 500
-EVENTS_SINCE_MAX_LIMIT = 2000
 
 __all__ = [
     "ProductRuntime", "EVENTS_SINCE_DEFAULT_LIMIT", "EVENTS_SINCE_MAX_LIMIT",
@@ -236,6 +250,31 @@ def _restore_channel_state(ledger: dict[str, dict],
         catalog = saved["catalog"]
         if catalog is not None and saved["catalog_entries"] is not None:
             catalog.entries = dict(saved["catalog_entries"])
+
+
+def _close_writer_journal(components: Any, *, where: str) -> None:
+    """关闭当前 Context 的可写 event journal（detach + close，幂等）。
+
+    R1（2026-12-20）：主会话 journal 可能由平台 ``ensure_session_journal``
+    在装配 scope 之外挂载（pending 首轮/命令物化）。``ProductRuntime.close``
+    与工作区重载提交点用本 helper 兜底收口——只关闭 writer journal，不触碰
+    只读 display journal；失败必须可见（不新增静默吞）。
+    """
+    context = getattr(components, "context", None)
+    journal = (getattr(context, "event_journal", None)
+               if context is not None else None)
+    if journal is None:
+        return
+    try:
+        detach = getattr(context, "detach_event_journal", None)
+        if callable(detach):
+            detach()
+        journal.close()
+    except BaseException as exc:            # noqa: BLE001 —— 退出路径不冒泡
+        warnings.warn(
+            f"[runtime] {where}关闭会话 event journal 失败: "
+            f"{type(exc).__name__}: {exc}",
+            RuntimeWarning, stacklevel=2)
 
 
 def _discard_new_assembly(result: Any) -> None:
@@ -500,7 +539,7 @@ class WorkspaceAssembler:
             # 会话级显式覆盖（2026-09-13 配置加载语义重设计）：服务端参数——
             # 有效值由装配层单点合并（显式 > 智能体预设 > toml 四层 > 域默认）
             session_overrides = self._ctor["session_overrides"]
-            from deeparche.product.orch.paths import SESSIONS_DIR
+            from deeparche.product.orch.paths import sessions_dir
             from deeparche.product.orch.tools_loader import (
                 load_tool_registrars,
                 stamp_user_scope,
@@ -508,8 +547,9 @@ class WorkspaceAssembler:
             # 会话目录随 work_dir（A′5——服务场景 work_dir 与落盘位置一致）
             # 2026-10-13（构造单源）：改经 `make_session_store`——同时装上会话旁路产物
             # 名册（工具状态等随复制/移动/删除一起走）
+            # PLAN-000446 Phase 2：产品默认 SQLite（每会话 session.meta.json + session.db）
             from deeparche.product.orch.session_store import make_session_store
-            session_mgr = make_session_store(Path(work_dir) / SESSIONS_DIR)
+            session_mgr = make_session_store(sessions_dir(work_dir))
             # [tools] paths 接线（A′5）；归属戳记（2026-09-15——scope="user"
             # 供热重载注销——与 CLI 路径同源）；策略拒绝在 entry import 前短路。
             tool_registrars = stamp_user_scope(load_tool_registrars(
@@ -647,6 +687,11 @@ class WorkspaceAssembler:
             # ---- commit（此后不再执行可失败步骤）-------------------------
             # P1-2：旧 manager 只服务旧 master——提交新装配时才停止。
             _stop_hot_reload(old_components)
+            # R1（2026-12-20）：工作区重载 = 会话切换——旧装配的 writer
+            # journal 随旧会话收口（否则 Windows 上旧 session.db 一直被
+            # 打开的 SQLite 连接占用）。只在提交点执行；失败回滚时旧
+            # journal 保持原样（事务语义不变）。
+            _close_writer_journal(old_components, where="工作区重载：旧会话")
             self.assembly = result
             self.components = result.components
             self.session_mgr = session_mgr
@@ -1043,7 +1088,11 @@ class WorkspaceAssembler:
 
     # ---------------------------------------------------------- 输入历史（API）
     def input_history(self, *, limit: int | None = None) -> list[str]:
-        """读取当前工作区输入历史（最近 `limit` 条；不进入模型上下文）。"""
+        """读取当前工作区输入历史（最近 `limit` 条；不进入模型上下文）。
+
+        已有硬上限：[display].input_history_max（默认 200 条）与
+        `input_history_max_bytes`（默认 1MB）；非无界集合，不做 cursor 分页。
+        """
         return self._input_history.input_history(limit=limit)
 
     def record_input_history(self, text: str) -> None:
@@ -1144,26 +1193,16 @@ class WorkspaceAssembler:
                 "removed": bool(res.get("removed")),
                 "backup": res.get("backup")}
 
-    def config_backups(self, *, target: str = "deeparche") -> list[dict]:
-        """列出备份 DTO（name/mtime/size；不返回绝对路径）。"""
-        from deeparche.product.orch.config_manager import backup_path
-        target_path = _config_target_path(self.work_dir, target)
-        d = backup_path(target_path, kind=target).parent
-        if not d.is_dir():
-            return []
-        out: list[dict] = []
-        for p in d.glob("*.bak.*"):
-            if not p.is_file():
-                continue
-            try:
-                st = p.stat()
-            except OSError:
-                continue
-            out.append({"name": p.name, "mtime": st.st_mtime,
-                        "size": st.st_size})
-        out.sort(key=lambda item: (item["mtime"], item["name"]),
-                 reverse=True)
-        return out
+    def config_backups(self, *, target: str = "deeparche",
+                       limit: int = CONFIG_BACKUPS_DEFAULT_LIMIT,
+                       cursor: str | None = None) -> dict:
+        """分页列出备份页（items/next_cursor/has_more；不含绝对路径）。
+
+        稳定 keyset=(mtime, name) 倒序；limit 默认 50、上限 500，
+        limit<=0/非法 cursor fail-visible；备份目录/格式/保留策略不变。
+        """
+        mgr = _config_manager(self.work_dir, target)
+        return mgr.backups(limit=limit, cursor=cursor)
 
     def config_restore(self, name: str, *,
                        target: str = "deeparche") -> dict:
@@ -1299,166 +1338,151 @@ class WorkspaceAssembler:
         return SessionRef(self.work_dir, self.session_id,
                           getattr(self, "_generation", 1))
 
+    def _attachment_guard(self) -> threading.RLock:
+        """attachment registry 锁（兼容 __new__ 轻量测试实例的惰性初始化）。"""
+        try:
+            lock = object.__getattribute__(self, "_attachment_lock")
+        except AttributeError:
+            lock = threading.RLock()
+            object.__setattr__(self, "_attachment_lock", lock)
+        return lock
+
     def get_attachment(self, attachment_id: str) -> Attachment | None:
-        return self._attachments.get(attachment_id)
+        with self._attachment_guard():
+            return self._attachments.get(attachment_id)
 
     def attach(self, role: str = "controller", after_seq: int = 0) -> Attachment:
         """为当前 session 创建展示 attachment；单 controller / 多 observer。"""
         if role not in ("controller", "observer"):
             raise ValueError(f"未知 attachment role: {role!r}")
-        if role == "controller" and self._controller_attachment_id is not None:
-            raise AttachConflict(
-                f"session {self.session_id!r} 已有 controller: "
-                f"{self._controller_attachment_id!r}")
-        attachment_id = f"att-{uuid.uuid4().hex}"
-        lease_id = (f"lease-{uuid.uuid4().hex}"
-                    if role == "controller" else None)
-        attachment = Attachment(
-            attachment_id=attachment_id,
-            session_ref=self.session_ref,
-            role=role,
-            lease_id=lease_id,
-            cursor=max(0, int(after_seq)),
-        )
-        self._attachments[attachment_id] = attachment
-        if role == "controller":
-            self._controller_attachment_id = attachment_id
-        return attachment
+        with self._attachment_guard():
+            if role == "controller" and self._controller_attachment_id is not None:
+                raise AttachConflict(
+                    f"session {self.session_id!r} 已有 controller: "
+                    f"{self._controller_attachment_id!r}")
+            attachment_id = f"att-{uuid.uuid4().hex}"
+            lease_id = (f"lease-{uuid.uuid4().hex}"
+                        if role == "controller" else None)
+            attachment = Attachment(
+                attachment_id=attachment_id,
+                session_ref=self.session_ref,
+                role=role,
+                lease_id=lease_id,
+                cursor=max(0, int(after_seq)),
+            )
+            self._attachments[attachment_id] = attachment
+            if role == "controller":
+                self._controller_attachment_id = attachment_id
+            return attachment
 
     def detach(self, attachment_id: str) -> None:
-        attachment = self._attachments.pop(attachment_id, None)
-        if attachment is None:
-            raise AttachmentError(f"attachment 不存在: {attachment_id!r}")
-        if self._controller_attachment_id == attachment_id:
-            self._controller_attachment_id = None
+        with self._attachment_guard():
+            attachment = self._attachments.pop(attachment_id, None)
+            if attachment is None:
+                raise AttachmentError(f"attachment 不存在: {attachment_id!r}")
+            if self._controller_attachment_id == attachment_id:
+                self._controller_attachment_id = None
 
     def detach_all(self) -> None:
-        for attachment_id, attachment in self._attachments.items():
-            self._stale_attachments[attachment_id] = attachment.session_ref
-        self._attachments.clear()
-        self._controller_attachment_id = None
+        with self._attachment_guard():
+            for attachment_id, attachment in self._attachments.items():
+                self._stale_attachments[attachment_id] = attachment.session_ref
+            self._attachments.clear()
+            self._controller_attachment_id = None
 
     def transfer_controller(self, from_attachment_id: str,
                             to_attachment_id: str, *,
                             keep_as_observer: bool = False) -> Attachment:
-        source = self._attachments.get(from_attachment_id)
-        target = self._attachments.get(to_attachment_id)
-        if source is None or target is None:
-            raise AttachmentError("controller 转移的 attachment 不存在")
-        if self._controller_attachment_id != from_attachment_id:
-            raise PermissionDenied("源 attachment 不是 controller")
-        if target.role == "controller":
-            raise AttachConflict("目标 attachment 已是 controller")
-        updated = replace(target, role="controller",
-                          lease_id=f"lease-{uuid.uuid4().hex}")
-        self._attachments[to_attachment_id] = updated
-        self._controller_attachment_id = to_attachment_id
-        if keep_as_observer:
-            self._attachments[from_attachment_id] = replace(
-                source, role="observer", lease_id=None)
-        else:
-            self._attachments.pop(from_attachment_id, None)
-        return updated
+        with self._attachment_guard():
+            source = self._attachments.get(from_attachment_id)
+            target = self._attachments.get(to_attachment_id)
+            if source is None or target is None:
+                raise AttachmentError("controller 转移的 attachment 不存在")
+            if self._controller_attachment_id != from_attachment_id:
+                raise PermissionDenied("源 attachment 不是 controller")
+            if target.role == "controller":
+                raise AttachConflict("目标 attachment 已是 controller")
+            updated = replace(target, role="controller",
+                              lease_id=f"lease-{uuid.uuid4().hex}")
+            self._attachments[to_attachment_id] = updated
+            self._controller_attachment_id = to_attachment_id
+            if keep_as_observer:
+                self._attachments[from_attachment_id] = replace(
+                    source, role="observer", lease_id=None)
+            else:
+                self._attachments.pop(from_attachment_id, None)
+            return updated
 
     def _require_attachment(self, attachment_id: str,
                             *, write: bool = False) -> Attachment:
-        attachment = self._attachments.get(attachment_id)
-        if attachment is None:
-            if attachment_id in getattr(self, "_stale_attachments", {}):
+        with self._attachment_guard():
+            attachment = self._attachments.get(attachment_id)
+            if attachment is None:
+                if attachment_id in getattr(self, "_stale_attachments", {}):
+                    raise StaleGeneration(
+                        f"attachment 已因 generation 切换失效: {attachment_id!r}")
+                raise AttachmentError(f"attachment 不存在: {attachment_id!r}")
+            if attachment.session_ref != self.session_ref:
                 raise StaleGeneration(
-                    f"attachment 已因 generation 切换失效: {attachment_id!r}")
-            raise AttachmentError(f"attachment 不存在: {attachment_id!r}")
-        if attachment.session_ref != self.session_ref:
-            raise StaleGeneration(
-                f"attachment 已过期: {attachment.session_ref} != "
-                f"{self.session_ref}")
-        if write and attachment.role != "controller":
-            raise PermissionDenied("observer attachment 只读")
-        return attachment
+                    f"attachment 已过期: {attachment.session_ref} != "
+                    f"{self.session_ref}")
+            if write and attachment.role != "controller":
+                raise PermissionDenied("observer attachment 只读")
+            return attachment
 
     def events_since(self, attachment_id: str, after_seq: int,
                      limit: int = EVENTS_SINCE_DEFAULT_LIMIT) -> EventBatch:
         """从 EventLog 派生 EventEnvelope 增量；必须携带有效 attachment。
 
         只读取 `(after_seq, after_seq+limit]`（`EventJournal.page_after`），
-        不加载全量事件；`truncated` 由日志最早 seq 派生（旧游标已越界）。
-        `limit` 是 API 批量语义（默认/上限见模块常量），**不读取** `[display]`。
+        不加载全量事件；`truncated` 是**游标越界信号**（旧游标早于日志最早
+        seq），与展示字段裁切无关。`limit` 是 API 批量语义（默认/上限见模块
+        常量），**不读取** `[display]`。
         """
         attachment = self._require_attachment(attachment_id)
-        if after_seq < 0:
-            raise ValueError("after_seq 必须 >= 0")
-        if not 1 <= int(limit) <= EVENTS_SINCE_MAX_LIMIT:
-            raise ValueError(
-                f"limit 必须在 1..{EVENTS_SINCE_MAX_LIMIT}")
-        from deeparche.core.event_window import MAX_PAGE_LIMIT
-        session_ref = attachment.session_ref
-        journal = self._display_journal()
-        wanted = int(limit)
-        cursor = int(after_seq)
-        selected: list[dict] = []
-        has_more = False
-        while len(selected) < wanted:
-            page = journal.page_after(
-                cursor, min(wanted - len(selected), MAX_PAGE_LIMIT))
-            chunk = list(page.events)
-            if not chunk:
-                has_more = False
-                break
-            selected.extend(chunk)
-            cursor = int(chunk[-1]["seq"])
-            has_more = bool(page.has_after)
-            if not has_more:
-                break
-        earliest = journal.earliest_seq()
-        truncated = bool(earliest is not None and after_seq < earliest - 1)
-        envelopes = [EventEnvelope(
-            session_ref=session_ref,
-            seq=int(e["seq"]),
-            event_id=str(e["event_id"]),
-            kind=str(e["kind"]),
-            payload=dict(e.get("payload") or {}),
-            ts=str(e.get("ts") or ""),
-        ) for e in selected]
-        next_cursor = (envelopes[-1].seq if envelopes else after_seq)
-        return EventBatch(
-            events=envelopes, next_cursor=next_cursor,
-            truncated=truncated,
-            snapshot_required=truncated,
-            has_more=has_more)
+        return events_since_from_journal(
+            self._display_journal(), attachment.session_ref,
+            after_seq, limit)
+
+    def event_detail(self, attachment_id: str, event_id: str) -> EventEnvelope:
+        """按 event_id 读取单个完整原始事件（EventEnvelope；不裁剪）。
+
+        - 只经只读事件端口 `journal.get_event(event_id)` 单源取事件
+          （SQLite 走 event_id UNIQUE 索引；不重放/project 全历史）；
+        - payload 保持原始完整内容（不经过展示投影）；
+        - 只读：不写盘、不改 attachment/runtime 状态；
+        - 不存在/非法 event_id（空/空白/非字符串）⇒ `EventNotFoundError`
+          （Harness 映射为 `event_not_found` fail-visible）。
+        """
+        attachment = self._require_attachment(attachment_id)
+        return event_detail_from_journal(
+            self._display_journal(), attachment.session_ref, event_id)
 
     def session_snapshot(self, attachment_id: str) -> Snapshot:
         """当前展示快照：state.transcript 为**尾页**记录。
 
-        由 `TranscriptWindow.tail()` 派生（页大小 = `[display].event_page_size`；
-        不加载全量事件、不调用 load_events）；旧页经
-        `history_page(cursor=before_cursor)` 读取。`cursor` 是尾页最后
-        事件的 seq；`before_cursor`/`has_more` 描述是否还有更旧历史。
-        只有一个当前契约；不提供全量 transcript 兼容层。
+        由 `TranscriptWindow.tail()` 派生（`[display].event_page_size` 只是
+        内部事件扫描页大小；响应按完整问答对 `DISPLAY_PAGE_MAX_BYTES`
+        （8 MiB）预算选择）；页基线只按索引控制事件+目标 seq 构建；不加载
+        全量事件、不调用 load_events；旧页经 `history_page(cursor=before_cursor)`
+        读取。
+        `cursor` 是尾页最新选中完整 unit 的 end_seq；`before_cursor` 是
+        当前页最旧选中完整 unit 的 start_seq（仍有更旧 unit 时；否则
+        None）；下一次 `before(before_cursor)` 会进入候选 unit（候选更旧）；
+        `has_more` 表示仍有更旧完整 unit；`view_epoch` 对齐 HistoryPage。`latest_seq`
+        是当前日志最新 seq（`event.since` 坐标），可与 `cursor` 不同，二者
+        不得互相替代。只有一个当前契约；不提供全量 transcript 兼容层。
+        记录经完整展示投影：正常语义字段不裁切；大 `media_base64` 以
+        `media_ref`（`retrieval="event.detail"`）表示；原始事件不变，完整
+        内容用 `event_detail`。
         """
         attachment = self._require_attachment(attachment_id)
-        session_ref = attachment.session_ref
-        page = self._display_window().tail()
-        from deeparche.product.orch.transcript_view import (
-            filter_display_records,
-        )
-        records = filter_display_records(
-            page.records, getattr(self, "_command_visibility", None))
-        state = {
-            "transcript": [r.to_dict() for r in records],
-            "tool_timings": [dict(t) for t in page.tool_timings],
-        }
-        return Snapshot(
-            session_ref=session_ref,
-            cursor=int(page.end_seq),
-            state=state,
-            ts=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            before_cursor=page.before_cursor,
-            has_more=bool(page.has_more),
-        )
+        return snapshot_from_window(
+            self._display_window(), attachment.session_ref,
+            getattr(self, "_command_visibility", None))
 
     def _display_journal(self) -> Any:
         """当前 session 的分页 journal（按 session/work_dir 缓存；只读派生）。"""
-        from deeparche.orch.event_journal import EventJournal
         sessions_dir = str(self.session_mgr.sessions_dir)
         sid = str(self.session_id)
         journal = getattr(self, "_display_journal_obj", None)
@@ -1467,7 +1491,19 @@ class WorkspaceAssembler:
                 or getattr(self, "_display_journal_dir", None) != sessions_dir):
             # 展示读路径只读：index 由 session open/recover 显式维护；
             # 缺失/损坏由 page 读取 fail-visible，不能在这里 rebuild/写盘。
-            journal = EventJournal(sessions_dir, sid, read_only=True)
+            open_journal = getattr(self.session_mgr, "open_journal", None)
+            if not callable(open_journal):
+                raise RuntimeError(
+                    "会话存储缺少 open_journal（SessionStore 契约）——"
+                    "展示读路径无法打开事件日志")
+            old_journal = getattr(self, "_display_journal_obj", None)
+            journal = open_journal(sid, read_only=True)
+            if old_journal is not None and old_journal is not journal:
+                # 会话/工作区切换：旧只读 journal（SQLite 连接）显式关闭。
+                try:
+                    old_journal.close()
+                except Exception:       # noqa: BLE001 —— 展示切换不冒泡
+                    pass
             self._display_journal_obj = journal
             self._display_journal_session = sid
             self._display_journal_dir = sessions_dir
@@ -1476,7 +1512,9 @@ class WorkspaceAssembler:
     def _display_window(self) -> Any:
         """当前 session 的展示页读取器（按 session/work_dir 缓存；派生视图）。
 
-        页大小/缓存页数来自 `[display]` 配置（`_assemble_workspace` 保存）；
+        `[display].event_page_size` / `event_page_cache_pages` 只控制内部
+        事件扫描页大小/缓存页数（`_assemble_workspace` 保存）；响应页预算
+        固定为 `DISPLAY_PAGE_MAX_BYTES`（8 MiB，完整问答对 unit）。
         装配前/裸测试宿主按契约默认值回落（100/3）。
         """
         from deeparche.product.orch.transcript_view import (
@@ -1513,56 +1551,89 @@ class WorkspaceAssembler:
         - `cursor=None` ⇒ 初始尾页；
         - `cursor=<seq>` + `direction="before"|"after"` ⇒ 相邻页；
         - `limit=None` ⇒ 使用 `[display].event_page_size` 配置默认；
-          显式 `limit` 覆盖（只影响本次调用）；
+          显式 `limit` 覆盖（只影响本次内部事件扫描页大小，不是返回 unit
+          数）；响应按 `DISPLAY_PAGE_MAX_BYTES`（8 MiB）完整 unit 预算选择；
+        - `before` 页：`before_cursor` 是本页最旧选中完整 unit 的
+          start_seq，下一次 `before(before_cursor)` 会进入候选 unit
+          （候选更旧）；
+        - `after` 页：`after_cursor` 是本页最新选中完整 unit 的 end_seq，
+          下一次 `after(after_cursor)` 会进入候选 unit（候选更新）；
+          after 页 `has_more` 仍表示仍有更旧历史，不是有更新候选；
         - 页缓存有界；旧页失败不影响当前尾页（调用方保留自己的尾页）。
         """
         attachment = self._require_attachment(attachment_id)
-        if direction not in ("before", "after"):
-            raise ValueError(f"非法 history direction={direction!r}")
-        from deeparche.core.event_window import validate_page_limit
-        if limit is None:
-            size = int(getattr(self, "_display_page_size",
-                               DEFAULT_PAGE_LIMIT))
-            validate_page_limit(size)
-        else:
-            size = validate_page_limit(limit)
-        window = self._display_window()
-        page = None
-        if cursor is None:
-            page = window.tail(size)
-        elif direction == "before":
-            page = window.before(int(cursor), size)
-        else:
-            page = window.after(int(cursor), size)
-        if page is None:
-            return HistoryPage(
-                session_ref=attachment.session_ref,
-                cursor=int(cursor or 0),
-                before_cursor=None,
-                after_cursor=None,
-                has_more=False,
-                records=[],
-                tool_timings=[],
-                view_epoch=window.base.view_epoch,
-            )
-        from deeparche.product.orch.transcript_view import (
-            filter_display_records,
-        )
-        return HistoryPage(
-            session_ref=attachment.session_ref,
-            cursor=int(page.end_seq),
-            before_cursor=page.before_cursor,
-            after_cursor=page.after_cursor,
-            has_more=bool(page.has_more),
-            records=[r.to_dict() for r in filter_display_records(
-                page.records, getattr(self, "_command_visibility", None))],
-            tool_timings=[dict(t) for t in page.tool_timings],
-            view_epoch=int(page.view_epoch),
-        )
+        return history_page_from_window(
+            self._display_window(), attachment.session_ref,
+            cursor=cursor, direction=direction, limit=limit,
+            default_page_size=int(getattr(
+                self, "_display_page_size", DEFAULT_PAGE_LIMIT)),
+            command_visibility=getattr(self, "_command_visibility", None))
 
-    def queue_pending(self, attachment_id: str) -> list[dict]:
+    def _page_cursor_scope(self) -> str:
+        from deeparche.product.orch.session_service import cursor_scope
+        return f"{cursor_scope(self.work_dir)}|{self.session_id}"
+
+    def _decode_queue_cursor(
+            self, cursor: Any, *, scope: str,
+            queue_id: str) -> tuple[int, str] | None:
+        if cursor is None:
+            return None
+        if queue_id == "":
+            raise ValueError("非法 cursor")
+        from deeparche.product.orch.session_service import (
+            decode_page_cursor,
+        )
+        data = decode_page_cursor(cursor, kind="queue_list", scope=scope)
+        if str(data.get("q") or "") != queue_id:
+            raise ValueError("cursor 不属于当前队列")
+        key = data.get("k")
+        if not isinstance(key, list) or len(key) != 2:
+            raise ValueError("非法 cursor")
+        seq, item_id = key
+        if (isinstance(seq, bool) or not isinstance(seq, int) or seq < 0
+                or not isinstance(item_id, str) or not item_id):
+            raise ValueError("非法 cursor")
+        return (int(seq), item_id)
+
+    @staticmethod
+    def _encode_queue_cursor(
+            key: tuple[int, str], *, scope: str, queue_id: str) -> str:
+        from deeparche.product.orch.session_service import (
+            encode_page_cursor,
+        )
+        return encode_page_cursor({
+            "v": 1, "kind": "queue_list", "scope": scope,
+            "q": queue_id, "k": [int(key[0]), str(key[1])],
+        })
+
+    def queue_page(self, attachment_id: str, *,
+                   limit: int = QUEUE_LIST_DEFAULT_LIMIT,
+                   cursor: str | None = None) -> dict:
+        """有界 pending 队列页（O(limit) 投影；稳定 keyset：(seq, item_id)）。"""
         self._require_attachment(attachment_id)
-        return list(self.input_queue.list_pending())
+        size = validate_queue_list_limit(limit)
+        queue_obj = getattr(self, "input_queue", None)
+        if queue_obj is None:
+            if cursor is not None:
+                raise ValueError("非法 cursor")
+            return {"items": [], "next_cursor": None,
+                    "has_more": False, "depth": 0}
+        queue_id = str(getattr(queue_obj, "instance_id", "") or "")
+        scope = self._page_cursor_scope()
+        after = self._decode_queue_cursor(
+            cursor, scope=scope, queue_id=queue_id)
+        rows, has_more, depth = queue_obj.pending_page(
+            limit=size, after_key=after)
+        next_cursor = None
+        if has_more and rows:
+            next_cursor = self._encode_queue_cursor(
+                rows[-1][0], scope=scope, queue_id=queue_id)
+        return {
+            "items": [row for _key, row in rows],
+            "next_cursor": next_cursor,
+            "has_more": bool(has_more),
+            "depth": int(depth),
+        }
 
     def queue_update(self, attachment_id: str, item_id: str, text: str) -> bool:
         self._require_attachment(attachment_id, write=True)
@@ -1577,43 +1648,137 @@ class WorkspaceAssembler:
         self._require_attachment(attachment_id, write=True)
         return self.input_queue.clear_pending()
 
-    def approvals(self, attachment_id: str) -> list[dict]:
-        """合并 local pending 与 bus transport pending（同一 DTO 形状）。
+    @staticmethod
+    def _approval_sort_key(req: Any) -> tuple[float, str]:
+        try:
+            created = float(getattr(req, "created_at", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            created = 0.0
+        if not math.isfinite(created):
+            created = 0.0
+        return (created, str(getattr(req, "request_id", "") or ""))
 
-        deferred request 仍由 ScopedApprovalPending 创建；同一 request_id 已发布到
-        bus 时，展示 presenter 以 transport 事实为准（bus），不是 local。
-        """
-        attachment = self._require_attachment(attachment_id)
-        can_decide = attachment.role == "controller"
-        rows: list[dict] = []
-        seen: set[str] = set()
+    def _decode_approval_cursor(
+            self, cursor: Any, *, scope: str) -> tuple[float, str] | None:
+        if cursor is None:
+            return None
+        from deeparche.product.orch.session_service import (
+            decode_page_cursor,
+        )
+        data = decode_page_cursor(cursor, kind="approval_list", scope=scope)
+        key = data.get("k")
+        if not isinstance(key, list) or len(key) != 2:
+            raise ValueError("非法 cursor")
+        created, request_id = key
+        if (isinstance(created, bool) or not isinstance(created, (int, float))
+                or not math.isfinite(float(created))
+                or not isinstance(request_id, str) or not request_id):
+            raise ValueError("非法 cursor")
+        return (float(created), request_id)
+
+    @staticmethod
+    def _encode_approval_cursor(
+            key: tuple[float, str], *, scope: str) -> str:
+        from deeparche.product.orch.session_service import (
+            encode_page_cursor,
+        )
+        return encode_page_cursor({
+            "v": 1, "kind": "approval_list", "scope": scope,
+            "k": [float(key[0]), str(key[1])],
+        })
+
+    def _merged_approval_entries(self) -> list[tuple[Any, bool]]:
+        """local+bus 合并去重（同一 request_id 保留 local 对象，presenter 取事实）。"""
         from deeparche.product.orch.approval_api import FileApprovalBus
         bus_reqs = {
             r.request_id: r
             for r in FileApprovalBus(self.work_dir).list_pending(
                 session_id=self.session_id)
         }
+        merged: dict[str, tuple[Any, bool]] = {}
         service = self._local_approval_service()
         if service is not None:
             for req in service.list_pending():
                 if (req.session_id
                         and req.session_id != self.session_id):
                     continue
-                via_bus = req.request_id in bus_reqs
-                rows.append(self._approval_dto(
-                    req,
-                    presenter="bus" if via_bus else "local",
-                    effective_presenter="bus" if via_bus else "local",
-                    approval_source="bus" if via_bus else "local",
-                    can_decide=can_decide))
-                seen.add(req.request_id)
-        for req in bus_reqs.values():
-            if req.request_id in seen:
+                merged[req.request_id] = (
+                    req, req.request_id in bus_reqs)
+        for rid, req in bus_reqs.items():
+            if rid in merged:
                 continue
-            rows.append(self._approval_dto(
-                req, presenter="bus", effective_presenter="bus",
-                approval_source="bus", can_decide=can_decide))
-        return rows
+            merged[rid] = (req, True)
+        entries = list(merged.values())
+        entries.sort(key=lambda pair: self._approval_sort_key(pair[0]))
+        return entries
+
+    def approvals(self, attachment_id: str, *,
+                  limit: int = APPROVAL_LIST_DEFAULT_LIMIT,
+                  cursor: str | None = None) -> dict:
+        """合并 local pending 与 bus transport pending 的有界游标页。
+
+        deferred request 仍由 ScopedApprovalPending 创建；同一 request_id 已发布到
+        bus 时，展示 presenter 以 transport 事实为准（bus），不是 local。
+        稳定 keyset：`(created_at, request_id)` 升序。
+        """
+        attachment = self._require_attachment(attachment_id)
+        size = validate_approval_list_limit(limit)
+        scope = self._page_cursor_scope()
+        after = self._decode_approval_cursor(cursor, scope=scope)
+        entries = self._merged_approval_entries()
+        if after is not None:
+            entries = [pair for pair in entries
+                       if self._approval_sort_key(pair[0]) > after]
+        has_more = len(entries) > size
+        page_entries = entries[:size]
+        can_decide = attachment.role == "controller"
+        items = []
+        for req, via_bus in page_entries:
+            items.append(self._approval_dto(
+                req,
+                presenter="bus" if via_bus else "local",
+                effective_presenter="bus" if via_bus else "local",
+                approval_source="bus" if via_bus else "local",
+                can_decide=can_decide))
+        next_cursor = None
+        if has_more and page_entries:
+            next_cursor = self._encode_approval_cursor(
+                self._approval_sort_key(page_entries[-1][0]), scope=scope)
+        return {"items": items, "next_cursor": next_cursor,
+                "has_more": bool(has_more)}
+
+    def approval_get(self, attachment_id: str,
+                     request_id: str) -> dict | None:
+        """按 request_id 直接查 local/bus（不扫描全部待决列表）。"""
+        attachment = self._require_attachment(attachment_id)
+        rid = str(request_id or "").strip()
+        if not rid:
+            return None
+        service = self._local_approval_service()
+        local = service.get_pending(rid) if service is not None else None
+        if local is not None and (local.session_id
+                                  and local.session_id != self.session_id):
+            local = None
+        from deeparche.product.orch.approval_api import FileApprovalBus
+        bus = FileApprovalBus(self.work_dir)
+        candidate = bus.get(rid)
+        bus_req = None
+        if (candidate is not None and not bus.is_settled(rid)
+                and candidate.session_id == self.session_id):
+            bus_req = candidate
+        if local is None and bus_req is None:
+            return None
+        req = local if local is not None else bus_req
+        via_bus = bus_req is not None
+        return self._approval_dto(
+            req,
+            presenter="bus" if via_bus else "local",
+            effective_presenter="bus" if via_bus else "local",
+            approval_source="bus" if via_bus else "local",
+            can_decide=attachment.role == "controller")
+
+    def _pending_approval_count(self) -> int:
+        return len(self._merged_approval_entries())
 
     def decide_approval(self, attachment_id: str, request_id: str, word: str,
                         *, agent_id: str = "") -> dict:
@@ -1752,6 +1917,9 @@ class WorkspaceAssembler:
             _record_workdir_trust(resolved, policy=self.trust_policy,
                                   reason="服务面运行期切换工作目录")
             result = self._assemble_workspace(resolved)
+            # PLAN-000455 T3：切工作区 = 新会话——旧会话未提交的 revert
+            # plan/fence 不可跨会话复活（装配成功后才收口，失败不误杀）。
+            self._abort_pending_branch_plans()
             # P1-1：detach/generation 只在装配成功提交之后——失败不得失效
             # 旧 attachment / 递增 generation。
             self.detach_all()
@@ -2181,7 +2349,8 @@ class SessionRuntime:
                                 emit=payload.get("emit"),
                                 media_parts=payload.get("media_parts"),
                                 user_ts=payload.get("ts"),
-                                user_extra=payload.get("user_extra"))
+                                user_extra=payload.get("user_extra"),
+                                queue_wait_ms=payload.get("queue_wait_ms"))
         self.last_content = result.final_content
         # **回合边界刷新**（2026-10-13 单源）：detach 语义配套——平台在
         # `wait_policy="detach"` 下不注入后台结果（`core/loop.py` 只在 wait_all
@@ -2319,6 +2488,32 @@ class SessionRuntime:
         """内部/CLI 入队（不暴露为公共展示契约）。"""
         return self.input_queue.enqueue(kind, payload, source=source)
 
+    def _bind_compaction_notice(self) -> None:
+        """把自动压缩通知 observer 接到当前 loop（T5）。
+
+        失败只告警、不阻断回合（通知不是压缩本体）；每次回合重接，
+        保证 `/sessions resume`、`/new`、`/agent` 换 loop 后仍生效。
+        """
+        try:
+            from deeparche.product.orch.compaction_notice import (
+                CompactionInternalObserver,
+                bind_compaction_notice,
+            )
+
+            if self._compaction_notice is None:
+                self._compaction_notice = CompactionInternalObserver(
+                    context_getter=lambda: getattr(
+                        self.components, "context", None),
+                    display_getter=lambda: self._turn_event_sink)
+            if not bind_compaction_notice(self.loop, self._compaction_notice):
+                warnings.warn(
+                    "[压缩] 当前 loop 不支持 set_compaction_observer——"
+                    "sys_internal 通知未接线", RuntimeWarning)
+        except Exception as exc:  # noqa: BLE001 —— 通知接线不得阻断回合
+            warnings.warn(
+                f"[压缩] 通知接线失败（不影响回合）: "
+                f"{type(exc).__name__}: {exc}", RuntimeWarning)
+
     def _run_turn(self, task: str,
                   on_approval: Callable[[ApprovalInfo], str] | None = None,
                   on_event: Callable[[Any], None] | None = None,
@@ -2326,8 +2521,13 @@ class SessionRuntime:
                   *,
                   media_parts: list | None = None,
                   user_ts: str | None = None,
-                  user_extra: dict | None = None) -> Any:
-        """经 SessionRuntime 单源驱动回合（与无头路径同一入口）。"""
+                  user_extra: dict | None = None,
+                  queue_wait_ms: int | None = None) -> Any:
+        """经 SessionRuntime 单源驱动回合（与无头路径同一入口）。
+
+        T4（PLAN-000454）：`queue_wait_ms` 来自 InputQueue 消费点（单调时钟；
+        None = 该输入未经入队/未知，不伪造）。
+        """
         rt = self._ensure_runtime()
         # PLAN-000418 T1：新会话（延迟物化）的**首次用户输入**——在既有
         # 回合落盘路径（persist_turn/save_index）之前把 active 配置写进
@@ -2361,11 +2561,17 @@ class SessionRuntime:
         # 回合结束后不清空——子代理待批在回合间仍需同一决策方推进。
         self._session_decider = decider
         try:
+            # T5：sys_internal start/end 的即时展示走本回合既有 DisplayEvent
+            # 回调（durable 事实由 transcript 的 sys_internal 承载）。
+            self._turn_event_sink = on_event
+            self._bind_compaction_notice()
             result = rt.run(task, on_confirm=decider,
                             on_event=on_event, emit=emit,
                             media_parts=media_parts, user_ts=user_ts,
-                            user_extra=user_extra)
+                            user_extra=user_extra,
+                            queue_wait_ms=queue_wait_ms)
         finally:
+            self._turn_event_sink = None
             self._active_decider = None
         # S2（2026-09-23）：会话自动命名（通道 C `title`）——**触发点在平台
         # `run_turn`**（装配经 `BuildConfig.after_turn` 注入 ⇒ 所有面同源）。
@@ -2491,6 +2697,25 @@ class SessionRuntime:
         ctx._runtime_generation = int(self._generation)
         return ctx
 
+    def _abort_pending_branch_plans(self) -> None:
+        """放弃未提交的回退计划（PLAN-000455 T3 abort 收口；幂等）。
+
+        revert plan 持有 session mutation fence reservation；新建计划替代、
+        fork/resume 会话切换、runtime 关闭时必须 abort，否则旧 reservation
+        会持续阻塞后台 token。
+        """
+        plans = dict(getattr(self, "_branch_plans", {}) or {})
+        if not plans:
+            return
+        self._branch_plans.clear()
+        from deeparche.product.orch.session_branch import abort_branch_plan
+        for plan in plans.values():
+            try:
+                abort_branch_plan(plan)
+            except Exception:                             # noqa: BLE001
+                # 收口失败不遮蔽当前操作（计划已在本地消费）。
+                pass
+
     def _ensure_branch_idle(self) -> None:
         """fork/revert plan/commit/undo 的并发闸门（流式/排队/待批拒绝）。"""
         from deeparche.orch.session_lock import SessionBusy
@@ -2526,12 +2751,18 @@ class SessionRuntime:
 
         self._require_attachment(attachment_id, write=True)
         self._ensure_branch_idle()
+        # fork = 会话切换：旧的未提交 revert plan 不可再提交，先 abort。
+        self._abort_pending_branch_plans()
         ctx = self._branch_context()
         service = SessionBranchService(ctx)
         try:
             plan = (service.plan_fork_event(service.session_ref, event_id)
                     if event_id else service.plan_fork_head(service.session_ref))
-            result = service.commit_fork(plan)
+            try:
+                result = service.commit_fork(plan)
+            finally:
+                # commit 正常/异常都会释放；此处 abort 幂等兜底。
+                service.abort_branch_plan(plan)
         except Exception as exc:                          # noqa: BLE001
             raise _branch_api_error(exc) from exc
         self.sync_from_context(ctx)
@@ -2562,6 +2793,8 @@ class SessionRuntime:
         given = [x for x in (event_id, turn, checkpoint) if x is not None]
         if len(given) != 1:
             raise ValueError("revert_plan 必须且只能给 event_id/turn/checkpoint 之一")
+        # 新建计划替代：旧未提交计划必须 abort，释放其 fence reservation。
+        self._abort_pending_branch_plans()
         ctx = self._branch_context()
         service = SessionBranchService(ctx)
         try:
@@ -2592,14 +2825,23 @@ class SessionRuntime:
         if plan is None:
             raise ValueError(f"回退计划不存在或已被消费: {plan_id!r}")
         if plan.session_ref != self.session_id:
+            from deeparche.product.orch.session_branch import (
+                abort_branch_plan,
+            )
+            abort_branch_plan(plan)
             raise StaleGeneration("stale_view_epoch: 计划与会话不匹配")
-        ctx = self._branch_context()
-        service = SessionBranchService(ctx)
+        from deeparche.product.orch.session_branch import (
+            abort_branch_plan,
+        )
         try:
+            ctx = self._branch_context()
+            service = SessionBranchService(ctx)
             result = service.commit_revert(plan)
         except BranchPlanStale as exc:
+            abort_branch_plan(plan)
             raise StaleGeneration(f"stale_view_epoch: {exc}") from exc
         except Exception as exc:                          # noqa: BLE001
+            abort_branch_plan(plan)
             raise _branch_api_error(exc) from exc
         self.sync_from_context(ctx)
         return result
@@ -2929,18 +3171,22 @@ class CommandRuntime:
         """
         self._require_attachment(attachment_id)
         raw = str(text or "")
-        if cursor is not None:
-            raw = raw[:max(0, int(cursor))]
+        if cursor is None:
+            cursor_at = len(raw)
+        else:
+            cursor_at = max(0, min(int(cursor), len(raw)))
         if "\n" in raw:
-            raw = raw.split("\n", 1)[0]
-        if not raw.lstrip().startswith("/"):
+            line_end = raw.index("\n")
+            raw = raw[:line_end]
+            cursor_at = min(cursor_at, line_end)
+        if not raw[:cursor_at].lstrip().startswith("/"):
             return self._candidate_result("", "", None, "", [], False)
         from deeparche.core.command_grammar import quote_token
         from deeparche.product.orch.command_completion import resolve_completion
         from deeparche.product.orch.completion_view import CompletionView
         registry = self._command_registry()
         result = resolve_completion(
-            raw, cursor, registry,
+            raw, cursor_at, registry,
             CompletionView(data_for=self._candidate_arg_data))
         candidates = [
             {"value": quote_token(str(value)), "label": str(label),
@@ -2978,41 +3224,45 @@ class CommandRuntime:
             return tokens[1].lower()
         return ""
 
-    def _full_events_for_targets(self) -> list:
-        """fork/revert event 目标的完整事件源（与成本完整源同一时间线）。
-
-        `context.events` 在压缩/窗口裁剪后只含当前窗口，不能作为唯一源；
-        完整来源由 `_full_events()`（EventJournal 全量 + 未落盘尾部）给出。
-        """
-        return self._full_events()
-
     def event_targets(self, limit: int = 100,
                       before_seq: int | None = None) -> dict:
         """当前会话可见 user turn target 分页（fork/revert event 单源）。
 
-        - 完整事件时间线（不是 `context.events` 当前窗口）；
-        - 可见性/安全过滤复用 `visible_event_page`（TimelineIndex 单源）；
-        - `limit<=0` = 全部（CLI 不截断）；`before_seq` 取更旧一页；
+        - 完整事件时间线（不是 `context.events` 当前窗口），经 journal 索引读取
+          控制事件与候选页 + 未落盘尾部；首查不调用 `_full_events`；
+        - 可见性/安全过滤复用 `TimelineVisibility`/`TimelineIndex` 单源；
+        - `limit` 必须为 1..500 的正整数（默认 100）；`limit<=0`/超大/非法
+          fail-visible（ValueError）；`before_seq` 为更旧一页的 seq 游标；
         - 返回 `{"rows": [(event_id, label, footer)], "has_more": bool,
           "next_before_seq": int|None}`。
         """
         from deeparche.product.orch.completion_view import (
-            visible_event_page,
+            visible_event_page, visible_event_page_indexed,
         )
+        context = getattr(self, "context", None)
+        journal = (getattr(context, "event_journal", None)
+                   if context is not None else None)
+        live_tail_events = (getattr(context, "events", ()) or ()
+                            if context is not None else ())
+        if journal is not None and callable(
+                getattr(journal, "iter_events", None)):
+            return visible_event_page_indexed(
+                journal, tail_source_events=live_tail_events,
+                limit=limit, before_seq=before_seq)
         return visible_event_page(
-            self._full_events_for_targets(), limit=limit,
-            before_seq=before_seq)
+            live_tail_events, limit=limit, before_seq=before_seq)
 
     def _candidate_event_target_rows(self) -> list:
-        """fork/revert event 候选的完整 rows（EventLog 只读派生缓存）。
+        """fork/revert event 候选的完整 rows（显式分页循环 + 只读缓存）。
 
-        `visible_event_page` 仍是唯一投影实现；缓存只保存它的完整结果，
-        避免每次按键重读完整事件源。失效键 = 当前 session id + context
-        身份 + journal 身份 + `context.event_version`（长度 + 末事件 ID）：
-        同一版本直接复用；新事件版本、会话切换、context 替换 ⇒ key 变化
-        后重建。缓存不写盘，不是第二真源，也不改变 `event_targets`
-        公共分页语义。
+        首查/每页走 `event_targets` 索引分页（每页不超过公共上限 500），
+        不调用 `_full_events`；缓存只保存拼接后的最终 rows，避免每次按键
+        重读。失效键 = 当前 session id + context 身份 + journal 身份 +
+        `context.event_version`（长度 + 末事件 ID）：同一版本直接复用；
+        新事件版本、会话切换、context 替换 ⇒ key 变化后重建。缓存不写盘，
+        不是第二真源；每页结果与 `event_targets` 公共分页等价。
         """
+        from deeparche.core.event_window import EVENT_TARGETS_MAX_LIMIT
         context = getattr(self, "context", None)
         journal = (getattr(context, "event_journal", None)
                    if context is not None else None)
@@ -3021,7 +3271,19 @@ class CommandRuntime:
         cached = getattr(self, "_event_target_candidates_cache", None)
         if cached is not None and cached[0] == key:
             return list(cached[1])
-        rows = self.event_targets(limit=0)["rows"]
+        pages: list[list[tuple[str, str, str]]] = []
+        before_seq: int | None = None
+        while True:
+            page = self.event_targets(
+                limit=EVENT_TARGETS_MAX_LIMIT, before_seq=before_seq)
+            pages.append(list(page.get("rows") or []))
+            if not page.get("has_more"):
+                break
+            before_seq = page.get("next_before_seq")
+            if before_seq is None:
+                raise ValueError(
+                    "event_targets has_more=True 但 next_before_seq 为空")
+        rows = [row for chunk in reversed(pages) for row in chunk]
         self._event_target_candidates_cache = (key, rows)
         return list(rows)
 
@@ -3159,12 +3421,28 @@ class CommandRuntime:
                 if isinstance(op, dict) and op.get("op_id")]}
         if source in ("config_keys", "config_sections", "config_backups"):
             from deeparche.product.orch.command_args import config_completion_kind
+            from deeparche.product.orch.config_manager import (
+                CONFIG_BACKUPS_MAX_LIMIT,
+            )
             kind = config_completion_kind(text, registry)
             try:
+                backup_rows: list[dict] = []
+                cursor: str | None = None
+                while True:
+                    page = self.config_backups(
+                        target=kind, limit=CONFIG_BACKUPS_MAX_LIMIT,
+                        cursor=cursor)
+                    backup_rows.extend(page.get("items") or ())
+                    if not page.get("has_more"):
+                        break
+                    cursor = page.get("next_cursor")
+                    if not cursor:
+                        raise ValueError(
+                            "config backups page has_more 但缺少 next_cursor")
                 data = {
                     "config_keys": self.config_keys(target=kind),
                     "config_sections": self.config_sections(target=kind),
-                    "config_backups": self.config_backups(target=kind),
+                    "config_backups": backup_rows,
                 }
             except Exception:                                  # noqa: BLE001
                 data = {}
@@ -3241,49 +3519,88 @@ class CostRuntime:
         """
         return self._full_events()
 
-    def cost_report(self):
-        """完整事件真源 + CostLedger 校验的结构化成本报告（T3 2026-12-10）。
+    _COST_EVENT_SCAN_PAGE = 256
 
-        EventLog 是唯一真源：优先从完整 EventArchive 重建 SessionCostReport
-        （窗口外历史、revert/reset 后段、fork 物理复制/前缀快照均按现有
-        全部事件处理）；
-        `cost_data/structured` 是已校验物化缓存——两者不一致时事件为准并
-        写入 diagnostics（partial=True），缓存缺失而事件在时直接重建。
-        keepalive/child/model_calls 按 owner 合并（不写入父 cost_data）。
-        """
-        from dataclasses import replace
+    def _cost_extra_entries(self) -> list:
+        from deeparche.llm.pricing import model_call_cost_entries
 
+        tracker = getattr(self, "cost_tracker", None)
+        extra = list(getattr(tracker, "keepalive_entries", ())
+                     if tracker else ())
+        mgr = getattr(self, "_subagent_mgr", None)
+        if mgr is not None:
+            extra.extend(mgr.child_cost_entries())
+        svc = (getattr(self, "_model_calls", None)
+               or getattr(getattr(self, "assembly", None),
+                          "model_calls", None))
+        if svc is not None and callable(getattr(svc, "cost_lines", None)):
+            extra.extend(model_call_cost_entries(svc.cost_lines()))
+        return extra
+
+    def _present_turn_cost_texts(self, tracker: Any) -> dict[str, str]:
+        from deeparche.product.orch.cost_presenter import (
+            event_turn_elapsed,
+            event_window_meta,
+            present_turn_cost_rows,
+        )
+
+        context = getattr(self, "context", None)
+        records = (context.usage_records()
+                   if context is not None
+                   and callable(getattr(context, "usage_records", None))
+                   else {})
+        components = getattr(self, "components", None)
+        compaction = getattr(components, "compaction", None)
+        win = getattr(compaction, "max_tokens", None)
+        loop = getattr(self, "loop", None)
+        capabilities = getattr(loop, "capabilities", None) or {}
+        multimodal = bool(capabilities.get("modalities"))
+        return present_turn_cost_rows(
+            tracker,
+            visible_event_ids=[],
+            records=records,
+            context_window=win,
+            multimodal=multimodal,
+            event_meta=event_window_meta(context),
+            event_elapsed=event_turn_elapsed(context),
+            restrict_to_visible=False,
+        )
+
+    def cost_report(self, *, include_turn_rows: bool = False,
+                    verify: bool = False) -> CostReportInfo:
         from deeparche.llm.pricing import (
             SessionCostReport,
             TurnCost,
-            model_call_cost_entries,
         )
-        events = self._full_cost_events()
-        tracker = getattr(self, "cost_tracker", None)
-        cached_turns = tuple(
-            t for t in (getattr(tracker, "structured_turns", ()) or ())
-            if isinstance(t, TurnCost))
-        cached_report = SessionCostReport.from_turn_costs(cached_turns)
-        event_report = SessionCostReport.from_events(events, owner="main")
+        from deeparche.product.api import cost_dto
 
-        diagnostics: list[dict] = []
+        if not isinstance(include_turn_rows, bool) or not isinstance(
+                verify, bool):
+            raise ValueError("include_turn_rows/verify 必须是 bool")
+        tracker = getattr(self, "cost_tracker", None)
+        cached_turns = [t for t in
+                        (getattr(tracker, "structured_turns", ()) or ())
+                        if isinstance(t, TurnCost)]
+        ledger_diags = cost_dto.ledger_diagnostics(
+            tracker, getattr(self, "context", None))
+        extra = self._cost_extra_entries()
+        session_id = str(getattr(self, "session_id", "") or "")
+        diagnostics: list[dict] = list(ledger_diags)
         mismatch = False
-        event_turns = len(event_report.turn_costs)
-        if event_turns == 0 and cached_turns:
-            diagnostics.append({
-                "kind": "cost_data_ledger_used",
-                "message": "完整事件源无 turn 成本事件——使用 cost_data 物化账本",
-            })
-            event_report = cached_report
-        elif event_turns and cached_turns:
+        if verify:
+            events = self._full_cost_events()
+            event_report = SessionCostReport.from_events(events, owner="main")
+            cached_report = SessionCostReport.from_turn_costs(cached_turns)
             _ev_totals = {u: m.amount for u, m in
                           event_report.totals_by_unit.items()}
             _ca_totals = {u: m.amount for u, m in
                           cached_report.totals_by_unit.items()}
-            _same = (_ev_totals == _ca_totals
-                     and len(event_report.entries) == len(cached_report.entries)
-                     and event_report.unpriced_usage ==
-                     cached_report.unpriced_usage)
+            _same = (
+                len(event_report.turn_costs) == len(cached_turns)
+                and _ev_totals == _ca_totals
+                and len(event_report.entries) == len(cached_report.entries)
+                and event_report.unpriced_usage ==
+                cached_report.unpriced_usage)
             if not _same:
                 mismatch = True
                 diagnostics.append({
@@ -3295,44 +3612,504 @@ class CostRuntime:
                                          for u, a in _ca_totals.items()},
                     "event_entries": len(event_report.entries),
                     "cost_data_entries": len(cached_report.entries),
+                    "event_turns": len(event_report.turn_costs),
+                    "cost_data_turns": len(cached_turns),
                 })
+            selected = event_report.turn_costs
+            report = SessionCostReport.from_turn_costs(
+                selected, extra_entries=extra)
+            source = "events"
+            verified = True
+        else:
+            report = SessionCostReport.from_turn_costs(
+                cached_turns, extra_entries=extra)
+            source = "derived"
+            verified = False
+        turn_texts = (self._present_turn_cost_texts(tracker)
+                      if include_turn_rows else {})
+        return cost_dto.report_from_session_report(
+            report,
+            session_id=session_id,
+            source=source,
+            verified=verified,
+            extra_diagnostics=tuple(diagnostics),
+            partial_extra=bool(diagnostics) or mismatch,
+            include_turn_rows=include_turn_rows,
+            turn_texts=turn_texts,
+            turns_for_rows=list(report.turn_costs),
+        )
 
-        # keepalive/child/model_calls 按 owner 合并（父 cost_data 不含它们）。
-        extra = list(getattr(tracker, "keepalive_entries", ())
-                     if tracker else ())
-        mgr = getattr(self, "_subagent_mgr", None)
-        if mgr is not None:
-            extra.extend(mgr.child_cost_entries())
-        svc = (getattr(self, "_model_calls", None)
-               or getattr(getattr(self, "assembly", None),
-                          "model_calls", None))
-        if svc is not None and callable(getattr(svc, "cost_lines", None)):
-            extra.extend(model_call_cost_entries(svc.cost_lines()))
-        report = SessionCostReport.from_turn_costs(
-            event_report.turn_costs, extra_entries=extra)
-        if diagnostics or mismatch:
-            report = replace(
-                report,
-                diagnostics=tuple(report.diagnostics) + tuple(diagnostics),
-                partial=bool(report.partial or mismatch))
-        return report
+    def cost_turns(self, limit: int = 50, before_turn_id: str | None = None,
+                   owner: str = "main") -> CostTurnsPage:
+        from deeparche.llm.pricing import TurnCost
+        from deeparche.product.api import cost_dto
+        from deeparche.product.api.display import CostTurnsPage, TurnCostInfo
+        from deeparche.product.orch.cost_presenter import (
+            present_turn_cost_info,
+        )
+
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            raise ValueError(f"非法 turn limit={limit!r}")
+        if before_turn_id is not None and not isinstance(before_turn_id, str):
+            raise ValueError(f"非法 before_turn_id={before_turn_id!r}")
+        owner = str(owner or "main")
+        session_id = str(getattr(self, "session_id", "") or "")
+        tracker = getattr(self, "cost_tracker", None)
+        ledger_diags = tuple(cost_dto.ledger_diagnostics(
+            tracker, getattr(self, "context", None)))
+        if owner == "main":
+            turns = [t for t in
+                     (getattr(tracker, "structured_turns", ()) or ())
+                     if isinstance(t, TurnCost)]
+            texts = self._present_turn_cost_texts(tracker)
+            return cost_dto.turns_page_from_turn_costs(
+                turns,
+                session_id=session_id,
+                owner=owner,
+                limit=limit,
+                before_turn_id=before_turn_id,
+                texts=texts,
+                diagnostics=ledger_diags,
+            )
+        extra = [e for e in self._cost_extra_entries()
+                 if str(getattr(e, "owner", "") or "main") == owner]
+        groups: dict[str, list] = {}
+        order: list[str] = []
+        for entry in extra:
+            tid = str(getattr(entry, "turn_id", "") or "")
+            eid = str(getattr(entry, "event_id", "") or "")
+            eid_entry = str(getattr(entry, "entry_id", "") or "")
+            key = tid or eid or eid_entry
+            if key not in groups:
+                groups[key] = []
+                order.append(key)
+            groups[key].append(entry)
+        rows: list[TurnCostInfo] = []
+        for key in order:
+            entries = groups[key]
+            from deeparche.core.types import Usage
+            agg = Usage()
+            totals: dict[str, str] = {}
+            for entry in entries:
+                agg.add(entry.usage)
+                if getattr(entry, "total", None) is not None and \
+                        entry.total.amount is not None:
+                    unit = str(entry.total.unit or "")
+                    from decimal import Decimal
+                    cur = Decimal(totals.get(unit, "0"))
+                    totals[unit] = format(cur + entry.total.amount, "f")
+            bound_event = next(
+                (str(e.event_id) for e in entries if e.event_id), "") or None
+            step_ids = []
+            for entry in entries:
+                e_event = str(getattr(entry, "event_id", "") or "")
+                s_idx = getattr(entry, "step_index", None)
+                if e_event and s_idx is not None:
+                    step_ids.append(f"{e_event}:{s_idx}")
+                elif getattr(entry, "entry_id", None):
+                    step_ids.append(str(entry.entry_id))
+            info = TurnCostInfo(
+                turn_id=key,
+                event_id=bound_event,
+                owner=owner,
+                usage=cost_dto.usage_info(agg),
+                step_ids=tuple(step_ids),
+                totals_by_unit=totals,
+                unpriced=any(not bool(getattr(e, "priced", False))
+                             for e in entries),
+                text="",
+            )
+            from dataclasses import replace
+            rows.append(replace(info, text=present_turn_cost_info(info)))
+        if before_turn_id is not None:
+            idx = next((i for i, row in enumerate(rows)
+                        if row.turn_id == before_turn_id), None)
+            if idx is None:
+                return CostTurnsPage(
+                    session_id=session_id, owner=owner, turns=(),
+                    diagnostics=ledger_diags + ({
+                        "kind": "before_turn_id_unknown",
+                        "before_turn_id": before_turn_id,
+                        "message": "分页游标不在当前 owner 账本中——返回空页",
+                    },),
+                )
+            candidates = rows[:idx]
+        else:
+            candidates = rows
+        start = max(0, len(candidates) - limit)
+        page_rows = tuple(candidates[start:])
+        has_more = start > 0
+        next_before = (page_rows[0].turn_id
+                       if has_more and page_rows else None)
+        return CostTurnsPage(
+            session_id=session_id,
+            owner=owner,
+            turns=page_rows,
+            next_before_turn_id=next_before,
+            has_more=bool(has_more),
+            diagnostics=ledger_diags,
+        )
+
+    def _iter_cost_event_batches_backward(self, *, before_seq=None):
+        relevant = ("turn", "sys_turn_meta")
+        context = getattr(self, "context", None)
+        ctx_events = ((getattr(context, "events", ()) or ())
+                      if context is not None else ())
+        journal = (getattr(context, "event_journal", None)
+                   if context is not None else None)
+        if journal is None or not callable(getattr(journal, "page_before", None)):
+            batch: list[dict] = []
+            seq_events = ctx_events if isinstance(ctx_events, (list, tuple)) \
+                else list(ctx_events)
+            for raw in reversed(seq_events):
+                if not isinstance(raw, dict):
+                    kind = str(getattr(raw, "kind", "") or "")
+                    if kind not in relevant:
+                        continue
+                    seq = int(getattr(raw, "seq", 0) or 0)
+                    if before_seq is not None and seq >= int(before_seq):
+                        continue
+                    ev = raw.to_dict() if hasattr(raw, "to_dict") else raw
+                else:
+                    ev = raw
+                    seq = int(ev.get("seq") or 0)
+                    if before_seq is not None and seq >= int(before_seq):
+                        continue
+                    if ev.get("kind") not in relevant:
+                        continue
+                if isinstance(ev, dict):
+                    batch.append(ev)
+                if len(batch) >= 128:
+                    yield batch
+                    batch = []
+            if batch:
+                yield batch
+            return
+        latest = int(journal.latest_seq() or 0)
+        tail: list[dict] = []
+        for raw in ctx_events:
+            if not isinstance(raw, dict):
+                seq = int(getattr(raw, "seq", 0) or 0)
+                if seq <= latest or (before_seq is not None
+                                     and seq >= int(before_seq)):
+                    continue
+                kind = str(getattr(raw, "kind", "") or "")
+                if kind not in relevant:
+                    continue
+                ev = raw.to_dict() if hasattr(raw, "to_dict") else raw
+            else:
+                ev = raw
+                seq = int(ev.get("seq") or 0)
+                if seq <= latest or (before_seq is not None
+                                     and seq >= int(before_seq)):
+                    continue
+                if ev.get("kind") not in relevant:
+                    continue
+            if isinstance(ev, dict):
+                tail.append(ev)
+        tail.sort(key=lambda e: int(e.get("seq") or 0), reverse=True)
+        for i in range(0, len(tail), 128):
+            yield tail[i:i + 128]
+        cursor = (latest + 1 if before_seq is None
+                  else min(int(before_seq), latest + 1))
+        while cursor > 1:
+            page = journal.page_before(cursor, self._COST_EVENT_SCAN_PAGE)
+            events = list(getattr(page, "events", ()) or ())
+            if not events:
+                break
+            batch = [ev for ev in reversed(events)
+                     if isinstance(ev, dict) and
+                     ev.get("kind") in relevant]
+            if batch:
+                yield batch
+            first = int(events[0].get("seq") or 0)
+            if first <= 1 or not getattr(page, "has_before", True):
+                break
+            cursor = first
+
+    @staticmethod
+    def _cost_event_role(event: dict) -> str:
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            return ""
+        turn = payload.get("turn")
+        if not isinstance(turn, dict):
+            return ""
+        return str(turn.get("role") or "")
+
+    @staticmethod
+    def _cost_event_has_usage(event: dict) -> bool:
+        if event.get("kind") != "turn":
+            return False
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            return False
+        if not isinstance(payload.get("usage"), dict):
+            return False
+        turn = payload.get("turn")
+        return isinstance(turn, dict) and turn.get("role") == "assistant"
+
+    def _lookup_cost_event(self, event_id: str) -> dict | None:
+        context = getattr(self, "context", None)
+        for raw in (getattr(context, "events", ()) or ()):
+            if not isinstance(raw, dict):
+                if str(getattr(raw, "event_id", "") or "") == str(event_id):
+                    return raw.to_dict() if hasattr(raw, "to_dict") else raw
+                continue
+            ev = raw
+            if isinstance(ev, dict) and str(
+                    ev.get("event_id") or "") == str(event_id):
+                return ev
+        journal = (getattr(context, "event_journal", None)
+                   if context is not None else None)
+        if journal is not None and callable(getattr(journal, "get_event", None)):
+            from deeparche.core.event_window import EventNotFoundError
+            try:
+                return journal.get_event(str(event_id))
+            except EventNotFoundError:
+                return None
+        return None
+
+    def _find_turn_meta_event(self, event_id: str) -> dict | None:
+        context = getattr(self, "context", None)
+        journal = (getattr(context, "event_journal", None)
+                   if context is not None else None)
+        if journal is not None and callable(
+                getattr(journal, "iter_events_by_kinds", None)):
+            for ev in journal.iter_events_by_kinds(("sys_turn_meta",)):
+                payload = ev.get("payload") or {}
+                if str(payload.get("target_event_id") or "") == str(event_id):
+                    return ev
+        for raw in (getattr(context, "events", ()) or ()):
+            if not isinstance(raw, dict):
+                if str(getattr(raw, "kind", "") or "") != "sys_turn_meta":
+                    continue
+                payload = getattr(raw, "payload", None)
+                if hasattr(payload, "get") and str(
+                        payload.get("target_event_id") or "") == str(event_id):
+                    return raw.to_dict() if hasattr(raw, "to_dict") else raw
+                continue
+            ev = raw
+            if not isinstance(ev, dict) or ev.get("kind") != "sys_turn_meta":
+                continue
+            payload = ev.get("payload") or {}
+            if str(payload.get("target_event_id") or "") == str(event_id):
+                return ev
+        return None
+
+    def _has_later_assistant_usage_before_user(self, seq: int) -> bool:
+        context = getattr(self, "context", None)
+        journal = (getattr(context, "event_journal", None)
+                   if context is not None else None)
+        latest = 0
+        if journal is not None and callable(getattr(journal, "page_after", None)):
+            latest = int(journal.latest_seq() or 0)
+            cursor = int(seq)
+            while cursor < latest:
+                page = journal.page_after(cursor, 128)
+                events = list(getattr(page, "events", ()) or ())
+                if not events:
+                    break
+                for ev in events:
+                    if ev.get("kind") != "turn":
+                        continue
+                    role = self._cost_event_role(ev)
+                    if role == "user":
+                        return False
+                    if role == "assistant" and self._cost_event_has_usage(ev):
+                        return True
+                last_seq = int(events[-1].get("seq") or 0)
+                if last_seq <= cursor:
+                    break
+                cursor = last_seq
+                if not getattr(page, "has_after", True):
+                    break
+        tail: list[tuple[int, str, bool]] = []
+        boundary = max(int(seq), latest)
+        for raw in (getattr(context, "events", ()) or ()):
+            if not isinstance(raw, dict):
+                eseq = int(getattr(raw, "seq", 0) or 0)
+                if eseq <= boundary:
+                    continue
+                kind = str(getattr(raw, "kind", "") or "")
+                if kind != "turn":
+                    continue
+                payload = getattr(raw, "payload", None)
+                if not hasattr(payload, "get"):
+                    continue
+                turn = payload.get("turn")
+                role = str(turn.get("role") or "") if hasattr(turn, "get") else ""
+                has_usage = role == "assistant" and hasattr(
+                    payload.get("usage"), "get")
+                tail.append((eseq, role, has_usage))
+                continue
+            ev = raw
+            eseq = int(ev.get("seq") or 0)
+            if eseq <= boundary or ev.get("kind") != "turn":
+                continue
+            tail.append((eseq, self._cost_event_role(ev),
+                         self._cost_event_has_usage(ev)))
+        tail.sort(key=lambda row: row[0])
+        for _eseq, role, has_usage in tail:
+            if role == "user":
+                return False
+            if role == "assistant" and has_usage:
+                return True
+        return False
+
+    def _collect_cost_turn_events_back_to_user(self, *, before_seq: int
+                                               ) -> list[dict]:
+        collected: list[dict] = []
+        user_seq: int | None = None
+        for batch in self._iter_cost_event_batches_backward(
+                before_seq=before_seq):
+            collected.extend(batch)
+            for ev in batch:
+                if ev.get("kind") == "turn" and \
+                        self._cost_event_role(ev) == "user":
+                    user_seq = int(ev.get("seq") or 0)
+            if user_seq is not None:
+                break
+        if user_seq is not None:
+            collected = [ev for ev in collected
+                         if int(ev.get("seq") or 0) >= user_seq]
+        return collected
+
+    def _collect_latest_cost_turn_events(self) -> list[dict]:
+        collected: list[dict] = []
+        user_seq: int | None = None
+        for batch in self._iter_cost_event_batches_backward():
+            collected.extend(batch)
+            for ev in batch:
+                if ev.get("kind") == "turn" and \
+                        self._cost_event_role(ev) == "user":
+                    user_seq = int(ev.get("seq") or 0)
+            if user_seq is not None:
+                break
+        if user_seq is not None:
+            collected = [ev for ev in collected
+                         if int(ev.get("seq") or 0) >= user_seq]
+        return collected
+
+    @staticmethod
+    def _dedupe_sort_events(events: list[dict]) -> list[dict]:
+        seen: dict[str, dict] = {}
+        for ev in events:
+            key = str(ev.get("event_id") or ev.get("seq") or id(ev))
+            seen[key] = ev
+        return sorted(seen.values(), key=lambda e: int(e.get("seq") or 0))
+
+    def _paged_step_view(self, *, limit: int, turn_id: str | None,
+                         before_step_id: str | None, owner: str,
+                         session_id: str):
+        from deeparche.product.orch.cost_view import build_step_cost_view
+
+        if turn_id is not None:
+            latest = self._collect_latest_cost_turn_events()
+            window: list[dict] = list(latest)
+            target_id = str(turn_id)
+            target_ev = self._lookup_cost_event(target_id)
+            if target_ev is not None and self._cost_event_has_usage(target_ev):
+                target_seq = int(target_ev.get("seq") or 0)
+                if not self._has_later_assistant_usage_before_user(target_seq):
+                    window.extend(self._collect_cost_turn_events_back_to_user(
+                        before_seq=target_seq + 1))
+                    window.append(target_ev)
+                    meta = self._find_turn_meta_event(target_id)
+                    if meta is not None:
+                        window.append(meta)
+            return build_step_cost_view(
+                self._dedupe_sort_events(window), session_id=session_id,
+                owner=owner, limit=limit, turn_id=turn_id,
+                before_step_id=before_step_id)
+
+        if before_step_id is None:
+            collected: list[dict] = []
+            view = None
+            seen_user = False
+            exhausted = True
+            for batch in self._iter_cost_event_batches_backward():
+                exhausted = False
+                collected.extend(batch)
+                for ev in batch:
+                    if ev.get("kind") == "turn" and \
+                            self._cost_event_role(ev) == "user":
+                        seen_user = True
+                view = build_step_cost_view(
+                    self._dedupe_sort_events(collected),
+                    session_id=session_id, owner=owner, limit=limit)
+                if view.has_more and (view.partial is None or seen_user):
+                    exhausted = False
+                    break
+            if view is None or exhausted:
+                view = build_step_cost_view(
+                    self._dedupe_sort_events(collected),
+                    session_id=session_id, owner=owner, limit=limit)
+            return view
+
+        latest = self._collect_latest_cost_turn_events()
+        cursor_text = str(before_step_id)
+        cursor_event_id = ""
+        if ":" in cursor_text:
+            head, _, tail = cursor_text.rpartition(":")
+            if head and tail.isdigit():
+                cursor_event_id = head
+        cursor_ev = (self._lookup_cost_event(cursor_event_id)
+                     if cursor_event_id else None)
+        if cursor_ev is None or cursor_ev.get("kind") != "turn" or \
+                self._cost_event_role(cursor_ev) != "assistant" or \
+                not self._cost_event_has_usage(cursor_ev):
+            return build_step_cost_view(
+                self._dedupe_sort_events(list(latest)),
+                session_id=session_id, owner=owner, limit=limit,
+                before_step_id=before_step_id)
+        cursor_seq = int(cursor_ev.get("seq") or 0)
+        if self._has_later_assistant_usage_before_user(cursor_seq):
+            return build_step_cost_view(
+                self._dedupe_sort_events(list(latest)),
+                session_id=session_id, owner=owner, limit=limit,
+                before_step_id=before_step_id)
+        cursor_events = self._collect_cost_turn_events_back_to_user(
+            before_seq=cursor_seq + 1)
+        cursor_events.append(cursor_ev)
+        meta = self._find_turn_meta_event(cursor_event_id)
+        if meta is not None:
+            cursor_events.append(meta)
+        cursor_turn_user_seq = 0
+        for ev in cursor_events:
+            if ev.get("kind") == "turn" and \
+                    self._cost_event_role(ev) == "user":
+                cursor_turn_user_seq = int(ev.get("seq") or 0)
+                break
+        collected = list(cursor_events)
+        view = None
+        exhausted = True
+        for batch in self._iter_cost_event_batches_backward(
+                before_seq=cursor_turn_user_seq or cursor_seq):
+            exhausted = False
+            collected.extend(batch)
+            window = self._dedupe_sort_events(
+                list(collected) + list(latest))
+            view = build_step_cost_view(
+                window, session_id=session_id, owner=owner, limit=limit,
+                before_step_id=before_step_id)
+            if view.has_more:
+                exhausted = False
+                break
+        if view is None or exhausted:
+            window = self._dedupe_sort_events(
+                list(collected) + list(latest))
+            view = build_step_cost_view(
+                window, session_id=session_id, owner=owner, limit=limit,
+                before_step_id=before_step_id)
+        return view
 
     def cost_steps(self, limit: int = 50, turn_id: str | None = None,
                    before_step_id: str | None = None,
                    owner: str = "main", event_id: str | None = None,
-                   step_id: str | None = None) -> dict:
-        """只读 step 成本投影（EventLog assistant step_usages 真源）。
-
-        - ``event_id``/``step_id``（= ``event_id:step_index``）只查**当前
-          Context 热窗口**并只投影该 assistant 事件——不调用
-          ``_full_cost_events``；热窗口未命中显式返回 ``not_in_hot_context``，
-          不自动全量扫描。
-        - ``turn_id``/无 event 参数：与 cost_report 共用**同一完整事件时间线**
-          （窗口外/resume/fork 前缀均按当前可见事件源）；默认最近 ``limit``
-          个 completed/cancelled step + 当前 partial；``turn_id`` 过滤
-          finalized 轮次（partial 仍可见）；``before_step_id`` 为更旧一页游标。
-        - 只读：不写盘、不 refresh、不修改 active/cost_data/cost_tracker。
-        """
+                   step_id: str | None = None) -> CostStepsPage:
+        """只读 step 成本投影（公开 DTO 页；不写盘、不修改账本）。"""
+        from deeparche.product.api import cost_dto
         from deeparche.product.orch.cost_view import build_step_cost_view
         from deeparche.product.orch.cost_view import build_hot_step_cost_view
 
@@ -3369,12 +4146,23 @@ class CostRuntime:
             view = build_hot_step_cost_view(
                 events, event_id=event_id, step_index=step_index,
                 session_id=session_id, owner=owner)
-            return view.to_dict()
+            return cost_dto.steps_page_from_view(view)
 
-        view = build_step_cost_view(
-            self._full_cost_events(), session_id=session_id, owner=owner,
-            limit=limit, turn_id=turn_id, before_step_id=before_step_id)
-        return view.to_dict()
+        context = getattr(self, "context", None)
+        journal = (getattr(context, "event_journal", None)
+                   if context is not None else None)
+        if journal is None:
+            events = (tuple(getattr(context, "events", ()) or ())
+                      if context is not None else ())
+            view = build_step_cost_view(
+                events, session_id=session_id, owner=owner, limit=limit,
+                turn_id=turn_id, before_step_id=before_step_id)
+        else:
+            view = self._paged_step_view(
+                limit=limit, turn_id=turn_id,
+                before_step_id=before_step_id, owner=owner,
+                session_id=session_id)
+        return cost_dto.steps_page_from_view(view)
 
     @property
     def model_calls(self):
@@ -3439,6 +4227,8 @@ class SessionLifecycle:
     def resume(self, session_id: str) -> None:
         """续接既有会话（单源恢复——SessionRuntime.open）。"""
         old_sid = self.session_id
+        # 会话切换：旧会话未提交的 revert plan/fence 不可跨会话复活。
+        self._abort_pending_branch_plans()
         # 切 session 前先失效旧 attachment；generation 递增使旧 ref 不可复活。
         self.detach_all()
         self._generation += 1
@@ -3655,6 +4445,11 @@ class SessionLifecycle:
         if self._closed:
             return
         self._closed = True
+        # PLAN-000455 T3：关闭前放弃未提交的 revert plan（释放 fence）。
+        try:
+            self._abort_pending_branch_plans()
+        except BaseException:        # 退出路径不冒泡
+            pass
         # 子代理收口（2026-09-14 修复——与 CLI 退出清理同语义：拒绝未决
         # 审批 + 级联取消 + 后台软取消；此前服务面退出子代理空悬）
         mgr = self._subagent_mgr
@@ -3693,8 +4488,23 @@ class SessionLifecycle:
                 scope.close()
         except BaseException:            # 退出路径不冒泡
             pass
+        # R1（2026-12-20）：兜底收口当前 Context 的可写 journal——平台
+        # `ensure_session_journal` 可在装配 scope 之外为 pending 首轮挂载
+        # journal。scope.close 已关闭装配/resume 登记过的 writer journal；
+        # 此处 detach + close 覆盖其余路径（close 幂等）。顺序保持在
+        # display journal / session_mgr.close 之前：写租约仍有效，flush
+        # 不会被 SessionLeaseLost 打断。
+        _close_writer_journal(
+            getattr(self, "components", None), where="关闭会话：")
         # RES-089：释放本 runtime 持有的全部 writable 会话租约（正常 release
         # 递增 writer_epoch；进程退出由 OS 兜底）。
+        try:
+            display_journal = getattr(self, "_display_journal_obj", None)
+            if display_journal is not None:
+                display_journal.close()
+                self._display_journal_obj = None
+        except BaseException:            # 退出路径不冒泡
+            pass
         try:
             mgr_store = getattr(self, "session_mgr", None)
             if mgr_store is not None:
@@ -3818,6 +4628,7 @@ class ProductRuntime:
         self.process_owner = f"runtime:{uuid.uuid4().hex}"
         # 展示面：attachment registry / controller lease 的唯一位置。
         self._generation = 1
+        self._attachment_lock = threading.RLock()
         self._attachments: dict[str, Attachment] = {}
         self._controller_attachment_id: str | None = None
         self._stale_attachments: dict[str, SessionRef] = {}
@@ -3829,6 +4640,10 @@ class ProductRuntime:
         # `_status_at` = 上次提示时刻（10s 节流）。
         self._status_notice: Callable[..., None] | None = None
         self._status_at = 0.0
+        # PLAN-000454 T5：自动压缩 actual attempt → sys_internal 的唯一产品
+        # 映射点；回合开始时接到当前 loop（resume 重建 loop 后自动重接）。
+        self._compaction_notice: Any = None
+        self._turn_event_sink: Callable[[Any], None] | None = None
         # 工作区装配（**单源**——构造期与运行期重载同一段代码）。业务命令
         # 注册在 `_assemble_workspace` 末尾完成（每次装配成功后重放一次）。
         # 2026-12-05（统一延迟会话物化）：初始装配只创建内存 pending 会话，

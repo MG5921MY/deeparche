@@ -93,8 +93,8 @@ def _print_task_cost(env: Any) -> None:
 def _durable_session_id(control: Any) -> str:
     """当前 CLI 会话已落盘时返回 session_id，否则返回空串。
 
-    判定唯一真源 = Harness `session.list`（`control.sessions(view="all")`，
-    持久化目录）；pending 会话不在列表中 ⇒ 不伪造可 resume 的 id。
+    判定唯一真源 = Harness `session.list`（`control.iter_sessions(view="all")`，
+    逐页游标遍历持久化目录）；pending 会话不在列表中 ⇒ 不伪造可 resume 的 id。
     """
     if control is None:
         return ""
@@ -102,12 +102,12 @@ def _durable_session_id(control: Any) -> str:
     if not sid:
         return ""
     try:
-        rows = control.sessions(view="all")
+        rows = control.iter_sessions(view="all")
+        for row in rows:
+            if str(getattr(row, "session_id", "") or "") == sid:
+                return sid
     except Exception:                                          # noqa: BLE001
         return ""
-    for row in rows or ():
-        if str(getattr(row, "session_id", "") or "") == sid:
-            return sid
     return ""
 
 

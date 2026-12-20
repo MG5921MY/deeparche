@@ -123,7 +123,7 @@ def store_preview(
     display = _display_path(path, work_dir)
     suffix = (
         f"\n\n... 输出超过上限（共 {len(text)} 字符）——完整内容已保存："
-        f"`{display}`——可用 file_read/file_grep 检索该文件"
+        f"`{display}`——可用 read/grep 检索该文件"
     )
     if preview_mode == "head_tail":
         head_tail = _head_tail_preview(text, max(0, budget - len(suffix)))

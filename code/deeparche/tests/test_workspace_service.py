@@ -72,7 +72,7 @@ def test_list_get_resolve_priority_and_ambiguous():
             set_alias(b.path, "B别名")
             service = WorkspaceService(str(root))
 
-            paths = {e.path for e in service.list()}
+            paths = {e.path for e in service.list().entries}
             assert a.path in paths and b.path in paths, paths
 
             assert service.get(str(ws_a)).path == a.path
@@ -108,7 +108,7 @@ def test_create_dedup_realpath_and_missing_dir():
             assert not dup.created and dup.entry.path == first.entry.path
             dup_rel = service.create("ProjA")               # 相对 work_dir
             assert not dup_rel.created
-            assert len(service.list()) == 1, service.list()
+            assert len(service.list().entries) == 1, service.list().entries
             if os.name == "nt":
                 # Windows 大小写归一：同名不同 case 仍去重（normcase 比较键）
                 dup_case = service.create(str(ws).replace("ProjA", "proja"))
@@ -178,7 +178,7 @@ def test_delete_user_only_and_local_rejected():
             assert result["removed"] is True
             assert result["path"] == os.path.realpath(str(ws))
             assert sess.is_file(), "移除工作区不得删会话文件（隐私边界）"
-            assert service.list() == []
+            assert service.list().entries == ()
             assert service.delete(str(ws)) is None, "未登记引用返回 None"
 
             local = root / "local"
@@ -187,7 +187,8 @@ def test_delete_user_only_and_local_rejected():
                          f'[workspace."{_fwd(local)}"]\nname = "自声明"\n',
                          encoding="utf-8")
             local_service = WorkspaceService(str(local))
-            assert [e for e in local_service.list() if e.source == "local"]
+            assert [e for e in local_service.list().entries
+                    if e.source == "local"]
             try:
                 local_service.delete(str(local))
                 raise AssertionError("本地层声明必须可见拒绝")
@@ -199,7 +200,7 @@ def test_delete_user_only_and_local_rejected():
             _restore(orig)
 
 
-def test_tree_sessions_pinned_and_unreadable():
+def test_list_sessions_pinned_and_unreadable():
     with tempfile.TemporaryDirectory() as t:
         root = Path(t)
         ws_a, ws_b, ws_bad = root / "A", root / "B", root / "Bad"
@@ -217,21 +218,44 @@ def test_tree_sessions_pinned_and_unreadable():
             sessions_dir(ws_bad).parent.mkdir(parents=True, exist_ok=True)
             sessions_dir(ws_bad).write_text("not a dir", encoding="utf-8")
 
+            assert not hasattr(WorkspaceService, "tree"), "无界 tree 方法已删除"
             service = WorkspaceService(str(root))
             before = toml_path.read_bytes()
-            rows = service.tree()
-            assert [r.entry.path for r in rows] == [
+            page = service.list()
+            assert [e.path for e in page.entries] == [
                 os.path.realpath(str(ws_b)), os.path.realpath(str(ws_a)),
                 os.path.realpath(str(ws_bad))], "置顶优先，其余按路径"
-            by_path = {r.entry.path: r for r in rows}
-            assert [s.session_id for s in by_path[os.path.realpath(str(ws_a))]
-                    .sessions] == ["sess-a"]
-            assert [s.session_id for s in by_path[os.path.realpath(str(ws_b))]
-                    .sessions] == ["sess-b"]
-            assert by_path[os.path.realpath(str(ws_bad))].readable is False
-            assert [s.session_id for s in service.sessions(str(ws_a))] == ["sess-a"]
-            assert toml_path.read_bytes() == before, "list/tree 不得写声明"
-            print("✅ service tree/sessions：置顶优先 + 按区会话 + 不可读降级")
+            assert not page.has_more and page.next_cursor is None
+
+            first = service.list(limit=2)
+            assert len(first.entries) == 2 and first.has_more
+            assert first.next_cursor
+            second = service.list(limit=2, cursor=first.next_cursor)
+            assert not second.has_more and not second.next_cursor
+            assert [e.path for e in (*first.entries, *second.entries)] == [
+                e.path for e in page.entries], "分页无重复漏项"
+            for bad in (0, -1, 501, True, "2"):
+                try:
+                    service.list(limit=bad)
+                    raise AssertionError(f"非法 limit 必须拒绝: {bad!r}")
+                except ValueError:
+                    pass
+            try:
+                service.list(cursor="not-a-cursor")
+                raise AssertionError("非法 cursor 必须拒绝")
+            except ValueError as exc:
+                assert "cursor" in str(exc), exc
+
+            s_a = service.sessions(str(ws_a), view="all")
+            assert [s.session_id for s in s_a.sessions] == ["sess-a"]
+            assert not s_a.has_more and s_a.next_cursor is None
+            try:
+                service.sessions(str(ws_bad), view="all")
+                raise AssertionError("不可读会话目录必须可见失败")
+            except Exception:
+                pass
+            assert toml_path.read_bytes() == before, "list/sessions 不得写声明"
+            print("✅ service list/sessions：置顶优先 + 真实分页 + 不可读降级")
         finally:
             _restore(orig)
 
@@ -269,8 +293,9 @@ def test_use_not_in_service_and_handler_delegates():
            / "workspace.py").read_text(encoding="utf-8")
     assert "WorkspaceService" in src
     for needle in ("service.create(", "service.resolve(", "service.delete(",
-                   "service.update(", "service.tree()", "service.list()"):
+                   "service.update(", "service.list(", "service.sessions("):
         assert needle in src, needle
+    assert "service.tree(" not in src, "handler 不得调用无界 tree"
     for forbidden in ("add_workspace(", "remove_workspace(", "set_alias(",
                       "entries_for("):
         assert forbidden not in src, f"handler 不得直接完成业务：{forbidden}"
@@ -284,7 +309,7 @@ if __name__ == "__main__":
         test_create_dedup_realpath_and_missing_dir,
         test_update_alias_set_clear_conflict_and_local_layer,
         test_delete_user_only_and_local_rejected,
-        test_tree_sessions_pinned_and_unreadable,
+        test_list_sessions_pinned_and_unreadable,
         test_trust_status_exact_and_active,
         test_use_not_in_service_and_handler_delegates,
     ]

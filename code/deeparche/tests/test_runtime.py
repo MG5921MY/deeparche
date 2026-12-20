@@ -40,6 +40,12 @@ class MemoryStore:
                       prompt_spec_dict(str(kw.get("system_prompt") or "")))
         self._store.save_index(session_id, **kw)
 
+    def open_journal(self, session_id: str, *, read_only: bool = False,
+                     lease=None):
+        """存储端口（Phase 0.5）：包装层委托真实 File 后端。"""
+        return self._store.open_journal(
+            session_id, read_only=read_only, lease=lease)
+
     def load_window(self, session_id: str) -> dict | None:
         return self._store.load_window(session_id)
 

@@ -137,15 +137,17 @@ def test_maybe_continue_defers_to_pending_user_input() -> None:
             self.pending = pending
             self.approval_rows = approvals
 
-        def queue_pending(self) -> tuple:
-            return self.pending
+        def iter_queue_items(self):
+            return iter(
+                SimpleNamespace(**row) if isinstance(row, dict) else row
+                for row in self.pending)
 
         def queue_remove(self, item_id: str) -> bool:
             removed.append(item_id)
             return True
 
-        def approvals(self) -> tuple:
-            return self.approval_rows
+        def iter_approvals(self):
+            return iter(self.approval_rows)
 
         def user_activity(self, *, reason: str = "") -> tuple:
             notified.append(reason)
@@ -195,14 +197,14 @@ def test_repl_drains_boundary_before_prompt() -> None:
         def __init__(self) -> None:
             self.boundary_calls = 0
 
-        def queue_pending(self) -> tuple:
-            return ()
+        def iter_queue_items(self):
+            return iter(())
 
         def queue_remove(self, item_id: str) -> bool:
             return True
 
-        def approvals(self) -> tuple:
-            return ()
+        def iter_approvals(self):
+            return iter(())
 
         def boundary(self) -> tuple:
             self.boundary_calls += 1
@@ -255,11 +257,11 @@ def test_repl_notifies_user_activity_once_before_dispatch() -> None:
         def __init__(self) -> None:
             self.work_dir = tempfile.mkdtemp(prefix="cli_b7_")
 
-        def queue_pending(self) -> tuple:
-            return ()
+        def iter_queue_items(self):
+            return iter(())
 
-        def approvals(self) -> tuple:
-            return ()
+        def iter_approvals(self):
+            return iter(())
 
         def boundary(self) -> tuple:
             return ()

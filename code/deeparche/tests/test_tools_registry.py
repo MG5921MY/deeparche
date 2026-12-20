@@ -204,7 +204,7 @@ def test_tools_clean_boundaries():
     - 工具与命令独立存在（命令可无对应工具——工具可无对应命令）
     """
     reg = ToolRegistry()
-    reg.add(name="file_read", description="读文件", fn=lambda: "ok")
+    reg.add(name="read", description="读文件", fn=lambda: "ok")
     cancel = lambda _args: None  # noqa: E731 - 只验证字段拷贝身份
     reg.add(name="shell_execute", description="shell", fn=lambda: "ok",
             cancel_factory=cancel)
@@ -212,7 +212,7 @@ def test_tools_clean_boundaries():
     reg.add_command(CommandDef("/pure-cmd", "无对应工具的纯命令", lambda ctx, arg: None))
 
     # ToolDef 无 meta（字段删除——2026-08-25）
-    tool = reg.get("file_read")
+    tool = reg.get("read")
     assert not hasattr(tool, "meta"), "ToolDef 不应有 meta 字段"
 
     # list_schemas 零命令零 meta（模型视图 = 纯工具——缓存红线：字节稳定）

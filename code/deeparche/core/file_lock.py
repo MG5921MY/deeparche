@@ -1,4 +1,4 @@
-"""跨进程 OS 文件锁原语（**单源**——session 租约与输入历史共用）。
+"""跨进程 OS 文件锁原语（**单源**——session 租约、输入历史与工作区能力快照共用）。
 
 语义
 ----
@@ -11,8 +11,9 @@
 
 - ``ensure_lock_byte`` / ``try_lock`` / ``unlock``：无状态原语（session 租约
   的阻塞/非阻塞语义直接复用）；
-- ``FileLock``：有界等待上下文管理器（超时 ``FileLockTimeout``，供输入历史
-  等需要"有限等待、失败可见"的调用方使用）。
+- ``FileLock``：有界等待上下文管理器（超时 ``FileLockTimeout``，供输入历史、
+  工作区能力快照等需要"有限等待、失败可见"的调用方使用——后者是 work_dir
+  级共享状态的跨进程串行锁）。
 
 边界
 ----
@@ -40,6 +41,21 @@ __all__ = [
 
 #: 有界等待的轮询间隔（秒）——内部实现细节，不是对外配置项。
 DEFAULT_LOCK_POLL_INTERVAL_S = 0.02
+
+#: 锁文件创建/初始化阶段视为"瞬时占用"的 Windows 错误码（与 `core.atomic` 同口径）。
+_TRANSIENT_INIT_WINERRORS = (5, 32)
+
+
+def _is_transient_init_error(exc: OSError) -> bool:
+    """锁文件创建/初始化阶段的**瞬时**错误（占用/拒绝访问类）。
+
+    Windows 上杀软实时扫描、索引器或并发创建者会短暂持有新文件，表现为
+    ``PermissionError`` / ``[WinError 5]`` / ``[WinError 32]``；这类错误在
+    timeout 内有界重试。其他 OSError（磁盘满、路径非法…）是永久错误，立即上抛。
+    """
+    if isinstance(exc, PermissionError) or exc.errno == errno.EACCES:
+        return True
+    return getattr(exc, "winerror", None) in _TRANSIENT_INIT_WINERRORS
 
 
 class FileLockError(RuntimeError):
@@ -139,15 +155,9 @@ class FileLock:
     def acquire(self) -> "FileLock":
         if self._fh is not None:
             return self
+        deadline = time.monotonic() + self._timeout
+        fh = self._open_with_retry(deadline)
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            fh = open(self._path, "a+b")
-        except OSError as exc:
-            raise FileLockError(
-                f"无法打开锁文件：{self._path}: {exc}") from exc
-        try:
-            ensure_lock_byte(fh)
-            deadline = time.monotonic() + self._timeout
             while True:
                 if try_lock(fh, nonblocking=True):
                     break
@@ -161,6 +171,41 @@ class FileLock:
             raise
         self._fh = fh
         return self
+
+    def _open_with_retry(self, deadline: float) -> BinaryIO:
+        """打开并初始化锁文件；瞬时占用错误在 deadline 内有界重试。
+
+        首次创建/补锁字节会被杀软、索引器或并发创建者瞬时拒绝；此时重开
+        （句柄状态不可信）并重试。重试耗尽仍抛 ``FileLockError``（带 path），
+        永久错误立即抛——不吞错、不无限等待。
+        """
+        last_exc: OSError | None = None
+        while True:
+            try:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                fh = open(self._path, "a+b")
+            except OSError as exc:
+                if not _is_transient_init_error(exc):
+                    raise FileLockError(
+                        f"无法打开锁文件：{self._path}: {exc}") from exc
+                last_exc = exc
+            else:
+                try:
+                    ensure_lock_byte(fh)
+                except OSError as exc:
+                    fh.close()
+                    if not _is_transient_init_error(exc):
+                        raise FileLockError(
+                            f"无法初始化锁文件：{self._path}: {exc}") from exc
+                    last_exc = exc
+                else:
+                    return fh
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise FileLockError(
+                    f"锁文件初始化失败（{self._timeout:.2f}s 内重试耗尽）："
+                    f"{self._path}: {last_exc}") from last_exc
+            time.sleep(min(self._poll_interval, remaining))
 
     def release(self) -> None:
         fh, self._fh = self._fh, None

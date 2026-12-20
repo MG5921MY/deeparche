@@ -1,4 +1,4 @@
-"""ignore 规则单源（gitignore 语义——`file_grep` / `file_glob` 共用）。
+"""ignore 规则单源（gitignore 语义——`grep` / `glob` 共用）。
 
 ## 为什么抽出独立模块
 

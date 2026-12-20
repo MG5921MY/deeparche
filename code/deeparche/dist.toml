@@ -132,7 +132,8 @@ public_api = [
     "deeparche.product::__all__（产品公共面）",
     "deeparche.product.harness::__all__（唯一渠道公共 PyAPI——HarnessService/CommandService + 稳定 DTO/错误）",
     "deeparche.product.process::__all__（进程组合根——launch_host/ChannelHostOptions/ChannelHostLifecycle/ChannelInterruptSupervisor）",
+    "deeparche.product.migrations（模块面：稳定迁移管理面——MIGRATIONS/MigrationSpec/get_migration；显式入口 deeparche-migrate-sessions 与 python -m deeparche.product.migrations.session_storage；不自动迁移）",
     "deeparche.__init__::_LAZY[product]（惰性导出的产品段——`Agent` / `ProductRuntime` / `load_config` 等；底座单装时**访问才**报 ImportError，不破坏 `import deeparche`）",
 ]
 # 控制台入口（随产品档发行）
-scripts = { deeparche = "deeparche.product.cli.main:main" }
+scripts = { deeparche = "deeparche.product.cli.main:main", "deeparche-migrate-sessions" = "deeparche.product.migrations.session_storage:main" }

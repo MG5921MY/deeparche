@@ -30,6 +30,7 @@ from deeparche.core.command_grammar import (  # noqa: E402
 from deeparche.core.context import ContextManager  # noqa: E402
 from deeparche.core.types import Part, Turn  # noqa: E402
 from deeparche.orch.event_journal import EventJournal  # noqa: E402
+from deeparche.orch.session import FileSessionStore  # noqa: E402
 from deeparche.orch.transcript import (  # noqa: E402
     DisplayProjector, conversation_count)
 from deeparche.product.api import (  # noqa: E402
@@ -283,7 +284,7 @@ def _service_host(root: Path, sid: str, policy):
                             role="controller")
 
     class Host:
-        session_mgr = SimpleNamespace(sessions_dir=root)
+        session_mgr = FileSessionStore(root)
         session_id = sid
         _attachment = attachment
         _command_visibility = policy

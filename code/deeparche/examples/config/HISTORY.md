@@ -12,6 +12,24 @@
 - 不复制当前模板，不提供当前可粘贴配置片段。
 - 当前行为、当前默认值、当前安全警告只留在 `*.example.toml`。
 
+## 2026-12-19 — 文件工具模型名改为裸动作名
+
+- 类型：renamed
+- `file_read` → `read`
+- `file_write` → `write`
+- `file_edit` → `edit`
+- `file_grep` → `grep`
+- `file_glob` → `glob`
+- 旧工具名零兼容：不保留别名、不做旧名映射；旧 prompt / 配置中的引用
+  需用户显式更新为新名。
+- `permissions` 的 `file_*` 通配按字面 fnmatch 匹配，不再覆盖新工具名；
+  需要文件工具免审批时改为五条显式 allow（read / write / edit / grep /
+  glob），或按需只放读类三项。不新增迁移告警，也不做“规则无匹配工具”
+  机械告警——用户可自行注册 `file_*` 工具。
+- Python handler 名（`register_file_tools` 内部函数）、`builtin:file`
+  包名与 `[tools.file]` 配置节名不变。
+- 本文件不参与 `example_assets` / `--init` / `config_info` / 运行时。
+
 ## 2026-12-06 — 输入历史升级为 workspace API
 
 - 类型：added / changed

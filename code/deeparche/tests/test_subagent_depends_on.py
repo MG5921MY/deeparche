@@ -115,7 +115,7 @@ def _make(llm, *, wait_timeout_ms: int = 20000, parent_llm=None):
     `parent_llm` 提供时父 `AgentLoop` 走脚本化适配器（真实 loop 驱动）。
     """
     reg = ToolRegistry()
-    reg.add(name="file_read", description="读",
+    reg.add(name="read", description="读",
             parameters={"type": "object",
                         "properties": {"path": {"type": "string"}},
                         "required": ["path"]},
@@ -363,7 +363,7 @@ def test_default_path_byte_identical_to_pre_change():
     路径字节的改动都会被本守卫拦下。
     """
     reg = ToolRegistry()
-    reg.add(name="file_read", description="读",
+    reg.add(name="read", description="读",
             parameters={"type": "object",
                         "properties": {"path": {"type": "string"}},
                         "required": ["path"]},

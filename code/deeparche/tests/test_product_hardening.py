@@ -126,6 +126,7 @@ def test_cli_registration_face():
         child_state = (session_state_dir(Path(wd) / _paths.SESSIONS_DIR, "sub-x1")
                        / "todo.json")
         assert child_state.is_file(), f"子实例装配未按子会话绑定：{child_state}"
+        assert not (Path(wd) / _paths.SESSIONS_DIR / "None" / ".state").exists()
         assert not (Path(wd) / _paths.SESSIONS_DIR / "None.state").exists()
 
         # 显式 raise → 注册回调抛出

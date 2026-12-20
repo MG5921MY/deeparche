@@ -1811,6 +1811,27 @@ def _assemble_session_impl(cfg: AssemblyConfig,
     setattr(context, "tool_host", _tool_host)
     scope.own("tool_host", _tool_host, closer=lambda h: h.close())
     scope.own("context", context)
+    # 2026-12-05/2026-12-20：显式要求时才在装配返回前建立事件真源
+    # （bind_new_session_journal；默认 pending 由首轮/物化挂载）。
+    # R1：主会话可写 journal 与子路径同一 owner 模型——登记到本会话
+    # scope，ProductRuntime.close -> scope.close 关闭 writer journal
+    # （EventJournal.close 幂等）。必须登记在 approval_pending 之前：
+    # scope.close 按逆序执行 closers，journal 最后关闭，审批终态仍可写。
+    if cfg.bind_new_session_journal:
+        try:
+            from deeparche.orch.session_journal import ensure_session_journal
+            _journal = ensure_session_journal(
+                context, cfg.session_mgr, current_session_id, sync=True)
+        except BaseException:
+            # 装配失败不留下半构造资源；新 journal 已由 helper 自行关闭。
+            try:
+                scope.close()
+            except BaseException:
+                pass
+            raise
+        if _journal is not None:
+            scope.own("event_journal", _journal,
+                      closer=lambda j: j.close())
     from deeparche.product.orch.approval_pending import ScopedApprovalPending
     _approval_pending = ScopedApprovalPending(
         session_id=current_session_id, work_dir=cfg.work_dir,
@@ -1845,18 +1866,6 @@ def _assemble_session_impl(cfg: AssemblyConfig,
     # materialize）；只有显式要求（旧装配调用方/测试）才在装配返回前建立
     # 事件真源。resume 由恢复原语 attach 目标会话 journal。
     # 纯内存/无 sessions_dir 的测试 Context 由 helper 返回 None，不伪造。
-    try:
-        if cfg.bind_new_session_journal:
-            from deeparche.orch.session_journal import ensure_session_journal
-            ensure_session_journal(
-                context, cfg.session_mgr, current_session_id, sync=True)
-    except BaseException:
-        # 装配失败不留下半构造资源；新 journal 已由 helper 自行关闭。
-        try:
-            scope.close()
-        except BaseException:
-            pass
-        raise
     return AssemblyResult(
         components=components,
         loop=loop,
@@ -2034,11 +2043,24 @@ class ProductSessionAssembler:
                 cleanup=_cleanup)
             if _instr_text:
                 sub_ctx.inject(_instr_text, kind="workspace_context")
+        # 读存档只服务 from_window 的缺失引用解析；新 journal 由下方
+        # SessionStore.open_journal 建立 ⇒ 显式关闭读连接（不泄漏）。
+        _restore_archive = (_restore.get("event_archive")
+                            if isinstance(_restore, dict) else None)
+        if _restore_archive is not None:
+            try:
+                _restore_archive.close()
+            except Exception:                       # noqa: BLE001
+                pass
         # P3 2B：子实例独立事件日志（<sub_sid>/events.jsonl；存储键唯一来源）
         event_journal = None
         _sessions_dir = getattr(deps.session_mgr, "sessions_dir", None)
         if _sessions_dir is not None and spec.session_id and payload.persist:
-            from deeparche.orch.event_journal import EventJournal
+            open_journal = getattr(deps.session_mgr, "open_journal", None)
+            if not callable(open_journal):
+                raise RuntimeError(
+                    "会话存储缺少 open_journal（SessionStore 契约）——"
+                    "拒绝为子会话建立事件真源")
             # RES-089：子会话同样是 writable 会话——经同一 store acquire
             # 自己的 sid 租约（与主会话不同 sid；跨进程仍互斥）。
             lease = None
@@ -2046,8 +2068,7 @@ class ProductSessionAssembler:
             if callable(acquire):
                 lease = acquire(spec.session_id)
             try:
-                event_journal = EventJournal(
-                    _sessions_dir, spec.session_id, lease=lease)
+                event_journal = open_journal(spec.session_id, lease=lease)
             except BaseException:
                 if lease is not None:
                     release = getattr(deps.session_mgr, "release_writer", None)

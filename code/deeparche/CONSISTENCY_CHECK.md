@@ -46,7 +46,7 @@
 - **LLM 层**：adapter（ProtocolAdapter/ThinkingConfig）、client 的重试与流式逻辑
 - **Orch 层**：config / mcp / skills
 - **CLI 层**：renderer / commands / prompts / main（并修复了原版的重复打印 bug）
-- **Builtin 工具**：file_read / file_write / file_edit / shell_execute
+- **Builtin 工具**：read / write / edit / shell_execute
 
 ### 迁移不一致（已全部修复 ✅）
 | 问题 | 严重度 | 修复 |
@@ -95,7 +95,7 @@
 ### 记忆体系最终形态（2026-07-31 ✅）
 | 问题 | 依据 | 修复 |
 |---|---|---|
-| 方案 D（JSONL 记忆工具）虽缓存安全，但记忆不可读/不可编辑、专用检索复杂度高 | 用户决策 + 生产实践（MiMo-Code data/memory 文件、Kilo instruction-context）：记忆 = md 文件 + 现有文件工具；静态指令 = AGENTS.md 加载 | **记忆 = md 文件目录**（默认 `.deeparche/memory/`，两级：project/ 项目全局记忆 + timeline/YYYY-MM-DD/ 时间流记忆）：模型用 file_read/file_edit/shell 维护，人类可读、跨会话持久、零专用代码；目录监视（变更/新增/删除）轻量提醒（内容不注入）；**移除** JSONL 记忆系统（memory.py/FileBackedLongTermMemory/memory_* 工具/记忆类型）；**新增** `orch/instructions.py`（Kilo SystemContext 同构）：AGENTS.md 发现+渲染注入 system（baseline 会话内固定）、FileWatcher 变更检测→提醒追加对话流（不修改 system、内容不注入）、记忆文件同样监视；`build_agent` 集成（enable_instructions/instructions_files/memory_file） |
+| 方案 D（JSONL 记忆工具）虽缓存安全，但记忆不可读/不可编辑、专用检索复杂度高 | 用户决策 + 生产实践（MiMo-Code data/memory 文件、Kilo instruction-context）：记忆 = md 文件 + 现有文件工具；静态指令 = AGENTS.md 加载 | **记忆 = md 文件目录**（默认 `.deeparche/memory/`，两级：project/ 项目全局记忆 + timeline/YYYY-MM-DD/ 时间流记忆）：模型用 read/edit/shell 维护，人类可读、跨会话持久、零专用代码；目录监视（变更/新增/删除）轻量提醒（内容不注入）；**移除** JSONL 记忆系统（memory.py/FileBackedLongTermMemory/memory_* 工具/记忆类型）；**新增** `orch/instructions.py`（Kilo SystemContext 同构）：AGENTS.md 发现+渲染注入 system（baseline 会话内固定）、FileWatcher 变更检测→提醒追加对话流（不修改 system、内容不注入）、记忆文件同样监视；`build_agent` 集成（enable_instructions/instructions_files/memory_file） |
 
 ### 提示词可配置化（2026-07-31 ✅）
 | 问题 | 依据 | 修复 |
@@ -107,7 +107,7 @@
 |---|---|---|
 | DockerSandbox（三模式 + 环境检测三层） | OpenAI Agents/Codex/smolagents 参考；三模式对齐 Codex SandboxPolicy | `core/sandbox.py`：docker CLI 薄封装（~200 行，零 Python 依赖）；read_only/workspace_write/full 三模式；环境检测（CLI→daemon→WSL 提示）；auto 静默降级+提示 / docker 强制模式警告（明确声明沙盒受限）；安全参数纪律（cap-drop/非 root/网络隔离/资源限制） |
 | git 快照仓库（检查点/回滚） | Kilo Snapshot 服务 + KiloSessionRevert（独立 --git-dir 仓库，用户 git 零冲突；files() 从消息提取 agent 变更文件） | `orch/checkpoint.py`（SnapshotRepo + extract_changed_files）+ Session.checkpoint 持久化 + CLI /checkpoint /sessions revert；用户项目无需是 git 仓库 |
-| 记忆目录写入守卫 | opencode memory-path-guard 思想 | 默认策略 confirm 规则（file_write/edit → .deeparche/memory/* → confirm）；实测 confirm_request 全链路 |
+| 记忆目录写入守卫 | opencode memory-path-guard 思想 | 默认策略 confirm 规则（write/edit → .deeparche/memory/* → confirm）；实测 confirm_request 全链路 |
 | 权限默认值切换 | opencode 默认 ask（findLast + Wildcard） | `BuildConfig.default_permission`（allow/confirm）+ toml `[safety] default_level` |
 | 工作区边界 | 默认只允许工作区内（已有路径守卫）；工作区外需申请 | SafetyPolicy confirm 规则配置示例（example.toml 文档化） |
 | tar 快照移除 | harness 型（Kilo/MiMo/Codex）无文件快照；git 快照仓库替代 | 不实现（对齐 harness 型，文档说明） |

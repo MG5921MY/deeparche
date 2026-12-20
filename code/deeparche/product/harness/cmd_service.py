@@ -24,6 +24,7 @@ from deeparche.product.harness.contracts import (
     CommandResultInfo,
     HarnessError,
     SessionHandle,
+    SessionReadHandle,
     SessionRef,
 )
 
@@ -58,9 +59,16 @@ class CommandService:
     def __init__(self, runtime_for: Callable[[SessionHandle], Any],
                  error_scope: Callable[[], AbstractContextManager] | None = None,
                  rekey: Callable[[SessionHandle, Any, SessionRef],
-                                 SessionHandle] | None = None) -> None:
+                                 SessionHandle] | None = None,
+                 write_runtime_for: Callable[[SessionHandle], Any] | None = None,
+                 attachment_for: Callable[[Any], Any] | None = None,
+                 ) -> None:
         #: 句柄 → 活跃 runtime；由 HarnessService 单源解析（含 generation 校验）。
         self._runtime_for = runtime_for
+        #: 写操作/命令执行专用（只读句柄拒绝语义由组合根注入）。
+        self._write_runtime_for = write_runtime_for or runtime_for
+        #: 只读候选的 attachment 解析（live SessionReadHandle 无 .attachment）。
+        self._attachment_for = attachment_for
         #: HarnessService 的稳定错误映射（避免命令面漏出原始异常）。
         self._error_scope = error_scope
         #: 命令改变会话时的 Host rekey/新句柄接续（HarnessService 单源）。
@@ -84,7 +92,7 @@ class CommandService:
           并返回新句柄；旧句柄由 generation 保护失效。
         """
         with self._scope():
-            runtime = self._runtime_for(handle)
+            runtime = self._write_runtime_for(handle)
             lines: list[CommandOutput] = []
 
             def _emit(text_: str, level: str = "info") -> None:
@@ -132,13 +140,17 @@ class CommandService:
                 verbose=bool(getattr(ctx, "verbose", False)),
             )
 
-    def candidates(self, handle: SessionHandle, text: str,
+    def candidates(self, handle: SessionHandle | SessionReadHandle, text: str,
                    cursor: int | None = None) -> dict:
         """只读命令/参数候选（唯一 resolver 在 ProductRuntime——零复制）。"""
         with self._scope():
+            if self._attachment_for is not None:
+                attachment = self._attachment_for(handle)
+            else:
+                attachment = handle.attachment
             runtime = self._runtime_for(handle)
             result = runtime.command_candidates(
-                handle.attachment.attachment_id, str(text), cursor=cursor)
+                attachment.attachment_id, str(text), cursor=cursor)
             if not isinstance(result, dict):
                 raise HarnessError(
                     "internal_error", "command_candidates 返回了非 dict 结果",

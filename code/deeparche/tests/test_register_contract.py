@@ -871,7 +871,7 @@ def test_strict_product_registration_propagates_registrar_failure():
     # 去掉失败注入后同一 registry 可重试（catalog 未留 rejected 锁）。
     reg_mod.register_product_tools(
         reg, work_dir=str(work), persistent_context_getter=None)
-    assert "file_read" in reg.names, "重试后产品工具必须正常注册"
+    assert "read" in reg.names, "重试后产品工具必须正常注册"
     print("✅ B2：产品注册 strict 传播 + 失败后可重试")
 
 

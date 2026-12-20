@@ -54,6 +54,12 @@ _OLD_TOKENS = (
     "recent:N",
     "_run_task_stateful",
     "permissions.local",
+    "file_read",
+    "file_write",
+    "file_edit",
+    "file_grep",
+    "file_glob",
+    "file_*",
 )
 _NO_WINDOW_FLAGS = 0x08000000 if os.name == "nt" else 0
 _TIMEOUT = 120
@@ -147,6 +153,23 @@ def _product_imports(tree: ast.AST):
                 yield node.lineno, "deeparche.product"
 
 
+def _private_attr_hits(tree: ast.AST) -> list[tuple[int, str]]:
+    """非 self/cls 对象的私有属性访问（示例只许使用公开面）。
+
+    `self._turn`/`cls._cache` 等示例自身内部状态放行；`mgr._private()`
+    这类跨对象私有访问必须失败——它们不受示例契约保护。
+    """
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Attribute) or not node.attr.startswith("_"):
+            continue
+        base = node.value
+        if isinstance(base, ast.Name) and base.id in ("self", "cls"):
+            continue
+        hits.append((node.lineno, node.attr))
+    return hits
+
+
 def test_py_compile_and_static_guard():
     """全部当前示例可编译；当前 py/toml 示例无退役 token。"""
     room = Path(scratch_path("examples_f23_compile_"))
@@ -172,6 +195,37 @@ def test_py_compile_and_static_guard():
         for token in _OLD_TOKENS:
             assert token not in text, f"{path} 残留退役 token：{token!r}"
     print(f"✅ F23：py_compile {n} 个示例；当前 examples 无退役 token")
+
+
+def test_examples_no_private_attribute_access():
+    """示例只使用公开面：非 self/cls 的私有属性访问必须失败。
+
+    正/负向自证 + 全量示例扫描：`mgr._list_persistent_subagents()` 这类
+    跨对象私有调用会被捕获；`self._turn` 等示例内部状态放行。
+    """
+    bad = ast.parse("mgr._list_persistent_subagents()\n")
+    assert _private_attr_hits(bad) == [(1, "_list_persistent_subagents")]
+    ok = ast.parse(
+        "class A:\n"
+        "    def f(self):\n"
+        "        self._turn += 1\n"
+        "    @classmethod\n"
+        "    def g(cls):\n"
+        "        return cls._cache\n")
+    assert not _private_attr_hits(ok)
+
+    root = code_dir / "deeparche" / "examples"
+    checked = 0
+    for src in sorted(root.rglob("*.py")):
+        tree = ast.parse(src.read_text(encoding="utf-8"), filename=str(src))
+        hits = _private_attr_hits(tree)
+        assert not hits, (
+            f"{src.relative_to(root)} 访问非 self/cls 私有属性"
+            f"（示例只许使用公开面）：{hits}")
+        checked += 1
+    assert checked >= 10, f"示例 py 数量异常：{checked}"
+    print(f"✅ F23：{checked} 个示例仅访问公开属性"
+          "（非 self/cls 私有零命中；正向样例可捕获）")
 
 
 def test_readme_product_surface_guard():
@@ -253,6 +307,7 @@ if __name__ == "__main__":
     setup_stdout()
     isolate_user_config()
     test_py_compile_and_static_guard()
+    test_examples_no_private_attribute_access()
     test_readme_product_surface_guard()
     test_platform_examples_static_guard()
     test_mock_safe_examples()

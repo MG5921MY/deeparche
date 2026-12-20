@@ -207,20 +207,18 @@
     "tools": [
       "code_index",
       "config_info",
+      "edit",
       "feishu_send",
       "feishu_send_media",
       "feishu_targets",
-      "file_edit",
-      "file_glob",
-      "file_grep",
-      "file_read",
-      "file_write",
+      "glob",
       "goal_done",
       "goal_pause",
       "goal_resume",
       "goal_set",
       "goal_status",
       "goal_update",
+      "grep",
       "hot_reload",
       "model_info",
       "persistent_add",
@@ -230,6 +228,7 @@
       "process_start",
       "process_status",
       "process_stop",
+      "read",
       "recall",
       "repo_map",
       "shell_execute",
@@ -251,7 +250,8 @@
       "tools_audit",
       "webfetch",
       "webfetch_mutate",
-      "workspace_scaffold"
+      "workspace_scaffold",
+      "write"
     ]
   },
   "local": {
@@ -330,11 +330,11 @@
         ],
         "exclude_resources": [],
         "exclude_tools": [
-          "file_edit",
-          "file_write",
+          "edit",
           "shell_execute",
           "shell_manual",
-          "todo"
+          "todo",
+          "write"
         ],
         "only_packages": null,
         "only_resources": null,
@@ -346,15 +346,14 @@
         "feishu_send",
         "feishu_send_media",
         "feishu_targets",
-        "file_glob",
-        "file_grep",
-        "file_read",
+        "glob",
         "goal_done",
         "goal_pause",
         "goal_resume",
         "goal_set",
         "goal_status",
         "goal_update",
+        "grep",
         "hot_reload",
         "model_info",
         "persistent_add",
@@ -364,6 +363,7 @@
         "process_start",
         "process_status",
         "process_stop",
+        "read",
         "recall",
         "repo_map",
         "skill_changes",
@@ -440,20 +440,18 @@
       "tools": [
         "code_index",
         "config_info",
+        "edit",
         "feishu_send",
         "feishu_send_media",
         "feishu_targets",
-        "file_edit",
-        "file_glob",
-        "file_grep",
-        "file_read",
-        "file_write",
+        "glob",
         "goal_done",
         "goal_pause",
         "goal_resume",
         "goal_set",
         "goal_status",
         "goal_update",
+        "grep",
         "hot_reload",
         "mcp_changes",
         "mcp_list",
@@ -466,6 +464,7 @@
         "process_start",
         "process_status",
         "process_stop",
+        "read",
         "recall",
         "repo_map",
         "shell_execute",
@@ -487,7 +486,8 @@
         "tools_audit",
         "webfetch",
         "webfetch_mutate",
-        "workspace_scaffold"
+        "workspace_scaffold",
+        "write"
       ]
     },
     "default": {
@@ -545,20 +545,18 @@
       "tools": [
         "code_index",
         "config_info",
+        "edit",
         "feishu_send",
         "feishu_send_media",
         "feishu_targets",
-        "file_edit",
-        "file_glob",
-        "file_grep",
-        "file_read",
-        "file_write",
+        "glob",
         "goal_done",
         "goal_pause",
         "goal_resume",
         "goal_set",
         "goal_status",
         "goal_update",
+        "grep",
         "hot_reload",
         "mcp_changes",
         "mcp_list",
@@ -571,6 +569,7 @@
         "process_start",
         "process_status",
         "process_stop",
+        "read",
         "recall",
         "repo_map",
         "shell_execute",
@@ -592,7 +591,8 @@
         "tools_audit",
         "webfetch",
         "webfetch_mutate",
-        "workspace_scaffold"
+        "workspace_scaffold",
+        "write"
       ]
     },
     "plan": {
@@ -646,11 +646,11 @@
         ],
         "exclude_resources": [],
         "exclude_tools": [
-          "file_edit",
-          "file_write",
+          "edit",
           "shell_execute",
           "shell_manual",
-          "todo"
+          "todo",
+          "write"
         ],
         "only_packages": null,
         "only_resources": null,
@@ -662,15 +662,14 @@
         "feishu_send",
         "feishu_send_media",
         "feishu_targets",
-        "file_glob",
-        "file_grep",
-        "file_read",
+        "glob",
         "goal_done",
         "goal_pause",
         "goal_resume",
         "goal_set",
         "goal_status",
         "goal_update",
+        "grep",
         "hot_reload",
         "model_info",
         "persistent_add",
@@ -683,6 +682,7 @@
         "process_start",
         "process_status",
         "process_stop",
+        "read",
         "recall",
         "repo_map",
         "skill_changes",
@@ -759,20 +759,18 @@
       "tools": [
         "code_index",
         "config_info",
+        "edit",
         "feishu_send",
         "feishu_send_media",
         "feishu_targets",
-        "file_edit",
-        "file_glob",
-        "file_grep",
-        "file_read",
-        "file_write",
+        "glob",
         "goal_done",
         "goal_pause",
         "goal_resume",
         "goal_set",
         "goal_status",
         "goal_update",
+        "grep",
         "hot_reload",
         "mcp_changes",
         "mcp_list",
@@ -785,6 +783,7 @@
         "process_start",
         "process_status",
         "process_stop",
+        "read",
         "recall",
         "repo_map",
         "shell_execute",
@@ -806,7 +805,8 @@
         "tools_audit",
         "webfetch",
         "webfetch_mutate",
-        "workspace_scaffold"
+        "workspace_scaffold",
+        "write"
       ]
     }
   },
@@ -828,6 +828,14 @@
       "risk": "low",
       "scope": "global",
       "source": "product:config_info"
+    },
+    "edit": {
+      "capabilities": [
+        "writes_local"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "builtin:file"
     },
     "feishu_send": {
       "capabilities": [
@@ -853,41 +861,9 @@
       "scope": "global",
       "source": "product:feishu_notify"
     },
-    "file_edit": {
-      "capabilities": [
-        "writes_local"
-      ],
-      "risk": "low",
-      "scope": "global",
-      "source": "builtin:file"
-    },
-    "file_glob": {
+    "glob": {
       "capabilities": [
         "read_only"
-      ],
-      "risk": "low",
-      "scope": "global",
-      "source": "builtin:file"
-    },
-    "file_grep": {
-      "capabilities": [
-        "read_only"
-      ],
-      "risk": "low",
-      "scope": "global",
-      "source": "builtin:file"
-    },
-    "file_read": {
-      "capabilities": [
-        "read_only"
-      ],
-      "risk": "low",
-      "scope": "global",
-      "source": "builtin:file"
-    },
-    "file_write": {
-      "capabilities": [
-        "writes_local"
       ],
       "risk": "low",
       "scope": "global",
@@ -940,6 +916,14 @@
       "risk": "low",
       "scope": "global",
       "source": "product:goal"
+    },
+    "grep": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "builtin:file"
     },
     "hot_reload": {
       "capabilities": [
@@ -1048,6 +1032,14 @@
       "risk": "medium",
       "scope": "global",
       "source": "builtin:process"
+    },
+    "read": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "builtin:file"
     },
     "recall": {
       "capabilities": [
@@ -1209,6 +1201,14 @@
       "risk": "medium",
       "scope": "global",
       "source": "product:workspace_scaffold"
+    },
+    "write": {
+      "capabilities": [
+        "writes_local"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "builtin:file"
     }
   }
 }

@@ -124,7 +124,7 @@ def test_r5_persist_under_inheritance():
 def test_r6_assembly_delivers_tool_risk_to_reviewer():
     """R6：**真实装配**链路把工具风险元数据送到 reviewer（2026-10-03 用户实测）。
 
-    用户实测：reviewer 模式下只读的 `file_read ..` 被**拒绝**。原因有二——
+    用户实测：reviewer 模式下只读的 `read ..` 被**拒绝**。原因有二——
     ① 决策点时拿不到工具定义（loop 只传 name+resources）⇒ 补"晚绑定盒"；
     ② 默认提示词没有任何策略。
     本用例走**完整装配**（assemble_session → loop._check_safety）断言：
@@ -198,7 +198,7 @@ def test_r6_assembly_delivers_tool_risk_to_reviewer():
                                                              work_dir=str(work)))
         result = assemble_session(cfg)
         loop = getattr(result, "components", result).loop
-        decision, reason = loop._check_safety("file_read", {"path": "../.."})
+        decision, reason = loop._check_safety("read", {"path": "../.."})
     finally:
         providers_mod.build_adapter = real
         os.environ.pop("APPROVAL_INHERIT_KEY", None)
@@ -290,7 +290,7 @@ def test_r7_agent_model_calls_reaches_reviewer():
         result = assemble_session(cfg)
         components = getattr(result, "components", result)
         loop = components.loop
-        decision, reason = loop._check_safety("file_read", {"path": "../.."})
+        decision, reason = loop._check_safety("read", {"path": "../.."})
 
         # `/agent` 切换：同一 model_calls 服务换 override，reviewer 跟随。
         from deeparche.product.orch.agents import apply_preset
@@ -301,7 +301,7 @@ def test_r7_agent_model_calls_reaches_reviewer():
                 "prompt": "AGENT_B {tool}"}})
         apply_preset(loop, components.context, components.session, components,
                      components.tools, preset_b, "", work_dir=str(work))
-        decision2, reason2 = loop._check_safety("file_read", {"path": "../.."})
+        decision2, reason2 = loop._check_safety("read", {"path": "../.."})
     finally:
         providers_mod.build_adapter = real
         os.environ.pop("APPROVAL_INHERIT_KEY", None)

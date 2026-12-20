@@ -20,8 +20,7 @@
 
 `[事实]` 原子替换的调用点横跨四层：`orch/session.py`（会话 manifest / 段）、
 `builtin/file_io.py`（文件工具落盘）、`builtin/output_store.py`、
-`product/orch/approval_api.py`、`product/orch/config_write.py`、
-`product/tools/_state.py`。
+`product/orch/approval_api.py`、`product/orch/config_write.py`、`product/orch/capabilities.py`（能力快照——work_dir 级共享状态，唯一 tmp + fsync + 有界替换）、`product/tools/_state.py`。
 `[事实]` `check_dependencies.py` 的层规则：`orch` 只能依赖 `core`+`llm`、
 `builtin` 只能依赖 `core` ⇒ **单源只能落 core**（此前只有 `config_write`
 一处有重试，其余 6 处裸调 ⇒ 违反路径单一，且每一处都可能复现同一 flake）。

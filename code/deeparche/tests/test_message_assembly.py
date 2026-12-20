@@ -105,10 +105,10 @@ def test_media_batch_deferral():
         turn = Turn(role="assistant", parts=[])
         for i in range(n):
             turn.parts.append(Part(type="tool_call", tool_call_id=f"c{i}",
-                                   tool_name="file_read", tool_arguments={}))
+                                   tool_name="fake_read", tool_arguments={}))
         ctx.add_assistant(turn)
         for i in range(n):
-            ctx.add_tool_result(f"c{i}", "file_read", f"r{i}",
+            ctx.add_tool_result(f"c{i}", "fake_read", f"r{i}",
                                 media_parts=media(i) if i in media_on else None)
         return ctx.build_messages()
 

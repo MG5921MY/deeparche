@@ -279,6 +279,7 @@ _REMOVED_CONFIG_FLAGS = frozenset({
     "--supervise-max-restarts", "--supervise-backoff",
     "--session-id",
     "--agent", "--provider", "--model", "--thinking", "--max-turns",
+    "--auto-title",
 })
 
 
@@ -313,6 +314,10 @@ def _preflight_startup_session(work_dir: str,
                                                 str(session_id), 0))
     except HarnessError as exc:
         sid = str(session_id)
+        if exc.code == "migration_required":
+            print(f"Error: 会话 {sid} 为 0.50.10 旧格式，需要迁移："
+                  f"{exc.message}", file=sys.stderr)
+            return 2, "", ""
         candidates = (
             Path(work_dir) / ".deeparche" / "sessions" / sid,
             Path(work_dir) / "sessions" / sid,
@@ -911,15 +916,15 @@ def _main_impl() -> None:
     _reject_removed_config_flags(sys.argv)
 
     work_dir = resolve_work_dir(_early_work_dir_arg())
-    _source = config_env.resolve_config_source(work_dir)
+    _source = config_env.resolve_config_dir(work_dir)
 
-    if _source.dir is None:
+    if _source.directory is None:
         _early_help_or_version(sys.argv)
 
-    if _source.dir is not None and _help_or_version_requested(sys.argv):
+    if _source.directory is not None and _help_or_version_requested(sys.argv):
         _early_help_or_version_with_config(work_dir)
 
-    if _source.dir is None:
+    if _source.directory is None:
         _boot_args = _validate_no_config_args()
         _boot_plan = getattr(_boot_args, "invocation_plan", InvocationPlan())
         _rc = _run_bootstrap_command(
@@ -979,7 +984,13 @@ def _main_impl() -> None:
 
     control = CliControl(work_dir)
     try:
-        gate = _startup_trust_gate(args, work_dir, control, show=False)
+        try:
+            gate = _startup_trust_gate(args, work_dir, control, show=False)
+        except HarnessError as exc:
+            print(f"Error: 工作目录不存在或不可用（{exc.code}）：{exc.message}",
+                  file=sys.stderr)
+            control.close()
+            sys.exit(2)
         if not gate.allowed:
             control.close()
             sys.exit(3)

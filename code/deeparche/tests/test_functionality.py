@@ -48,16 +48,16 @@ def test_safety_policy():
     """测试安全决策（2026-08-26 最终精简——make_checker 策略闭包）。"""
     from deeparche.core.permission import Resource, Rule
 
-    # 创建决策回调：禁止 file_* 工具操作 .env 文件
+    # 创建决策回调：禁止 read 工具操作 .env 文件
     policy = make_checker(scratch_path("func_wd_"), require_approval=False,
-                          extra_rules=[Rule("file_*", Resource("fs", "*.env"), "deny")])
+                          extra_rules=[Rule("read", Resource("fs", "*.env"), "deny")])
 
     # 测试拒绝规则（fs 资源匹配参数值）
-    decision, reason = policy("file_read", [Resource("fs", "test.env")])
+    decision, reason = policy("read", [Resource("fs", "test.env")])
     assert decision == "deny", (decision, reason)
 
     # 测试未匹配 → 默认 allow（开关关——最小语义）
-    decision, _ = policy("file_read", [Resource("fs", "test.txt")])
+    decision, _ = policy("read", [Resource("fs", "test.txt")])
     assert decision == "allow", decision
 
     print("✅ Safety policy works correctly")

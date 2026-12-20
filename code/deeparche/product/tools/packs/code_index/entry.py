@@ -22,7 +22,7 @@
 存储（单一真源）：`manifest.json`（元数据+块表）+ `vectors.f32`
 （float32 行主序）；`faiss.index` 是可删除重建的派生查询索引（IndexFlatIP + 归一化，ID=chunks 行号），缺失/损坏/校验不符时回退当前 Python 精确查询。索引目录可由 `reset` 或直接删除——无外部状态。
 
-与 repo_map / file_grep 分工见包内 `MANUAL.md`（唯一正文源）。
+与 repo_map / grep 分工见包内 `MANUAL.md`（唯一正文源）。
 """
 
 from __future__ import annotations

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import threading
 import uuid
+import warnings
 from typing import Any, Callable
 
 
@@ -98,24 +99,35 @@ class SessionScope:
                     pass
             # M1.3b：lease registry 等 owner 容器也必须 close（此前只在
             # revoke_all 分支内 close，导致 CallLease 资源未收口）。
+            # 显式 closer 才是该资源的关闭契约（避免对 close(subagent_id)
+            # 之类的带参方法做无参试探）；无 closer 时才按通用 close()。
+            if _name in closers:
+                continue
             if hasattr(value, "close"):
                 try:
                     value.close()
-                except Exception:
-                    pass
+                except Exception as exc:            # noqa: BLE001
+                    # 关闭失败必须可见：不得用静默 pass 掩盖连接/线程泄漏。
+                    warnings.warn(
+                        f"[scope] 关闭资源 {_name!r} 失败: {exc}",
+                        RuntimeWarning, stacklevel=2)
         for child in children:
             try:
                 child.close()
-            except Exception:
-                pass
+            except Exception as exc:                # noqa: BLE001
+                warnings.warn(
+                    f"[scope] 关闭子 scope 失败: {exc}",
+                    RuntimeWarning, stacklevel=2)
         for name, value in reversed(resources):
             closer = closers.get(name)
             if closer is None:
                 continue
             try:
                 closer(value)
-            except Exception:
-                pass
+            except Exception as exc:                # noqa: BLE001
+                warnings.warn(
+                    f"[scope] 关闭 {name!r} 的 closer 失败: {exc}",
+                    RuntimeWarning, stacklevel=2)
 
     @property
     def closed(self) -> bool:

@@ -25,6 +25,8 @@
 
 from __future__ import annotations
 
+import heapq
+import math
 import os
 import shutil
 import warnings
@@ -38,7 +40,27 @@ from deeparche.product.orch.config_write import (
     upsert_toml_keys,
 )
 
-__all__ = ["ConfigManager", "backup_path", "split_key_path"]
+__all__ = [
+    "ConfigManager",
+    "backup_path",
+    "split_key_path",
+    "CONFIG_BACKUPS_DEFAULT_LIMIT",
+    "CONFIG_BACKUPS_MAX_LIMIT",
+    "validate_backups_limit",
+]
+
+CONFIG_BACKUPS_DEFAULT_LIMIT = 50
+CONFIG_BACKUPS_MAX_LIMIT = 500
+
+
+def validate_backups_limit(limit: Any) -> int:
+    """备份页 limit 校验（正整数 + 硬上限；limit<=0/非法类型拒绝）。"""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError(f"limit 必须是正整数：{limit!r}")
+    if limit > CONFIG_BACKUPS_MAX_LIMIT:
+        raise ValueError(
+            f"limit 不能超过 {CONFIG_BACKUPS_MAX_LIMIT}：{limit}")
+    return int(limit)
 
 
 def split_key_path(key_path: str) -> tuple[str, str]:
@@ -176,6 +198,80 @@ class ConfigManager:
                 f"恢复后回读不一致（恢复前备份：{pre or '无'}）: {self.path}")
         return {"restored_from": str(src), "pre_backup": str(pre) if pre else None,
                 "verified": True}
+
+    def backups(self, *, limit: int = CONFIG_BACKUPS_DEFAULT_LIMIT,
+                cursor: str | None = None) -> dict:
+        """分页列出备份（单源；稳定 keyset=(mtime, name) 倒序）。
+
+        返回 `{"items": [{name, mtime, size}], "next_cursor", "has_more"}`；
+        不返回绝对路径。`limit` 默认 50、上限 500；`limit<=0`/非法类型与
+        非法 cursor fail-visible。仅读取备份目录，不改变备份格式/保留策略；
+        分页扫描保持 O(limit) 内存（只保留当前页候选）。
+        """
+        size = validate_backups_limit(limit)
+        directory = backup_path(
+            self.path, kind=self.kind, root=self.backup_root).parent
+        from deeparche.product.orch.session_service import (
+            cursor_scope,
+            decode_page_cursor,
+            encode_page_cursor,
+        )
+        scope = cursor_scope(str(directory))
+        after: tuple[float, str] | None = None
+        if cursor is not None:
+            data = decode_page_cursor(
+                cursor, kind="config_backups", scope=scope)
+            key = data.get("k")
+            if not isinstance(key, list) or len(key) != 2:
+                raise ValueError("非法 cursor")
+            raw_mtime, raw_name = key
+            if (isinstance(raw_mtime, bool)
+                    or not isinstance(raw_mtime, (int, float))
+                    or not math.isfinite(float(raw_mtime))
+                    or not isinstance(raw_name, str) or not raw_name):
+                raise ValueError("非法 cursor")
+            after = (float(raw_mtime), raw_name)
+        if not directory.is_dir():
+            return {"items": [], "next_cursor": None, "has_more": False}
+        keep = size + 1
+        heap: list[tuple[tuple[float, str], int]] = []
+        for path in directory.glob("*.bak.*"):
+            if not path.is_file():
+                continue
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            mtime = float(st.st_mtime)
+            if not math.isfinite(mtime):
+                continue
+            key = (mtime, path.name)
+            if after is not None and key >= after:
+                continue
+            item = (key, int(st.st_size))
+            if len(heap) < keep:
+                heapq.heappush(heap, item)
+            elif item > heap[0]:
+                heapq.heapreplace(heap, item)
+        ordered = sorted(heap, key=lambda item: item[0], reverse=True)
+        has_more = len(ordered) > size
+        page = ordered[:size]
+        items = [
+            {"name": key[1], "mtime": key[0], "size": size_bytes}
+            for key, size_bytes in page
+        ]
+        next_cursor = None
+        if has_more and page:
+            last_key = page[-1][0]
+            next_cursor = encode_page_cursor({
+                "v": 1, "kind": "config_backups", "scope": scope,
+                "k": [float(last_key[0]), str(last_key[1])],
+            })
+        return {
+            "items": items,
+            "next_cursor": next_cursor,
+            "has_more": bool(has_more),
+        }
 
     # ------------------------------------------------------------------ 写
     def write_sections(self, sections: dict[str, dict[str, Any]], *,

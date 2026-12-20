@@ -259,9 +259,10 @@ def test_cli_control_sessions_use_current_workdir():
     calls: list = []
 
     class _SessionAPI:
-        def list(self, work_dir, *, view="all", limit=0):
+        def list(self, work_dir, *, view="all", limit=50, cursor=None):
             calls.append(str(work_dir))
-            return SimpleNamespace(sessions=())
+            return SimpleNamespace(
+                sessions=(), next_cursor=None, has_more=False)
 
     class _FakeService:
         session = _SessionAPI()
@@ -278,6 +279,40 @@ def test_cli_control_sessions_use_current_workdir():
     assert ctl.work_dir == wd_new, ctl.work_dir
     assert calls == [wd_new], calls
     print("✅ A4 control.sessions 使用 adopt 后的 live work_dir")
+
+
+def test_cli_control_iter_sessions_pages_explicitly():
+    """CLI 内部遍历显式走 cursor 分页（不依赖无界全量默认）。"""
+    from types import SimpleNamespace
+    from deeparche.product.cli.control import CliControl
+
+    calls: list[tuple] = []
+
+    class _PagedSessionAPI:
+        def list(self, work_dir, *, view="all", limit=50, cursor=None):
+            calls.append((str(work_dir), view, limit, cursor))
+            if cursor is None:
+                return SimpleNamespace(
+                    sessions=("a",), next_cursor="tok-1", has_more=True)
+            assert cursor == "tok-1"
+            return SimpleNamespace(
+                sessions=("b",), next_cursor=None, has_more=False)
+
+    class _FakeService:
+        session = _PagedSessionAPI()
+
+    ctl = object.__new__(CliControl)
+    ctl.service = _FakeService()
+    ctl.work_dir = "/tmp/ws"
+    rows = list(ctl.iter_sessions(view="all", limit=2))
+    assert rows == ["a", "b"], rows
+    assert calls == [
+        ("/tmp/ws", "all", 2, None),
+        ("/tmp/ws", "all", 2, "tok-1"),
+    ], calls
+    ctl.sessions()
+    assert calls[-1][2] == 50, calls[-1]
+    print("✅ A4 control.iter_sessions 显式 cursor 分页；默认有界 50")
 
 
 def test_cli_control_event_targets_forwards():
@@ -300,9 +335,9 @@ def test_cli_control_event_targets_forwards():
     ctl.service = _FakeService()
     handle = SimpleNamespace(session_ref=SimpleNamespace(session_id="s"))
     ctl.handle = handle
-    page = ctl.event_targets(limit=0, before_seq=7)
+    page = ctl.event_targets(limit=25, before_seq=7)
     assert page == {"rows": [], "has_more": False, "next_before_seq": None}
-    assert calls == [(handle, 0, 7)], calls
+    assert calls == [(handle, 25, 7)], calls
     print("✅ CliControl.event_targets 转发 harness 单源")
 
 
@@ -314,6 +349,7 @@ if __name__ == "__main__":
         test_bus_missing_identity_refuses_visibly,
         test_refresh_projection_rebinds_live_workdir,
         test_cli_control_sessions_use_current_workdir,
+        test_cli_control_iter_sessions_pages_explicitly,
         test_cli_control_event_targets_forwards,
     ]
     failed = 0

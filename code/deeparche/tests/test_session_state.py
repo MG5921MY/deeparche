@@ -161,8 +161,11 @@ def test_register_product_tools_wires_session_state():
     reg2 = ToolRegistry()
     register_product_tools(reg2, work_dir=wd2, session_id_getter=lambda: None)
     reg2.get("todo").fn("add", description="未就绪")
+    assert not (Path(wd2) / P.SESSIONS_DIR / "None" / ".state").exists()
     assert not (Path(wd2) / P.SESSIONS_DIR / "None.state").exists()
     assert list((Path(wd2) / P.SESSIONS_DIR).glob("*.state")) == [], \
+        "会话未就绪不得造旧 sibling 状态目录"
+    assert list((Path(wd2) / P.SESSIONS_DIR).rglob(".state")) == [], \
         "会话未就绪不得造状态目录"
     print("✅ register_product_tools 一个入参接线两家族（todo+goal）+ 未就绪退回内存")
 
@@ -199,25 +202,36 @@ def test_tool_state_getter_is_per_registry():
 
 
 def test_session_binding_path_is_single_source():
-    """会话绑定落点：`<sessions_dir>/<sid>.state/<工具>.json`（**单源**）。
+    """会话绑定落点：`<sessions_dir>/<sid>/.state/<工具>.json`（**单源**）。
 
     生命周期（fork/copy/delete）不在这里测——见 `tests/test_session_sidecars.py`。
     """
-    sessions_dir = _tmp("sess")
+    from pathlib import Path
+
+    sessions_dir = Path(_tmp("sess"))
     sid = "ses_old1"
-    assert session_state_dir(sessions_dir, sid).name == f"{sid}.state"
+    expected_dir = sessions_dir / sid / ".state"
+    assert session_state_dir(sessions_dir, sid) == expected_dir
+    old_sibling = sessions_dir / f"{sid}.state"
+    old_sibling.mkdir(parents=True, exist_ok=True)
+    (old_sibling / "goal.json").write_text('{"data":{"id":"legacy"}}',
+                                          encoding="utf-8")
     store = session_tool_state(sessions_dir, sid, tool="goal")
-    assert store.path_for("goal").parent.name == f"{sid}.state"
+    assert store.path_for("goal").parent == expected_dir
     assert store.path_for("goal").name == "goal.json"
+    assert store.read("goal") is None, "新运行时不得读取旧 sibling .state"
     store.write("goal", {"id": "g1", "state": "active"})
     assert store.read("goal") == {"id": "g1", "state": "active"}
+    assert (expected_dir / "goal.json").is_file()
+    assert (old_sibling / "goal.json").read_text(encoding="utf-8") == \
+        '{"data":{"id":"legacy"}}'
     # 会话 id 来自外部输入 ⇒ 经 key 校验（防路径穿越）
     try:
         session_state_dir(sessions_dir, "../evil")
         raise AssertionError("非法会话 id 应被拒绝")
     except ValueError:
         pass
-    print("✅ 会话绑定落点单源（含会话 id 路径穿越防护）")
+    print("✅ 会话绑定落点单源 `<sid>/.state`（含路径穿越防护；不读旧 sibling）")
 
 
 def test_todo_uses_injected_state_and_survives_restart():

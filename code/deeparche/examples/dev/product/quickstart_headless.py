@@ -85,7 +85,7 @@ def main() -> None:
     print(f"[2] 回合完成: {result.final_content}")
     report = rt.cost_report()
     print(f"[3] 成本: {rt.cost_summary()} | "
-          f"structured_entries={len(report.entries)}")
+          f"cost_turns={report.turn_count}")
 
     # ---------- 命令面（公开 attachment 契约；业务命令经同一注册表） ----------
     att = rt.attach("controller")

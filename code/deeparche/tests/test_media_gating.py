@@ -2,7 +2,7 @@
 """纯文本模型媒体丢弃测试（loop 工具结果媒体门控）。
 
 设计（对齐 QwenPaw memory 层媒体剥离 + Codex 发送前剥离的分层共识）：
-- 工具执行完整编码（file_read 纯执行）
+- 工具执行完整编码（read 纯执行）
 - loop 工具结果处理处按 capabilities 模态过滤：
     支持（多模态）→ 媒体 Part（序列化真媒体块）
     不支持（纯文本）→ 丢弃 base64，结果文本追加路径提示（模型可用路径调 MCP/skills）
@@ -26,7 +26,7 @@ from deeparche.builtin.file_tools import register_file_tools
 
 
 class MockLLM:
-    """第一轮返回 file_read(媒体) 调用，第二轮结束。"""
+    """第一轮返回 read(媒体) 调用，第二轮结束。"""
 
     def __init__(self, media_path, media_name):
         self.media_path = media_path
@@ -38,7 +38,7 @@ class MockLLM:
         if self.calls == 1:
             yield StreamEvent(type="tool_call", tool_call={
                 "id": "c1",
-                "name": "file_read",
+                "name": "read",
                 "arguments": {"path": self.media_path},
             })
         else:

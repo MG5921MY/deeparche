@@ -7,9 +7,10 @@
 - 路径分量/文件名/扩展名/大小/数量限制；symlink 防逃逸（平台支持时）；
 - 有序 `TurnInput.attachments`；模型路径块只由 ref 渲染；图片 media part；
 - bound 后不可 drop/cleanup；storage 统计；cleanup dry_run/confirm；
-- 默认不自动清理；bound 永不自动删；`session.delete` 默认保留附件；
+- 默认不自动清理；bound 永不自动删；`session.delete` 随会话清理本地附件；
+- 附件位于 `<sessions>/<sid>/attachments/uploads`，会话目录移动后自包含；
 - harness `input.*` + `turn.submit/stream(attachments=...)` 公共面；
-- 附件路径经 file_read 可读。
+- 附件路径经 read 可读。
 
 运行：python code/deeparche/tests/test_input_attachment.py
 """
@@ -45,7 +46,9 @@ from deeparche.product.orch.input_attachment import (  # noqa: E402
     InputAttachmentError,
     InputAttachmentService,
 )
-from deeparche.product.orch.paths import sessions_dir, uploads_dir  # noqa: E402
+from deeparche.product.orch.paths import (  # noqa: E402
+    session_uploads_dir, sessions_dir,
+)
 from deeparche.product.orch.session_store import make_session_store  # noqa: E402
 
 
@@ -86,7 +89,7 @@ def _expect_harness_error(fn, code: str):
 
 
 def _meta_path(work: str, session_id: str, attachment_id: str) -> Path:
-    return uploads_dir(work) / session_id / attachment_id / META_FILENAME
+    return session_uploads_dir(work, session_id) / attachment_id / META_FILENAME
 
 
 def _rewrite_meta(path: Path, **fields) -> None:
@@ -182,11 +185,13 @@ def test_attach_streaming_and_ref():
     assert ref.size_bytes == len(data)
     assert ref.sha256 == hashlib.sha256(data).hexdigest()
     assert ref.workspace_relative_path.startswith(
-        ".deeparche/uploads/abc123/att-")
+        ".deeparche/sessions/abc123/attachments/uploads/att-")
     payload = Path(work) / ref.workspace_relative_path
     assert payload.read_bytes() == data
     assert ref.attachment_id in payload.parent.name
     assert payload.name == "report v1.txt"
+    assert not (Path(work) / ".deeparche" / "uploads").exists(), \
+        "不得再写旧 workspace uploads 路径"
 
     # 同名再传：不同 attachment 目录，不覆盖。
     ref2 = svc.attach("abc123", "report v1.txt", "text/plain", b"second")
@@ -265,7 +270,7 @@ def test_path_and_limit_guards():
 def test_symlink_escape_rejected_if_supported():
     work = _work()
     svc = _service(work)
-    root = uploads_dir(work)
+    root = sessions_dir(work)
     root.mkdir(parents=True, exist_ok=True)
     outside = Path(work) / "outside"
     outside.mkdir()
@@ -346,7 +351,7 @@ def test_ordered_turn_input_and_model_block():
     assert "only.png" in t2.model_text
 
     # 用户文本里的“路径块”不是附件身份——不解析。
-    literal = "见 .deeparche/uploads/abc200/xx/notes.md"
+    literal = "见 .deeparche/sessions/abc200/attachments/uploads/xx/notes.md"
     t3 = svc.start_turn("abc200", literal, [])
     assert t3.attachments == ()
     assert t3.model_text == literal
@@ -432,10 +437,10 @@ def test_binding_storage_cleanup_and_auto():
 
 
 # ============================================================
-# 6. 显式 file_read 可读性
+# 6. 显式 read 可读性
 # ============================================================
 
-def test_attachment_path_is_file_read_visible():
+def test_attachment_path_is_read_visible():
     work = _work()
     svc = _service(work)
     ref = svc.attach("abc400", "readme.txt", "text/plain", b"visible-content")
@@ -444,9 +449,9 @@ def test_attachment_path_is_file_read_visible():
 
     reg = ToolRegistry()
     register_file_tools(reg, work)
-    out = reg._tools["file_read"].fn(ref.workspace_relative_path)
+    out = reg._tools["read"].fn(ref.workspace_relative_path)
     assert "visible-content" in out
-    print("✅ 附件 workspace-relative 路径可经 file_read 读取")
+    print("✅ 附件 workspace-relative 路径可经 read 读取")
 
 
 # ============================================================
@@ -583,10 +588,10 @@ def test_harness_input_and_turn_flow():
 
 
 # ============================================================
-# 8. session.delete 默认保留附件
+# 8. session.delete 随会话清理本地附件
 # ============================================================
 
-def test_session_delete_keeps_uploads():
+def test_session_delete_clears_uploads():
     work = _work()
     sid = "abc500"
     svc = _service(work)
@@ -596,9 +601,74 @@ def test_session_delete_keeps_uploads():
         store, sid, "SYS", [{"role": "user", "content": "hi"}])
     service = HarnessService(work)
     service.session.delete(SessionRef(work, sid, 0))
-    assert (Path(work) / ref.workspace_relative_path).exists()
-    assert svc.storage(sid).files == 1
-    print("✅ session.delete 默认保留附件")
+    assert not (Path(work) / ref.workspace_relative_path).exists()
+    assert svc.storage(sid).files == 0
+    assert not (sessions_dir(work) / sid).exists(), "会话目录无孤儿"
+    print("✅ session.delete 随会话清理 attachments/uploads")
+
+
+def test_session_dir_move_self_contained_uploads():
+    """物理移动会话目录到另一工作区后 uploads 自包含（storage/start_turn）。"""
+    import shutil
+
+    work_a, work_b = _work("moveA_"), _work("moveB_")
+    sid = "abc600"
+    store_a = make_session_store(sessions_dir(work_a))
+    write_event_session(
+        store_a, sid, "SYS", [{"role": "user", "content": "hi"}])
+    store_a.close()
+    svc_a = _service(work_a)
+    ref = svc_a.attach(sid, "pic.png", "image/png", PNG_BYTES)
+    src_dir = sessions_dir(work_a) / sid
+    assert (src_dir / "attachments" / "uploads").is_dir()
+    dst_sessions = sessions_dir(work_b)
+    dst_sessions.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(src_dir), str(dst_sessions / sid))
+    assert not src_dir.exists()
+    svc_b = _service(work_b)
+    info = svc_b.storage(sid)
+    assert (info.files, info.bytes) == (1, ref.size_bytes)
+    assert (Path(work_b) / ref.workspace_relative_path).read_bytes() == PNG_BYTES
+    turn = svc_b.start_turn(sid, "看图", [ref.attachment_id])
+    assert turn.attachments[0].status == "bound"
+    assert "pic.png" in turn.model_text
+    assert not (Path(work_a) / ".deeparche" / "uploads").exists()
+    print("✅ 会话目录物理移动自包含（storage/start_turn 可用）")
+
+
+def test_old_workspace_uploads_ignored():
+    """新运行时不得自动读取旧 `<work_dir>/.deeparche/uploads/<sid>`。"""
+    work = _work("old_up_")
+    old_dir = Path(work) / ".deeparche" / "uploads" / "abc700" / "att-old"
+    old_dir.mkdir(parents=True)
+    (old_dir / "legacy.txt").write_bytes(b"legacy")
+    (old_dir / META_FILENAME).write_text(json.dumps({
+        "schema": "input-attachment/v1",
+        "attachment_id": "att-old",
+        "session_id": "abc700",
+        "work_dir": work,
+        "display_name": "legacy.txt",
+        "safe_name": "legacy.txt",
+        "media_type": "text/plain",
+        "size_bytes": 6,
+        "sha256": hashlib.sha256(b"legacy").hexdigest(),
+        "relative_path": ".deeparche/uploads/abc700/att-old/legacy.txt",
+        "status": "ready",
+        "created_at_epoch": 0.0,
+        "bound_at_epoch": None,
+    }), encoding="utf-8")
+    svc = _service(work)
+    assert svc.storage("abc700").files == 0
+    _expect_error(
+        lambda: svc.start_turn("abc700", "hi", ["att-old"]),
+        "attachment_not_found")
+    ref = svc.attach("abc700", "new.txt", "text/plain", b"new")
+    assert ref.workspace_relative_path.startswith(
+        ".deeparche/sessions/abc700/attachments/uploads/att-")
+    assert (old_dir / "legacy.txt").read_bytes() == b"legacy"
+    assert not (Path(work) / ".deeparche" / "uploads" / "abc700"
+                / ref.attachment_id).exists()
+    print("✅ 新运行时忽略旧 workspace uploads（不读/不写）")
 
 
 def main() -> int:
@@ -609,9 +679,11 @@ def main() -> int:
         test_symlink_escape_rejected_if_supported,
         test_ordered_turn_input_and_model_block,
         test_binding_storage_cleanup_and_auto,
-        test_attachment_path_is_file_read_visible,
+        test_attachment_path_is_read_visible,
         test_harness_input_and_turn_flow,
-        test_session_delete_keeps_uploads,
+        test_session_delete_clears_uploads,
+        test_session_dir_move_self_contained_uploads,
+        test_old_workspace_uploads_ignored,
     ]
     failed = 0
     for fn in tests:

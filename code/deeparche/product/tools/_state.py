@@ -17,7 +17,7 @@
 1. **落盘**：目录由调用方传入；**文件名 / 序列化 / 编码 / 原子性 / 后缀全部可定制**
 2. **统一信封** `{schema, updated_at, data}`：框架写外层，`data` 由工具自定义
 3. **key = 工具名**：`safe_tool_key` 校验（小写 `[a-z0-9_-]`、1–64、拒路径穿越与系统保留名）
-4. **会话绑定**：`<sessions_dir>/<session_id>.state/<tool>.json`
+4. **会话绑定**：`<sessions_dir>/<session_id>/.state/<tool>.json`
 5. **生命周期**（2026-10-13 收口）：fork **复制**（原会话保留）· 跨工作区复制随会话
    一起走 · 删除会话 ⇒ 删该目录。**实现不在本文件**——统一由
    `product/orch/session_store.py` 的**旁路产物名册**按目录整体搬运
@@ -29,6 +29,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -43,14 +44,14 @@ from deeparche.core.atomic import replace_with_retry
 from deeparche.core.state import StateStore  # noqa: F401  （实现内核协议）
 
 __all__ = [
-    "STATE_DIR_SUFFIX", "KEY_MAX_LEN", "StateStoreError", "safe_tool_key",
+    "STATE_DIR_NAME", "KEY_MAX_LEN", "StateStoreError", "safe_tool_key",
     "ToolStateStore", "session_state_dir", "session_tool_state",
     "session_state_getter", "session_state_of", "register_tool_state",
     "get_tool_state",
 ]
 
-#: 会话状态目录后缀（与既有 `<sid>.seg…` / `<sid>.jsonl` 命名风格一致）
-STATE_DIR_SUFFIX = ".state"
+#: 会话内状态目录名（`<sessions_dir>/<sid>/.state/`）
+STATE_DIR_NAME = ".state"
 KEY_MAX_LEN = 64
 
 _KEY_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
@@ -147,6 +148,7 @@ class ToolStateStore:
         self._normalize = normalize_key or safe_tool_key
         self._atomic = bool(atomic)
         self._mkdir = bool(mkdir)
+        self._suffix = str(suffix)
         self._locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
 
@@ -174,6 +176,69 @@ class ToolStateStore:
         if not isinstance(raw, dict) or "data" not in raw:
             raise StateStoreError(f"状态文件缺信封（应含 `data`）：{path}")
         return raw.get("data")
+
+    def read_record(self, key: str) -> dict[str, Any] | None:
+        """读 `key` 的**只读记录**（信封 + 文件元数据）；不存在 ⇒ `None`。
+
+        与 `read` 共享同一落点/key 规则；额外返回 `size_bytes` 与
+        `revision`（原始文件字节 sha256），供只读展示/变更检测使用。
+        不改变 `read` 的既有语义。
+
+        符号链接**不跟随**（视同不存在）：只读记录面不接受经链接指向
+        `.state/` 之外的文件；`list_records` 同样跳过符号链接。
+
+        Raises:
+            StateStoreError: 文件存在但无法解析/缺信封（**可见失败**）。
+        """
+        path = self.path_for(key)
+        if path.is_symlink() or not path.is_file():
+            return None
+        try:
+            return self._read_record_file(path)
+        except FileNotFoundError:
+            return None
+
+    def list_records(self, *, include_data: bool = True) -> list[dict[str, Any]]:
+        """列顶层可见状态文件（排序；每项含 `key` + 只读记录字段）。
+
+        只取 `root` 顶层的普通文件：跳过点开头临时文件/隐藏文件、当前
+        后缀之外的文件与符号链接；文件名 stem 必须经 key 规则原样通过
+        （无法安全反解的名字不列举）。损坏文件 ⇒ `StateStoreError`
+        （可见失败，不静默跳过）。
+
+        Args:
+            include_data: `False` ⇒ metadata-only（不返回 `data` 字段，也不
+                在结果中保留其引用）；只读展示/变更检测无需整包数据。
+
+        Returns:
+            每项 `{key, schema, updated_at, size_bytes, revision}`，默认
+            `include_data=True` 时另含 `data`；默认文件名形态下 `key` 即
+            状态命名空间。
+        """
+        if not self.root.is_dir():
+            return []
+        records: list[dict[str, Any]] = []
+        for path in self.root.iterdir():
+            if (path.name.startswith(".") or path.is_symlink()
+                    or not path.is_file()):
+                continue
+            if self._suffix and not path.name.endswith(self._suffix):
+                continue
+            key = path.stem
+            try:
+                if self._normalize(key) != key:
+                    continue
+            except Exception:                                    # noqa: BLE001
+                continue
+            try:
+                record = self._read_record_file(
+                    path, include_data=include_data)
+            except FileNotFoundError:
+                continue
+            record["key"] = key
+            records.append(record)
+        records.sort(key=lambda row: str(row["key"]))
+        return records
 
     def write(self, key: str, data: Any) -> Path:
         """写 `key`（原子写 + 自动打信封 `schema` / `updated_at`）。"""
@@ -223,6 +288,33 @@ class ToolStateStore:
 
     # ---- 内部 ----
 
+    def _read_record_file(
+        self, path: Path, *, include_data: bool = True
+    ) -> dict[str, Any]:
+        raw = path.read_bytes()
+        try:
+            envelope = self._decode(raw)
+        except Exception as exc:                                    # noqa: BLE001
+            raise StateStoreError(f"状态文件无法解析：{path}（{exc}）") from exc
+        if not isinstance(envelope, dict) or "data" not in envelope:
+            raise StateStoreError(f"状态文件缺信封（应含 `data`）：{path}")
+        schema = envelope.get("schema")
+        updated_at = envelope.get("updated_at")
+        if not isinstance(schema, str) or not schema:
+            raise StateStoreError(f"状态文件缺信封 schema：{path}")
+        if isinstance(updated_at, bool) or not isinstance(
+                updated_at, (int, float)):
+            raise StateStoreError(f"状态文件信封 updated_at 非法：{path}")
+        record: dict[str, Any] = {
+            "schema": schema,
+            "updated_at": float(updated_at),
+            "size_bytes": len(raw),
+            "revision": hashlib.sha256(raw).hexdigest(),
+        }
+        if include_data:
+            record["data"] = envelope.get("data")
+        return record
+
     def _lock_for(self, name: str) -> threading.Lock:
         with self._locks_guard:
             lock = self._locks.get(name)
@@ -232,7 +324,7 @@ class ToolStateStore:
             return lock
 
 
-# ---- 会话绑定（`<sessions_dir>/<sid>.state/`）----
+# ---- 会话绑定（`<sessions_dir>/<sid>/.state/`）----
 #
 # 生命周期（fork 复制 / 跨工作区复制 / 删除清理）**不在这里**——由
 # `product/orch/session_store.py` 的旁路产物名册按**目录**整体搬运：
@@ -241,11 +333,14 @@ class ToolStateStore:
 # 已删除——同一能力只允许一条实现路径（单源原则闸门）。
 
 def session_state_dir(sessions_dir: str | os.PathLike[str], session_id: str) -> Path:
-    """会话状态目录 `<sessions_dir>/<session_id>.state`（**落点单源**）。
+    """会话内状态目录 `<sessions_dir>/<session_id>/.state`（**落点单源**）。
 
-    `session_id` 经 `safe_tool_key` 校验（会话 id 来自外部输入 ⇒ 防路径穿越）。
+    `session_id` 经 `safe_tool_key` 校验（会话 id 来自外部输入 ⇒ 防路径穿越）；
+    保留校验后的原始大小写，确保与 `<sessions_dir>/<sid>` 目录同名。
     """
-    return Path(sessions_dir) / f"{safe_tool_key(session_id)}{STATE_DIR_SUFFIX}"
+    raw = str(session_id or "").strip()
+    safe_tool_key(raw)
+    return Path(sessions_dir) / raw / STATE_DIR_NAME
 
 
 def session_tool_state(sessions_dir: str | os.PathLike[str], session_id: str, *,

@@ -183,7 +183,7 @@ def placeholder(media: dict) -> str:
     - 占位是文本，任何协议/模型均可安全进入上下文（官方行为同款：DeepSeek
       responses 对 input_image 官方替换为占位文本）
     - 保留路径与原因，提示模型与用户后续可切换多模态模型
-    - 2026-08-17（A3）：纯文本模型场景——占位明确提示**可用 file_read
+    - 2026-08-17（A3）：纯文本模型场景——占位明确提示**可用 read
       工具查看文件**（路径引用语义——模型自主读取）
     - 绝不抛异常——媒体处理失败永远以占位收尾，上下文永不损坏
     """
@@ -193,5 +193,5 @@ def placeholder(media: dict) -> str:
     path = media.get("media_path") or ""
     if path:
         return (f"[{name}（{path}）——当前模型/协议不支持{name}输入，"
-                f"可用 file_read 工具查看该文件]")
+                f"可用 read 工具查看该文件]")
     return f"[{name} 已省略——当前模型/协议不支持{name}输入]"

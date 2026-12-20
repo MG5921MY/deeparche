@@ -21,7 +21,7 @@ from deeparche.product.orch.actions.base import (
 from deeparche.product.orch.model_state import (
     apply_to_components, resolve_model_state, write_command_state)
 from deeparche.product.orch.actions.helpers import (
-    resolve_session_id,
+    emit_session_ref_error,
     _current_model_efforts,
     _replay_history,
 )
@@ -356,11 +356,14 @@ def cmd_resume(ctx: CommandContext, arg: str) -> CommandResult:
     if not sid:
         ctx.emit("用法：/sessions resume <main|subagent|all> <id>", L_ERR)
         return CommandResult.user_error("missing_value", "")
-    sid, error = resolve_session_id(
-        ctx, list(ctx.session_mgr.list_sessions()), sid,
-        action="恢复会话", allow_missing=True)
-    if error:
-        return CommandResult.user_error(error, "")
+    from deeparche.product.orch.session_service import SessionService
+    resolution = SessionService(
+        ctx.session_mgr, work_dir=getattr(ctx, "work_dir", "")).resolve(
+            sid, allow_missing=True)
+    if resolution.error:
+        emit_session_ref_error(ctx, resolution, action="恢复会话")
+        return CommandResult.user_error(resolution.error, "")
+    sid = resolution.session_id
     # RES-089：writable 恢复必须先 acquire（第二进程 session busy），
     # acquire 成功后才读取/修复 events/checkpoint（不复用 acquire 前缓存）。
     from deeparche.orch.session_lock import SessionBusy
@@ -550,7 +553,7 @@ def cmd_resume(ctx: CommandContext, arg: str) -> CommandResult:
         scope=_new_scope, session_id=sid, work_dir=ctx.work_dir,
         workspace_checkpoint=ctx.session.checkpoint,
         tools_config=(ctx.toml_config or {}).get("tools"),
-        writer_lease=lease)
+        writer_lease=lease, session_store=ctx.session_mgr)
     # 0.45.8：Session 只读投影从 Context 规格同步（不单边写）。
     _bind = getattr(ctx.session, "_bind_system_spec", None)
     if _bind is not None and context.spec is not None:

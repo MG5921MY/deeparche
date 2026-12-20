@@ -57,7 +57,7 @@ _HANDLE_FIRST = {
     "approval": ("list", "get", "decide"),
     "config": ("source", "get", "list", "sections", "keys", "set", "unset",
                "backups", "restore"),
-    "cost": ("summary", "full", "report"),
+    "cost": ("summary", "full", "report", "turns", "steps"),
     "input": ("attach", "drop", "storage", "cleanup"),
     "input_history": ("list", "record", "clear"),
     "attachment": ("attach", "get", "detach", "transfer_controller"),
@@ -154,9 +154,11 @@ class _FakeRuntime:
 
     # ---- queue ----
 
-    def queue_pending(self, attachment_id: str) -> list[dict]:
-        return [{"item_id": "q", "kind": "user_text", "text": "q",
-                 "source": "api", "tag": self.tag}]
+    def queue_page(self, attachment_id: str, *, limit: int = 50,
+                   cursor: str | None = None) -> dict:
+        return {"items": [{"item_id": "q", "kind": "user_text", "text": "q",
+                           "source": self.tag}],
+                "next_cursor": None, "has_more": False, "depth": 1}
 
     def queue_update(self, attachment_id: str, item_id: str, text: str) -> bool:
         return item_id == "q" and bool(text)
@@ -169,9 +171,18 @@ class _FakeRuntime:
 
     # ---- approval ----
 
-    def approvals(self, attachment_id: str) -> list[dict]:
-        return [{"request_id": f"req-{self.tag}", "kind": "tool",
-                 "tag": self.tag}]
+    def approvals(self, attachment_id: str, *, limit: int = 50,
+                  cursor: str | None = None) -> dict:
+        return {"items": [{"request_id": f"req-{self.tag}", "kind": "tool",
+                           "tag": self.tag}],
+                "next_cursor": None, "has_more": False}
+
+    def approval_get(self, attachment_id: str,
+                     request_id: str) -> dict | None:
+        if str(request_id) == f"req-{self.tag}":
+            return {"request_id": request_id, "kind": "tool",
+                    "tag": self.tag}
+        return None
 
     def decide_approval(self, attachment_id: str, request_id: str, word: str,
                         *, agent_id: str = "") -> dict:
@@ -228,8 +239,10 @@ class _FakeRuntime:
     def config_unset(self, key: str, *, target: str = "deeparche") -> dict:
         return {"key": key, "target": target, "tag": self.tag}
 
-    def config_backups(self, *, target: str = "deeparche") -> list[dict]:
-        return [{"name": f"bk-{self.tag}"}]
+    def config_backups(self, *, target: str = "deeparche",
+                       limit: int = 50, cursor: str | None = None) -> dict:
+        return {"items": [{"name": f"bk-{self.tag}"}],
+                "next_cursor": None, "has_more": False}
 
     def config_restore(self, name: str, *,
                        target: str = "deeparche") -> dict:
@@ -243,9 +256,22 @@ class _FakeRuntime:
     def cost_full(self, *, context_window=None) -> str:
         return f"full-{self.tag}"
 
-    def cost_report(self):
-        return SimpleNamespace(
-            to_dict=lambda: {"tag": self.tag})
+    def cost_report(self, *, include_turn_rows=False, verify=False):
+        from deeparche.product.harness import CostReportInfo
+        return CostReportInfo(session_id=self.session_id)
+
+    def cost_turns(self, limit=50, before_turn_id=None, owner="main"):
+        from deeparche.product.harness import CostTurnsPage
+        return CostTurnsPage(
+            session_id=self.session_id, owner=owner,
+            turns=(), has_more=False)
+
+    def cost_steps(self, limit=50, turn_id=None, before_step_id=None,
+                   owner="main", event_id=None, step_id=None):
+        from deeparche.product.harness import CostStepsPage
+        return CostStepsPage(
+            session_id=self.session_id, owner=owner,
+            source=("hot_context" if event_id is not None else "history"))
 
     # ---- turn 辅助 ----
 
@@ -416,12 +442,12 @@ def test_two_sessions_route_by_handle():
         assert len(factory.runtimes) == 2
         assert factory.runtimes[0] is not factory.runtimes[1]
 
-        assert service.queue.list(a)[0]["tag"] == ta
+        assert service.queue.list(a).items[0].source == ta
         assert service.queue.update(a, "q", "x") is True
         assert service.queue.remove(a, "q") is True
         assert service.queue.clear(a) == 1
 
-        assert service.approval.list(a)[0]["tag"] == ta
+        assert service.approval.list(a).items[0]["tag"] == ta
         assert service.approval.get(a, f"req-{ta}")["tag"] == ta
         assert service.approval.decide(a, f"req-{ta}", "approve")["tag"] == ta
 
@@ -432,12 +458,15 @@ def test_two_sessions_route_by_handle():
         assert service.config.keys(a) == (f"key-{ta}",)
         assert service.config.set(a, "k", "v")["tag"] == ta
         assert service.config.unset(a, "k")["tag"] == ta
-        assert service.config.backups(a)[0]["name"] == f"bk-{ta}"
+        assert service.config.backups(a).items[0]["name"] == f"bk-{ta}"
+        assert service.config.backups(b).items[0]["name"] == f"bk-{tb}"
         assert service.config.restore(a, "bk")["tag"] == ta
 
         assert service.cost.summary(a) == f"cost-{ta}"
         assert service.cost.full(a) == f"full-{ta}"
-        assert service.cost.report(a)["tag"] == ta
+        assert service.cost.report(a).session_id == ta
+        assert service.cost.turns(a).session_id == ta
+        assert service.cost.steps(a).session_id == ta
 
         batch = service.event.since(a, 0)
         assert batch.events[0].kind == f"tag-{ta}"
@@ -466,8 +495,8 @@ def test_two_sessions_route_by_handle():
         service.attachment.detach(a, observer.attachment_id)
 
         # 同一批 API 在 b 上必须命中 b 的 runtime。
-        assert service.queue.list(b)[0]["tag"] == tb
-        assert service.approval.list(b)[0]["tag"] == tb
+        assert service.queue.list(b).items[0].source == tb
+        assert service.approval.list(b).items[0]["tag"] == tb
         assert service.config.get(b, "k")["tag"] == tb
         assert service.cost.summary(b) == f"cost-{tb}"
         assert service.event.since(b, 0).events[0].kind == f"tag-{tb}"
@@ -518,7 +547,7 @@ def test_writer_lease_scope_and_multi_instance_gap():
 
         first.session.close(handle1)
         # 另一 Host 的 lease 不受影响，其 handle 仍可调用。
-        assert second.queue.list(handle2)[0]["tag"] == sid
+        assert second.queue.list(handle2).items[0].source == sid
         second.session.close(handle2)
 
     print("✅ writer lease 同 Host 单持有；跨 Host 多实例缺口已登记")

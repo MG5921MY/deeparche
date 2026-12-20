@@ -13,7 +13,7 @@ paths = ["tools/plan_writer/tool.toml"]
 # 写/执行工具黑名单（精确表达"计划阶段不碰工作区"）。
 # 注意：工具名必须与实际注册名一致（todo 工具的注册名是 "todo"）。
 [tools.policy]
-exclude_tools = ["file_write", "file_edit", "shell_execute", "shell_manual", "todo"]
+exclude_tools = ["write", "edit", "shell_execute", "shell_manual", "todo"]
 # 0.50.0 Phase 3：计划阶段不物化 MCP 运行时包（不连接外部服务器）。
 exclude_packages = ["builtin:mcp"]
 

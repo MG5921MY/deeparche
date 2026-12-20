@@ -1,8 +1,8 @@
 """plan_writer——plan 智能体专用计划工具（2026-08-25——路径受限）。
 
 设计（用户定稿——智能体管控范畴内的专用写通道）：
-- **唯一写通道**：plan 智能体的 [agent.tools] deny 黑名单挡掉 file_write/
-  file_edit/shell 等全部工作区写工具——本工具是计划文件的唯一写入途径
+- **唯一写通道**：plan 智能体的 [agent.tools] deny 黑名单挡掉 write/
+  edit/shell 等全部工作区写工具——本工具是计划文件的唯一写入途径
 - **路径硬约束**：所有读写锁定在 {cwd}/.deeparche/plans/ 下——realpath
   前缀校验（防 ../ 与符号链接逃逸）——工作区其他文件不可触碰
 - **scope=agent:plan**：经智能体级能力加载（agent.toml tools 声明）——

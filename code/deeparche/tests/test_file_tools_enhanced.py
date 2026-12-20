@@ -36,7 +36,7 @@ def _reg(work_dir, **cfg) -> ToolRegistry:
 
 def _grep(reg, **args) -> str:
     try:
-        out = reg.execute("file_grep", args)
+        out = reg.execute("grep", args)
     except ToolError as exc:
         raise AssertionError(f"unexpected ToolError: {exc}") from exc
     return out if isinstance(out, str) else out.get("text", "")
@@ -156,10 +156,10 @@ def test_read_line_numbers_default_on():
     with tempfile.TemporaryDirectory() as t:
         (Path(t) / "a.txt").write_text("alpha\nbeta\n", encoding="utf-8")
         reg = _reg(t)
-        on = reg.execute("file_read", {"path": "a.txt"})
+        on = reg.execute("read", {"path": "a.txt"})
         assert "     1\talpha" in on, on
         assert "     2\tbeta" in on, on
-        off = reg.execute("file_read", {"path": "a.txt", "line_numbers": False})
+        off = reg.execute("read", {"path": "a.txt", "line_numbers": False})
         assert off.startswith("alpha"), off
         print("✅ read：行号默认开 + 可显式关")
 
@@ -171,11 +171,11 @@ def test_edit_near_miss_hint_and_receipt():
         original = "def foo():\n    return 1\n"
         p.write_text(original, encoding="utf-8")
         reg = _reg(t)
-        miss = reg.execute("file_edit", {"path": "a.py", "old_string": "def fooo()",
+        miss = reg.execute("edit", {"path": "a.py", "old_string": "def fooo()",
                                          "new_string": "def bar():"})
         assert "最接近" in miss, miss
         assert p.read_text(encoding="utf-8") == original, "近错提示**不得**自动应用改动"
-        ok = reg.execute("file_edit", {"path": "a.py", "old_string": "return 1",
+        ok = reg.execute("edit", {"path": "a.py", "old_string": "return 1",
                                        "new_string": "return 2"})
         assert "Replaced" in ok and "     2\t" in ok, ok
         print("✅ edit：近错提示仅提示 + 成功回执摘要")
@@ -186,7 +186,7 @@ def test_edit_multi_match_reports_lines():
     with tempfile.TemporaryDirectory() as t:
         (Path(t) / "a.txt").write_text("dup\ndup\n", encoding="utf-8")
         reg = _reg(t)
-        out = reg.execute("file_edit", {"path": "a.txt", "old_string": "dup",
+        out = reg.execute("edit", {"path": "a.txt", "old_string": "dup",
                                         "new_string": "DUP"})
         assert "found 2 times" in out and "1" in out and "2" in out, out
         print("✅ edit：多匹配回现行号")
@@ -197,14 +197,14 @@ def test_grep_case_default_exact_and_smart():
     with tempfile.TemporaryDirectory() as t:
         (Path(t) / "a.txt").write_text("Needle\n", encoding="utf-8")
         reg = _reg(t)
-        default = reg.execute("file_grep", {"path": ".", "pattern": "needle"})
+        default = reg.execute("grep", {"path": ".", "pattern": "needle"})
         assert "No matches found" in default, default          # 默认敏感（对齐 rg）
         assert "大小写=精确" in default, default
-        smart = reg.execute("file_grep", {"path": ".", "pattern": "needle",
+        smart = reg.execute("grep", {"path": ".", "pattern": "needle",
                                           "case": "smart"})
         assert "a.txt:1:" in smart, smart                      # 全小写 pattern ⇒ 忽略大小写
         assert "大小写=智能(忽略大小写)" in smart, smart
-        sensitive = reg.execute("file_grep", {"path": ".", "pattern": "Needle",
+        sensitive = reg.execute("grep", {"path": ".", "pattern": "Needle",
                                              "case": "smart"})
         assert "大小写=智能(按敏感)" in sensitive, sensitive    # 含大写 ⇒ 按敏感
         print("✅ grep：默认敏感（对齐 rg）+ smart 显式开启 + 元信息回显")
@@ -218,15 +218,15 @@ def test_grep_status_line_reports_filter_and_cap():
     with tempfile.TemporaryDirectory() as t:
         (Path(t) / "a.txt").write_text("x\n", encoding="utf-8")
         reg = _reg(t)
-        st = reg.execute("file_grep", {"path": ".", "pattern": "x"})
+        st = reg.execute("grep", {"path": ".", "pattern": "x"})
         assert default_frag in st, st
         assert "上限=1000" in st and "命中=1" in st, st
         assert "过滤=默认(ignore+SKIP_DIRS)" not in st, st
-        bypass = reg.execute("file_grep", {"path": ".", "pattern": "x",
+        bypass = reg.execute("grep", {"path": ".", "pattern": "x",
                                            "no_ignore": True})
         assert no_ignore_frag in bypass, bypass
         assert "可能显著增加" not in bypass, bypass
-        empty = reg.execute("file_grep", {"path": ".", "pattern": "absent"})
+        empty = reg.execute("grep", {"path": ".", "pattern": "absent"})
         assert "No matches found" in empty and default_frag in empty, empty
         print("✅ grep：元信息行（过滤/上限/命中；空结果同口径）")
 
@@ -237,20 +237,20 @@ def test_grep_column_and_summary_modes():
         (Path(t) / "a.txt").write_text("xx hit yy\n", encoding="utf-8")
         (Path(t) / "b.txt").write_text("hit\nhit\n", encoding="utf-8")
         reg = _reg(t)
-        hit = reg.execute("file_grep", {"path": ".", "pattern": "hit"})
+        hit = reg.execute("grep", {"path": ".", "pattern": "hit"})
         assert "a.txt:1:4:xx hit yy" in hit, hit            # 列号 = 起始位置 + 1
-        files = reg.execute("file_grep", {"path": ".", "pattern": "hit",
+        files = reg.execute("grep", {"path": ".", "pattern": "hit",
                                           "files_only": True})
         default_frag = ("过滤=默认｜ignore/hidden/skip_dirs/skip_files 生效｜"
                         "结果可能不完整｜关闭过滤可能显著增加结果｜可 retry no_ignore=true")
         assert "只列文件" in files and "a.txt" in files and "b.txt" in files, files
         assert "大小写=精确" in files and default_frag in files, files
         assert "命中=" in files and "上限=" in files and "offset=0" in files, files
-        counts = reg.execute("file_grep", {"path": ".", "pattern": "hit",
+        counts = reg.execute("grep", {"path": ".", "pattern": "hit",
                                            "count_only": True})
         assert "b.txt:2" in counts and "只报计数" in counts, counts
         assert "大小写=精确" in counts and default_frag in counts, counts
-        bypass = reg.execute("file_grep", {"path": ".", "pattern": "HIT",
+        bypass = reg.execute("grep", {"path": ".", "pattern": "HIT",
                                            "files_only": True, "no_ignore": True,
                                            "case": "smart"})
         assert ("过滤=no_ignore｜ignore/hidden 已绕过｜"
@@ -260,16 +260,16 @@ def test_grep_column_and_summary_modes():
 
 
 def test_descriptions_match_filter_semantics():
-    """描述契约：no_ignore 说明 hidden/skip_dirs；file_read 目录指向 file_glob。"""
+    """描述契约：no_ignore 说明 hidden/skip_dirs；read 目录指向 glob。"""
     with tempfile.TemporaryDirectory() as t:
         reg = _reg(t)
-        read_desc = reg.get("file_read").description
+        read_desc = reg.get("read").description
         assert "不应用 .gitignore/skip_dirs/hidden" in read_desc, read_desc
-        assert "file_glob" in read_desc, read_desc
-        for name in ("file_grep", "file_glob"):
+        assert "glob" in read_desc, read_desc
+        for name in ("grep", "glob"):
             desc = reg.get(name).parameters["properties"]["no_ignore"]["description"]
             assert "不跳过隐藏项" in desc and "skip_dirs" in desc, (name, desc)
-        print("✅ 描述：no_ignore hidden/skip_dirs + file_read 目录语义")
+        print("✅ 描述：no_ignore hidden/skip_dirs + read 目录语义")
 
 
 def test_glob_no_ignore():
@@ -281,10 +281,10 @@ def test_glob_no_ignore():
         (ws / "skipme" / "x.py").write_text("", encoding="utf-8")
         (ws / "ok.py").write_text("", encoding="utf-8")
         reg = _reg(ws)
-        default = reg.execute("file_glob", {"pattern": "**/*.py"})
+        default = reg.execute("glob", {"pattern": "**/*.py"})
         assert "ok.py" in default and "skipme" not in default, default
         assert "过滤=默认｜" in default, default
-        forced = reg.execute("file_glob", {"pattern": "**/*.py", "no_ignore": True})
+        forced = reg.execute("glob", {"pattern": "**/*.py", "no_ignore": True})
         assert "skipme/x.py" in forced.replace("\\", "/"), forced
         assert ("过滤=no_ignore｜ignore/hidden 已绕过｜"
                 "skip_dirs/skip_files 仍生效") in forced, forced
@@ -301,10 +301,10 @@ def test_hidden_skipped_by_default():
         (ws / ".dotfile.txt").write_text("needle\n", encoding="utf-8")
         (ws / "open.py").write_text("needle\n", encoding="utf-8")
         reg = _reg(ws)
-        out = reg.execute("file_grep", {"path": ".", "pattern": "needle"})
+        out = reg.execute("grep", {"path": ".", "pattern": "needle"})
         assert "open.py" in out, out
         assert ".hidden" not in out and ".dotfile" not in out, out
-        forced = reg.execute("file_grep", {"path": ".", "pattern": "needle",
+        forced = reg.execute("grep", {"path": ".", "pattern": "needle",
                                           "no_ignore": True})
         assert ".hidden/h.py" in forced.replace("\\", "/"), forced
         assert ".dotfile.txt" in forced, forced
@@ -323,7 +323,7 @@ def test_walk_loop_guard():
             print("⏭  环防护：本机无权限创建符号链接——跳过（实现已就绪）")
             return
         reg = _reg(ws)
-        out = reg.execute("file_grep", {"path": ".", "pattern": "needle"})
+        out = reg.execute("grep", {"path": ".", "pattern": "needle"})
         assert "a.txt" in out, out
         print("✅ 环防护：符号链接成环未致死循环")
 

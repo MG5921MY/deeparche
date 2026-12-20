@@ -243,9 +243,9 @@ def test_normal_result_shape_unchanged():
     from deeparche.orch.log import SessionLog
 
     log = SessionLog()
-    log.append_tool_result("t1", "file_read", "内容")
+    log.append_tool_result("t1", "fake_read", "内容")
     assert log.to_list()[-1] == {"role": "tool", "tool_call_id": "t1",
-                                 "name": "file_read", "content": "内容"}
+                                 "name": "fake_read", "content": "内容"}
     print("✅ 正常结果落库形状不变（无 error_code 键）")
 
 

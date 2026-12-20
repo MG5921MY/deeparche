@@ -15,11 +15,11 @@ DeepArche 内置文件工具模块
 - 文件名查找：glob 模式匹配（内置——skip_dirs 只看工作区相对段）
 
 核心组件：
-- file_read：读取文件/目录内容
-- file_write：写入文件
-- file_edit：编辑文件
-- file_grep：内容搜索
-- file_glob：文件名查找
+- read：读取文件/目录内容
+- write：写入文件
+- edit：编辑文件
+- grep：内容搜索
+- glob：文件名查找
 
 安全性（参考 legacy workspace.py + opencode external-directory——
 2026-08-19 注释修正：路径管控已上移安全策略层——工具内不再拒绝——
@@ -379,7 +379,7 @@ def _near_miss_hint(path: str, content: str, old_string: str, label: str) -> str
         return (f"{head}\n最接近的是第 {best_i + 1} 行（相似度 {best_ratio:.2f}）：\n"
                 f"{best_i + 1:>6}\t{got}\n"
                 "提示：请用**文件中的实际文本**作为 old_string（注意空白/换行差异）")
-    return head + "；未找到相近内容——建议先 file_read 确认原文再改"
+    return head + "；未找到相近内容——建议先 read 确认原文再改"
 
 
 def list_tree(work_dir: str, path: str = ".", *, depth: int = 1,
@@ -543,21 +543,21 @@ def register_file_tools(
     skip_hidden = cfg.get("skip_files_mode") != "replace"
 
     @registry.register(
-        name="file_read",
+        name="read",
         description=(
             "读取文件或目录。文件：支持 offset/limit 分页（默认 500 行；"
             "limit<=0 = 全部行），每行带**行号前缀**（line_numbers 默认 true；"
-            "行号仅供定位，**不要**写进 file_edit 的 old_string）；"
+            "行号仅供定位，**不要**写进 edit 的 old_string）；"
             "页脚给出总行数、续读 offset 与编码/换行/大小事实。"
             "文本按**原文件编码**解码（UTF-8 家族；其它编码需在 [tools.file] "
             "text_encodings 声明），二进制文件**可见拒绝**。"
             "目录：返回当前层真实条目（子目录带 / 后缀）；"
             "这是用户显式列举，不应用 .gitignore/skip_dirs/hidden/skip_files 过滤；"
-            "需要按 ignore 语义递归查找文件名时用 file_glob。"
+            "需要按 ignore 语义递归查找文件名时用 glob。"
             "媒体文件（图片/音频/视频，如 .png/.jpg/.jpeg/.gif/.webp/.bmp/.mp3/.wav/.flac/"
             ".m4a/.ogg/.mp4/.mov/.avi/.wmv）自动编码进上下文供模型直接分析——"
             "用户给出媒体路径时直接调用本工具读取即可，无需 shell/浏览器等间接方式。"
-            "大文件查找内容用 file_grep。"
+            "大文件查找内容用 grep。"
         ),
         parameters={
             "type": "object",
@@ -567,7 +567,7 @@ def register_file_tools(
                 "limit": {"type": "integer", "description": "读取行数（默认 500；<=0 = 全部行）"},
                 "line_numbers": {"type": "boolean",
                                  "description": "是否给每行加行号前缀（默认 true）；"
-                                                "行号仅供**定位/引用**，不要写进 file_edit 的 old_string"},
+                                                "行号仅供**定位/引用**，不要写进 edit 的 old_string"},
             },
             "required": ["path"],
         },
@@ -711,7 +711,7 @@ def register_file_tools(
             raise ToolError(f"Error reading {path}: {exc}") from exc
 
     @registry.register(
-        name="file_write",
+        name="write",
         description=(
             "写入文件（覆盖已有内容）。覆盖时**保持原文件的编码与换行风格**"
             "（原文件编码无法识别 ⇒ 拒绝覆盖，不损坏原文）；新建文件为 UTF-8 + LF。"
@@ -767,7 +767,7 @@ def register_file_tools(
             raise ToolError(f"Error writing {path}: {exc}") from exc
 
     @registry.register(
-        name="file_edit",
+        name="edit",
         description=(
             "编辑文件。用 new_string 替换 old_string（精确匹配，且必须唯一）；"
             "匹配按 LF 语义（CRLF 文件同样可用），写回**保持原文件的编码与换行风格**。"
@@ -851,14 +851,14 @@ def register_file_tools(
             raise ToolError(f"Error editing {path}: {exc}") from exc
 
     @registry.register(
-        name="file_grep",
+        name="grep",
         description=(
             "内容搜索（内置正则，任何环境可用）。递归搜索目录内文件，"
             "支持 include/exclude 过滤（如 *.py、*.{ts,tsx}）。"
             "命中行格式 文件:行号:内容，上下文行格式 文件-行号-内容，块间以 -- 分隔；"
             "结果按路径与行号**稳定排序**。multiline=true 跨行匹配（如整块标签/结构）；"
             "literal=true 按字面量搜索（免手工转义）。"
-            "需要看命中附近代码时直接用 before/after/context，**不要**再逐文件 file_read。"
+            "需要看命中附近代码时直接用 before/after/context，**不要**再逐文件 read。"
             "大小写**默认敏感**（对齐 rg）；需要智能匹配时传 case=\"smart\""
             "（pattern 全小写⇒忽略大小写，含大写⇒按敏感）——"
             "每次结果末尾会回显**实际生效**的搜索状态。"
@@ -1162,12 +1162,12 @@ def register_file_tools(
         output = "\n".join(out_lines) + cont
         output += notes + status_line
         # 状态行在末尾：head_tail 保留尾部，避免大结果/低预算时反馈被截掉
-        return store_preview(output, "file_grep", dump_dir,
+        return store_preview(output, "grep", dump_dir,
                              lim.result_budget, work_dir,
                              preview_mode="head_tail")
 
     @registry.register(
-        name="file_glob",
+        name="glob",
         description=(
             "文件名模式匹配（内置 glob）。支持 **/*.py、src/**/*.ts、*.{ts,tsx} "
             "等模式（{a,b} 花括号展开；不支持逗号分隔多模式——逗号是合法"
@@ -1328,6 +1328,6 @@ def register_file_tools(
         # DEC-000135：所有非空结果末尾统一一行过滤状态（不再只给空结果提示）。
         output += f"\n[{_filter_status(no_ignore)}]"
         # 状态行在末尾：head_tail 保留尾部，避免大结果/低预算时反馈被截掉
-        return store_preview(output, "file_glob", dump_dir,
+        return store_preview(output, "glob", dump_dir,
                              lim.result_budget, work_dir,
                              preview_mode="head_tail")

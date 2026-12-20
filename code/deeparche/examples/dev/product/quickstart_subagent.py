@@ -1,11 +1,11 @@
 """
 Quickstart：子代理编排（orch/subagent——调度器 + 审批通道 + 管理工具集）。
 
-覆盖（0.3.1 语义——子代理 = 主智能体启用的另一个完整智能体实例）：
+覆盖（当前公共面——子代理 = 主智能体启用的另一个完整智能体实例）：
 1. 装配自动实例化（assemble_session——[agents] 配置/预设自动注册）
 2. 同步子代理（run_subagent——"工具即子代理"：独立上下文执行）
 3. 审批通道（confirm_handler 回调——恒上浮语义：None = pending 上浮用户
-   （父 tick 弹窗——同步执行同样生效——2026-08-19 定稿））
+   （父 tick 弹窗——同步执行同样生效））
 4. 后台子代理（run_subagent_background——完成结果经 background_runner
    drain_results 取回；子会话独立记账，父 report 可按 subagent:<id>
    owner 聚合）
@@ -16,7 +16,7 @@ Quickstart：子代理编排（orch/subagent——调度器 + 审批通道 + 管
 运行：python code/deeparche/examples/dev/product/quickstart_subagent.py
 （需本地级 ./.deeparche/deeparche.toml 或用户级 ~/.deeparche/deeparche.toml
 + 实际 provider API Key；无 provider/无实际 key 时明确提示并退出，不启动。
-`result.subagent_mgr` 为 `AssemblyResult` 字段，P3 后仍由主装配注入。）
+`result.subagent_mgr` 为 `AssemblyResult` 字段，由主装配注入。）
 """
 
 import os
@@ -89,7 +89,7 @@ def assemble() -> tuple[AssemblyConfig, object]:
         register_tools=lambda reg: None,
         subagent_tool_register=lambda reg, mgr: register_subagent_tool(reg, mgr),
         wait_policy="detach",
-        # 0.3.1（模型选择能力/独立记账——装配传入）
+        # 模型选择能力/独立记账——装配传入
         providers=providers,
         cost_presets=cost_presets,
     )
@@ -106,19 +106,21 @@ def assemble() -> tuple[AssemblyConfig, object]:
 # 2. 同步子代理 + 审批通道（confirm_handler）
 # ============================================================
 
-def sync_subagent_demo(result) -> None:
+def sync_subagent_demo(result) -> str | None:
     """同步子代理：run_subagent 直接执行（spawn+wait 合一）。
 
     confirm_handler：子代理内部工具调用的审批决策回调（任意线程安全）——
-    返回 "approve" 放行 / 其他拒绝。None = pending 上浮用户（2026-08-19
-    定稿——审批恒上浮——父主线程 tick 弹窗——同步执行同样生效——
-    超时兜底拒绝——可恢复）。
+    返回 "approve" 放行 / 其他拒绝。None = pending 上浮用户（审批恒上浮——
+    父主线程 tick 弹窗——同步执行同样生效——超时兜底拒绝——可恢复）。
+
+    返回本次子代理的公开 `session_id`（SubAgentResult 字段；无持久化/
+    被拒绝时为 None）——供管理工具示例查询会话，不访问私有方法。
     """
     print("\n=== 同步子代理（run_subagent + 审批回调）===")
     mgr = result.subagent_mgr
     if mgr is None:
         print("  [跳过] 未配置子代理（[agents] 节）")
-        return
+        return None
 
     def confirm_handler(ev) -> str:
         # 子代理内部确认请求（如工作区外路径）——生产：展示层弹窗
@@ -126,13 +128,18 @@ def sync_subagent_demo(result) -> None:
         return "approve"
 
     sub = mgr.run_subagent(
-        "列出当前目录的文件名（用 file_glob **/* 或 shell）",
+        "列出当前目录的文件名（用 glob **/* 或 shell）",
         subagent_type="research" if "research" in result.subagent_configs else None,
         confirm_handler=confirm_handler,
     )
     print(f"  状态: {sub.status} | 深度: {sub.depth}")
     if sub.output:
         print(f"  输出摘要: {sub.output[:200]}")
+    if sub.session_id:
+        print(f"  会话 id: {sub.session_id}（公开 session 属性——管理/续接入口）")
+    else:
+        print("  会话 id: 无（本次未持久化或被拒绝）")
+    return sub.session_id
 
 
 # ============================================================
@@ -174,11 +181,15 @@ def background_subagent_demo(result) -> None:
 # 4. 管理工具集（subagent_wait/status/cancel/session/list/cancel_all）
 # ============================================================
 
-def management_tools_demo(result) -> None:
-    """管理工具集（0.3.1——用户语义 a-f 全覆盖——装配注入模型可见）：
+def management_tools_demo(result, session_id: str | None = None) -> None:
+    """管理工具集（用户语义 a-f 全覆盖——装配注入模型可见）：
     subagent_wait/status/cancel（生命周期）+ subagent_session（会话记录
     完整/检索）+ subagent_list（列表+配额）+ subagent_cancel_all（批量）。
-    本示例展示程序化等价物（list/session——只读）。"""
+    本示例展示程序化等价物（list/session——只读）。
+
+    `session_id` 来自子代理结果的公开 session 属性（SubAgentResult）。
+    无 id 时明确跳过会话查询，不访问私有方法、不伪造 id。
+    """
     print("\n=== 管理工具集（list/session——只读）===")
     mgr = result.subagent_mgr
     if mgr is None:
@@ -186,10 +197,11 @@ def management_tools_demo(result) -> None:
     # 持久子代理列表（可续接概览——含配额头）
     listing = mgr.list_subagents("persistent")
     print(f"  list_subagents: {listing.replace(chr(10), ' | ')[:200]}")
-    # 最近持久会话记录查询（若有）
-    for sid in mgr._list_persistent_subagents()[:1]:
-        info = mgr.session_info(sid[0])
-        print(f"  session_info({sid[0]}): {info[:120]}")
+    if not session_id:
+        print("  [跳过] 无会话可展示（本次子代理未返回 session_id）")
+        return
+    info = mgr.session_info(session_id)
+    print(f"  session_info({session_id}): {info[:120]}")
 
 
 # ============================================================
@@ -200,9 +212,9 @@ if __name__ == "__main__":
     print("=== 1. 装配（子代理管理器自动实例化）===")
     cfg, result = assemble()
 
-    sync_subagent_demo(result)
+    session_id = sync_subagent_demo(result)
     background_subagent_demo(result)
-    management_tools_demo(result)
+    management_tools_demo(result, session_id=session_id)
 
     print("\n完成——子代理：完整智能体实例（独立上下文 + 配置链 + 独立记账；"
           "父 cost_report 按 subagent:<id> owner 聚合）/"

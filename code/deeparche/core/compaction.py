@@ -46,7 +46,10 @@ import copy
 import dataclasses
 import hashlib
 import json
+import time
+import uuid
 import warnings
+from datetime import datetime, timezone
 from typing import Any, Iterable
 
 from deeparche.core.inject_texts import inject_text
@@ -181,6 +184,82 @@ COMPACTION_SOURCES = frozenset({"model", "unknown"})
 def normalize_compaction_source(value: Any) -> str:
     """来源归一（`model` / `unknown`）——生成、事件、展示共用单源。"""
     return "model" if str(value or "") == "model" else "unknown"
+
+
+# ============================================================
+# 实际压缩尝试（actual attempt）事实（PLAN-000454 T2）
+# ============================================================
+#
+# 语义（CONTRACT.md 「自动压缩 actual attempt 生命周期」）：
+# - check 脉冲（loop 的 StreamEvent(type="compaction")）不是 actual attempt；
+# - 只有 policy 完成 hard/force/经济性/结构性判定、**真正进入摘要**时才发
+#   start，并由 Loop 在 apply_compaction（sys_compaction durable + evict +
+#   projection）全部结束后 finalize end；
+# - 未触发/soft/结构性跳过 ⇒ 无 start、无 end；
+# - policy 不得提前发 success end；status/stage/context_changed 由 Loop 的
+#   真实事务结果决定。
+
+#: start 事实的状态（end 之前恒为 running；不是 durable 事件）。
+COMPACTION_ATTEMPT_STATUS_RUNNING = "running"
+#: Loop finalize 可产出的 end 状态。`interrupted` 只属于读取/恢复投影
+#: （起点无 end ⇒ T6 显示 interrupted/unknown），不是 T2 的 live 结果。
+COMPACTION_ATTEMPT_LIVE_END_STATUSES = ("succeeded", "failed", "cancelled")
+#: 失败阶段（CONTRACT §4）：summary 由 policy 判定；apply/persist/projection
+#: 由 ContextManager.apply_compaction 的真实事务阶段打标，由 Loop 读取。
+COMPACTION_STAGE_SUMMARY = "summary"
+COMPACTION_STAGE_APPLY = "apply"
+COMPACTION_STAGE_PERSIST = "persist"
+COMPACTION_STAGE_PROJECTION = "projection"
+COMPACTION_ATTEMPT_STAGES = (
+    COMPACTION_STAGE_SUMMARY, COMPACTION_STAGE_APPLY,
+    COMPACTION_STAGE_PERSIST, COMPACTION_STAGE_PROJECTION,
+)
+
+
+def _utc_now_iso() -> str:
+    """当前 UTC 时刻（ISO8601，显式 Z）——与 orch.messages 同一展示格式。
+
+    core 不 import orch（分层纯净）；该 3 行格式器只服务 attempt 事实，
+    不参与任何 duration 计算（duration 只用 monotonic）。
+    """
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace(
+        "+00:00", "Z")
+
+
+@dataclasses.dataclass
+class CompactionAttempt:
+    """一次**实际摘要尝试**的 start 事实（operation 身份 + 摘要前后上下文）。
+
+    生命周期：policy 真正进入摘要前创建并同步观察（start）；摘要结果
+    （成功/失败码）写回本对象；Loop 在 apply/persist/projection 结束后
+    调用 `CompactionPolicy.finalize_compaction_attempt(...)` 产出 end。
+    该对象不是 durable 事件——持久化由产品层（T5 sys_internal）决定。
+    """
+
+    operation_id: str           # 会话内唯一；start/end 严格配对
+    started_at: str             # ISO8601 UTC（Z）
+    started_mono: float         # time.monotonic()——duration 唯一测量时钟
+    index: int                  # 本次尝试对应的压缩序号（成功后的 index）
+    max_tokens: int             # 压缩判定窗口
+    api_input: int | None       # 最近一次主调用真实 input（无实计 = None）
+    input_source: str           # live / seed / none（既有审计口径）
+    status: str = COMPACTION_ATTEMPT_STATUS_RUNNING
+    summary_error: str = ""     # 摘要阶段失败码（summary_timeout/summary_error）
+
+
+@dataclasses.dataclass(frozen=True)
+class CompactionAttemptResult:
+    """一次实际尝试的 end 事实（Loop 按真实 apply/persist/projection 结果给出）。"""
+
+    status: str                 # succeeded / failed / cancelled
+    stage: str                  # 成功为空；失败 ∈ COMPACTION_ATTEMPT_STAGES
+    error_code: str             # 稳定错误码（summary_timeout/apply_error/...）
+    context_changed: bool       # True ⇔ durable sys_compaction 已写入
+    summary_event_id: str | None  # 只引用 durable sys_compaction（不复制正文）
+    tail_count: int | None      # 成功时为逐字保留条数；未知省略
+    duration_ms: int            # start → end 的单调时钟实测（非估算）
+    finished_at: str            # ISO8601 UTC（Z）
+
 
 #: 压缩**结构性阻塞**的原因集（`_compact` 返回的第二元素——成功为空串）。
 #: **单源**：命令层文案表（`_COMPACT_SKIP_TEXT`）与它对齐（测试断言完整性），
@@ -1230,6 +1309,93 @@ class CompactionPolicy:
         # P1-4 2026-10-21：UsageLedger 唯一种子源（loop 注入——返回 Usage|None）
         self.usage_provider: Any = usage_provider
         self.last_compaction: dict[str, Any] = {}
+        #: 实际压缩尝试观察者（T2/PLAN-000454——产品 T5 映射 sys_internal 的
+        #: 接线点）。实现两个可选方法：
+        #: `on_compaction_start(attempt)` /
+        #: `on_compaction_end(attempt, result)`；None = 不观察（零行为变化）。
+        self.attempt_observer: Any = None
+        #: start 已发、等待 Loop finalize 的 actual attempt（None = 无未决尝试）。
+        #: 未触发/soft/结构性跳过保持 None——不存在伪 start。
+        self.pending_attempt: CompactionAttempt | None = None
+
+    def set_attempt_observer(self, observer: Any) -> None:
+        """注入/清除实际压缩尝试观察者（产品层接线；None = 关闭）。
+
+        观察者异常一律隔离（不影响压缩 fail-closed 结果，也不吞 end）。
+        """
+        self.attempt_observer = observer
+
+    def _notify_attempt(self, hook: str, *args: Any) -> None:
+        """调用观察者钩子——异常隔离（观察不是压缩本体的一部分）。"""
+        observer = self.attempt_observer
+        if observer is None:
+            return
+        fn = getattr(observer, hook, None)
+        if not callable(fn):
+            return
+        try:
+            fn(*args)
+        except Exception as exc:  # noqa: BLE001 —— 观察者失败不得改变压缩
+            warnings.warn(
+                f"[压缩] attempt observer {hook} 失败（已隔离——"
+                f"不影响压缩结果）: {type(exc).__name__}: {exc}",
+                RuntimeWarning)
+
+    def _begin_attempt(self) -> CompactionAttempt:
+        """创建 operation 身份并同步发 start（只在真正进入摘要前调用）。"""
+        attempt = CompactionAttempt(
+            operation_id=f"cmp-{uuid.uuid4().hex}",
+            started_at=_utc_now_iso(),
+            started_mono=time.monotonic(),
+            index=self._compaction_count + 1,
+            max_tokens=int(self.max_tokens),
+            api_input=(int(self.api_input)
+                       if self.api_input is not None else None),
+            input_source=str(self.input_source or "none"),
+        )
+        self.pending_attempt = attempt
+        self._notify_attempt("on_compaction_start", attempt)
+        return attempt
+
+    def finalize_compaction_attempt(
+        self, *, status: str, stage: str = "", error_code: str = "",
+        context_changed: bool = False,
+        summary_event_id: str | None = None,
+        tail_count: int | None = None,
+    ) -> None:
+        """Loop 专用：apply/persist/projection 全部结束后 finalize end（D1）。
+
+        status/stage/context_changed 必须来自 Loop 的真实事务结果；本方法
+        不推断成功、不补发 end（无未决 attempt = no-op）。`succeeded` 仅当
+        全链成功；summary/apply/persist/projection 失败必须传 `failed` 与
+        真实 stage，禁止提前 success。
+        """
+        attempt = self.pending_attempt
+        if attempt is None:
+            return
+        if status not in COMPACTION_ATTEMPT_LIVE_END_STATUSES:
+            raise ValueError(
+                f"未知 compaction attempt end status: {status!r}"
+                f"（合法：{COMPACTION_ATTEMPT_LIVE_END_STATUSES}）")
+        if stage and stage not in COMPACTION_ATTEMPT_STAGES:
+            raise ValueError(
+                f"未知 compaction attempt stage: {stage!r}"
+                f"（合法：{COMPACTION_ATTEMPT_STAGES}）")
+        if status == "succeeded" and stage:
+            raise ValueError("succeeded 不得携带失败 stage")
+        self.pending_attempt = None
+        elapsed = time.monotonic() - attempt.started_mono
+        result = CompactionAttemptResult(
+            status=status,
+            stage=stage,
+            error_code=error_code,
+            context_changed=bool(context_changed),
+            summary_event_id=summary_event_id,
+            tail_count=tail_count,
+            duration_ms=max(0, int(round(elapsed * 1000))),
+            finished_at=_utc_now_iso(),
+        )
+        self._notify_attempt("on_compaction_end", attempt, result)
 
     def update_summary_prompt(self, summary_prompt: str | None) -> None:
         """运行期更新摘要系统提示词（2026-08-19——6.3 待办落地——预设切换用）。
@@ -1331,7 +1497,8 @@ class CompactionPolicy:
             self._stuck = True
             return None
 
-        result, _reason = self._compact(turns, input_tokens >= force)
+        result, _reason = self._compact(turns, input_tokens >= force,
+                                        observe=True)
         if result is None:
             # 结构性放弃**可见**（2026-10-18）：实计已越 hard 却压不动
             # （`nothing_older` / `nothing_foldable` / `below_economy`）此前
@@ -1360,8 +1527,8 @@ class CompactionPolicy:
             return self.api_input
         return None
 
-    def _compact(self, turns: list[Turn],
-                 force: bool) -> tuple[list[Turn] | None, str]:
+    def _compact(self, turns: list[Turn], force: bool, *,
+                 observe: bool = False) -> tuple[list[Turn] | None, str]:
         """执行压缩：system + summary + PinnedUser + R + S。
 
         设计来源：Reasonix compact() 函数
@@ -1376,6 +1543,10 @@ class CompactionPolicy:
         Args:
             turns: 对话轮次列表
             force: 是否强制压缩（跳过经济性检查）
+            observe: 自动路径（maybe_compact）传 True——只有**真正进入摘要**
+                的实际尝试才创建 operation 身份并发 start；结构性跳过/经济性
+                跳过在任何 start 之前返回。手动 compact_now 不观察（source
+                另立，T2 范围外）。
 
         Returns:
             `(压缩后的轮次, 原因)`——轮次为 `None` 时原因说明**结构性**阻塞点
@@ -1426,6 +1597,17 @@ class CompactionPolicy:
         fold_tokens = sum(_fold_weight(t) for t in foldable)
         if not force and fold_tokens < self.economy_min_tokens:
             return None, "below_economy"
+
+        # T2（PLAN-000454）：结构性/经济性判定全部通过、真正进入摘要——
+        # 此刻才创建 operation 身份并发 start（无观察者 = 完全跳过）。
+        attempt = (self._begin_attempt()
+                   if observe and self.attempt_observer is not None else None)
+
+        def _fail_summary(code: str) -> tuple[list[Turn] | None, str]:
+            """摘要阶段失败：记录真实错误码（end 由 Loop finalize）。"""
+            if attempt is not None:
+                attempt.summary_error = code
+            return None, "summary_failed"
 
         # 尝试 LLM 摘要（**摘要本身就是模型响应**——2026-10-16 用户裁定）
         summary = None
@@ -1480,18 +1662,22 @@ class CompactionPolicy:
                     try:
                         summary = self.summarizer.summarize(
                             fold_dicts, **_summary_kwargs)
+                    except NoResponseTimeout:
+                        return _fail_summary("summary_timeout")
                     except Exception:                             # noqa: BLE001
-                        return None, "summary_failed"
+                        return _fail_summary("summary_error")
             else:
                 summary = self.summarizer.summarize(
                     fold_dicts, **_summary_kwargs)
+        except NoResponseTimeout:
+            return _fail_summary("summary_timeout")
         except Exception:                                             # noqa: BLE001
             # 摘要异常 = 本次压缩失败；不机械降级、不改上下文。
-            return None, "summary_failed"
+            return _fail_summary("summary_error")
 
         if not isinstance(summary, str) or not summary.strip():
             # None/空/非字符串都属于不可用输出；fail-closed。
-            return None, "summary_failed"
+            return _fail_summary("summary_error")
         # CMP-2A：摘要正文 = 纯文本（不包 XML、不加英文引导句）。
         summary = summary.strip()
 
@@ -1746,6 +1932,21 @@ class CompactionPolicy:
 
     def reset(self) -> None:
         """重置压缩状态。"""
+        self._soft_noticed = False
+        self._consecutive = 0
+        self._stuck = False
+        self.stuck_reason = ""
+
+    def reset_after_compaction(self) -> None:
+        """压缩成功后重置触发种子（PLAN-000466）。
+
+        压缩后的活动视图已换代：旧请求的 `api_input` 不得继续驱动下一次
+        自动判定。只清**触发/阈值临时状态**；保留 `last_compaction` /
+        `last_summary` / `_compaction_count`（展示、日志与序号连续性），它们
+        不是触发种子。下一次真实 API usage 会由 Loop 以 live 回写。
+        """
+        self.api_input = None
+        self.input_source = "none"
         self._soft_noticed = False
         self._consecutive = 0
         self._stuck = False

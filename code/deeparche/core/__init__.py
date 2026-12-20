@@ -37,7 +37,14 @@ from deeparche.core.call_lease import (
 from deeparche.core.tool_host import ToolHost, ToolHostResult
 from deeparche.core.command_grammar import CommandResult
 from deeparche.core.compaction import CompactionPolicy, LLMSummarizer, Summarizer
-from deeparche.core.context import ContextManager
+from deeparche.core.context import (
+    BackgroundOperationToken,
+    ContextManager,
+    SessionMutationBusy,
+    SessionMutationError,
+    SessionWriteFence,
+    SessionWriteFenced,
+)
 from deeparche.core.token_estimate import (
     estimate_media_tokens,
     estimate_tokens,
@@ -102,6 +109,8 @@ __all__ = [
     "ToolHost", "ToolHostResult",
     "APPROVED", "DENIED", "TIMEOUT", "CANCELLED", "APPROVAL_STATUSES",
     "ContextManager", "estimate_tokens", "estimate_turn_tokens", "estimate_media_tokens",
+    "SessionWriteFence", "BackgroundOperationToken", "SessionMutationError",
+    "SessionMutationBusy", "SessionWriteFenced",
     "ToolRegistry", "ToolDef", "infer_schema", "CommandDef", "CommandSpec",
     "CommandResult",
     "DEFAULT_RESULT_TRUNCATE_CHARS", "truncate_result", "TRUNCATE_SUFFIX",

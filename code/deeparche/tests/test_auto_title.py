@@ -212,6 +212,19 @@ def test_first_message_names_once():
                                        getattr(rt.model_calls, "_cost_lines", {}))
             assert _res[-1].payload.get("request_id") == _req[-1].payload.get("call_id")
             assert "usage" in _res[-1].payload
+            # PLAN-000455 T2：title sidecall 的 request/result 携带
+            # background 标记；主回合 sys_request 不标记。
+            assert _req[-1].payload.get("background_sidecall") is True, _req[-1].payload
+            assert _req[-1].payload.get("background_owner") == "model_calls.title", \
+                _req[-1].payload
+            assert _res[-1].payload.get("background_sidecall") is True, _res[-1].payload
+            assert _res[-1].payload.get("background_owner") == "model_calls.title", \
+                _res[-1].payload
+            _main_req = [e for e in _evs if e.kind == "sys_request"
+                         and e.payload.get("model") == "fake-model"]
+            assert _main_req, [e.kind for e in _evs]
+            assert all(e.payload.get("background_sidecall") is None
+                       for e in _main_req), [e.payload for e in _main_req]
             # 成本独立行（通道 C——不并入主会话成本串，结果事件是事实源）
             lines = rt.model_calls.cost_lines()
             assert lines["title"]["calls"] >= 1, lines

@@ -18,7 +18,8 @@ import sys
 code_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, code_dir)
 from deeparche.tests._config_fixture import write_config
-from deeparche.tests._test_bootstrap import setup_stdout  # 任务E单源
+from deeparche.tests._test_bootstrap import (  # 任务E单源
+    scoped_user_config, setup_stdout)
 
 import tempfile
 from pathlib import Path
@@ -1404,6 +1405,129 @@ def test_init_local_shadow_and_auth_boundary():
             else:
                 os.environ[key] = value
 
+def test_public_config_dir_helper_single_source():
+    """U5：公共 config-dir helper 复用 ConfigSource 单源；显式/缺失/非法可见。"""
+    from dataclasses import fields
+    import shutil
+
+    from deeparche.product import (
+        ConfigDirInfo,
+        resolve_config_dir,
+    )
+    from deeparche.product import channel_config_dir as pub_channel_config_dir
+    from deeparche.product.channels import (
+        ConfigDirInfo as ChannelsConfigDirInfo,
+        resolve_config_dir as channels_resolve_config_dir,
+    )
+    from deeparche.product.orch.config import (
+        channel_config_dir as internal_channel_config_dir,
+    )
+    from deeparche.product.process import config_env
+
+    assert ChannelsConfigDirInfo is ConfigDirInfo
+    assert channels_resolve_config_dir is resolve_config_dir
+    assert config_env.resolve_config_dir is resolve_config_dir
+    assert config_env.ConfigDirInfo is ConfigDirInfo
+    assert "resolve_config_source" not in config_env.__all__
+    assert not hasattr(config_env, "resolve_config_source")
+    assert [f.name for f in fields(ConfigDirInfo)] == [
+        "layer", "directory", "label"]
+
+    product_root = Path(__file__).resolve().parent.parent / "product"
+    for filename in ("launcher.py", "registry.py"):
+        src = (product_root / "channels" / filename).read_text(
+            encoding="utf-8")
+        assert "deeparche.product.orch.config" not in src, (
+            f"channels/{filename} 不得直接 import 内部 config 模块")
+
+    with scoped_user_config(prefix="cfg_pubdir_home_") as home:
+        root = Path(tempfile.mkdtemp(prefix="cfg_pubdir_"))
+        work = root / "proj"
+        work.mkdir(parents=True)
+        try:
+            before = sorted(str(p.relative_to(root))
+                            for p in root.rglob("*"))
+            none = resolve_config_dir(str(work))
+            src_none = resolve_config_source(str(work))
+            assert none == ConfigDirInfo(
+                src_none.layer, None, src_none.label), none
+            assert (none.layer, none.directory, none.label) == (
+                "none", None, "内置默认"), none
+            assert sorted(str(p.relative_to(root))
+                          for p in root.rglob("*")) == before, \
+                "resolve_config_dir 不得写盘/创建目录"
+
+            write_config(
+                work, "deeparche.toml",
+                '[providers.demo]\napi_key = "sk-super-secret"\n',
+                encoding="utf-8")
+            before = sorted(str(p.relative_to(root))
+                            for p in root.rglob("*"))
+            local = resolve_config_dir(str(work))
+            src_local = resolve_config_source(str(work))
+            assert local.layer == src_local.layer == "local", local
+            assert local.directory == str(src_local.dir), (
+                local, src_local)
+            assert local.label == src_local.label, local
+            assert "sk-super-secret" not in repr(local), \
+                "配置目录投影不得泄露配置内容/secret"
+            assert sorted(str(p.relative_to(root))
+                          for p in root.rglob("*")) == before, \
+                "resolve_config_dir 不得写盘"
+            assert pub_channel_config_dir(
+                "demo", work_dir=str(work), include_user=False,
+            ) == internal_channel_config_dir(
+                "demo", work_dir=str(work), include_user=False)
+
+            (work / ".deeparche" / "deeparche.toml").unlink()
+            write_config(home, "deeparche.toml",
+                         '[providers.demo]\napi_key = "sk-user-secret"\n',
+                         encoding="utf-8")
+            user = resolve_config_dir(str(work))
+            src_user = resolve_config_source(str(work))
+            assert user.layer == src_user.layer == "user", user
+            assert user.directory == str(src_user.dir), (user, src_user)
+            assert user.label == src_user.label, user
+            local_only = resolve_config_dir(
+                str(work), include_user=False)
+            assert (local_only.layer, local_only.directory) == (
+                "none", None), local_only
+
+            explicit = work / "显式 目录"
+            explicit.mkdir()
+            before = sorted(str(p.relative_to(root))
+                            for p in root.rglob("*"))
+            info = resolve_config_dir(
+                str(work), config_dir=str(explicit))
+            assert info.layer == "explicit" and info.label == "显式目录"
+            assert Path(info.directory) == explicit.absolute(), info
+            rel = resolve_config_dir(str(work), config_dir="显式 目录")
+            assert Path(rel.directory) == explicit.absolute(), rel
+            assert sorted(str(p.relative_to(root))
+                          for p in root.rglob("*")) == before, \
+                "显式 config_dir 解析不得写盘"
+
+            missing = root / "缺失 目录"
+            file_path = work / "not_a_dir.txt"
+            file_path.write_text("x", encoding="utf-8")
+            bad_inputs = [
+                str(missing), str(file_path), "", "   ", "\x00bad",
+                123, True,
+            ]
+            for bad in bad_inputs:
+                try:
+                    resolve_config_dir(str(work), config_dir=bad)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(
+                        f"非法/缺失 config_dir 未 fail-visible: {bad!r}")
+            assert not missing.exists(), "缺失路径拒绝后不得隐式创建目录"
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+    print("✅ 公共 config-dir helper 单源（默认/显式/缺失/非法 fail-visible/无 secret）")
+
+
 def test_channel_config_dir_paths():
     """DEC-000137：渠道配置目录 = 来源层/config/channels/<name>（绝对路径）。
 
@@ -1549,6 +1673,7 @@ if __name__ == "__main__":
         test_config_composition_foundation,
         test_file_text_encodings_config,
         test_mode_only_semantics,
+        test_public_config_dir_helper_single_source,
         test_channel_config_dir_paths,
         test_channel_config_dir_create_and_guards,
     ]

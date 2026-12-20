@@ -10,6 +10,9 @@
 4. ProductRuntime 集成（Mock LLM）：run/stream 经队列（深度归零）；
    submit 显式面；confirm 控制消息经队列（回合内 decider 包装）；
    cancel 经队列（loop.cancel 回路）。
+5. T4（PLAN-000454）：enqueued_mono 单调计时 / queue_wait_ms 经 payload 交付
+   handler / wall 跳变不影响等待 / 控制消息与空队不伪造 / 端到端进入
+   sys_turn_meta.timing.queue_wait_ms。
 
 运行：python tests/test_input_queue.py
 """
@@ -18,6 +21,7 @@ import os
 import sys
 import threading
 import time
+from collections.abc import Mapping
 
 code_dir = None
 from pathlib import Path
@@ -230,6 +234,58 @@ def test_atomic_claim_head_and_process_item():
           "不消费非目标；ts 真实）")
 
 
+def test_pending_page_bounded_keyset():
+    """3B：pending_page 有界投影（O(limit)、keyset=入队序 seq+item_id）。"""
+    q, _ = _q(max_depth=20,
+              user_text=lambda p: p.get("task") or p.get("text"))
+    rows, has_more, depth = q.pending_page(limit=2)
+    assert rows == [] and has_more is False and depth == 0
+    ids = []
+    for i in range(12):
+        got = q.enqueue(KIND_USER_TEXT, {"task": f"t{i}"}, source="api")
+        assert got.accepted
+        ids.append(got.item_id)
+    rows, has_more, depth = q.pending_page(limit=5)
+    assert depth == 12 and has_more is True
+    assert [row["item_id"] for _key, row in rows] == ids[:5]
+    keys = [key for key, _row in rows]
+    assert keys == [(i + 1, f"in-{i + 1}") for i in range(5)]
+    # keyset 比较用整数 seq（in-10 > in-2，不按字符串字典序）
+    rows2, has_more2, depth2 = q.pending_page(
+        limit=5, after_key=keys[-1])
+    assert depth2 == 12 and has_more2 is True
+    assert [row["item_id"] for _key, row in rows2] == ids[5:10]
+    rows3, has_more3, depth3 = q.pending_page(
+        limit=5, after_key=rows2[-1][0])
+    assert depth3 == 12 and has_more3 is False
+    assert [row["item_id"] for _key, row in rows3] == ids[10:]
+    # 分页间更新/删除不改 keyset；入队后移项在后续页出现
+    rows_mid, _, _ = q.pending_page(limit=2)
+    assert q.update_text(ids[2], "edited") is True
+    assert q.remove(ids[3]) is True
+    # 删 ids[3] → 后续页跳过该项且无重复
+    after = rows_mid[-1][0]
+    p2, more2, depth_after = q.pending_page(limit=1, after_key=after)
+    assert depth_after == 11 and more2 is True
+    assert [r["item_id"] for _k, r in p2] == [ids[2]]
+    assert p2[0][1]["text"] == "edited"
+    p3, _, _ = q.pending_page(limit=20, after_key=p2[-1][0])
+    p3_ids = [r["item_id"] for _k, r in p3]
+    assert ids[3] not in p3_ids and len(p3_ids) == len(set(p3_ids))
+    assert ids[4:] == p3_ids
+    assert q.pending_page(limit=1, after_key=(999, "in-999")) == (
+        [], False, 11)
+    # limit 非法 fail-visible
+    for bad in (0, -1, 501, True, "2"):
+        try:
+            q.pending_page(limit=bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"limit={bad!r} 应拒绝")
+    print("✅ pending_page 有界投影（keyset seq+item_id / 更新删除稳定 / limit 拒绝）")
+
+
 def test_depth_limit_reject():
     """深度上限 → 拒绝第二路（可见错误；不静默丢弃）。"""
     q, events = _q(max_depth=3, user_text=lambda p: p["text"])
@@ -289,6 +345,90 @@ def test_concurrent_two_writers():
     assert q.depth == 0 and q.in_flight is None
     assert len(ran) == len(accepted), (len(ran), len(accepted))
     print(f"✅ 并发双写入者（accepted={len(accepted)}/20，零丢失，队列归零）")
+
+
+def test_queue_wait_monotonic_contract():
+    """T4（PLAN-000454 / CONTRACT D5）：enqueued_mono 单调计时。
+
+    - enqueued_at（wall）保留展示，不参与 duration；
+    - claim_head/process_next 用单调时钟算 queue_wait_ms，并经 payload
+      交给 handler（队列是唯一来源，调用方预置值不生效）；
+    - 控制消息/空队/关闭不计算、不伪造。
+    """
+    seen: list[dict] = []
+    ctrl: list[dict] = []
+
+    def _user(p):
+        seen.append(dict(p))
+        return p.get("task") or p.get("text")
+
+    q, _ = _q(user_text=_user,
+              command=lambda p: seen.append(dict(p)) or True,
+              confirm=lambda p: ctrl.append(dict(p)) or "ok")
+
+    # 1) claim 路径：wall 显示值不动，duration 只吃单调时钟
+    payload = {"task": "first"}
+    a = q.enqueue(KIND_USER_TEXT, payload, source="cli")
+    assert a.accepted
+    with q._lock:
+        item = q._pending[0]
+        assert isinstance(item.enqueued_at, float)
+        assert isinstance(item.enqueued_mono, float)
+        item.enqueued_at -= 3600.0       # 假装 wall 差 1 小时
+        item.enqueued_mono -= 0.05       # 实际单调差 50ms
+    # 未消费：不改调用方 payload（不伪造）
+    assert "queue_wait_ms" not in payload
+    # pending 投影不暴露计时内部字段
+    row = q.list_pending()[0]
+    assert "enqueued_mono" not in row and "queue_wait_ms" not in row, row
+    claim = q.claim_head(a.item_id)
+    assert claim.accepted
+    assert isinstance(claim.queue_wait_ms, int) and not isinstance(
+        claim.queue_wait_ms, bool), claim.queue_wait_ms
+    # 只可能是单调 50ms（若误用 wall 会是 3,600,000ms）
+    assert 40 <= claim.queue_wait_ms < 10000, claim.queue_wait_ms
+    assert q.process_claimed(claim) == "first"
+    assert seen and seen[-1].get("queue_wait_ms") == claim.queue_wait_ms, seen
+
+    # 2) process_next 路径（process_all）：同样写入 payload
+    b = q.enqueue(KIND_USER_TEXT, {"task": "second"}, source="api")
+    with q._lock:
+        q._pending[0].enqueued_mono -= 0.03
+    q.process_all()
+    assert b.accepted
+    assert isinstance(seen[-1].get("queue_wait_ms"), int), seen[-1]
+    assert 20 <= seen[-1]["queue_wait_ms"] < 10000, seen[-1]
+
+    # 3) command 也计算（业务条目；命令不产生 turn timing，但队列事实一致）
+    q.enqueue(KIND_COMMAND, {"text": "/cost"}, source="cli")
+    with q._lock:
+        q._pending[0].enqueued_mono -= 0.02
+    q.process_all()
+    assert isinstance(seen[-1].get("queue_wait_ms"), int), seen[-1]
+    assert 10 <= seen[-1]["queue_wait_ms"] < 10000, seen[-1]
+
+    # 4) 控制消息：即时派发，不计算、不写 payload
+    control = q.enqueue(KIND_CONFIRM, {"k": 1}, source="cli")
+    assert control.accepted and not control.queued
+    assert ctrl and "queue_wait_ms" not in ctrl[-1], ctrl
+
+    # 5) 空队/不存在：不消费、不伪造
+    assert q.process_next() is False
+    missing = q.claim_head("in-404")
+    assert not missing.accepted and missing.reason == "missing", missing
+    assert missing.queue_wait_ms is None
+
+    # 6) 会话切换（close 丢弃 pending）：条目被丢弃，不产生等待事实
+    q2, _ = _q(user_text=_user)
+    c = q2.enqueue(KIND_USER_TEXT, {"task": "dropped"}, source="api")
+    assert c.accepted
+    assert q2.close(drop_pending=True) == 1
+    assert q2.process_next() is False
+    closed = q2.claim_head(c.item_id)
+    assert not closed.accepted and closed.reason == "closed", closed
+    assert closed.queue_wait_ms is None
+    print("✅ T4 queue_wait（enqueued_mono/单调 duration/payload 交付/"
+          "控制消息与空队关闭不伪造）")
 
 
 class _FakeAdapter:
@@ -363,6 +503,49 @@ def test_runtime_integration_with_queue():
         providers_mod.build_adapter = real
         os.environ.pop("FAKE_KEY", None)
     print("✅ Runtime 集成（run/stream 经队列；submit；confirm/cancel 控制面）")
+
+
+def test_queue_wait_reaches_turn_timing():
+    """T4 端到端：InputQueue → ProductRuntime → SessionRuntime → run_turn。
+
+    用户文本经队列消费后，queue_wait_ms 必须出现在 assistant-target
+    sys_turn_meta.timing 中（整数、>=0），且不进入模型消息字节。
+    """
+    import test_product_api
+    from deeparche.product.api import ProductRuntime
+    import deeparche.orch.providers as providers_mod
+
+    work = test_product_api._make_workdir()
+    real = providers_mod.build_adapter
+    providers_mod.build_adapter = lambda **k: _FakeAdapter()
+    os.environ["FAKE_KEY"] = "k"
+    rt = None
+    try:
+        with test_product_api._isolated_user_config():
+            rt = ProductRuntime(provider="fake", api_key="k", work_dir=str(work),
+                                sandbox_mode="passthrough", load_env=False)
+            r = rt.run("你好", on_approval=lambda info: "deny")
+            assert r is not None and rt.last_content
+            ctx = rt.components.context
+            metas = [e.payload for e in ctx.events
+                     if e.kind == "sys_turn_meta"]
+            timed = [m for m in metas
+                     if isinstance(m.get("timing"), Mapping)]
+            assert len(timed) == 1, timed
+            timing = timed[0]["timing"]
+            qw = timing.get("queue_wait_ms")
+            assert isinstance(qw, int) and not isinstance(qw, bool), timing
+            assert qw >= 0, timing
+            # T0 契约：timing 不进入模型消息字节（队列等待是前序阶段事实）
+            assert "queue_wait_ms" not in repr(ctx.build_messages())
+            rt.close()
+            rt = None
+    finally:
+        if rt is not None:
+            rt.close()
+        providers_mod.build_adapter = real
+        os.environ.pop("FAKE_KEY", None)
+    print("✅ T4 端到端：queue_wait_ms 进入 sys_turn_meta.timing（不进模型字节）")
 
 
 def test_same_session_does_not_overlap_turns():
@@ -456,10 +639,13 @@ if __name__ == "__main__":
         test_pending_manage_and_start_audit,
         test_user_text_enqueue_ts_contract,
         test_atomic_claim_head_and_process_item,
-    test_depth_limit_reject,
+        test_pending_page_bounded_keyset,
+        test_depth_limit_reject,
         test_two_sources_alternating_fifo,
         test_concurrent_two_writers,
+        test_queue_wait_monotonic_contract,
         test_runtime_integration_with_queue,
+        test_queue_wait_reaches_turn_timing,
         test_same_session_does_not_overlap_turns,
         test_interrupt_waits_cleanup,
         test_parallel_sessions_allowed,

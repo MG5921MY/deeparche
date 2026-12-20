@@ -12,7 +12,19 @@ from __future__ import annotations
 
 from typing import Any
 
-from deeparche.product.harness import HarnessError, HarnessService, SessionHandle, SessionRef
+from deeparche.product.harness import (
+    APPROVAL_LIST_DEFAULT_LIMIT,
+    APPROVAL_LIST_MAX_LIMIT,
+    QUEUE_LIST_DEFAULT_LIMIT,
+    QUEUE_LIST_MAX_LIMIT,
+    SESSION_LIST_DEFAULT_LIMIT,
+    SESSION_LIST_MAX_LIMIT,
+    WORKSPACE_LIST_DEFAULT_LIMIT,
+    HarnessError,
+    HarnessService,
+    SessionHandle,
+    SessionRef,
+)
 
 __all__ = ["CliControl"]
 
@@ -78,20 +90,57 @@ class CliControl:
     def event_history(self, *, limit: int | None = None) -> Any:
         return self.service.event.history(self.require_handle(), limit=limit)
 
+    def event_detail(self, *, event_id: str) -> Any:
+        """按 event_id 读取完整原始事件（Harness `event.detail` 单源）。"""
+        return self.service.event.detail(
+            self.require_handle(), event_id=event_id)
+
     def event_targets(self, *, limit: int = 100,
                       before_seq: int | None = None) -> dict:
-        """fork/revert event 目标分页（经 harness 单源；纯只读）。"""
+        """fork/revert event 目标分页（经 harness 单源；纯只读）。
+
+        `limit` 正数且 <=500（默认 100）；`limit<=0`/超大 fail-visible。
+        """
         return self.service.event.targets(
             self.require_handle(), limit=limit, before_seq=before_seq)
 
-    def queue_pending(self) -> tuple[dict, ...]:
-        return self.service.queue.list(self.require_handle())
+    def queue_page(self, *, limit: int = QUEUE_LIST_DEFAULT_LIMIT,
+                   cursor: str | None = None) -> Any:
+        """队列首页/指定游标页（Harness `queue.list` 单源，默认有界 50）。"""
+        return self.service.queue.list(
+            self.require_handle(), limit=limit, cursor=cursor)
+
+    def iter_queue_items(
+            self, *, limit: int = QUEUE_LIST_MAX_LIMIT):
+        """内部消费者显式逐页遍历 pending 条目（非无界隐式返回）。"""
+        cursor: str | None = None
+        while True:
+            page = self.queue_page(limit=limit, cursor=cursor)
+            yield from page.items
+            if not page.has_more:
+                break
+            cursor = page.next_cursor
 
     def queue_remove(self, item_id: str) -> bool:
         return self.service.queue.remove(self.require_handle(), item_id)
 
-    def approvals(self) -> tuple[dict, ...]:
-        return self.service.approval.list(self.require_handle())
+    def approval_page(self,
+                      *, limit: int = APPROVAL_LIST_DEFAULT_LIMIT,
+                      cursor: str | None = None) -> Any:
+        """审批待决首页/指定游标页（Harness `approval.list` 单源）。"""
+        return self.service.approval.list(
+            self.require_handle(), limit=limit, cursor=cursor)
+
+    def iter_approvals(
+            self, *, limit: int = APPROVAL_LIST_MAX_LIMIT):
+        """内部消费者显式逐页遍历待决审批（非无界隐式返回）。"""
+        cursor: str | None = None
+        while True:
+            page = self.approval_page(limit=limit, cursor=cursor)
+            yield from page.items
+            if not page.has_more:
+                break
+            cursor = page.next_cursor
 
     def cost_summary(self, *, context_window: int | None = None) -> str:
         return self.service.cost.summary(
@@ -104,13 +153,41 @@ class CliControl:
     def input_history_record(self, text: str) -> None:
         self.service.input_history.record(self.require_handle(), str(text))
 
-    def sessions(self, *, view: str = "all", limit: int = 0) -> tuple[Any, ...]:
-        page = self.service.session.list(
-            self.work_dir, view=view, limit=limit)
+    def session_page(self, *, view: str = "all",
+                     limit: int = SESSION_LIST_DEFAULT_LIMIT,
+                     cursor: str | None = None) -> Any:
+        """第一页/指定游标页（公开 `session.list` 单源，默认有界 50）。"""
+        return self.service.session.list(
+            self.work_dir, view=view, limit=limit, cursor=cursor)
+
+    def iter_sessions(self, *, view: str = "all",
+                      limit: int = SESSION_LIST_MAX_LIMIT):
+        """内部消费者（补全/落盘判定）显式逐页遍历（非无界隐式返回）。"""
+        cursor: str | None = None
+        while True:
+            page = self.session_page(view=view, limit=limit, cursor=cursor)
+            yield from page.sessions
+            if not page.has_more:
+                break
+            cursor = page.next_cursor
+
+    def sessions(self, *, view: str = "all",
+                 limit: int = SESSION_LIST_DEFAULT_LIMIT,
+                 cursor: str | None = None) -> tuple[Any, ...]:
+        page = self.session_page(view=view, limit=limit, cursor=cursor)
         return tuple(page.sessions)
 
-    def workspaces(self) -> tuple[Any, ...]:
-        return tuple(self.service.workspace.list())
+    def workspace_page(self, *, limit: int = WORKSPACE_LIST_DEFAULT_LIMIT,
+                       cursor: str | None = None,
+                       include_session_count: bool = False) -> Any:
+        return self.service.workspace.list(
+            limit=limit, cursor=cursor,
+            include_session_count=include_session_count)
+
+    def workspaces(self, *, limit: int = WORKSPACE_LIST_DEFAULT_LIMIT,
+                   cursor: str | None = None) -> tuple[Any, ...]:
+        page = self.workspace_page(limit=limit, cursor=cursor)
+        return tuple(page.items)
 
     # ---- 回合/命令 ------------------------------------------------
 

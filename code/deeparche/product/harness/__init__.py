@@ -22,11 +22,11 @@
                                    command 结果；不 enqueue、不跳队）
     driver lease                -> stream/drive/run 同会话单 driver；
                                    第二个 -> HarnessError("turn_busy")
-    queue.create/get/list_items/... -> InputQueue 公共 CRUD（唯一业务队列；
+    queue.create/get/list/...   -> InputQueue 公共 CRUD（唯一业务队列；
                                    create 仅 user_text/command；in_flight 只读；
-                                   list = legacy pending dict rows（CLI 兼容）/
-                                   list_items = canonical typed read；
-                                   get 与 list_items 同一 QueueItemInfo 形状）
+                                   list 与 list_items 同形同源 = typed 分页
+                                   QueuePage；get 与页内条目同一 QueueItemInfo
+                                   形状；turn.status pending 首页同形有界）
     turn.run(on_event=...)      -> 透传现有 DisplayEvent 回调
     on_approval(ApprovalInfo)   -> 单参审批回调（身份+展示；无五参门面）
     command.execute             -> 现有命令注册表/handler/审计（CommandOutcome）
@@ -35,6 +35,23 @@
     event/queue/approval/
     attachment/config/cost/
     input_history               -> 现有 ProductRuntime 单源
+                                   （config.backups 游标分页为 BackupsPage；
+                                     input_history 已有 200 条/1MB 硬上限，不分页）
+    session.read / SessionReadHandle -> Layer A durable 只读视图（无 runtime/
+                                   tools/lease/写盘）或 Layer B 已有 runtime 的
+                                   observer 只读连接（live=True/runtime_attached=True；
+                                   复用 Attachment.role=observer、无 lease、不组装
+                                   tools/模型）；durable 仅支持 session.state/show、
+                                   event.snapshot/history/since/detail；live 支持
+                                   现有只读 Harness API；runtime-only durable 读
+                                   read_only_live_unavailable，mutation read_only，
+                                   其余 read_only_unsupported；live observer close
+                                   只释放自身 attachment
+    state.list/read/watch        -> 只读工具持久化的会话 `.state/`（StateRecord/
+                                   StateNamespacePage/StateWatch）；与
+                                   `session.state`（会话运行态/索引投影）不同；
+                                   无 write/delete、无模型事件/自动 UI 推送；
+                                   list/watch 只给元数据，read 返回完整 data
     approval.publish/wait       -> 既有 approval_pending/FileApprovalBus 单源
                                    （请求方侧 transport；审计内部完成）
     approval.audit_local        -> 本地确认审计（audit_decision 单源；不发总线）
@@ -58,14 +75,36 @@ from __future__ import annotations
 
 from deeparche.product.harness.bootstrap import BootstrapInfo, bootstrap
 from deeparche.product.harness.cmd_service import CommandService
+from deeparche.product.orch.approval_api import (
+    APPROVAL_LIST_DEFAULT_LIMIT,
+    APPROVAL_LIST_MAX_LIMIT,
+)
+from deeparche.product.orch.config_manager import (
+    CONFIG_BACKUPS_DEFAULT_LIMIT,
+    CONFIG_BACKUPS_MAX_LIMIT,
+)
+from deeparche.product.orch.input_queue import (
+    QUEUE_LIST_DEFAULT_LIMIT,
+    QUEUE_LIST_MAX_LIMIT,
+)
+from deeparche.product.orch.session_service import (
+    SESSION_LIST_DEFAULT_LIMIT,
+    SESSION_LIST_MAX_LIMIT,
+)
+from deeparche.product.orch.workspace_service import (
+    WORKSPACE_LIST_DEFAULT_LIMIT,
+    WORKSPACE_LIST_MAX_LIMIT,
+)
 from deeparche.product.harness.contracts import (
     UNSUPPORTED_CAPABILITIES,
     AgentInfo,
     ApprovalDecisionInfo,
     ApprovalInfo,
+    ApprovalPage,
     ApprovalRequestSpec,
     ApprovalTicketInfo,
     Attachment,
+    BackupsPage,
     CapabilitiesInfo,
     CleanupInfo,
     CommandInfo,
@@ -75,6 +114,10 @@ from deeparche.product.harness.contracts import (
     CompactionInfo,
     ConfigPathInfo,
     ConfigSourceInfo,
+    CostComponentInfo,
+    CostReportInfo,
+    CostStepsPage,
+    CostTurnsPage,
     HarnessError,
     InputAttachmentRef,
     InputStorageInfo,
@@ -82,32 +125,54 @@ from deeparche.product.harness.contracts import (
     MediaBuildInfo,
     MediaCapabilities,
     ModelEffortsInfo,
+    MoneyInfo,
+    PricingInfo,
     PresetInfo,
     ProviderInfo,
     QueueAccepted,
     QueueItemInfo,
     QueueItemResult,
+    QueuePage,
     SessionCopyInfo,
     SessionDeleteInfo,
     SessionDetail,
     SessionHandle,
+    SessionReadHandle,
+    SessionHistoryPage,
     SessionInfo,
     SessionPage,
     SessionRef,
     SessionRestoreInfo,
+    SessionRuntimeState,
+    SessionSkipInfo,
+    SessionState,
     SkillCapability,
     StartupInfo,
     TurnAccepted,
+    TurnCostInfo,
     TurnInput,
     TurnResultInfo,
+    UsageInfo,
     TurnStatus,
     WorkspaceBinding,
     WorkspaceCreateInfo,
     WorkspaceInfo,
-    WorkspaceTreeInfo,
+    WorkspacePage,
     WorkspaceTrustInfo,
 )
 from deeparche.product.harness.service import HarnessService
+from deeparche.product.harness.state_access import (
+    StateAccessService,
+    StateNamespacePage,
+    StateRecord,
+)
+from deeparche.product.harness.state_watch import (
+    StateChange,
+    StateWatch,
+    StateWatchConfig,
+    StateWatchHub,
+    get_default_state_watch_hub,
+)
 from deeparche.product.api.display import (
     EventBatch,
     EventEnvelope,
@@ -119,9 +184,11 @@ __all__ = [
     "AgentInfo",
     "ApprovalDecisionInfo",
     "ApprovalInfo",
+    "ApprovalPage",
     "ApprovalRequestSpec",
     "ApprovalTicketInfo",
     "Attachment",
+    "BackupsPage",
     "BootstrapInfo",
     "CapabilitiesInfo",
     "CleanupInfo",
@@ -133,6 +200,10 @@ __all__ = [
     "CompactionInfo",
     "ConfigPathInfo",
     "ConfigSourceInfo",
+    "CostComponentInfo",
+    "CostReportInfo",
+    "CostStepsPage",
+    "CostTurnsPage",
     "EventBatch",
     "EventEnvelope",
     "HarnessError",
@@ -144,31 +215,59 @@ __all__ = [
     "MediaBuildInfo",
     "MediaCapabilities",
     "ModelEffortsInfo",
+    "MoneyInfo",
+    "PricingInfo",
     "PresetInfo",
     "ProviderInfo",
     "QueueAccepted",
     "QueueItemInfo",
     "QueueItemResult",
+    "QueuePage",
     "SessionCopyInfo",
     "SessionDeleteInfo",
     "SessionDetail",
     "SessionHandle",
+    "SessionReadHandle",
+    "SessionHistoryPage",
     "SessionInfo",
     "SessionPage",
     "SessionRef",
     "SessionRestoreInfo",
+    "SessionRuntimeState",
+    "SessionSkipInfo",
+    "SessionState",
     "SkillCapability",
     "Snapshot",
     "StartupInfo",
+    "StateAccessService",
+    "StateChange",
+    "StateNamespacePage",
+    "StateRecord",
+    "StateWatch",
+    "StateWatchConfig",
+    "StateWatchHub",
+    "get_default_state_watch_hub",
     "TurnAccepted",
+    "TurnCostInfo",
     "TurnInput",
     "TurnResultInfo",
     "TurnStatus",
+    "UsageInfo",
     "UNSUPPORTED_CAPABILITIES",
     "WorkspaceBinding",
     "WorkspaceCreateInfo",
     "WorkspaceInfo",
-    "WorkspaceTreeInfo",
+    "WorkspacePage",
     "WorkspaceTrustInfo",
+    "SESSION_LIST_DEFAULT_LIMIT",
+    "SESSION_LIST_MAX_LIMIT",
+    "WORKSPACE_LIST_DEFAULT_LIMIT",
+    "WORKSPACE_LIST_MAX_LIMIT",
+    "QUEUE_LIST_DEFAULT_LIMIT",
+    "QUEUE_LIST_MAX_LIMIT",
+    "APPROVAL_LIST_DEFAULT_LIMIT",
+    "APPROVAL_LIST_MAX_LIMIT",
+    "CONFIG_BACKUPS_DEFAULT_LIMIT",
+    "CONFIG_BACKUPS_MAX_LIMIT",
     "bootstrap",
 ]

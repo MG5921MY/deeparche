@@ -12,10 +12,10 @@
 ## 真源查询（按需调用，不在这里复制 schema/默认值/示例全文）
 
 - 配置写法与可粘贴片段：`config_info(topic=...)`（如 `agent` / `tools` / `packages` / `extend` / `permissions`）。
-- 当前实际配置：用 `file_read` 读取 `deeparche.toml`、`agent.toml`、`channel.toml` 等真实文件。
-- 合理示例：用 `file_glob` / `file_grep` / `file_read` 按运行时实际路径定位 `examples/config/` 与 `examples/dev/`（不要硬编码源码根）；扩展说明用 `config_info(topic="extend")`。
+- 当前实际配置：用 `read` 读取 `deeparche.toml`、`agent.toml`、`channel.toml` 等真实文件。
+- 合理示例：用 `glob` / `grep` / `read` 按运行时实际路径定位 `examples/config/` 与 `examples/dev/`（不要硬编码源码根）；扩展说明用 `config_info(topic="extend")`。
 - 当前能力面/注册状态：用 `tools_audit`（只读）或 `/tools` 确认真实工具、包、命令与状态，不按文档猜。
-- 代码结构：用 `repo_map` / `file_grep` / `file_read` 定位 loader、registry、agent、channel 实现与测试。
+- 代码结构：用 `repo_map` / `grep` / `read` 定位 loader、registry、agent、channel 实现与测试。
 - Skills / MCP：只在任务涉及对应能力时读取 `skill_*` / `/skills`、`/mcp`。
 
 工具或文件返回与提示词冲突时，以工具与真源文件为准。

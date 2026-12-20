@@ -8,7 +8,8 @@ CLI 交互 · `--exec "/config …"` · 服务面命令入口**同源**（无第
 - `get <键路径>`          读值（键路径如 `display.verbose`）
 - `set <键路径> <值>`     写值（值按 TOML 字面量解析：true/false/数字/字符串）
 - `unset <键路径>`        删键（**只删该键行**，注释/同节它键保留）
-- `backups`               列备份（倒序，最多 10 条）
+- `backups [--ids] [--limit N] [--cursor C]`
+                          列备份（稳定排序 (mtime,name) 倒序游标分页）
 - `restore <备份文件名>`  从备份恢复（**恢复前也备份**）
 
 目标文件（`--file`，缺省 `deeparche`）：
@@ -46,8 +47,8 @@ from deeparche.product.orch.actions.base import (
 from deeparche.product.orch.config_write import ConfigWriteError
 
 _USAGE = ("用法：/config list [节] ｜ show <键路径> ｜ set <键路径> <值> ｜ "
-          "unset <键路径> ｜ backups [--ids] ｜ restore <备份文件名> "
-          "［--file deeparche|permissions］")
+          "unset <键路径> ｜ backups [--ids] [--limit N] [--cursor C] ｜ "
+          "restore <备份文件名> ［--file deeparche|permissions］")
 
 #: 管理子命令集（**单源**）。2026-10-20 真实 CLI 测试：此前
 #: `session.cmd_config` 另有一份**首词白名单**做"要不要委派"的判定，而本模块
@@ -314,25 +315,71 @@ def run_config(ctx: CommandContext, arg: str) -> CommandResult | None:
                 ctx.emit(f"  备份：{res['backup']}", L_DIM)
             return CommandResult.ok_result()
         if sub == "backups":
-            if rest not in ([], ["--ids"]):
-                ctx.emit("用法：/config backups [--ids]", L_ERR)
-                return CommandResult.user_error("unexpected_argument", "")
-            from deeparche.product.orch.config_manager import backup_path
-            ids_only = "--ids" in rest
-            d = backup_path(target, kind=which).parent
-            files = sorted(pathlib.Path(d).glob("*.bak.*"), reverse=True) if pathlib.Path(d).is_dir() else []
+            from deeparche.product.orch.config_manager import (
+                CONFIG_BACKUPS_DEFAULT_LIMIT,
+                backup_path,
+            )
+            ids_only = False
+            limit = CONFIG_BACKUPS_DEFAULT_LIMIT
+            cursor: str | None = None
+            i = 0
+            while i < len(rest):
+                tok = rest[i]
+                if tok == "--ids":
+                    ids_only = True
+                    i += 1
+                elif tok == "--limit":
+                    if i + 1 >= len(rest):
+                        ctx.emit("  --limit 缺少取值", L_ERR)
+                        return CommandResult.user_error("unexpected_argument", "")
+                    raw = rest[i + 1]
+                    try:
+                        limit = int(str(raw).strip())
+                    except (TypeError, ValueError):
+                        ctx.emit(f"  --limit 需要正整数：{raw!r}", L_ERR)
+                        return CommandResult.user_error("invalid_argument", "")
+                    if limit < 1:
+                        ctx.emit(f"  --limit 需要正整数：{raw!r}", L_ERR)
+                        return CommandResult.user_error("invalid_argument", "")
+                    i += 2
+                elif tok == "--cursor":
+                    if i + 1 >= len(rest):
+                        ctx.emit("  --cursor 缺少取值", L_ERR)
+                        return CommandResult.user_error("unexpected_argument", "")
+                    cursor = rest[i + 1]
+                    i += 2
+                else:
+                    ctx.emit("用法：/config backups [--ids] [--limit N] "
+                             "[--cursor C]", L_ERR)
+                    return CommandResult.user_error("unexpected_argument", "")
+            try:
+                page = mgr.backups(limit=limit, cursor=cursor)
+            except ValueError as exc:
+                ctx.emit(f"  {exc}", L_ERR)
+                return CommandResult.user_error("invalid_argument", "")
+            items = page.get("items") or []
             if ids_only:
-                for f in files:
-                    ctx.emit(f.name, L_INFO)
+                for item in items:
+                    ctx.emit(str(item.get("name") or ""), L_INFO)
+                if page.get("has_more"):
+                    ctx.emit(
+                        f"  还有更多备份：下一页使用 --cursor "
+                        f"{page.get('next_cursor')}", L_DIM)
                 return CommandResult.ok_result()
-            ctx.emit(f"备份目录：{d}（{len(files)} 个）", L_INFO)
-            shown = files[:10]
-            for f in shown:
-                ctx.emit(f"  {f.name}", L_DIM)
-            remaining = len(files) - len(shown)
-            if remaining > 0:
-                ctx.emit(f"  还有 {remaining} 个未显示；完整清单："
-                         f"/config backups --ids", L_DIM)
+            d = backup_path(target, kind=which).parent
+            if not items:
+                if cursor is not None:
+                    ctx.emit("  没有更多备份（已到末页）", L_DIM)
+                else:
+                    ctx.emit(f"备份目录：{d}（0 个）", L_INFO)
+                return CommandResult.ok_result()
+            ctx.emit(f"备份目录：{d}（本页 {len(items)} 个）", L_INFO)
+            for item in items:
+                ctx.emit(f"  {item.get('name')}", L_DIM)
+            if page.get("has_more"):
+                ctx.emit(
+                    f"  还有更多备份：下一页使用 --cursor "
+                    f"{page.get('next_cursor')}", L_DIM)
             return CommandResult.ok_result()
         if sub == "restore":
             if len(rest) != 1:
@@ -340,7 +387,12 @@ def run_config(ctx: CommandContext, arg: str) -> CommandResult | None:
                 return CommandResult.user_error("missing_value", "")
             from deeparche.product.orch.config_manager import backup_path
             cand = pathlib.Path(backup_path(target, kind=which).parent) / rest[0]
-            res = mgr.restore(cand)
+            try:
+                res = mgr.restore(cand)
+            except FileNotFoundError:
+                ctx.emit(f"备份不存在：{rest[0]}"
+                         f"（用 /config backups 查看可用备份）", L_ERR)
+                return CommandResult.user_error("missing_backup", rest[0])
             ctx.emit(f"已从备份恢复：{res['restored_from']}", L_OK)
             ctx.emit(f"  恢复前备份：{res['pre_backup'] or '（原文件不存在）'}", L_DIM)
             return CommandResult.ok_result()

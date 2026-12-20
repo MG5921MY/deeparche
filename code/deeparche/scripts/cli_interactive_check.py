@@ -17,7 +17,7 @@
   （真实按键确认）⇒ 文件按"当时不存在"删除 ⇒ `/sessions revert undo` ⇒ 恢复；
   ③ `/checkpoint <label>` + 真实回合改文件 ⇒ `/sessions revert both checkpoint <label>` ⇒ **内容还原**
 - **S5 会话产物与工具状态（2026-10-13 加）**：真实模型回合调 `todo`/`goal_set` ⇒
-  落 `<sid>.state/{todo,goal}.json` → `/sessions fork` 复制（原会话保留）→ `/sessions resume main` 回切 →
+  落 `<sid>/.state/{todo,goal}.json` → `/sessions fork` 复制（原会话保留）→ `/sessions resume main` 回切 →
   `/sessions` 列出 → `/sessions delete`（真实按键确认）产物全清 →
   **退出后新进程 `/sessions resume main` 再问一次**（跨进程状态存活 = 重启验证）
 
@@ -559,14 +559,14 @@ def main() -> None:
         s5a.line("/sessions")
         assert s5a.wait(r"[0-9a-f]{12}", 30, since=mark), "S5a: /sessions 无会话"
         s5_sid = re.findall(r"([0-9a-f]{12})", s5a.buf[mark:])[0]
-        state = proj_c / ".deeparche" / "sessions" / f"{s5_sid}.state"
+        state = proj_c / ".deeparche" / "sessions" / s5_sid / ".state"
         todo_f, goal_f = state / "todo.json", state / "goal.json"
         assert todo_f.is_file(), f"S5a: todo 状态未落盘 {state}"
         assert goal_f.is_file(), f"S5a: goal 状态未落盘 {state}"
         todo_txt = todo_f.read_text(encoding="utf-8")
         assert "写需求" in todo_txt and "改代码" in todo_txt, todo_txt[:300]
         assert "把会话状态落盘验证做完" in goal_f.read_text(encoding="utf-8")
-        print(f"✅ S5a: 会话级落盘 <sid>.state/{{todo,goal}}.json（{s5_sid}）")
+        print(f"✅ S5a: 会话级落盘 <sid>/.state/{{todo,goal}}.json（{s5_sid}）")
 
         mark = len(s5a.buf)
         s5a.line("/sessions fork")
@@ -575,7 +575,7 @@ def main() -> None:
         s5_new = re.findall(r"已分叉新会话: ([0-9a-f]{12})", fork_txt)
         assert s5_new, f"S5a: 未解析新会话 id: {fork_txt[-300:]}"
         s5_new = s5_new[0]
-        new_state = proj_c / ".deeparche" / "sessions" / f"{s5_new}.state"
+        new_state = proj_c / ".deeparche" / "sessions" / s5_new / ".state"
         assert new_state.is_dir(), f"S5a: fork 未复制状态目录 {new_state}"
         # 与**源当下字节**比对（此前用回合结束时的快照——若回合后又发生写入
         # （如自动续跑）会误报；此处以 fork 时刻为准）
@@ -657,11 +657,14 @@ def main() -> None:
         proj_c = WORK / "interactive_c"
         sessions_dir = proj_c / ".deeparche" / "sessions"
         assert sessions_dir.is_dir(), "S6: 需要先跑 S5（要有带状态的会话）"
-        with_state = sorted(d.name[: -len(".state")]
-                            for d in sessions_dir.glob("*.state"))
+        def _state_holders() -> set[str]:
+            return {d.name for d in sessions_dir.iterdir()
+                    if d.is_dir() and (d / ".state").is_dir()}
+
+        with_state = sorted(_state_holders())
         assert with_state, "S6: 未找到带 .state 的会话（先跑 S5）"
         s6_sid = with_state[0]
-        before_states = set(p.name for p in sessions_dir.glob("*.state"))
+        before_states = _state_holders()
         env6 = _child_env()
 
         def _run_cli(*extra: str) -> tuple[int, str]:
@@ -691,7 +694,7 @@ def main() -> None:
         assert "Traceback" not in out2, f"S6②: 出现 Traceback\n{out2[-800:]}"
         assert "写需求" in out2, \
             f"S6②: 续接会话的工具状态未被读到（工具解析到了别的会话？）\n{out2[-800:]}"
-        after_states = set(p.name for p in sessions_dir.glob("*.state"))
+        after_states = _state_holders()
         assert after_states == before_states, (
             "S6②: 工具状态落到了**别的会话**（装配期会话）——`--exec /sessions resume main` 后"
             f"槽未跟随：新增 {after_states - before_states}")
@@ -758,7 +761,7 @@ def main() -> None:
         print("✅ S7c: /checkpoint 记录检查点")
 
         mark = len(s7.buf)
-        s7.line("请把 snap_demo.txt 的内容改成 SNAP_DEMO_V2（用 file_edit 工具），"
+        s7.line("请把 snap_demo.txt 的内容改成 SNAP_DEMO_V2（用 edit 工具），"
                 "然后一句话确认。")
         assert s7.wait(r"本轮", 300, since=mark), "S7c: 回合未完成"
         check_no_error(s7, "S7c", mark)

@@ -654,17 +654,17 @@ def test_repo_map_and_file_paths_workdir_cwd_trap():
             assert "a.py:" in text, (kwargs, text)
             assert "trap.py:" not in text, (kwargs, text)
             assert str(work) not in text, (kwargs, text)
-        assert (reg.get("file_read").fn(path="a.py")
-                .startswith("a.py") or "def a_fn" in reg.get("file_read").fn(
+        assert (reg.get("read").fn(path="a.py")
+                .startswith("a.py") or "def a_fn" in reg.get("read").fn(
                     path="a.py"))
-        glob = reg.get("file_glob").fn(pattern="*.py", path=".")
+        glob = reg.get("glob").fn(pattern="*.py", path=".")
         assert "a.py" in glob and "trap.py" not in glob, glob
-        reg.get("file_write").fn(path="new.py", content="x = 1\n")
+        reg.get("write").fn(path="new.py", content="x = 1\n")
         assert (work / "new.py").is_file()
         assert not (trap / "new.py").exists()
     finally:
         os.chdir(old)
-    print("✅ 工具 path 矩阵：repo_map/file_read/file_glob/file_write 锚 work_dir")
+    print("✅ 工具 path 矩阵：repo_map/read/glob/write 锚 work_dir")
 
 
 def _scan_tree(root: Path, cfg: dict, **kwargs):
@@ -1010,24 +1010,24 @@ def test_agent_tools_view_preset():
     from deeparche.product.tools.policy import PolicySpec
 
     reg = ToolRegistry()
-    reg.add(name="file_read", description="r", parameters={"type": "object", "properties": {}, "required": []},
+    reg.add(name="read", description="r", parameters={"type": "object", "properties": {}, "required": []},
             fn=lambda: "x", read_only=True)
-    reg.add(name="file_write", description="w", parameters={"type": "object", "properties": {}, "required": []},
+    reg.add(name="write", description="w", parameters={"type": "object", "properties": {}, "required": []},
             fn=lambda: "x")
     reg.add(name="subagent", description="s", parameters={"type": "object", "properties": {}, "required": []},
             fn=lambda: "x")
     preset = AgentPreset(
-        name="p", tool_policy=PolicySpec(only_tools=("file_read",)))
+        name="p", tool_policy=PolicySpec(only_tools=("read",)))
     view = agent_tools_view(reg, preset)
     names = sorted(view.names)
-    assert names == ["file_read"], names  # 不再自动保留 subagent
+    assert names == ["read"], names  # 不再自动保留 subagent
     # exclude 显式含 subagent → 尊重；only 缺省 = 全部
     preset2 = AgentPreset(
         name="p2", tool_policy=PolicySpec(
-            only_tools=("file_read", "subagent"),
+            only_tools=("read", "subagent"),
             exclude_tools=("subagent",)))
     view2 = agent_tools_view(reg, preset2)
-    assert "subagent" not in view2.names and "file_read" in view2.names
+    assert "subagent" not in view2.names and "read" in view2.names
     # only=[] = 空集
     empty = agent_tools_view(
         reg, AgentPreset(name="empty",
@@ -1048,26 +1048,26 @@ def test_agent_tools_view_missing_warning():
 
     def _reg():
         reg = ToolRegistry()
-        reg.add(name="file_read", description="r", parameters={"type": "object", "properties": {}, "required": []},
+        reg.add(name="read", description="r", parameters={"type": "object", "properties": {}, "required": []},
                 fn=lambda: "x", read_only=True)
         return reg
 
     reg = _reg()
     preset = AgentPreset(
         name="kb_assistant",
-        tool_policy=PolicySpec(only_tools=("file_read", "kb_lookup")))
+        tool_policy=PolicySpec(only_tools=("read", "kb_lookup")))
     with _w.catch_warnings(record=True) as caught:
         _w.simplefilter("always")
         view = agent_tools_view(reg, preset)
     msgs = [str(c.message) for c in caught if issubclass(c.category, RuntimeWarning)]
     assert any("kb_lookup" in m and "kb_assistant" in m for m in msgs), msgs
-    assert "file_read" in view.names and "kb_lookup" not in view.names
+    assert "read" in view.names and "kb_lookup" not in view.names
 
     # 无缺失 → 静默
     with _w.catch_warnings(record=True) as caught2:
         _w.simplefilter("always")
         agent_tools_view(reg, AgentPreset(
-            name="ok", tool_policy=PolicySpec(only_tools=("file_read",))))
+            name="ok", tool_policy=PolicySpec(only_tools=("read",))))
     assert not [c for c in caught2 if issubclass(c.category, RuntimeWarning)]
 
     # 未知 exclude 同样告警（exclude 不是静默忽略）
@@ -1104,7 +1104,7 @@ def test_activate_agent_capabilities_resume():
     assert plan is not None and plan.tools, "内置 plan 预设应声明 agent 级 tools"
 
     master = ToolRegistry()
-    master.add(name="file_read", description="r",
+    master.add(name="read", description="r",
                parameters={"type": "object", "properties": {}, "required": []},
                fn=lambda: "x", read_only=True)
     loop = AgentLoop(llm=None, context=ContextManager(system_message="s"),
@@ -1204,7 +1204,7 @@ def test_apply_preset_system_identity():
         safety_policy = make_checker(scratch_path("feat_wd_"), include_user=False)
 
     reg = ToolRegistry()
-    reg.add(name="file_read", description="r", parameters={"type": "object", "properties": {}, "required": []},
+    reg.add(name="read", description="r", parameters={"type": "object", "properties": {}, "required": []},
             fn=lambda: "x", read_only=True)
     # 0.45.8：user 模式会话的 system 不含 identity（identity 走短锚点）。
     from deeparche.core.context import SystemPromptSpec
@@ -1259,7 +1259,7 @@ def test_apply_preset_agent_system_order():
 
     def _reg():
         r = ToolRegistry()
-        r.add(name="file_read", description="r",
+        r.add(name="read", description="r",
               parameters={"type": "object", "properties": {}, "required": []},
               fn=lambda: "x", read_only=True)
         return r

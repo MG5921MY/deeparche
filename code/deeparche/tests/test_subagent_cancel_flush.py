@@ -51,7 +51,7 @@ class PartialLLM:
         if self._t == 1 and self._block_turn != 1:
             yield SE(type="text", delta="部分产出内容")
             yield SE(type="tool_call", tool_call={
-                "id": "tc1", "name": "file_read", "arguments": {"path": "a"}})
+                "id": "tc1", "name": "read", "arguments": {"path": "a"}})
         elif self._t == 1:
             yield SE(type="text", delta="部分产出内容")
         else:
@@ -61,7 +61,7 @@ class PartialLLM:
 
 def _make(gate, subagent_cfg=None, block_turn=2):
     reg = ToolRegistry()
-    reg.add(name="file_read", description="读文件",
+    reg.add(name="read", description="读文件",
             parameters={"type": "object",
                         "properties": {"path": {"type": "string"}},
                         "required": ["path"]},
@@ -163,9 +163,30 @@ def test_f1_illegal_shape_fail_visible_at_runtime():
     raise AssertionError("非法形状不得静默放行")
 
 
+def test_command_help_marks_task_id():
+    """P2：/subagent-cancel help 与 grammar 的必填 task 一致（<task_id>）。"""
+    from deeparche.product.orch.actions.base import cmd_help
+
+    reg = ToolRegistry()
+    register_subagent_tool(reg, manager=None)
+    spec = reg.find_command("/subagent-cancel")
+    assert spec is not None, "命令未注册"
+    assert "/subagent-cancel <task_id> [--flush]" in spec.help, spec.help
+
+    out: list[str] = []
+    ctx = type("_HelpCtx", (), {"master_tools": reg, "tools": None})
+    ctx.emit = lambda text, level="info": out.append(str(text))
+    result = cmd_help(ctx, "/subagent-cancel")
+    text = "\n".join(out)
+    assert result.ok, result
+    assert "<task_id>" in text, text
+    print("✅ /subagent-cancel help + /help 详情均含 <task_id>（grammar/handler 未改）")
+
+
 if __name__ == "__main__":
     for fn in (test_no_flush_text_unchanged, test_flush_returns_residual,
                test_flush_no_residual, test_unknown_task_visible_error,
-               test_f1_illegal_shape_fail_visible_at_runtime):
+               test_f1_illegal_shape_fail_visible_at_runtime,
+               test_command_help_marks_task_id):
         fn()
-    print("T4 取消残值回收 + F1 测试全部通过 ✅")
+    print("T4 取消残值回收 + F1 + help 契约测试全部通过 ✅")

@@ -12,4 +12,4 @@ max_turns = 40
 
 # 只读约束：禁写/禁执行（工具级 exclude——须与实际注册名一致）
 [tools.policy]
-exclude_tools = ["file_write", "file_edit", "shell_execute"]
+exclude_tools = ["write", "edit", "shell_execute"]

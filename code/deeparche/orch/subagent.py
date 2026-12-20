@@ -1531,27 +1531,36 @@ class SubAgentDriver:
             return []
         if not isinstance(loaded, dict):
             return []
-        out = self._entries_from_cost_data(loaded.get("cost_data"), owner)
-        events = loaded.get("events") or ()
-        for ev in events:
-            raw = ev.to_dict() if hasattr(ev, "to_dict") else ev
-            if not isinstance(raw, dict) \
-                    or raw.get("kind") != "sys_subagent_result":
-                continue
-            payload = raw.get("payload") or {}
-            nested_sid = str(payload.get("session_id") or "")
-            nested_id = str(payload.get("subagent_id") or nested_sid)
-            nested_owner = (f"subagent:{nested_id}" if nested_id
-                            else "subagent:?")
-            # 递归条件必须独立于 direct summary 是否有 entries：summary
-            # 只含直接 child 自身成本，孙级仍要读 child session。
-            nested = (self._entries_from_child_session(
-                nested_sid, nested_owner, depth + 1) if nested_sid else [])
-            if not nested:
-                nested = self._entries_from_cost_data(
-                    payload.get("cost"), nested_owner)
-            out.extend(nested)
-        return out
+        archive = loaded.get("event_archive")
+        try:
+            out = self._entries_from_cost_data(
+                loaded.get("cost_data"), owner)
+            events = loaded.get("events") or ()
+            for ev in events:
+                raw = ev.to_dict() if hasattr(ev, "to_dict") else ev
+                if not isinstance(raw, dict) \
+                        or raw.get("kind") != "sys_subagent_result":
+                    continue
+                payload = raw.get("payload") or {}
+                nested_sid = str(payload.get("session_id") or "")
+                nested_id = str(payload.get("subagent_id") or nested_sid)
+                nested_owner = (f"subagent:{nested_id}" if nested_id
+                                else "subagent:?")
+                # 递归条件必须独立于 direct summary 是否有 entries：summary
+                # 只含直接 child 自身成本，孙级仍要读 child session。
+                nested = (self._entries_from_child_session(
+                    nested_sid, nested_owner, depth + 1) if nested_sid else [])
+                if not nested:
+                    nested = self._entries_from_cost_data(
+                        payload.get("cost"), nested_owner)
+                out.extend(nested)
+            return out
+        finally:
+            if archive is not None:
+                try:
+                    archive.close()
+                except Exception:       # noqa: BLE001 —— 只读派生路径
+                    pass
 
     def child_cost_entries(self) -> tuple[Any, ...]:
         """父视图：从 sys_subagent_result 摘要 + child session 详情派生。

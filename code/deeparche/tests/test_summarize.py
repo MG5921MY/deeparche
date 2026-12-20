@@ -310,14 +310,14 @@ def _request_shape_turns() -> list[Turn]:
         Part(type="text", text="ASSISTANT-FINAL 最终文本"),
         Part(type="reasoning", text="REASON-MUST-NOT-ENTER",
              thinking_signature="SIG-MUST-NOT-ENTER"),
-        Part(type="tool_call", tool_call_id="c1", tool_name="file_read",
+        Part(type="tool_call", tool_call_id="c1", tool_name="fake_read",
              tool_arguments={"path": "src/a.py"}),
         Part(type="tool_call", tool_call_id="c2", tool_name="shell",
              tool_arguments={"command": "pytest -q"}),
     ])
     tool = Turn(role="tool", parts=[
-        Part(type="tool_result", tool_call_id="c1", tool_name="file_read",
-             tool_result="RESULT-ONE file_read fact"),
+        Part(type="tool_result", tool_call_id="c1", tool_name="fake_read",
+             tool_result="RESULT-ONE fake_read fact"),
         Part(type="tool_result", tool_call_id="c2", tool_name="shell",
              tool_result="ERROR-CANARY: permission denied"),
     ])
@@ -456,20 +456,20 @@ def test_render_fold_turns_tool_facts_previous_and_budget():
         {"role": "assistant", "content": "最终文本",
          "reasoning_content": "REASON-MUST-NOT-ENTER",
          "tool_calls": [
-             {"id": "c1", "name": "file_read",
+             {"id": "c1", "name": "fake_read",
               "arguments": {"path": "src/a.py"}},
              {"id": "c2", "name": "shell",
               "arguments": {"command": "pytest -q"}},
          ]},
         {"role": "tool", "tool_results": [
-            {"id": "c1", "name": "file_read", "content": "RESULT-ONE"},
+            {"id": "c1", "name": "fake_read", "content": "RESULT-ONE"},
             {"id": "c2", "name": "shell", "content": "RESULT-TWO"},
         ]},
     ]
     text = render_fold_turns(messages)
     assert "[Previous summary]" in text and "OLD-GOAL" in text, text
     assert "最终文本" in text
-    assert "file_read" in text and "src/a.py" in text and "c1" in text, text
+    assert "fake_read" in text and "src/a.py" in text and "c1" in text, text
     assert "shell" in text and "pytest -q" in text and "c2" in text, text
     assert "RESULT-ONE" in text and "RESULT-TWO" in text, text
     assert "REASON-MUST-NOT-ENTER" not in text, text
@@ -1254,9 +1254,9 @@ def test_c4_request_shape_matrix():
     prompt = auto_prompt
     assert "EARLY-GOAL" in prompt and "[约束] 必须保留" in prompt
     assert "ASSISTANT-FINAL 最终文本" in prompt
-    assert "[Tool call: file_read (c1)]" in prompt and "src/a.py" in prompt
+    assert "[Tool call: fake_read (c1)]" in prompt and "src/a.py" in prompt
     assert "[Tool call: shell (c2)]" in prompt and "pytest -q" in prompt
-    assert "[Tool: file_read (c1)]" in prompt and "RESULT-ONE" in prompt
+    assert "[Tool: fake_read (c1)]" in prompt and "RESULT-ONE" in prompt
     assert "[Tool: shell (c2)]" in prompt and "ERROR-CANARY" in prompt
     assert "[Previous summary]" in prompt
     assert prompt.count("OLD-SUMMARY-A") == 1, "旧 marker 不得作为普通轮次重复进入"

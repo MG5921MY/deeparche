@@ -362,7 +362,7 @@ def apply_goal_guard(plan: RestorePlan, *, work_dir: str,
     """恢复会话后的**目标重启保护**（会话级 goal——2026-10-13 校准）。
 
     为什么在**恢复路径**而不是启动期：goal 自 R4 起是**会话级**
-    （落点 `<sessions_dir>/<sid>.state/goal.json`）。启动期 CLI 建的是**新会话**
+    （落点 `<sessions_dir>/<sid>/.state/goal.json`）。启动期 CLI 建的是**新会话**
     ⇒ 不存在"上次未收口的目标"；旧实现（`main.py` 启动期 `GoalStore(work_dir)`
     未注入会话 state）读的是**内存 store** ⇒ **恒空转**（可证明：新进程内存为空）。
     真正需要保护的时刻 = **恢复一个既有会话**——它的 goal 可能被上个进程留在 `active`。

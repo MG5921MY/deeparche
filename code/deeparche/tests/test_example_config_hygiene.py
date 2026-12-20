@@ -46,6 +46,8 @@ DATE_RE = re.compile(r"\b20\d{2}-[01]\d-[0-3]\d\b")
 OLD_SECTION_RE = re.compile(r"\[(?:profiles|global|runtime|safety)(?:\.[^\]]*)?\]")
 OLD_FIELD_RE = re.compile(r"builtin_deny|permissions\.local|\b[a-z0-9_]+_(?:extend|replace)\b")
 NARRATIVE_RE = re.compile(r"此前|已删除|已废弃|迁移|兼容|旧")
+OLD_FILE_TOOL_RE = re.compile(
+    r"file_(?:read|write|edit|grep|glob)\b|\bfile_\*")
 
 
 def _body(text: str) -> str:
@@ -189,16 +191,44 @@ def test_current_keys_and_no_pseudo_keys():
 
 
 def test_default_example_has_no_active_shell_allow():
-    """默认 permissions 示例不替用户授予命令免审批。"""
+    """默认 permissions 示例：五条显式文件工具 allow；不授予命令免审批。"""
     text = (CONFIG_DIR / "permissions.example.toml").read_text(encoding="utf-8")
     active_shell_allow = re.findall(
         r'^\s*\{\s*action\s*=\s*"shell_execute"[^}]*effect\s*=\s*"allow"',
         text, re.MULTILINE)
     assert not active_shell_allow, active_shell_allow
-    assert re.search(
-        r'^\s*\{\s*action\s*=\s*"file_\*"[^}]*effect\s*=\s*"allow"',
-        text, re.MULTILINE)
-    print("✅ 默认示例：file_* allow 保留；无 active shell allow")
+    assert not OLD_FILE_TOOL_RE.search(text), (
+        f"permissions 当前模板含旧文件工具名: "
+        f"{OLD_FILE_TOOL_RE.findall(text)}")
+    active_actions = re.findall(
+        r'^\s*\{\s*action\s*=\s*"([^"]+)"', text, re.MULTILINE)
+    assert active_actions == ["read", "write", "edit", "grep", "glob"], (
+        active_actions)
+    for action in active_actions:
+        assert re.search(
+            rf'^\s*\{{\s*action\s*=\s*"{action}"[^}}]*effect\s*=\s*"allow"',
+            text, re.MULTILINE), action
+    print("✅ 默认示例：五条显式文件工具 allow；无 active shell allow")
+
+
+def test_current_examples_have_no_legacy_file_tool_names():
+    """当前模板与 dev 示例不得出现旧文件工具名/通配。"""
+    for p in TEMPLATES:
+        body = _body(p.read_text(encoding="utf-8"))
+        hits = OLD_FILE_TOOL_RE.findall(body)
+        assert not hits, f"{p.name} 含旧文件工具名: {hits}"
+    examples = code_dir / "deeparche" / "examples"
+    paths = (sorted((examples / "dev").rglob("*.py"))
+             + sorted((examples / "dev").rglob("*.toml")))
+    checked = 0
+    for p in paths:
+        if "__pycache__" in p.parts:
+            continue
+        hits = OLD_FILE_TOOL_RE.findall(p.read_text(encoding="utf-8"))
+        assert not hits, f"{p.relative_to(examples)} 含旧文件工具名: {hits}"
+        checked += 1
+    assert checked >= 10, checked
+    print(f"✅ 当前模板/示例无旧文件工具名（{checked} 个 dev 文件）")
 
 
 def test_history_is_not_asset_and_not_copied():
@@ -221,15 +251,20 @@ def test_history_is_not_asset_and_not_copied():
             assert (Path(resolved.directory) / a.target).exists(), a.target
 
 
-def test_history_has_2026_11_17_and_public_boundary():
-    """HISTORY 保留 11-17 配置变更，且不暴露内部工单 ID。"""
+def test_history_entries_and_public_boundary():
+    """HISTORY 保留配置变更时间线，且不暴露内部工单 ID。"""
     text = (CONFIG_DIR / "HISTORY.md").read_text(encoding="utf-8")
     assert "2026-11-17" in text
+    assert "2026-12-19" in text
+    for mapping in ("`file_read` → `read`", "`file_write` → `write`",
+                    "`file_edit` → `edit`", "`file_grep` → `grep`",
+                    "`file_glob` → `glob`"):
+        assert mapping in text, mapping
     for needle in ("media_exts_mode", "ignore_files_mode", "replace"):
         assert needle in text, needle
     for internal in ("OUT-", "PLAN-", "REVIEW-", "DEC-", "REPORT-"):
         assert internal not in text, internal
-    print("✅ HISTORY 含 11-17 变更；无内部工单 ID")
+    print("✅ HISTORY 含 11-17 / 12-19 变更；无内部工单 ID")
 
 
 RETIRED_COMMENT_RE = re.compile(
@@ -361,8 +396,9 @@ if __name__ == "__main__":
     test_current_keys_and_no_pseudo_keys()
     test_optional_external_side_effects_default_off()
     test_default_example_has_no_active_shell_allow()
+    test_current_examples_have_no_legacy_file_tool_names()
     test_history_is_not_asset_and_not_copied()
-    test_history_has_2026_11_17_and_public_boundary()
+    test_history_entries_and_public_boundary()
     test_comment_level_current_template_guard()
     test_runtime_command_comment_matches_registry()
     test_examples_no_old_user_config_path_and_key_gates()

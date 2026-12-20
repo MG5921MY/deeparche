@@ -68,8 +68,8 @@ mode = "all"  # primary = 仅主代理；all = 主代理 + 子代理（默认）
 # exclude_resources = []
 # only_packages = ["builtin:file"]      # 精确 PackageRef
 # exclude_packages = ["builtin:mcp"]
-# only_tools = ["file_read", "file_grep", "file_glob", "repo_map", "todo"]
-# exclude_tools = ["file_write", "file_edit", "shell_execute"]
+# only_tools = ["read", "grep", "glob", "repo_map", "todo"]
+# exclude_tools = ["write", "edit", "shell_execute"]
 
 # ---------------------------------------------------------------------------
 # 提示词（system.md）——与本文件同目录的可选文件：

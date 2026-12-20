@@ -14,8 +14,8 @@
 | 场景 | 结果 |
 |---|---|
 | GBK 文件仅改 ASCII 行 | 中文行永久变成 `\xef\xbf\xbd`（替换字符）——**不可逆损坏** |
-| LF 文件经 `file_edit`（Windows） | 整文件变成 CRLF（`b'line1\n'` → `b'line1\r\n'`） |
-| `file_write` 覆盖 GBK 文件 | 编码被改成 UTF-8、换行被改成 CRLF |
+| LF 文件经 `edit`（Windows） | 整文件变成 CRLF（`b'line1\n'` → `b'line1\r\n'`） |
+| `write` 覆盖 GBK 文件 | 编码被改成 UTF-8、换行被改成 CRLF |
 
 铁律「不静默降级 / 不静默覆盖」要求：**能探测就保真，探测不了就可见拒绝**——
 本层把这三种决策（探测 / 保真 / 拒绝）收成**单源**，工具层只消费。

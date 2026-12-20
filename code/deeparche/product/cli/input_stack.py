@@ -357,6 +357,8 @@ class DeepArcheCompleter(Completer):
         此前每次直调 list_sessions() 重扫会话目录（磁盘 IO + 逐文件
         meta）——输入即时性受会话数量影响。TTL 内复用缓存；读取异常
         直接上抛且**不缓存**——下次调用回退实时读取重试，不掩盖错误。
+        CLI 真实装配下 `_session_mgr` 为分页适配器（`session.list` cursor
+        显式逐页读取，默认 50 有界），本缓存只缓存其完整结果。
         """
         now = time.monotonic()
         try:
@@ -449,17 +451,8 @@ class DeepArcheCompleter(Completer):
             token_start = token_end = 0
         raw_prefix = str(payload.get("raw_prefix") or "")
         if mode == "args":
-            # API 会按 cursor 截断 raw；中间光标时其 token_end 只到 cursor。
-            # CLI 仍按完整 token 替换（与本地 resolver/F2 语义一致）。
-            try:
-                tokens = tokenize(str(text or ""), cursor=cursor)
-            except Exception:  # noqa: BLE001
-                tokens = []
-            full_token = next(
-                (t for t in tokens if int(t.start) == token_start), None)
-            if full_token is not None and full_token.end > token_start:
-                start_position = -(full_token.end - token_start)
-            elif token_end > token_start:
+            # API span 已覆盖完整 raw token（含中间光标/引号）；直接使用。
+            if token_end > token_start:
                 start_position = -(token_end - token_start)
             else:
                 start_position = -len(raw_prefix)

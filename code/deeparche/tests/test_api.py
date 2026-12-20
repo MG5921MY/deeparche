@@ -88,18 +88,18 @@ def test_session_log_structure():
     """SessionLog 消息结构（统一字段——/revert /sessions resume 数据源）。"""
     log = SessionLog()
     log.append_user("你好")
-    log.append_tool_call("t1", "file_read", {"path": "a.py"}, reasoning="想")
-    log.append_tool_result("t1", "file_read", "内容")
+    log.append_tool_call("t1", "read", {"path": "a.py"}, reasoning="想")
+    log.append_tool_result("t1", "read", "内容")
     log.append_assistant("完成", reasoning="想", has_tool_calls=False)
     entries = log.to_list()
     assert entries[0] == {"role": "user", "content": "你好"}
     assert entries[1]["role"] == "assistant"
     assert entries[1]["reasoning_content"] == "想"  # 统一 reasoning_content 字段
     tc = entries[1]["tool_calls"][0]
-    assert tc["function"]["name"] == "file_read"
+    assert tc["function"]["name"] == "read"
     assert tc["function"]["arguments"] == '{"path": "a.py"}'  # JSON 序列化
     assert entries[2] == {"role": "tool", "tool_call_id": "t1",
-                          "name": "file_read", "content": "内容"}
+                          "name": "read", "content": "内容"}
     assert entries[3]["role"] == "assistant" and entries[3]["content"] == "完成"
     # 扩展/迭代
     log2 = SessionLog()
@@ -147,9 +147,9 @@ def test_stream_tool_flow():
     """tool_call/tool_result：reasoning_end + 消息收集 + 统一 duration_ms。"""
     loop = FakeLoop([
         StreamEvent(type="reasoning", delta="想"),
-        StreamEvent(type="tool_call", tool_name="file_read",
+        StreamEvent(type="tool_call", tool_name="read",
                     tool_arguments={"path": "a.py"}, tool_call_id="t1"),
-        StreamEvent(type="tool_result", tool_name="file_read",
+        StreamEvent(type="tool_result", tool_name="read",
                     tool_call_id="t1", tool_result="内容", tool_status="ok",
                     duration_ms=12),
     ])
@@ -294,7 +294,7 @@ def test_stream_env_filter_context_sync():
             self.turns = [
                 Turn(role="assistant", parts=[
                     Part(type="text", text="我先读一下相关文件。"),
-                    Part(type="tool_call", tool_name="file_read",
+                    Part(type="tool_call", tool_name="read",
                          tool_arguments={"path": "a.py"}, tool_call_id="t1"),
                 ]),
                 Turn(role="assistant", parts=[
@@ -309,9 +309,9 @@ def test_stream_env_filter_context_sync():
 
         def run_stream(self, user_input, media_parts=None):
             yield StreamEvent(type="text", delta="我先读一下相关文件。")
-            yield StreamEvent(type="tool_call", tool_name="file_read",
+            yield StreamEvent(type="tool_call", tool_name="read",
                               tool_arguments={"path": "a.py"}, tool_call_id="t1")
-            yield StreamEvent(type="tool_result", tool_name="file_read",
+            yield StreamEvent(type="tool_result", tool_name="read",
                               tool_call_id="t1", tool_result="内容", tool_status="ok")
             yield StreamEvent(type="text", delta="完成")
             yield StreamEvent(type="text", delta="\n<environment_details>\nOS: Windows\n</environment_details>")
@@ -365,12 +365,12 @@ def test_approval_remember_rules():
     old = os.getcwd()
     os.chdir(audit_dir)
     try:
-        log_audit(audit_dir, "file_write", "approve", '{"path": "a.py"}',
+        log_audit(audit_dir, "write", "approve", '{"path": "a.py"}',
                   approver="user")
         log_path = os.path.join(audit_dir, ".deeparche", "audit.log")
         assert os.path.isfile(log_path)
         content = open(log_path, encoding="utf-8").read()
-        assert "file_write" in content and "approve" in content
+        assert "write" in content and "approve" in content
     finally:
         os.chdir(old)
     print("✅ 审批审计（v3 log_audit——决策记录落盘）")
@@ -552,7 +552,7 @@ def test_command_handlers_simple():
         max_turns = 20
 
     class FakeTool:
-        name = "file_read"
+        name = "read"
         description = "读取文件"
         read_only = True
         risk_level = "low"
@@ -568,7 +568,7 @@ def test_command_handlers_simple():
         session_mgr=_mgr, session=FakeSession(), context=_context,
         loop=FakeLoop(), messages_log=[], current_session_id="s1",
         args=type("A", (), {})(),
-        tools=type("T", (), {"names": ["file_read"],
+        tools=type("T", (), {"names": ["read"],
                              "list_all": lambda self: [FakeTool()]})(),
     )
     feedback = []

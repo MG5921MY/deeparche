@@ -74,7 +74,7 @@ name = "kb-mcp"
 command = ["kb-server"]
 
 [tools.policy]
-only_tools = ["file_read"]
+only_tools = ["read"]
 exclude_tools = ["shell_execute"]
 
 [prompts]
@@ -110,10 +110,10 @@ def write(work: str, rel: str, content: str) -> None:
 
 
 def make_registry() -> ToolRegistry:
-    """父工具面：file_read（只读）+ shell_execute（高危）。"""
+    """父工具面：read（只读）+ shell_execute（高危）。"""
     registry = ToolRegistry()
     registry.add(
-        name="file_read", description="读取文件", read_only=True,
+        name="read", description="读取文件", read_only=True,
         parameters={"type": "object", "properties": {"path": {"type": "string"}},
                     "required": ["path"]},
         fn=lambda path: f"内容: {path}", risk_level="low", path_args=("path",))
@@ -179,7 +179,7 @@ def test_preset_channel_fields_and_inline_removed():
 
         assert cfg.system_prompt == "预设倾向文本"
         assert cfg.tool_policy is not None
-        assert cfg.tool_policy.only_tools == ("file_read",)
+        assert cfg.tool_policy.only_tools == ("read",)
         assert cfg.tool_policy.exclude_tools == ("shell_execute",)
         # 路径 normalize-then-merge：SubAgentConfig 收到绝对化路径
         assert len(cfg.skills) == 1 and Path(cfg.skills[0]).is_absolute()
@@ -241,7 +241,7 @@ def test_subagent_tool_policy_applies_to_child_only():
     result = manager.run_subagent("干活", "research")
     assert result.status == "ok", result.output
     child_names = set(captured["tools"].names)
-    assert "file_read" in child_names, child_names
+    assert "read" in child_names, child_names
     assert "shell_execute" not in child_names, child_names
     # 父注册表 / 父视图零触碰
     assert set(registry.names) == parent_names_before
@@ -482,7 +482,7 @@ def test_discover_presets_carries_fields():
         cfg = preset_to_subagent_config(preset)
         assert cfg.system_prompt == "预设倾向文本"
         assert cfg.tool_policy is not None
-        assert cfg.tool_policy.only_tools == ("file_read",)
+        assert cfg.tool_policy.only_tools == ("read",)
         assert len(cfg.skills) == 1 and Path(cfg.skills[0]).is_absolute()
         assert len(cfg.tools) == 1 and Path(cfg.tools[0]).is_absolute()
         assert cfg.model_calls["summarize"]["prompt"] == "预设摘要提示词"

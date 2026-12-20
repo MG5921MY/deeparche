@@ -12,6 +12,8 @@ product/cli（展示）。
 
 公共面（第三方经本包或顶层 `deeparche` 均可取得）：
 - 配置：load_config / RuntimeConfig / user_config_dir / find_user_config /
+  ConfigDirInfo / resolve_config_dir / channel_config_dir（安装期/产品公共
+  配置目录契约——与 orch.config 单源，不进入 harness 运行时）
 - 会话配置（2026-09-13 配置加载语义重设计）：SessionConfig / SessionOverrides /
   resolve_session_config（优先级：显式 > 智能体预设 > toml 四层 > 域默认）
 - 装配：AssemblyConfig / assemble_session / ProductSessionAssembler（产品装配——注入约定）
@@ -41,6 +43,11 @@ from deeparche.product.orch.config import (
     user_config_dir,
 )
 from deeparche.product.orch.env import load_env
+from deeparche.product.config_path import (
+    ConfigDirInfo,
+    channel_config_dir,
+    resolve_config_dir,
+)
 from deeparche.product.orch.assembly import (
     AssemblyConfig,
     ProductSessionAssembler,
@@ -60,6 +67,7 @@ __all__ = [
     # ⇒ 契约在公开面**无法满足**，示例只能各写一遍或漏掉，2026-10-16 补）
     "load_config", "load_env", "RuntimeConfig",
     "user_config_dir", "find_user_config",
+    "ConfigDirInfo", "resolve_config_dir", "channel_config_dir",
     # 会话配置（解析/覆盖——2026-09-13 配置加载语义重设计）
     "SessionConfig", "SessionOverrides", "resolve_session_config",
     # 装配（产品装配——平台 build_agent 之上注入约定）

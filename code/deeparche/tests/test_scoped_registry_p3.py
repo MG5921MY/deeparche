@@ -47,7 +47,7 @@ def _tool(reg, name, fn=None):
 
 def _master():
     reg = ToolRegistry()
-    _tool(reg, "file_read")
+    _tool(reg, "read")
     reg.add_command(CommandDef("/file_cmd", "file 包命令",
                                lambda ctx, arg: None))
     _tool(reg, "other_tool")
@@ -57,7 +57,7 @@ def _master():
     catalog.record(RegistrationUnit(
         namespace="file", owner_key="file", source="builtin/file",
         package_ref="builtin:file", priority=PRIORITY_INTERNAL,
-        tools=["file_read"], commands=["/file_cmd"],
+        tools=["read"], commands=["/file_cmd"],
         config_requires=[], prefix=False), "enabled")
     attach_package_catalog(reg, catalog)
     return reg
@@ -145,7 +145,7 @@ def test_package_rejection_is_whole_package_and_commands_follow():
     policy = PolicySpec.from_tools_config(
         {"policy": {"exclude_packages": ["builtin:file"]}})
     cap = builder.build(None, policy)
-    assert "file_read" not in cap.registry.names, cap.registry.names
+    assert "read" not in cap.registry.names, cap.registry.names
     assert cap.registry.find_command("/file_cmd") is None, \
         "包命令必须随包拒绝"
     # always-on 命令层不参与 policy
@@ -177,7 +177,7 @@ def test_always_on_commands_bypass_policy_and_handler_reads_scoped():
                           emit=lambda text, level="info": out.append(text))
     cap.registry.find_command("/tools").handler(ctx, "")
     text = "\n".join(out)
-    assert "file_read" not in text and "other_tool" not in text, text
+    assert "read" not in text and "other_tool" not in text, text
     print("✅ always-on 命令不受 policy；/tools handler 读 scoped（master 不消费）")
 
 

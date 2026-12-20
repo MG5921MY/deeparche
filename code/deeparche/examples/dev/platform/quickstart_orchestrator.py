@@ -52,7 +52,7 @@ def assemble(api_key: str = "") -> AgentComponents:
     from deeparche.builtin.repo_map import register_repo_map_tool
 
     def register_tools(registry) -> None:
-        register_file_tools(registry, os.getcwd())  # file_read/write/edit
+        register_file_tools(registry, os.getcwd())  # read/write/edit
         register_shell_tool(registry, os.getcwd())  # shell_execute
         register_repo_map_tool(registry, os.getcwd())  # repo_map（项目结构图）
 
@@ -253,7 +253,7 @@ class MockLLM:
         if self._turn % 2 == 1:
             yield SE(type="reasoning", delta="让我读取项目说明")
             yield SE(type="tool_call", tool_call={
-                "id": "c1", "name": "file_read", "arguments": {"path": "README.md"}})
+                "id": "c1", "name": "read", "arguments": {"path": "README.md"}})
             yield SE(type="done")
         else:
             yield SE(type="text", delta="已读取 README.md 说明。")

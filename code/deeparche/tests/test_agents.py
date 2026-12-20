@@ -290,7 +290,7 @@ def test_discover_and_load():
         _make_preset_dir(anchor, "engineer",
                          '[agent]\nname = "engineer"\ndescription = "工程 Agent"\n'
                          'mode = "all"\nmax_turns = 50\n'
-                         '[tools.policy]\nonly_tools = ["file_read", "file_write"]\n',
+                         '[tools.policy]\nonly_tools = ["read", "write"]\n',
                          "你是工程 Agent。\n工作原则：先调查再判断。")
         (anchor / "bad").mkdir()  # 无 agent.toml —— 跳过
         (anchor / "broken").mkdir()
@@ -304,7 +304,7 @@ def test_discover_and_load():
         assert p.description == "工程 Agent"
         assert p.mode == "all"
         assert p.tool_policy is not None
-        assert p.tool_policy.only_tools == ("file_read", "file_write")
+        assert p.tool_policy.only_tools == ("read", "write")
         # 2026-09-14 死字段收口：[safety] 整段无效——AgentPreset 不再有
         # default_level（此前"仅解析保留"= 死字段）
         assert not hasattr(p, "default_level"), "死字段应已删除"
@@ -490,12 +490,19 @@ def test_tools_description_names_exist():
 
     names = set(re.findall(r"\b[a-z]+_[a-z_]+\b", TOOLS_DESCRIPTION))
     names.discard("background_task")          # 占位符，不是工具
+    for name in ("read", "write", "edit", "grep", "glob"):
+        assert re.search(rf"\b{name}\b", TOOLS_DESCRIPTION), \
+            f"TOOLS_DESCRIPTION 缺裸动作名: {name}"
+        names.add(name)
+    for legacy in ("file_read", "file_write", "file_edit",
+                   "file_grep", "file_glob"):
+        assert legacy not in TOOLS_DESCRIPTION, legacy
     work = tempfile.mkdtemp(prefix="tools_desc_")
     reg = ToolRegistry()
     register_product_tools(reg, work)
     missing = names - set(reg.names)
     assert not missing, f"TOOLS_DESCRIPTION 提到未注册工具: {sorted(missing)}"
-    print("✅ 工具使用指引中的工具名均在 registry")
+    print("✅ 工具使用指引中的工具名均在 registry（五裸名；无旧名）")
 
 
 def test_system_spec_order_and_omit():
@@ -611,9 +618,12 @@ def test_builder_preset_contract():
     assert preset.mode == "all", preset.mode
     assert preset.tool_policy is None, "builder 不声明 agent 级 [tools.policy]"
     prompt = preset.system_prompt
-    for needle in ("config_info", "file_read", "examples/config",
+    for needle in ("config_info", "`read`", "examples/config",
                    "tools_audit", "repo_map"):
         assert needle in prompt, (needle, prompt[:200])
+    for legacy in ("file_read", "file_write", "file_edit",
+                   "file_grep", "file_glob"):
+        assert legacy not in prompt, legacy
     # 不复制 schema/默认值/示例全文：不出现配置节/策略键示例
     for forbidden in ("[tools.policy]", "only_tools", "[agent]",
                       "execution_mode"):
@@ -630,7 +640,7 @@ def test_preset_to_subagent_config():
     """D16：仅 mode="all" 可作子代理；primary/非法值 → None。"""
     from deeparche.product.tools.policy import PolicySpec
 
-    _pol = PolicySpec(only_tools=("file_read",))
+    _pol = PolicySpec(only_tools=("read",))
     all_cfg = preset_to_subagent_config(AgentPreset(
         name="a", mode="all", tool_policy=_pol))
     assert all_cfg is not None and all_cfg.tool_policy is _pol
@@ -710,9 +720,11 @@ def test_no_read_only_primitive():
         preset = load_preset(plan_dir)
         assert preset is not None, "内置 plan 预设应可加载"
         assert preset.tool_policy is not None, "plan 应声明 [tools.policy]"
-        for denied in ("file_write", "file_edit", "shell_execute"):
+        for denied in ("write", "edit", "shell_execute"):
             assert denied in preset.tool_policy.exclude_tools, \
                 f"写工具 {denied} 应被 exclude"
+        for legacy in ("file_write", "file_edit"):
+            assert legacy not in preset.tool_policy.exclude_tools, legacy
         assert not hasattr(preset, "read_only"), "预设不应有 read_only 属性"
         # 智能体级专用计划工具声明（唯一写通道）
         assert any("plan_writer" in t for t in preset.tools), \
@@ -787,28 +799,28 @@ def test_tool_policy_merge_and_admission():
         only_resources=("builtin", "product"),
         only_packages=(PackageRef.parse("builtin:file"),
                        PackageRef.parse("builtin:todo")),
-        only_tools=("file_read", "file_write"),
+        only_tools=("read", "write"),
         exclude_tools=("shell_execute",),
     )
     agent_pol = PolicySpec(
         only_resources=("builtin", "user"),
         only_packages=(PackageRef.parse("builtin:file"),
                        PackageRef.parse("product:goal")),
-        only_tools=("file_write", "shell_extra"),
-        exclude_tools=("file_read",),
+        only_tools=("write", "shell_extra"),
+        exclude_tools=("read",),
     )
     with _w.catch_warnings(record=True) as caught:
         _w.simplefilter("always")
         eff = merge_policies(global_pol, agent_pol, agent_source="preset x")
     assert eff.only_resources == ("builtin",), eff.only_resources
     assert eff.only_packages == (PackageRef.parse("builtin:file"),)
-    assert eff.only_tools == ("file_write",), eff.only_tools
-    assert set(eff.exclude_tools) == {"shell_execute", "file_read"}
+    assert eff.only_tools == ("write",), eff.only_tools
+    assert set(eff.exclude_tools) == {"shell_execute", "read"}
     msgs = [str(c.message) for c in caught]
-    assert any("file_read" in m or "shell_extra" in m for m in msgs), msgs
+    assert any("read" in m or "shell_extra" in m for m in msgs), msgs
     # exclude 胜出（同一项 only + exclude）
-    both = PolicySpec(only_tools=("file_read",), exclude_tools=("file_read",))
-    assert both.allowed_tool_names({"file_read", "file_write"}) == set()
+    both = PolicySpec(only_tools=("read",), exclude_tools=("read",))
+    assert both.allowed_tool_names({"read", "write"}) == set()
     # only=[] 空集；only 缺省全量
     assert PolicySpec(only_tools=()).allowed_tool_names({"a"}) == set()
     assert PolicySpec().allowed_tool_names({"a"}) == {"a"}
@@ -866,7 +878,7 @@ def test_policy_denied_package_skips_commands():
         register_builtin_packages(
             reg_res, work,
             policy=PolicySpec(exclude_resources=("builtin",)))
-        assert "file_read" not in reg_res.names, reg_res.names
+        assert "read" not in reg_res.names, reg_res.names
         assert "shell_execute" not in reg_res.names, reg_res.names
         assert "/tools" in reg_res.command_names(), reg_res.command_names()
         # 包级白名单（only_packages）：未列出的 builtin 包整包跳过
@@ -876,7 +888,7 @@ def test_policy_denied_package_skips_commands():
             policy=PolicySpec(only_packages=(
                 PackageRef.parse("builtin:todo"),)))
         assert "todo" in reg_only.names, reg_only.names
-        assert "file_read" not in reg_only.names, reg_only.names
+        assert "read" not in reg_only.names, reg_only.names
     print("✅ 策略拒绝整包跳过（资源/包级；工具 + 命令随包；全局命令不受影响）")
 
 

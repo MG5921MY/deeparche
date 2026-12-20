@@ -290,7 +290,7 @@ def run_first_run_guide(key_env: str | None = None, *,
         print(line)
     if target.notice:
         print(target.notice)
-    if config_env.resolve_config_source(str(work)).dir is None:
+    if config_env.resolve_config_dir(str(work)).directory is None:
         config_env.init_config(target)
     rc = run_auth_wizard(target.layer, work_dir=work)
     if rc == 0:

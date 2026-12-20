@@ -39,11 +39,16 @@ def ensure_session_journal(context: Any, session_mgr: Any,
     sessions_dir = getattr(session_mgr, "sessions_dir", None)
     if not sid or sessions_dir is None:
         return None
+    open_journal = getattr(session_mgr, "open_journal", None)
+    if not callable(open_journal):
+        raise RuntimeError(
+            "会话存储缺少 open_journal（SessionStore 契约）——"
+            "拒绝在无事件端口的存储上建立事件真源")
 
     current = getattr(context, "event_journal", None)
     if (current is not None
             and str(getattr(current, "session_id", "") or "") == sid
-            and not bool(getattr(current, "_read_only", False))):
+            and not bool(getattr(current, "read_only", False))):
         return current
 
     old = current
@@ -53,13 +58,12 @@ def ensure_session_journal(context: Any, session_mgr: Any,
     journal = None
     acquired_here = False
     try:
-        from deeparche.orch.event_journal import EventJournal
         if lease is None:
             acquire = getattr(session_mgr, "acquire_writer", None)
             if callable(acquire):
                 lease = acquire(sid)
                 acquired_here = True
-        journal = EventJournal(sessions_dir, sid, lease=lease)
+        journal = open_journal(sid, lease=lease)
         # 旧 journal 存在 = 这是会话切换；事件属于旧 session，不能 sync 进新
         # journal。新装配/裸 Context 才允许把内存中已有事件同步到新 journal。
         context.attach_event_journal(journal, sync=bool(sync and old is None))

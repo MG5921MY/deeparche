@@ -36,6 +36,7 @@ from deeparche.product.orch.session_branch import (
     BranchSessionInactive,
     BranchTargetError,
     SessionBranchService,
+    abort_branch_plan,
 )
 
 #: 引擎持久化 scope → 中文说明（回退栈展示；栈里存的是引擎名）。
@@ -259,17 +260,34 @@ def cmd_sessions_revert(ctx: CommandContext, arg: str) -> CommandResult:
         return CommandResult.internal_error("timeline_unavailable", str(exc))
 
     # 执行后栈深度（计算口径与 plan 同源）。
-    depth = _plan_depth(ctx, plan)
-    if not _emit_preview(ctx, plan, scope, depth):
+    try:
+        depth = _plan_depth(ctx, plan)
+        preview_ok = _emit_preview(ctx, plan, scope, depth)
+    except BaseException:
+        abort_branch_plan(plan)
+        raise
+    if not preview_ok:
+        # PLAN-000455 T3：预览取消/不执行路径必须 abort（释放 reservation）。
+        abort_branch_plan(plan)
         if scope == "files" and plan.cut.files:
             return CommandResult.user_error(
                 "revert_failed", "目标点无可用文件快照，无法回滚文件")
         return CommandResult.ok_result()
-    if not ctx.confirm(f"回退到 {plan.cut.target_desc}？"):
+    try:
+        confirmed = bool(ctx.confirm(f"回退到 {plan.cut.target_desc}？"))
+    except BaseException:
+        abort_branch_plan(plan)
+        raise
+    if not confirmed:
+        abort_branch_plan(plan)
         ctx.emit("  已取消回滚", L_DIM)
         return CommandResult.ok_result()
     try:
-        result = service.commit_revert(plan)
+        try:
+            result = service.commit_revert(plan)
+        finally:
+            # commit 正常/异常都会释放；abort 幂等兜底异常窗口。
+            abort_branch_plan(plan)
     except BranchPlanStale as exc:
         ctx.emit(f"  回滚失败：{exc}", L_ERR)
         return CommandResult.user_error("stale_view_epoch", str(exc))

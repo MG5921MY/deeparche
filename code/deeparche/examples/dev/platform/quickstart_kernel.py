@@ -157,7 +157,12 @@ def make_checker(require_approval: bool = False):
     """
     rules = [
         Rule("shell_*", Resource("cmd", "rm -rf*"), "deny"),   # 黑名单
-        Rule("file_*", Resource("fs", "**"), "allow"),         # 白名单
+        # 白名单（文件工具五个动作逐条显式——不做族名通配）
+        Rule("read", Resource("fs", "**"), "allow"),
+        Rule("write", Resource("fs", "**"), "allow"),
+        Rule("edit", Resource("fs", "**"), "allow"),
+        Rule("grep", Resource("fs", "**"), "allow"),
+        Rule("glob", Resource("fs", "**"), "allow"),
     ]
 
     def checker(action: str, resources: list[Resource]) -> tuple[str, str]:
@@ -205,8 +210,8 @@ def make_memory_dir(root: str | None = None) -> str:
     - project/          项目全局记忆：跨会话稳定的项目事实与约定
     - timeline/YYYY-MM-DD/  时间流记忆：当日工作记录，按日期检索
 
-    模型用现有工具维护：file_write 创建、file_edit 更新、
-    file_read 读取、shell ls 列出；变更时收到轻量提醒（内容不注入）。
+    模型用现有工具维护：write 创建、edit 更新、
+    read 读取、shell ls 列出；变更时收到轻量提醒（内容不注入）。
 
     Args:
         root: 记忆根目录。缺省 = 临时目录（示例安全默认：不触碰任何
@@ -222,7 +227,7 @@ def make_memory_dir(root: str | None = None) -> str:
     prefs = project_dir / "preferences.md"
     if not prefs.exists():
         prefs.write_text(
-            "# 用户偏好\n\n<!-- 项目全局记忆：模型用 file_edit/file_read 维护 -->\n\n"
+            "# 用户偏好\n\n<!-- 项目全局记忆：模型用 edit/read 维护 -->\n\n"
             "- 回答使用简体中文\n",
             encoding="utf-8")
     return str(mem_dir)
@@ -266,7 +271,7 @@ def build_harness(llm, tools, context, checker, hooks, compaction, loop_messages
     - confirm 审批（safety 返回 confirm 时发出 confirm_request 事件）
     - 反馈消息可配置（messages 参数覆盖默认，见 DEFAULT_LOOP_MESSAGES）
     记忆不在此传入——记忆 = 目录（本例显式传入临时目录：project/ + timeline/日期/），
-    模型用现有文件工具（file_read/file_edit/shell）主动读写（零注入、零缓存影响）。
+    模型用现有文件工具（read/edit/shell）主动读写（零注入、零缓存影响）。
     """
     return AgentLoop(
         llm=llm,
@@ -326,10 +331,10 @@ class MockLLM:
     def stream(self, messages, tools=None, capabilities=None):
         self._turn += 1
         if self._turn == 1:
-            # 演示记忆维护：模型用 file_edit 写入记忆文件（人类可读 md）
+            # 演示记忆维护：模型用 edit 写入记忆文件（人类可读 md）
             yield SE(type="reasoning", delta="用户偏好应写入记忆文件")
             yield SE(type="tool_call", tool_call={
-                "id": "c1", "name": "file_edit",
+                "id": "c1", "name": "edit",
                 "arguments": {"path": self._prefs,
                               "old_string": "- 回答使用简体中文",
                               "new_string": "- 回答使用简体中文\n- 用户偏好：简洁的回答"}})
@@ -338,7 +343,7 @@ class MockLLM:
             # 演示记忆读取：回答前读记忆文件（模型自己用关键词/文件工具）
             yield SE(type="reasoning", delta="读取记忆文件")
             yield SE(type="tool_call", tool_call={
-                "id": "c2", "name": "file_read", "arguments": {"path": self._prefs}})
+                "id": "c2", "name": "read", "arguments": {"path": self._prefs}})
             yield SE(type="done")
         elif self._turn == 3:
             # 用计算工具

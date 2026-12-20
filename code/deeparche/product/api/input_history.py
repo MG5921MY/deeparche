@@ -4,6 +4,10 @@
 渠道（CLI / WebUI / 服务）只经本 API 或 `ProductRuntime` 的同名方法消费；
 不直接读 `<work_dir>/.deeparche/input_history`，不暴露文件路径。
 实现单源：`product/orch/input_history.InputHistoryService`。
+
+已有硬上限（非无界集合）：`[display].input_history_max`（默认 200 条）与
+`[display].input_history_max_bytes`（默认 1MB）；`limit` 只取最近 N 条，
+不引入第二份存储，不做 cursor 分页。
 """
 
 from __future__ import annotations

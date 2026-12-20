@@ -19,6 +19,11 @@
 - `source` **必填**（"cli" / "api" / 未来 "webui"…）——入队/消费可追溯。
 - `user_text` 入队即打 `ts`（**入队时刻**——用户消息 ts 单源，0.26.1；
   已有 ts 一律不覆盖）——payload 随消息透传至 finalize（stamp 不重写）。
+- **queue_wait（T4 / PLAN-000454）**：业务条目入队打 `enqueued_mono` 单调时刻
+  （`enqueued_at` wall 只供展示/审计，**不得**用于计算时长）；消费点
+  （`claim_head` / `process_next`）用单调时钟算出 `queue_wait_ms`，并在调用
+  handler 前写入该条 payload 的 `queue_wait_ms`（入队→消费等待的唯一
+  来源）。控制消息即时派发、不入业务队列，不计算、不写入。
 - **禁止**：工具/模型向队列塞 `confirm` 或伪造 `user_text`——本模块不对工具
   暴露（无工具 API）；`confirm` payload 由批准交互（展示层）构造。
 - 缓存：纯运行期对象——不改 system/tools 字节。
@@ -28,6 +33,7 @@ from __future__ import annotations
 
 import threading
 import time
+import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -44,6 +50,18 @@ CONTROL_KINDS = (KIND_CONFIRM, KIND_CANCEL)
 ALL_KINDS = BUSINESS_KINDS + CONTROL_KINDS
 
 DEFAULT_MAX_DEPTH = 64
+QUEUE_LIST_DEFAULT_LIMIT = 50
+QUEUE_LIST_MAX_LIMIT = 500
+
+
+def validate_queue_list_limit(limit: Any) -> int:
+    """队列分页 limit 校验（正整数 + 硬上限；limit<=0/非法类型拒绝）。"""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError(f"limit 必须是正整数：{limit!r}")
+    if limit > QUEUE_LIST_MAX_LIMIT:
+        raise ValueError(
+            f"limit 不能超过 {QUEUE_LIST_MAX_LIMIT}：{limit}")
+    return int(limit)
 
 
 def payload_text(payload: dict | None) -> str:
@@ -54,6 +72,15 @@ def payload_text(payload: dict | None) -> str:
     """
     payload = payload or {}
     return str(payload.get("text") or payload.get("task") or "")
+
+
+def queue_wait_ms_since(enqueued_mono: float) -> int:
+    """入队 → 消费等待毫秒（T4 / CONTRACT「queue_wait 单调时钟」）。
+
+    只用 `time.monotonic()` 计算（wall 跳变不进入 duration）；调用点是
+    `claim_head` / `process_next`（条目离开 pending 的时刻）。
+    """
+    return int(round((time.monotonic() - float(enqueued_mono)) * 1000))
 
 
 #: payload 单源投影辅助（`QueueItemInfo` 附件/媒体摘要）。
@@ -153,7 +180,9 @@ class _Item:
     payload: dict
     source: str
     enqueued_at: float = field(default_factory=time.time)
+    enqueued_mono: float = field(default_factory=time.monotonic)
     ts: str = ""
+    seq: int = 0
     result: Any = None
     error: str | None = None
 
@@ -164,8 +193,11 @@ class ClaimResult:
     accepted=True：条目已从 pending 原子弹出并置 in_flight（**同一 `_lock`**）；
     调用方必须且只能经 `process_claimed` 完成它（finally 清 in_flight/写
     completed/审计/释放单消费者锁）。accepted=False：`reason` ∈
-    {"in_flight", "not_head", "missing", "consumer_busy"}——队列未被消费
-    （**不消费任何其他条目**）。
+    {"in_flight", "not_head", "missing", "consumer_busy", "closed"}——队列未被
+    消费（**不消费任何其他条目**）。
+
+    `queue_wait_ms` 是认领时刻用单调时钟算出的入队→消费等待（T4；业务条目
+    必有；拒绝/控制消息无此路径 = None）。
     """
 
     accepted: bool
@@ -174,6 +206,7 @@ class ClaimResult:
     text: str = ""
     source: str = ""
     enqueued_at: float = 0.0
+    queue_wait_ms: int | None = None
     ts: str = ""
     reason: str = ""
     error: str = ""
@@ -222,6 +255,7 @@ class InputQueue:
         self._completed: deque = deque(maxlen=_COMPLETED_KEEP)
         self._inflight: _Item | None = None
         self._seq = 0
+        self.instance_id = uuid.uuid4().hex
         # 关闭 = 会话所有权已转移：pending 丢弃、in_flight 仍由执行层完成。
         self._closed = False
 
@@ -285,7 +319,8 @@ class InputQueue:
                            "完成（FIFO 排队策略；超限拒绝不静默丢弃）")
             self._seq += 1
             item = _Item(item_id=f"in-{self._seq}", kind=kind,
-                         payload=payload, source=source, ts=item_ts)
+                         payload=payload, source=source, ts=item_ts,
+                         seq=self._seq)
             self._pending.append(item)
             depth = len(self._pending)
         self._emit("enqueue", {"kind": kind, "source": source,
@@ -308,6 +343,7 @@ class InputQueue:
         deadline = None if timeout is None else time.time() + timeout
         with self._process_lock:
             item: _Item | None = None
+            queue_wait_ms: int | None = None
             while item is None:
                 with self._lock:
                     if self._closed:
@@ -315,6 +351,8 @@ class InputQueue:
                     if self._pending:
                         item = self._pending.popleft()
                         self._inflight = item
+                        # T4：离开 pending 的时刻即消费点——单调时钟算等待。
+                        queue_wait_ms = queue_wait_ms_since(item.enqueued_mono)
                 if item is not None:
                     # W-UI4a（2026-09-26）：消费开始审计（弹出即发）——
                     # 展示层据此把「排队中」转「执行中」（不制造假并行）
@@ -330,6 +368,10 @@ class InputQueue:
                 if deadline is not None and time.time() >= deadline:
                     return False
                 time.sleep(0.01)
+            # T4：queue_wait 由队列写入条目 payload（handler 的既有契约不变；
+            # 值恒来自单调时钟，调用方预置值不生效）。
+            if queue_wait_ms is not None:
+                item.payload["queue_wait_ms"] = queue_wait_ms
             try:
                 handler = self._handlers.get(item.kind)
                 item.result = handler(item.payload) if handler else None
@@ -442,6 +484,7 @@ class InputQueue:
                 "输入队列已有消费者在运行（单消费者——不并发消费）")
         reject: ClaimResult | None = None
         item: _Item | None = None
+        queue_wait_ms: int | None = None
         try:
             with self._lock:
                 if self._closed:
@@ -463,6 +506,8 @@ class InputQueue:
                 else:
                     item = self._pending.popleft()
                     self._inflight = item
+                    # T4：认领时刻 = 离开 pending 的消费点——单调时钟算等待。
+                    queue_wait_ms = queue_wait_ms_since(item.enqueued_mono)
         except BaseException:
             self._process_lock.release()
             raise
@@ -473,7 +518,8 @@ class InputQueue:
         return ClaimResult(
             True, item_id=item.item_id, kind=item.kind,
             text=payload_text(item.payload), source=item.source,
-            enqueued_at=item.enqueued_at, ts=item.ts, _item=item)
+            enqueued_at=item.enqueued_at, queue_wait_ms=queue_wait_ms,
+            ts=item.ts, _item=item)
 
     def process_claimed(self, claim: ClaimResult, *,
                         drain: bool = False) -> Any:
@@ -495,6 +541,10 @@ class InputQueue:
                 "item_id": item.item_id,
                 "text": payload_text(item.payload),
                 "ts": item.ts})
+            # T4：认领时已用单调时钟算出的 queue_wait 写入条目 payload
+            # （handler 的既有契约不变；不写平台事件/物理存储）。
+            if claim.queue_wait_ms is not None:
+                item.payload["queue_wait_ms"] = claim.queue_wait_ms
             handler = self._handlers.get(item.kind)
             item.result = handler(item.payload) if handler else None
         except Exception as exc:
@@ -575,6 +625,31 @@ class InputQueue:
                      "source": it.source, "enqueued_at": it.enqueued_at,
                      "ts": it.ts}
                     for it in self._pending]
+
+    def pending_page(
+            self, *, limit: int,
+            after_key: tuple[int, str] | None = None,
+    ) -> tuple[list[tuple[tuple[int, str], dict]], bool, int]:
+        """有界 pending 投影页（keyset：入队序 seq + item_id；不复制队列）。
+
+        Returns:
+            ([(key, projection), ...], has_more, depth)；
+            `key=(seq, item_id)` 为稳定 keyset，`depth` 为精确 pending 总数。
+        """
+        size = validate_queue_list_limit(limit)
+        with self._lock:
+            depth = len(self._pending)
+            rows: list[tuple[tuple[int, str], dict]] = []
+            has_more = False
+            for item in self._pending:
+                key = (item.seq, item.item_id)
+                if after_key is not None and key <= after_key:
+                    continue
+                if len(rows) >= size:
+                    has_more = True
+                    break
+                rows.append((key, self._item_projection(item)))
+            return rows, has_more, depth
 
     @property
     def in_flight_item(self) -> dict | None:
@@ -690,12 +765,6 @@ class InputQueue:
             "attachments": attachment_summaries(item.payload),
             "media_parts": media_part_summaries(item.payload),
         }
-
-    def list_item_projections(self) -> list[dict]:
-        """pending 条目的 canonical 只读投影（含附件/媒体摘要）。"""
-        with self._lock:
-            items = list(self._pending)
-        return [self._item_projection(it) for it in items]
 
     def item_projection(self, item_id: str) -> dict | None:
         """按 id 取条目投影（pending + in_flight；未找到 = None）。"""

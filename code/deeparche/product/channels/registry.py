@@ -11,7 +11,7 @@ from deeparche.product.manifest import (
     ScanRoot,
     discover_manifests,
 )
-from deeparche.product.orch.config import user_config_dir
+from deeparche.product.config_path import user_config_dir
 
 from .builtin import builtin_cli_channel
 from .contract import (

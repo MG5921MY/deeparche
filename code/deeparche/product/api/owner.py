@@ -191,6 +191,22 @@ class RuntimeOwner:
             self._validate_generation(key, session_ref, runtime)
             return runtime
 
+    def attach_observer(self, session_ref: SessionRef, *,
+                        after_seq: int = 0) -> Attachment | None:
+        """为**已打开**的 runtime 创建 observer attachment。
+
+        未打开返回 None（不创建 runtime、不 acquire writer lease、不加载
+        工具/模型）；已打开时复用现有 `runtime.attach(role="observer")`
+        （单 controller / 多 observer；observer 无 writer lease）。
+        """
+        key = self._key(session_ref)
+        with self._lock:
+            runtime = self._runtimes.get(key)
+            if runtime is None:
+                return None
+            self._validate_generation(key, session_ref, runtime)
+            return runtime.attach(role="observer", after_seq=after_seq)
+
     def list_sessions(self, work_dir: str | None = None) -> list[dict]:
         with self._lock:
             out: list[dict] = []

@@ -363,6 +363,13 @@ def _rebind_resume_approval(
         session_id=sid, work_dir=wd, context=context)
     scope.own("context", context)
     scope.own("loop", loop)
+    # R1（2026-12-20）：resume 重建的 Context 已在 rebuild_core 挂载可写
+    # journal——登记到同一会话 scope（与子路径 owner 同名），close 时随
+    # scope 收口；EventJournal.close 幂等。旧 context 的 journal 由调用方
+    # 在恢复成功后单独关闭（不在这里抢关闭，避免失败路径丢事件真源）。
+    journal = getattr(context, "event_journal", None)
+    if journal is not None:
+        scope.own("event_journal", journal, closer=lambda j: j.close())
     scope.own("approval_pending", service, closer=lambda s: s.close())
     context.approval_port = service
     setattr(context, "_approval_pending", service)
@@ -457,6 +464,7 @@ def rebuild_context_for_resume(loaded: dict, transcript: list, view_count: int,
                                workspace_checkpoint: dict | None = None,
                                tools_config: dict | None = None,
                                writer_lease: Any = None,
+                               session_store: Any = None,
                                ) -> tuple[Any, Any]:
     """resume 核心恢复（2026-08-04——CLI/TUI 共用编排动作）。
 
@@ -482,6 +490,8 @@ def rebuild_context_for_resume(loaded: dict, transcript: list, view_count: int,
             loaded.checkpoint）
         tools_config: 当前 `[tools]` 配置（目标投影的注入文案/预算上下文；
             None = GoalStore 配置默认）
+        session_store: 显式 SessionStore（恢复挂载可写 journal 的唯一来源；
+            禁止由 load_window 返回的读存档反推存储）
 
     Returns:
         (新 context, 新 loop)
@@ -498,7 +508,8 @@ def rebuild_context_for_resume(loaded: dict, transcript: list, view_count: int,
     # 主代理专属语义（runner 接线/子代理 rebind/Skill 重放/倾向重放）
     context, loop = rebuild_core(
         loaded, transcript, view_count, loop=loop, tools=tools,
-        require_spec=True, lease=writer_lease)
+        require_spec=True, lease=writer_lease,
+        session_store=session_store)
     if not saved_system:
         # 无 system 无法重建——保持现状（rebuild_core 已返回原 loop）
         rebind_loop_components(components, loop, loop.context)

@@ -17,7 +17,9 @@ from typing import Any
 def rebuild_core(loaded: dict, transcript: list, view_count: int,
                  *, loop: Any, tools: Any,
                  require_spec: bool = False,
-                 lease: Any = None) -> tuple[Any, Any]:
+                 lease: Any = None,
+                 session_store: Any = None,
+                 recover_interrupted: bool = True) -> tuple[Any, Any]:
     """resume 核心恢复原语（主/子代理共用——2026-08-19 阶段2）。
 
     语义（对齐主代理 resume——子代理续接同一原语——完整实例）：
@@ -29,8 +31,10 @@ def rebuild_core(loaded: dict, transcript: list, view_count: int,
     - Phase A：模型上下文只有 `BOUNDED`（有 `context_window` → `from_window`）
       与 `UNBOUNDED`（无窗口 → 显式 `from_unbounded`）两态；不存在第二条
       `from_events` fallback。
-    - P1-6：`loaded` 带 `event_archive` 时，重建后立即 attach **可写**
-      EventJournal（同一 session id；窗口/UNBOUNDED 同路径，sync=False）。
+    - P1-6/Phase 2：`loaded` 带 `event_archive` 时，重建后经显式
+      `session_store.open_journal(...)` 挂载**可写** EventJournal（同一
+      session id；窗口/UNBOUNDED 同路径，sync=False）；读存档（只读 journal）
+      在重建完成后关闭，不泄漏 SQLite 连接。
     - AgentLoop.copy_from（继承行为配置——doom 阈值/结果截断/异步默认/
       wait_policy/警告提前量——resume 前后行为零漂移）
 
@@ -44,6 +48,8 @@ def rebuild_core(loaded: dict, transcript: list, view_count: int,
         loop: 当前 loop（copy_from 继承源——llm/安全/压缩/行为配置）
         tools: 当前工具视图（新 loop 使用）
         require_spec: 产品路径强制 spec（0.45.8）
+        session_store: 显式 SessionStore（挂载可写 journal 的唯一来源；
+            带 event_archive 的恢复必须提供，禁止由读存档反推存储）
 
     Returns:
         (新 context, 新 loop)——无 system_prompt（旧会话/损坏 JSON）返回
@@ -104,17 +110,34 @@ def rebuild_core(loaded: dict, transcript: list, view_count: int,
             saved_system, _saved_events, usage_ledger=_usage_ledger,
             spec=spec,
             cleanup=_cleanup)
-    # P1-6：resume/重建 Context 后立即挂载**可写** EventJournal（窗口化/
-    # UNBOUNDED 同一路径；事件子集已来自该 journal，sync=False 不回灌）。
-    # 失败（I/O/索引损坏）向上抛 —— fail-visible，不允许“无 journal 继续命令”。
+    # P1-6/Phase 2：resume/重建 Context 后立即经显式 SessionStore 挂载
+    # **可写** EventJournal（窗口化/UNBOUNDED 同一路径；事件子集已来自该
+    # journal，sync=False 不回灌）。失败（I/O/索引损坏）向上抛 ——
+    # fail-visible，不允许“无 journal 继续命令”。
     _archive = loaded.get("event_archive")
     if _archive is not None:
+        if session_store is None:
+            raise RuntimeError(
+                "resume 恢复携带 event_archive 但未提供 SessionStore——"
+                "拒绝由读存档反推存储；请显式传 session_store")
         from deeparche.orch.session_journal import ensure_session_journal
-        ensure_session_journal(
-            context, _archive, _archive.session_id, sync=False, lease=lease)
+        try:
+            ensure_session_journal(
+                context, session_store, _archive.session_id,
+                sync=False, lease=lease)
+        finally:
+            # 读存档已被可写 journal 取代：显式关闭（SQLite 连接不泄漏）。
+            if getattr(context, "event_journal", None) is not _archive:
+                try:
+                    _archive.close()
+                except Exception:  # noqa: BLE001 —— 关闭失败不掩盖主异常
+                    pass
     # S5（OUT-000245）：resume 单入口显式恢复——尾部 open 补写；已插队
     # 历史 reset 到修正时间线（在 build_request 之前；装载后立即执行）。
-    context.recover_interrupted_turn()
+    # fork 目标按正常 load_window 装配时传 False：目标已是 durable 完整
+    # 副本，不得在装配阶段追加/改写事件。
+    if recover_interrupted:
+        context.recover_interrupted_turn()
     # R5/P1-1 2026-10-21：软回退只认 EventLog 中的 RevertEvent；
     # view_count 仅保留给展示层（截断显示），不再参与 Context 重建。
     # D1（2026-10-18）：**压缩序号与存储对齐**——内存计数进程重建即归零 ⇒

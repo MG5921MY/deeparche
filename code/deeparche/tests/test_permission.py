@@ -64,10 +64,10 @@ def test_evaluator_resource_priority_and_resources():
                     rules=(Rule("shell_execute", Resource("cmd", "git status*"), "allow"),)
                     ) == "allow"
 
-    tool = type("T", (), {"name": "file_read",
+    tool = type("T", (), {"name": "read",
                           "resource_args": {"path": "fs"}})()
     rs = build_resources(tool, {"path": ["a", "b"]})
-    assert Resource("tool", "file_read") in rs
+    assert Resource("tool", "read") in rs
     assert Resource("fs", "a") in rs and Resource("fs", "b") in rs
     assert evaluate("webfetch", [Resource("net", "api.example.com")],
                     rules=(Rule("*", Resource("net", "*.example.com"), "deny"),)) == "deny"
@@ -122,13 +122,13 @@ def test_rules_mode_and_default_pack():
 def test_make_checker_single_evaluator():
     with tempfile.TemporaryDirectory(prefix="perm_check_") as d:
         _perms(d, '[permissions]\nrules = [\n'
-                   ' { action="file_*", resource="fs:**", effect="allow" },\n'
+                   ' { action="read", resource="fs:**", effect="allow" },\n'
                    ' { action="*", resource="tool:todo", effect="deny" },\n'
                    ' { action="*", resource="cmd:rm -rf *", effect="deny" },\n'
                    ' { action="shell_execute", resource="cmd:rm -rf /safe*", effect="allow" },\n'
                    ']\n')
         c = make_checker(d, include_user=False)
-        assert c("file_read", [Resource("fs", os.path.join(d, "x"))])[0] == "allow"
+        assert c("read", [Resource("fs", os.path.join(d, "x"))])[0] == "allow"
         assert c("todo", [Resource("tool", "todo")])[0] == "deny"
         assert c("shell_execute", [Resource("cmd", "rm -rf /tmp/x")])[0] == "deny"
         # 同一 cmd 资源 deny 优先；后置 allow 不覆盖
@@ -224,14 +224,14 @@ def test_resource_matrix_and_paths():
         assert evaluate("shell_execute", resources, rules=rules) == "deny"
 
     # 同一资源 deny > allow
-    assert evaluate("file_read", [Resource("fs", "/tmp/a")],
+    assert evaluate("read", [Resource("fs", "/tmp/a")],
                     rules=(Rule("*", Resource("fs", "/tmp/*"), "allow"),
                            Rule("*", Resource("fs", "/tmp/*"), "deny"))) == "deny"
     # 全部资源 allow（不同资源各自 allow）
-    assert evaluate("file_read", [Resource("fs", "a"), Resource("fs", "b")],
+    assert evaluate("read", [Resource("fs", "a"), Resource("fs", "b")],
                     rules=(Rule("*", Resource("fs", "*"), "allow"),)) == "allow"
     # 未命中
-    assert evaluate("file_read", [Resource("fs", "a")], rules=()) is None
+    assert evaluate("read", [Resource("fs", "a")], rules=()) is None
 
     # 路径归一化：危险设备 deny；安全目标不生成 fs 资源
     for target in ("/dev/md0", "/dev/loop0", "/dev/mapper/vg-root",
@@ -252,14 +252,14 @@ def test_resource_matrix_and_paths():
         assert evaluate_command_surface(
             "shell_execute", surface, DEFAULT_PERMISSION_RULES).effect != "deny", target
 
-    # file_write 的 fs 资源也命中默认 pack（经编排 checker）
+    # write 的 fs 资源也命中默认 pack（经编排 checker）
     with tempfile.TemporaryDirectory(prefix="perm_file_dev_") as d:
         c = make_checker(d, include_user=False, require_approval=False)
-        assert c("file_write", [
-            Resource("tool", "file_write"), Resource("fs", "/dev/sda")])[0] == "deny"
-        assert c("file_write", [
-            Resource("tool", "file_write"), Resource("fs", "/dev/null")])[0] == "allow"
-    print("✅ 资源级矩阵 + 路径归一化 + 安全目标 + file_write")
+        assert c("write", [
+            Resource("tool", "write"), Resource("fs", "/dev/sda")])[0] == "deny"
+        assert c("write", [
+            Resource("tool", "write"), Resource("fs", "/dev/null")])[0] == "allow"
+    print("✅ 资源级矩阵 + 路径归一化 + 安全目标 + write")
 
 
 def test_redirect_target_canonical_contract_across_shells():
@@ -310,16 +310,16 @@ def test_unmatched_and_unobservable_approval():
         on = make_checker(d, include_user=False, require_approval=True)
         off = make_checker(d, include_user=False, require_approval=False)
         res = [Resource("fs", str(Path(d) / "unknown.txt"))]
-        assert on("file_write", res)[0] == "ask"
-        assert off("file_write", res)[0] == "allow"
+        assert on("write", res)[0] == "ask"
+        assert off("write", res)[0] == "allow"
         bad = "echo 'unterminated"
         # 默认 unobservable=continue：不特例 deny，走正常未命中链
         assert on("shell_execute", [Resource("cmd", bad)])[0] == "ask"
         assert off("shell_execute", [Resource("cmd", bad)])[0] == "allow"
-        allow = Rule("file_write", Resource("fs", "**"), "allow")
+        allow = Rule("write", Resource("fs", "**"), "allow")
         on2 = make_checker(d, include_user=False, require_approval=True,
                            extra_rules=[allow])
-        assert on2("file_write", [Resource("tool", "file_write"), res[0]])[0] == "allow"
+        assert on2("write", [Resource("tool", "write"), res[0]])[0] == "allow"
     print("✅ 未命中/unobservable continue 的审批矩阵 + tool 资源中性")
 
 
@@ -559,9 +559,9 @@ def test_relative_device_paths_by_workdir():
     assert is_dangerous_device_path("/dev/sda", base_dir="C:\\work")
     assert normalize_fs_path("../../dev/sda", base_dir="E:/tmp") == "E:/dev/sda"
 
-    # file_write 的相对 fs 也按 work_dir 归一
+    # write 的相对 fs 也按 work_dir 归一
     c = make_checker(base, include_user=False, require_approval=False)
-    assert c("file_write", [Resource("fs", "../../dev/sda")])[0] == "deny"
+    assert c("write", [Resource("fs", "../../dev/sda")])[0] == "deny"
 
     # shell/process/approval 使用同一 base_dir
     from deeparche.core.tools import ToolRegistry

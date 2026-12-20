@@ -145,7 +145,8 @@ STATIC_ARGS: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("show", "show <键路径>", "读值"),
         ("set", "set <键路径> <值>", "写值（改前备份 + 回读校验）"),
         ("unset", "unset <键路径>", "删键（只删该键行）"),
-        ("backups", "backups [--ids]", "列备份"),
+        ("backups", "backups [--ids] [--limit N] [--cursor C]",
+         "列备份（游标分页）"),
         ("restore", "restore <备份文件名>", "从备份恢复（恢复前也备份）"),
         ("--file", "--file deeparche|permissions", "目标文件（缺省 deeparche）"),
     ),
@@ -158,8 +159,9 @@ STATIC_ARGS: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("reset", "reset", "删除本工具索引目录（显式）"),
     ),
     "workspace_args": (
-        ("tree", "tree [n]", "按工作区展示会话树"),
-        ("list", "list [--ids]", "列出登记条目"),
+        ("tree", "tree [n] [--limit N] [--cursor C]",
+         "按工作区展示会话摘要（工作区分页）"),
+        ("list", "list [--ids] [--limit N] [--cursor C]", "分页列出登记条目"),
         ("add", "add [路径]", "登记工作区（缺省 = 当前工作目录；写用户级）"),
         ("remove", "remove <路径>", "移除登记（仅用户级声明可删）"),
         ("use", "use <路径|别名|名称>", "切换工作区"),
@@ -199,8 +201,9 @@ STATIC_ARGS: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("remove", "remove <id> [--force]", "删除注入（system 级只读；托管项默认拒绝）"),
     ),
     "sessions_args": (
-        ("list", "list [main|subagent|all] [--limit N] [--tree|--flat] [--ids]",
-         "列出会话（默认 main；--ids 只输出 id）"),
+        ("list", "list [main|subagent|all] [--limit N] [--cursor C] "
+         "[--tree|--flat] [--ids]",
+         "列出会话（默认 main；--limit 1..500；--ids 只输出 id）"),
         ("resume", "resume <main|subagent|all> [<完整id>] [--detach|--promote]",
          "恢复会话（第一位置必须是视图）"),
         ("show", "show <完整id> [--limit N]", "只读查看会话（不切换/不重建）"),

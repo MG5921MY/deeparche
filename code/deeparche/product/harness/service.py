@@ -1,4 +1,4 @@
-"""HarnessService：唯一渠道公共 PyAPI（组合产品领域服务，不复制业务）。
+"""HarnessService：session.read/SessionReadHandle 只读/read_only_live_unavailable。
 
 2026-12-07 T4（PLAN-000406 §15.6 / §18）：本模块是**产品层 facade**：
 
@@ -38,14 +38,19 @@ from deeparche.product.harness.contracts import (
     AgentInfo,
     ApprovalDecisionInfo,
     ApprovalInfo,
+    ApprovalPage,
     ApprovalRequestSpec,
     ApprovalTicketInfo,
     Attachment,
+    BackupsPage,
     CapabilitiesInfo,
     CleanupInfo,
     CommandInfo,
     CompactionInfo,
     ConfigPathInfo,
+    CostReportInfo,
+    CostStepsPage,
+    CostTurnsPage,
     HarnessError,
     InputAttachmentRef,
     InputStorageInfo,
@@ -58,14 +63,20 @@ from deeparche.product.harness.contracts import (
     QueueAccepted,
     QueueItemInfo,
     QueueItemResult,
+    QueuePage,
     SessionCopyInfo,
     SessionDeleteInfo,
     SessionDetail,
     SessionHandle,
+    SessionHistoryPage,
     SessionInfo,
     SessionPage,
+    SessionReadHandle,
     SessionRef,
     SessionRestoreInfo,
+    SessionRuntimeState,
+    SessionSkipInfo,
+    SessionState,
     SkillCapability,
     StartupInfo,
     TurnAccepted,
@@ -75,31 +86,50 @@ from deeparche.product.harness.contracts import (
     WorkspaceBinding,
     WorkspaceCreateInfo,
     WorkspaceInfo,
-    WorkspaceTreeInfo,
+    WorkspacePage,
     WorkspaceTrustInfo,
 )
+from deeparche.product.harness.state_access import StateAccessService
 from deeparche.product.api.display import (
     AttachConflict,
     AttachmentError,
+    EVENTS_SINCE_DEFAULT_LIMIT,
+    EventEnvelope,
     PermissionDenied,
     SessionNotOpen,
     StaleGeneration,
+    event_detail_from_journal,
+    events_since_from_journal,
+    history_page_from_window,
+    is_event_not_found_error,
+    snapshot_from_window,
+    validate_events_since_limit,
+    validate_history_cursor,
+    validate_history_limit,
 )
 from deeparche.product.host.harness_host import HarnessHost
+from deeparche.product.orch.completion_view import EVENT_TARGETS_MAX_LIMIT
+from deeparche.product.orch.approval_api import (
+    APPROVAL_LIST_DEFAULT_LIMIT,
+)
+from deeparche.product.orch.config_manager import (
+    CONFIG_BACKUPS_DEFAULT_LIMIT,
+)
 from deeparche.product.orch.input_queue import (
     BUSINESS_KINDS,
     KIND_COMMAND,
     KIND_USER_TEXT,
+    QUEUE_LIST_DEFAULT_LIMIT,
+    QUEUE_LIST_MAX_LIMIT,
     payload_text,
 )
-from deeparche.product.orch.paths import sessions_dir
 from deeparche.product.orch.session_service import (
+    SESSION_LIST_DEFAULT_LIMIT,
     SessionService,
     find_session_meta,
-    view_match,
 )
-from deeparche.product.orch.session_store import make_session_store
 from deeparche.product.orch.workspace_service import (
+    WORKSPACE_LIST_DEFAULT_LIMIT,
     WorkspaceAliasConflict,
     WorkspacePathMissing,
     WorkspaceService,
@@ -125,7 +155,9 @@ def _translate(exc: BaseException) -> HarnessError | None:
     from deeparche.product.api.owner import WriterHeld, WriterLeaseMismatch
 
     code = ""
-    if isinstance(exc, AttachConflict):
+    if type(exc).__name__ == "EventNotFoundError":
+        code = "event_not_found"
+    elif isinstance(exc, AttachConflict):
         code = "attachment_conflict"
     elif isinstance(exc, PermissionDenied):
         code = "permission_denied"
@@ -176,6 +208,22 @@ def _mapped():
         _raise_mapped(exc)
     except Exception as exc:                              # noqa: BLE001
         _raise_mapped(exc)
+
+
+def _iter_queue_rows(runtime: Any, attachment: Any) -> Iterator[dict]:
+    """显式游标遍历 pending 队列（仅内部清槽/清空用；不隐式全量单次）。"""
+    cursor: str | None = None
+    while True:
+        page = runtime.queue_page(
+            attachment.attachment_id, limit=QUEUE_LIST_MAX_LIMIT,
+            cursor=cursor)
+        rows = page.get("items") or ()
+        yield from rows
+        if not page.get("has_more"):
+            return
+        cursor = page.get("next_cursor")
+        if not cursor:
+            raise ValueError("queue page has_more 但缺少 next_cursor")
 
 
 # ============================================================
@@ -284,15 +332,44 @@ def _validate_view(view: str) -> str:
 def _resolution_error(resolution: Any, *, ref: str) -> HarnessError:
     matches = [str(getattr(m, "session_id", "") or "")
                for m in (getattr(resolution, "matches", ()) or ())]
-    if str(getattr(resolution, "error", "")) == "not_found":
+    error = str(getattr(resolution, "error", "") or "")
+    if error == "not_found":
         return HarnessError(
             "session_not_found", f"会话不存在：{ref!r}",
             details={"ref": ref})
+    if error == "migration_required":
+        detail = str(getattr(resolution, "detail", "") or "")
+        return HarnessError(
+            "migration_required",
+            detail or f"旧格式会话需要迁移：{ref!r}",
+            details={"ref": ref, "session_id": ref,
+                     "hint": detail})
     return HarnessError(
         "invalid_argument",
         f"会话引用不是完整 id：{ref!r}",
         details={"ref": ref, "matches": matches,
-                 "resolution": str(getattr(resolution, "error", "") or "")})
+                 "resolution": error})
+
+
+def _skip_info(skip: Any) -> SessionSkipInfo:
+    return SessionSkipInfo(
+        session_id=str(getattr(skip, "session_id", "") or ""),
+        reason=str(getattr(skip, "reason", "") or ""),
+        detail=str(getattr(skip, "detail", "") or ""))
+
+
+def _session_page(page: Any) -> SessionPage:
+    """`SessionListPage` → 公共 SessionPage（session.list/workspace.sessions 单源）。"""
+    return SessionPage(
+        view=str(page.view),
+        sessions=tuple(_session_info(meta) for meta in page.sessions),
+        total_known=int(page.total_known),
+        skipped=tuple(_skip_info(item) for item in page.skipped),
+        legacy_ids=tuple(str(sid) for sid in page.legacy_ids),
+        errors=tuple(str(item) for item in page.errors),
+        next_cursor=page.next_cursor,
+        has_more=bool(page.has_more),
+    )
 
 
 def _session_info(meta: Any) -> SessionInfo:
@@ -397,9 +474,14 @@ class HarnessService:
         # 不是第二业务队列；条目删除/消费后清理）。
         self._drive_slot_lock = threading.Lock()
         self._drive_slots: dict[tuple[int, str], "_DriveCallbacks"] = {}
+        # Live SessionReadHandle -> observer attachment（身份映射；非 DTO 字段；
+        # 同一 session 可多个 observer；close 只释放自身 attachment）。
+        self._read_lock = threading.RLock()
+        self._live_reads: dict[int, dict[str, Any]] = {}
 
         self.workspace = _WorkspaceAPI(self)
         self.session = _SessionAPI(self)
+        self.state = StateAccessService(self, error_scope=_mapped)
         self.turn = _TurnAPI(self)
         self.media = _MediaAPI(self)
         self.event = _EventAPI(self)
@@ -408,8 +490,9 @@ class HarnessService:
         self.approval = _ApprovalAPI(self)
         self.queue = _QueueAPI(self)
         self.command = CommandService(
-            self._runtime, error_scope=_mapped,
-            rekey=self._rekey_after_command)
+            self._runtime, error_scope=_mapped, rekey=self._rekey_after_command,
+            write_runtime_for=self._runtime_mutation,
+            attachment_for=self._command_attachment)
         self.config = _ConfigAPI(self)
         self.agents = _AgentsAPI(self)
         self.cost = _CostAPI(self)
@@ -422,9 +505,139 @@ class HarnessService:
         return self._workspace_service.path_candidate(text or self.work_dir)
 
     def _catalog(self, root: str) -> SessionService:
-        """T2 领域服务（存储构造单源 `make_session_store`）。"""
-        return SessionService(
-            make_session_store(sessions_dir(root)), work_dir=root)
+        """T2 领域服务（存储构造经 WorkspaceService.catalog 单源）。"""
+        return self._workspace_service.catalog(root)
+
+    def _read_only_error(self, method: str, *, kind: str = "live") -> HarnessError:
+        if kind == "mutation":
+            return HarnessError(
+                "read_only",
+                f"只读会话句柄不允许写操作：{method}",
+                details={"method": method, "mode": "read_only"})
+        if kind == "unsupported":
+            return HarnessError(
+                "read_only_unsupported",
+                f"只读会话视图不支持该方法：{method}",
+                details={"method": method, "mode": "read_only"})
+        return HarnessError(
+            "read_only_live_unavailable",
+            f"只读会话视图未连接运行态（live=False）：{method}",
+            details={"method": method, "live": False,
+                     "runtime_attached": False})
+
+    def _reject_read_handle(self, handle: Any, method: str, *,
+                            kind: str = "live") -> None:
+        if isinstance(handle, SessionReadHandle):
+            raise self._read_only_error(method, kind=kind)
+
+    def _live_unavailable_error(self, handle: SessionReadHandle,
+                                method: str) -> HarnessError:
+        return HarnessError(
+            "read_only_live_unavailable",
+            f"只读会话视图未连接运行态：{method}",
+            details={"method": method, "live": bool(handle.live),
+                     "runtime_attached": bool(handle.runtime_attached)})
+
+    @staticmethod
+    def _read_handle_claims_live(handle: SessionReadHandle) -> bool:
+        return bool(handle.live or handle.runtime_attached)
+
+    def _check_read_only_layer_a(self, handle: SessionReadHandle,
+                                 method: str) -> None:
+        if handle.mode != "read_only":
+            raise HarnessError(
+                "invalid_argument",
+                f"SessionReadHandle.mode 必须为 'read_only'：{handle.mode!r}")
+        if handle.live or handle.runtime_attached:
+            raise HarnessError(
+                "read_only_live_unavailable",
+                f"只读会话视图未连接运行态（live=False）：{method}",
+                details={"method": method, "live": bool(handle.live),
+                         "runtime_attached": bool(handle.runtime_attached)})
+
+    def _live_read_entry(self, handle: SessionReadHandle) -> dict | None:
+        with self._read_lock:
+            entry = self._live_reads.get(id(handle))
+            if entry is not None and entry.get("handle") is handle:
+                return entry
+        return None
+
+    def _register_live_read(self, handle: SessionReadHandle,
+                            attachment_id: str,
+                            runtime_ref: SessionRef) -> None:
+        with self._read_lock:
+            self._live_reads[id(handle)] = {
+                "handle": handle,
+                "attachment_id": str(attachment_id),
+                "runtime_ref": runtime_ref,
+            }
+
+    def _resolve_live_read(self, handle: SessionReadHandle,
+                           method: str) -> tuple[Any, Attachment]:
+        """Live observer read handle -> (已打开 runtime, observer attachment)。"""
+        if (not isinstance(handle, SessionReadHandle)
+                or not handle.live or not handle.runtime_attached):
+            raise self._live_unavailable_error(handle, method)
+        entry = self._live_read_entry(handle)
+        if entry is None:
+            raise self._live_unavailable_error(handle, method)
+        runtime_ref = entry["runtime_ref"]
+        try:
+            runtime = self._host.get(runtime_ref)
+            attachment = runtime.get_attachment(entry["attachment_id"])
+            if attachment is None:
+                if entry["attachment_id"] in getattr(
+                        runtime, "_stale_attachments", {}):
+                    raise HarnessError(
+                        "stale_generation",
+                        "observer attachment 已因 generation 切换失效")
+                raise HarnessError(
+                    "attachment_not_found",
+                    f"attachment 不存在：{entry['attachment_id']!r}")
+            if attachment.session_ref != runtime.session_ref:
+                raise HarnessError(
+                    "stale_generation", "attachment 与当前 session generation 不匹配")
+            if attachment.role != "observer":
+                raise HarnessError(
+                    "permission_denied", "只读会话句柄的 attachment 不是 observer")
+            return runtime, attachment
+        except HarnessError:
+            raise
+        except Exception as exc:                           # noqa: BLE001
+            _raise_mapped(exc)
+
+    def _close_live_read(self, handle: SessionReadHandle, *, method: str) -> None:
+        """释放单个 live observer attachment（不影响 writer/runtime）。"""
+        if not isinstance(handle, SessionReadHandle):
+            raise HarnessError(
+                "invalid_argument",
+                f"需要 SessionReadHandle，收到 {type(handle).__name__}")
+        entry = self._live_read_entry(handle)
+        if entry is None or not (handle.live and handle.runtime_attached):
+            raise self._live_unavailable_error(handle, method)
+        with self._read_lock:
+            current = self._live_reads.get(id(handle))
+            if current is not entry:
+                raise self._live_unavailable_error(handle, method)
+            self._live_reads.pop(id(handle), None)
+        try:
+            runtime = self._host.get(entry["runtime_ref"])
+        except (SessionNotOpen, StaleGeneration):
+            return
+        try:
+            found = runtime.get_attachment(entry["attachment_id"])
+            if found is not None and found.role == "observer":
+                runtime.detach(entry["attachment_id"])
+        except (AttachmentError, ValueError, KeyError):
+            return
+
+    def _reject_controller_only_read_handle(self, handle: Any,
+                                            method: str) -> None:
+        """controller-only 方法：durable 句柄仍 live_unavailable；live 句柄 read_only。"""
+        if isinstance(handle, SessionReadHandle):
+            kind = ("mutation" if self._read_handle_claims_live(handle)
+                    else "live")
+            self._reject_read_handle(handle, method, kind=kind)
 
     def _session_count(self, root: str) -> tuple[int | None, bool]:
         try:
@@ -439,20 +652,29 @@ class HarnessService:
     def _workspace_info(
             self, path: str, *,
             entry: Any = None,
+            include_session_count: bool = True,
             session_count: Any = _UNSET,
             readable: bool = True) -> WorkspaceInfo:
         status = self._workspace_service.trust_status(path)
         active = self._same_path(path, self.work_dir)
         if session_count is _UNSET:
-            session_count, count_readable = self._session_count(path)
-            readable = readable and count_readable
+            if include_session_count:
+                session_count, count_readable = self._session_count(path)
+                count_state = "known" if count_readable else "unreadable"
+                readable = readable and count_readable
+            else:
+                session_count = None
+                count_state = "not_requested"
+        else:
+            count_state = "known" if session_count is not None else "unreadable"
         if entry is None:
             name = os.path.basename(str(path).rstrip("\\/")) or str(path)
             return WorkspaceInfo(
                 workspace_id=str(path), root=str(path), name=name,
                 alias="", source=("active" if active else "unregistered"),
                 pinned=False, trusted=status.trusted, active=active,
-                session_count=session_count, readable=readable)
+                session_count=session_count, session_count_state=count_state,
+                readable=readable)
         return WorkspaceInfo(
             workspace_id=str(entry.path), root=str(entry.path),
             name=(str(getattr(entry, "name", "") or "")
@@ -462,7 +684,8 @@ class HarnessService:
             source=str(getattr(entry, "source", "") or ""),
             pinned=bool(getattr(entry, "pinned", False)),
             trusted=status.trusted, active=active,
-            session_count=session_count, readable=readable)
+            session_count=session_count, session_count_state=count_state,
+            readable=readable)
 
     def _entry(self, ref: str) -> Any:
         """已登记条目（路径精确 > alias > name；歧义/未命中可见拒绝）。"""
@@ -476,7 +699,8 @@ class HarnessService:
                 details={"ref": str(ref)})
         return entry
 
-    def _resolve_workspace(self, ref: str) -> WorkspaceInfo:
+    def _resolve_workspace(self, ref: str, *,
+                           include_session_count: bool = True) -> WorkspaceInfo:
         """引用解析：已登记（别名/名称/路径）或现存未登记目录。"""
         text = _text(ref, "workspace_ref", required=True)
         try:
@@ -484,10 +708,13 @@ class HarnessService:
         except ValueError as exc:
             raise HarnessError("workspace_ambiguous", str(exc)) from exc
         if entry is not None:
-            return self._workspace_info(entry.path, entry=entry)
+            return self._workspace_info(
+                entry.path, entry=entry,
+                include_session_count=include_session_count)
         candidate = self._workspace_service.path_candidate(text)
         if os.path.isdir(candidate):
-            return self._workspace_info(candidate)
+            return self._workspace_info(
+                candidate, include_session_count=include_session_count)
         raise HarnessError(
             "workspace_not_found", f"工作区不存在：{ref!r}",
             details={"ref": text})
@@ -604,8 +831,22 @@ class HarnessService:
         self._workspace_service = WorkspaceService(self.work_dir)
 
     def _resolve_handle(
-            self, handle: SessionHandle) -> tuple[Any, Attachment]:
-        """句柄 → 活跃 runtime + 仍有效的 attachment（generation 单源校验）。"""
+            self, handle: SessionHandle, *, on_read_only: str = "live",
+            method: str = "runtime") -> tuple[Any, Attachment]:
+        """句柄 → 活跃 runtime + 仍有效的 attachment（generation 单源校验）。
+
+        - `SessionHandle`：原 controller/observer attachment 路径；
+        - live `SessionReadHandle(live=True, runtime_attached=True)`：解析为
+          已打开的同一 runtime + 其专属 observer attachment（只读）；
+        - durable `SessionReadHandle`：runtime-only 读 `read_only_live_unavailable`；
+        - read handle 的 mutation 路径统一 `read_only`。
+        """
+        if isinstance(handle, SessionReadHandle):
+            if on_read_only in ("mutation", "unsupported"):
+                self._reject_read_handle(
+                    handle, method, kind=on_read_only)
+            runtime, attachment = self._resolve_live_read(handle, method)
+            return runtime, attachment
         if not isinstance(handle, SessionHandle):
             raise HarnessError(
                 "invalid_argument",
@@ -629,12 +870,30 @@ class HarnessService:
         except Exception as exc:                           # noqa: BLE001
             _raise_mapped(exc)
 
-    def _runtime(self, handle: SessionHandle) -> Any:
-        runtime, _attachment = self._resolve_handle(handle)
+    def _runtime(self, handle: SessionHandle, *,
+                 on_read_only: str = "live",
+                 method: str = "runtime") -> Any:
+        runtime, _attachment = self._resolve_handle(
+            handle, on_read_only=on_read_only, method=method)
         return runtime
 
+    def _runtime_mutation(self, handle: SessionHandle) -> Any:
+        """写操作/命令执行路径的 runtime 访问（只读句柄统一 read_only）。"""
+        return self._runtime(
+            handle, on_read_only="mutation",
+            method="command.execute")
+
+    def _command_attachment(self, handle: Any) -> Attachment:
+        _runtime, attachment = self._resolve_handle(
+            handle, method="command.candidates")
+        return attachment
+
     def _require_controller(
-            self, handle: SessionHandle) -> tuple[Any, Attachment]:
+            self, handle: SessionHandle, *, method: str = "runtime"
+    ) -> tuple[Any, Attachment]:
+        if isinstance(handle, SessionReadHandle):
+            self._reject_read_handle(
+                handle, method, kind="mutation")
         runtime, attachment = self._resolve_handle(handle)
         if attachment.role != "controller":
             raise HarnessError(
@@ -732,7 +991,7 @@ class HarnessService:
         """清理该 runtime 已不在 pending/in_flight 的槽。"""
         pending = {
             str(row.get("item_id") or "")
-            for row in runtime.queue_pending(attachment.attachment_id)}
+            for row in _iter_queue_rows(runtime, attachment)}
         queue_obj = getattr(runtime, "input_queue", None)
         flying = (queue_obj.in_flight_item
                   if queue_obj is not None else None)
@@ -797,16 +1056,19 @@ class HarnessService:
 
     # ---- 启动/能力只读投影（CLI 启动台；不暴露内部对象） ----
 
-    def startup(self, handle: SessionHandle) -> StartupInfo:
+    def startup(self, handle: SessionHandle | SessionReadHandle) -> StartupInfo:
         """当前会话启动台投影（provider/model/agent/sandbox/trust/能力面）。"""
         with _mapped():
-            runtime, _attachment = self._resolve_handle(handle)
+            runtime, _attachment = self._resolve_handle(
+                handle, method="startup")
             return self._startup_info(runtime)
 
-    def capabilities(self, handle: SessionHandle) -> CapabilitiesInfo:
+    def capabilities(
+            self, handle: SessionHandle | SessionReadHandle) -> CapabilitiesInfo:
         """当前会话能力只读投影（tools/commands/skills/mcp/presets/压缩）。"""
         with _mapped():
-            runtime, _attachment = self._resolve_handle(handle)
+            runtime, _attachment = self._resolve_handle(
+                handle, method="capabilities")
             return self._capabilities_info(runtime)
 
     @staticmethod
@@ -1105,12 +1367,31 @@ class _WorkspaceAPI:
     def __init__(self, service: HarnessService) -> None:
         self._service = service
 
-    def list(self) -> tuple[WorkspaceInfo, ...]:
-        """已登记工作区（本地 > 用户合并视图——T1 同源）。"""
+    def list(self, *, limit: int = WORKSPACE_LIST_DEFAULT_LIMIT,
+             cursor: str | None = None,
+             include_session_count: bool = False) -> WorkspacePage:
+        """已登记工作区分页（置顶优先 + 路径 tie-break；默认不统计会话数）。
+
+        `limit` 正整数（默认 50、上限 500）；`cursor` 不透明、服务端校验；
+        `include_session_count=False` 时 `session_count=None` 且
+        `session_count_state="not_requested"`，不扫描会话目录。
+        """
         with _mapped():
+            if not isinstance(include_session_count, bool):
+                raise HarnessError(
+                    "invalid_argument",
+                    "include_session_count 必须是 bool")
             ws = self._service._workspace_service
-            return tuple(self._service._workspace_info(entry.path, entry=entry)
-                         for entry in ws.list())
+            page = ws.list(limit=limit, cursor=cursor)
+            items = tuple(
+                self._service._workspace_info(
+                    entry.path, entry=entry,
+                    include_session_count=include_session_count)
+                for entry in page.entries)
+            return WorkspacePage(
+                items=items,
+                next_cursor=page.next_cursor,
+                has_more=bool(page.has_more))
 
     def get(self, ref: str) -> WorkspaceInfo:
         """按引用取工作区（现有目录或已登记；不存在 ⇒ workspace_not_found）。"""
@@ -1128,7 +1409,8 @@ class _WorkspaceAPI:
             ws = self._service._workspace_service
             result = ws.create(path or self._service.work_dir)
             info = self._service._workspace_info(
-                result.entry.path, entry=result.entry)
+                result.entry.path, entry=result.entry,
+                include_session_count=True)
             return WorkspaceCreateInfo(
                 path=str(result.path), created=bool(result.created),
                 workspace=info)
@@ -1162,41 +1444,23 @@ class _WorkspaceAPI:
                     "workspace_not_found", f"工作区未登记：{ref!r}")
             return dict(result)
 
-    def tree(self) -> tuple[WorkspaceTreeInfo, ...]:
-        """登记工作区 + 会话树（现算；不可读会话目录如实标记）。"""
-        with _mapped():
-            ws = self._service._workspace_service
-            rows: list[WorkspaceTreeInfo] = []
-            for row in ws.tree():
-                entry = row.entry
-                sessions = tuple(
-                    _session_info(meta) for meta in row.sessions)
-                info = self._service._workspace_info(
-                    entry.path, entry=entry,
-                    session_count=(len(sessions) if row.readable else None),
-                    readable=bool(row.readable))
-                rows.append(WorkspaceTreeInfo(
-                    workspace=info, sessions=sessions,
-                    readable=bool(row.readable)))
-            return tuple(rows)
-
     def sessions(self, ref: str, *, view: str = "main",
-                 limit: int = 0) -> tuple[SessionInfo, ...]:
-        """工作区会话元数据（视图过滤；T2 同源 `view_match`）。"""
+                 limit: int = SESSION_LIST_DEFAULT_LIMIT,
+                 cursor: str | None = None) -> SessionPage:
+        """工作区会话页（与 `session.list` 统一 SessionPage/分页/诊断单源）。"""
         with _mapped():
             view = _validate_view(view)
-            limit = _nonneg_int(limit, "limit")
-            root = self._service._resolve_workspace(ref).root
-            rows = [meta for meta in self._service._catalog(root).sessions()
-                    if view_match(view, meta)]
-            if limit:
-                rows = rows[:limit]
-            return tuple(_session_info(meta) for meta in rows)
+            root = self._service._resolve_workspace(
+                ref, include_session_count=False).root
+            page = self._service._workspace_service.sessions(
+                root, view=view, limit=limit, cursor=cursor)
+            return _session_page(page)
 
     def trust(self, ref: str | None = None) -> WorkspaceTrustInfo:
         """路径信任状态（登记 + 精确 work_dir；子目录不继承）。"""
         with _mapped():
-            path = (self._service._resolve_workspace(ref).root
+            path = (self._service._resolve_workspace(
+                ref, include_session_count=False).root
                     if ref else self._service.work_dir)
             status = self._service._workspace_service.trust_status(path)
             return WorkspaceTrustInfo(
@@ -1304,34 +1568,162 @@ class _SessionAPI:
     # ---- 只读目录 ----
 
     def list(self, workspace_ref: str, *, view: str = "main",
-             limit: int = 0) -> SessionPage:
-        """会话列表（持久化目录；pending session 不在 T4 范围）。"""
+             limit: int = SESSION_LIST_DEFAULT_LIMIT,
+             cursor: str | None = None) -> SessionPage:
+        """会话列表页（持久化目录；keyset 游标 + 诊断；不打开 runtime）。
+
+        `limit` 必须为 1..500 正整数（默认 50；`limit=0`/负数/超限失败）；
+        `cursor` 不透明且绑定工作区/视图，非法或不匹配 fail-visible。
+        """
         with _mapped():
             view = _validate_view(view)
-            limit = _nonneg_int(limit, "limit")
-            root = self._service._resolve_workspace(workspace_ref).root
-            page = self._service._catalog(root).list(view=view, limit=limit)
-            return SessionPage(
-                view=page.view,
-                sessions=tuple(_session_info(meta) for meta in page.sessions),
-                total_known=int(page.total_known))
+            root = self._service._resolve_workspace(
+                workspace_ref, include_session_count=False).root
+            page = self._service._catalog(root).list(
+                view=view, limit=limit, cursor=cursor)
+            return _session_page(page)
 
     def get(self, session_ref: SessionRef) -> SessionDetail:
-        """只读会话详情（不限历史条数）。"""
+        """只读会话 metadata + checkpoint（不加载历史、不打开 runtime）。"""
         with _mapped():
-            return self._load(session_ref, limit=0)
+            if isinstance(session_ref, SessionReadHandle):
+                self._service._reject_read_handle(
+                    session_ref, "session.get", kind="unsupported")
+            root, sid = self._ref_parts(session_ref)
+            view = self._service._catalog(root).get(sid)
+            self._raise_view_error(view, sid=sid)
+            return SessionDetail(
+                session_ref=SessionRef(
+                    root, sid, int(session_ref.generation or 0)),
+                info=(_session_info(view.meta)
+                      if view.meta is not None else None),
+                checkpoint=dict(view.checkpoint or {}),
+            )
 
-    def show(self, session_ref: SessionRef, *, limit: int = 20) -> SessionDetail:
-        """只读会话详情 + 历史尾页（limit=0 = 全部）。"""
+    def read(self, session_ref: SessionRef) -> SessionReadHandle:
+        """构造只读会话视图句柄（Layer A durable / Layer B 已有 runtime observer）。
+
+        - Host 已打开该 session 的 runtime ⇒ 复用现有
+          `Attachment.role="observer"`（无 writer lease、无 controller、
+          不加载工具/模型、不触发 runtime 装配），返回
+          `SessionReadHandle(live=True, runtime_attached=True)`；
+        - Host 未打开 ⇒ 返回 Layer A durable
+          `SessionReadHandle(live=False, runtime_attached=False)`，
+          不自动 open/runtime/lease；缺会话/旧格式/损坏 fail-visible。
+        """
         with _mapped():
-            return self._load(session_ref, limit=_nonneg_int(limit, "limit"))
+            if isinstance(session_ref, SessionReadHandle):
+                raise HarnessError(
+                    "invalid_argument",
+                    "session.read 需要 SessionRef（不能传入 SessionReadHandle）")
+            root, sid = self._ref_parts(session_ref)
+            ref = SessionRef(
+                root, sid, int(session_ref.generation or 0))
+            attachment = self._service._host.attach_observer(ref)
+            if attachment is not None:
+                actual_ref = getattr(attachment, "session_ref", None)
+                if not isinstance(actual_ref, SessionRef):
+                    actual_ref = ref
+                handle = SessionReadHandle(
+                    session_ref=actual_ref, mode="read_only",
+                    live=True, runtime_attached=True)
+                self._service._register_live_read(
+                    handle, attachment.attachment_id, actual_ref)
+                return handle
+            catalog = self._service._catalog(root)
+            resolution = catalog.resolve(sid)
+            if resolution.error:
+                raise _resolution_error(resolution, ref=sid)
+            view = catalog.get(sid)
+            self._raise_view_error(view, sid=sid)
+            return SessionReadHandle(
+                session_ref=ref, mode="read_only",
+                live=False, runtime_attached=False)
+
+    def show(self, session_ref: SessionRef | SessionReadHandle, *,
+             limit: int = 20,
+             before_cursor: int | None = None) -> SessionHistoryPage:
+        """会话只读历史页（与 event.history 同形；不打开 runtime）。"""
+        with _mapped():
+            read_handle = isinstance(session_ref, SessionReadHandle)
+            if read_handle:
+                if self._service._read_handle_claims_live(session_ref):
+                    self._service._resolve_live_read(
+                        session_ref, "session.show")
+                else:
+                    self._service._check_read_only_layer_a(
+                        session_ref, "session.show")
+                ref = session_ref.session_ref
+            else:
+                ref = session_ref
+            root, sid = self._ref_parts(ref)
+            view = self._service._catalog(root).show(
+                sid, limit=limit, before_cursor=before_cursor)
+            self._raise_view_error(view, sid=sid)
+            return SessionHistoryPage(
+                session_ref=SessionRef(
+                    root, sid, int(ref.generation or 0)),
+                cursor=int(view.cursor),
+                before_cursor=view.before_cursor,
+                after_cursor=view.after_cursor,
+                has_more=bool(view.has_more),
+                records=[dict(row) for row in view.records],
+                tool_timings=[dict(row) for row in view.tool_timings],
+                view_epoch=int(view.view_epoch),
+            )
+
+    def state(self, session_ref: SessionRef | SessionReadHandle) -> SessionState:
+        """轻量最新状态（durable 索引投影 + 可选已打开 runtime 的 live 投影）。"""
+        with _mapped():
+            read_handle = isinstance(session_ref, SessionReadHandle)
+            live_runtime = None
+            if read_handle:
+                if self._service._read_handle_claims_live(session_ref):
+                    live_runtime, _attachment = (
+                        self._service._resolve_live_read(
+                            session_ref, "session.state"))
+                else:
+                    self._service._check_read_only_layer_a(
+                        session_ref, "session.state")
+                ref = session_ref.session_ref
+            else:
+                ref = session_ref
+            root, sid = self._ref_parts(ref)
+            view = self._service._catalog(root).state(sid)
+            self._raise_view_error(view, sid=sid)
+            if view.meta is None:
+                raise HarnessError(
+                    "internal_error", "会话元数据缺失",
+                    details={"session_id": sid})
+            runtime_state = None
+            if live_runtime is not None:
+                runtime_state = self._runtime_state_for(live_runtime)
+            elif not read_handle:
+                runtime_state = self._runtime_state(root, sid)
+            return SessionState(
+                session_ref=SessionRef(
+                    root, sid, int(ref.generation or 0)),
+                info=_session_info(view.meta),
+                latest_seq=int(view.latest_seq),
+                latest_compaction_seq=(
+                    int(view.latest_compaction_seq)
+                    if view.latest_compaction_seq is not None else None),
+                view_epoch=int(view.view_epoch),
+                count_state=str(view.count_state),
+                count_is_estimate=bool(view.count_is_estimate),
+                count_stale=bool(view.count_stale),
+                last_event_at=view.last_event_at,
+                updated_at=view.updated_at,
+                runtime=runtime_state,
+            )
 
     # ---- 结构写操作（T2） ----
 
     def rename(self, session_ref: SessionRef, name: str) -> SessionInfo:
         """设置会话名（完整 id；未命中/前缀/歧义可见拒绝）。"""
         with _mapped():
-            root, sid = self._ref_parts(session_ref)
+            root, sid = self._ref_parts(
+                session_ref, method="session.rename")
             catalog = self._service._catalog(root)
             result = catalog.rename(sid, str(name or ""))
             if result.resolution.error:
@@ -1352,7 +1744,8 @@ class _SessionAPI:
              move: bool = False) -> SessionCopyInfo:
         """复制（缺省）/移动会话到已登记目标工作区（T2 单源）。"""
         with _mapped():
-            root, sid = self._ref_parts(session_ref)
+            root, sid = self._ref_parts(
+                session_ref, method="session.copy")
             result = self._service._catalog(root).copy(
                 sid, target_ref, move=bool(move))
             if result.status == "ok":
@@ -1398,7 +1791,8 @@ class _SessionAPI:
     def delete(self, session_ref: SessionRef) -> SessionDeleteInfo:
         """删除会话及全部产物（不删工作区；运行中会话先 close）。"""
         with _mapped():
-            root, sid = self._ref_parts(session_ref)
+            root, sid = self._ref_parts(
+                session_ref, method="session.delete")
             catalog = self._service._catalog(root)
             resolution = catalog.resolve(sid)
             if resolution.error:
@@ -1425,6 +1819,9 @@ class _SessionAPI:
              owner_id: str = "") -> SessionHandle:
         """打开既有会话（不应用产品恢复语义；runtime 配置由调用方控制）。"""
         with _mapped():
+            if isinstance(session_ref, SessionReadHandle):
+                self._service._reject_read_handle(
+                    session_ref, "session.open", kind="mutation")
             return self._service._open_ref(
                 session_ref, restore=False, owner_id=owner_id)
 
@@ -1432,10 +1829,15 @@ class _SessionAPI:
                owner_id: str = "") -> SessionHandle:
         """续接既有会话并应用产品恢复语义（与 `/sessions resume` 同源）。"""
         with _mapped():
+            if isinstance(session_ref, SessionReadHandle):
+                self._service._reject_read_handle(
+                    session_ref, "session.resume", kind="mutation")
             return self._service._open_ref(
                 session_ref, restore=True, owner_id=owner_id)
 
-    def restore_info(self, handle: SessionHandle) -> SessionRestoreInfo:
+    def restore_info(
+            self, handle: SessionHandle | SessionReadHandle
+    ) -> SessionRestoreInfo:
         """最近一次 open/resume 的配置恢复结果（只读；不改变会话状态）。
 
         `resume` 返回该会话恢复时记录的 saved/active 对比；
@@ -1446,13 +1848,26 @@ class _SessionAPI:
         active 值（saved 值从 checkpoint 只读投影）。
         """
         with _mapped():
-            runtime, _attachment = self._service._resolve_handle(handle)
+            runtime, _attachment = self._service._resolve_handle(
+                handle, method="session.restore_info")
             return self._service._restore_info(
                 runtime, str(handle.session_ref.session_id or ""))
 
-    def close(self, handle: SessionHandle) -> None:
-        """关闭会话 runtime（幂等；释放 writer/attachment；数据继续持久化）。"""
+    def close(self, handle: SessionHandle | SessionReadHandle) -> None:
+        """关闭会话 runtime（幂等；释放 writer/attachment；数据继续持久化）。
+
+        live `SessionReadHandle` 的 close 只 detach 自身 observer attachment：
+        不释放 writer lease、不关闭/影响 writer runtime；durable read handle
+        仍按 mutation 统一 `read_only` 拒绝。
+        """
         with _mapped():
+            if isinstance(handle, SessionReadHandle):
+                if self._service._read_handle_claims_live(handle):
+                    self._service._close_live_read(
+                        handle, method="session.close")
+                    return None
+                self._service._reject_read_handle(
+                    handle, "session.close", kind="mutation")
             if not isinstance(handle, SessionHandle):
                 raise HarnessError(
                     "invalid_argument",
@@ -1466,7 +1881,8 @@ class _SessionAPI:
     def save(self, handle: SessionHandle) -> None:
         """按既有统一落盘入口保存当前会话（不复制持久化逻辑）。"""
         with _mapped():
-            runtime, _attachment = self._service._require_controller(handle)
+            runtime, _attachment = self._service._require_controller(
+                handle, method="session.save")
             catalog = self._service._catalog(runtime.work_dir)
             catalog.save(runtime.command_context())
 
@@ -1498,10 +1914,11 @@ class _SessionAPI:
             return dict(runtime.revert_undo(
                 attachment.attachment_id, steps).to_dict())
 
-    def branch_info(self, handle: SessionHandle) -> dict:
+    def branch_info(self, handle: SessionHandle | SessionReadHandle) -> dict:
         """当前会话分支/成本/回退栈只读信息。"""
         with _mapped():
-            runtime, attachment = self._service._resolve_handle(handle)
+            runtime, attachment = self._service._resolve_handle(
+                handle, method="session.branch_info")
             return dict(runtime.branch_info(
                 attachment.attachment_id).to_dict())
 
@@ -1562,7 +1979,11 @@ class _SessionAPI:
 
     # ---- 内部 ----
 
-    def _ref_parts(self, ref: SessionRef) -> tuple[str, str]:
+    def _ref_parts(self, ref: SessionRef, *, method: str = "session",
+                   on_read_handle: str = "mutation") -> tuple[str, str]:
+        if isinstance(ref, SessionReadHandle):
+            self._service._reject_read_handle(
+                ref, method, kind=on_read_handle)
         if not isinstance(ref, SessionRef):
             raise HarnessError(
                 "invalid_argument",
@@ -1571,38 +1992,63 @@ class _SessionAPI:
         sid = _text(ref.session_id, "session_id", required=True)
         return root, sid
 
-    def _load(self, session_ref: SessionRef, *, limit: int) -> SessionDetail:
-        root, sid = self._ref_parts(session_ref)
-        catalog = self._service._catalog(root)
-        view = (catalog.get(sid) if limit == 0
-                else catalog.show(sid, limit=limit))
-        if view.error:
-            error = str(view.error)
-            if error == "not_found":
-                raise HarnessError(
-                    "session_not_found", f"会话不存在：{sid!r}",
-                    details={"session_id": sid})
-            if error == "corrupt_session":
-                raise HarnessError(
-                    "session_corrupt", f"会话数据损坏：{sid!r}",
-                    details={"session_id": sid,
-                             "detail": str(view.detail)})
-            if error == "unavailable":
-                raise HarnessError(
-                    "session_load_unavailable",
-                    f"会话存储不可用：{sid!r}",
-                    details={"session_id": sid})
-            raise _resolution_error(view.resolution, ref=sid)
-        info = _session_info(view.meta) if view.meta is not None else None
-        return SessionDetail(
-            session_ref=SessionRef(
-                root, sid, int(session_ref.generation or 0)),
-            info=info,
-            checkpoint=dict(view.checkpoint or {}),
-            messages=tuple(view.messages),
-            page=tuple(view.page),
-            limit=int(view.limit),
+    def _raise_view_error(self, view: Any, *, sid: str) -> None:
+        error = str(getattr(view, "error", "") or "")
+        if not error:
+            return
+        if error == "not_found":
+            raise HarnessError(
+                "session_not_found", f"会话不存在：{sid!r}",
+                details={"session_id": sid})
+        if error == "migration_required":
+            detail = str(getattr(view, "detail", "") or "")
+            raise HarnessError(
+                "migration_required",
+                detail or f"旧格式会话需要迁移：{sid!r}",
+                details={"session_id": sid, "hint": detail})
+        if error == "corrupt_session":
+            raise HarnessError(
+                "session_corrupt", f"会话数据损坏：{sid!r}",
+                details={"session_id": sid,
+                         "detail": str(getattr(view, "detail", "") or "")})
+        if error == "unavailable":
+            raise HarnessError(
+                "session_load_unavailable",
+                f"会话存储不可用：{sid!r}",
+                details={"session_id": sid})
+        raise _resolution_error(view.resolution, ref=sid)
+
+    def _runtime_state_for(self, runtime: Any) -> SessionRuntimeState:
+        driver = self._service._driver_status(runtime)
+        queue = getattr(runtime, "input_queue", None)
+        in_flight = (getattr(queue, "in_flight_item", None)
+                     if queue is not None else None)
+        queue_depth = None
+        if queue is not None:
+            depth = getattr(queue, "depth", None)
+            if isinstance(depth, int) and not isinstance(depth, bool):
+                queue_depth = int(depth)
+        pending_approvals = None
+        counter = getattr(runtime, "_pending_approval_count", None)
+        if callable(counter):
+            try:
+                pending_approvals = int(counter())
+            except Exception:  # noqa: BLE001 —— 只读投影不可得则 None
+                pending_approvals = None
+        return SessionRuntimeState(
+            available=True,
+            driver=driver,
+            in_flight=in_flight,
+            queue_depth=queue_depth,
+            pending_approvals=pending_approvals,
         )
+
+    def _runtime_state(self, root: str, sid: str) -> SessionRuntimeState | None:
+        try:
+            runtime = self._service._host.get(SessionRef(root, sid, 0))
+        except SessionNotOpen:
+            return None
+        return self._runtime_state_for(runtime)
 
 
 # ============================================================
@@ -2320,17 +2766,26 @@ class _TurnAPI:
             result=ok if ok else None, error=error,
             cancelled=cancelled, status=status), new_handle
 
-    def status(self, handle: SessionHandle) -> TurnStatus:
-        """当前会话队列状态（in_flight 不可编辑）。"""
+    def status(self, handle: SessionHandle | SessionReadHandle, *,
+               limit: int = QUEUE_LIST_DEFAULT_LIMIT,
+               cursor: str | None = None) -> TurnStatus:
+        """当前会话队列状态（in_flight 不可编辑；pending 为有界首页）。"""
         with _mapped():
-            runtime, attachment = self._service._resolve_handle(handle)
-            pending = tuple(runtime.queue_pending(
-                attachment.attachment_id))
+            runtime, attachment = self._service._resolve_handle(
+                handle, method="turn.status")
+            page = runtime.queue_page(
+                attachment.attachment_id, limit=limit, cursor=cursor)
+            pending = tuple(
+                _QueueAPI._item_info(row, in_flight=False)
+                for row in (page.get("items") or ()))
             queue = getattr(runtime, "input_queue", None)
             in_flight = (queue.in_flight_item
                          if queue is not None else None)
             return TurnStatus(
-                in_flight=in_flight, pending=pending, depth=len(pending),
+                in_flight=in_flight, pending=pending,
+                pending_next_cursor=page.get("next_cursor"),
+                pending_has_more=bool(page.get("has_more")),
+                depth=int(page.get("depth") or 0),
                 driver=self._service._driver_status(runtime))
 
     def user_activity(self, handle: SessionHandle, *,
@@ -2341,7 +2796,10 @@ class _TurnAPI:
         交互面在发现待处理用户输入/审批时调用（用户优先——不抢跑续跑）。
         """
         with _mapped():
-            runtime, _attachment = self._service._require_controller(handle)
+            self._service._reject_controller_only_read_handle(
+                handle, "turn.user_activity")
+            runtime, _attachment = self._service._require_controller(
+                handle, method="turn.user_activity")
             return tuple(runtime.notify_user_activity(reason=reason))
 
     def boundary(self, handle: SessionHandle) -> tuple[tuple[str, str], ...]:
@@ -2352,7 +2810,10 @@ class _TurnAPI:
         返回结构化 `(kind, text)` 行供展示层分派。
         """
         with _mapped():
-            runtime, _attachment = self._service._require_controller(handle)
+            self._service._reject_controller_only_read_handle(
+                handle, "turn.boundary")
+            runtime, _attachment = self._service._require_controller(
+                handle, method="turn.boundary")
             return tuple(runtime.flush_boundary())
 
     def cancel(self, handle: SessionHandle) -> None:
@@ -2368,13 +2829,13 @@ class _QueueAPI:
     `create` 只接受业务类型 `user_text` / `command`；`confirm` / `cancel`
     是控制消息，仍由 turn/approval/cancel 处理，不由渠道创建。
 
-    读取面双形状是**有意的兼容分层**（CONTRACT 同源）：
+    读取面统一为 canonical typed 游标页（CONTRACT 同源）：
 
-    - `list`：legacy pending 行（`tuple[dict]`，CLI 现有消费者）——字段
-      item_id/kind/text/source/enqueued_at/ts，不做 DTO 转换；
-    - `list_items`：canonical typed read（`tuple[QueueItemInfo]`）；
-    - `get`：typed read（与 `list_items` 同一 `QueueItemInfo` 形状，
-      额外覆盖 in_flight 条目）。
+    - `list` / `list_items`：同一 `QueuePage`（`items: tuple[QueueItemInfo]`、
+      `next_cursor`、`has_more`、精确 `depth`）；`limit` 默认 50、上限 500，
+      稳定 keyset 入队序 `(seq, item_id)`，非法 cursor/limit fail-visible；
+    - `get`：typed read（与页内条目同一 `QueueItemInfo` 形状，额外覆盖
+      in_flight 条目）。
     """
 
     def __init__(self, service: HarnessService) -> None:
@@ -2473,10 +2934,12 @@ class _QueueAPI:
                 error=str(result.error or ""),
                 kind=kind_text)
 
-    def get(self, handle: SessionHandle, item_id: str) -> QueueItemInfo | None:
+    def get(self, handle: SessionHandle | SessionReadHandle,
+            item_id: str) -> QueueItemInfo | None:
         """按 id 取队列条目（pending + in_flight；in_flight 只读）。"""
         with _mapped():
-            runtime, _attachment = self._service._resolve_handle(handle)
+            runtime, _attachment = self._service._resolve_handle(
+                handle, method="queue.get")
             needle = _text(item_id, "item_id", required=True)
             queue_obj = getattr(runtime, "input_queue", None)
             if queue_obj is None:
@@ -2487,41 +2950,49 @@ class _QueueAPI:
             return self._item_info(
                 row, in_flight=(queue_obj.in_flight == needle))
 
-    def list(self, handle: SessionHandle) -> tuple[dict, ...]:
-        """legacy pending 行（`tuple[dict]`）——CLI 现有消费者保持逐字不变。
+    def _page(self, runtime: Any, attachment: Any, *,
+              limit: int, cursor: str | None) -> QueuePage:
+        page = runtime.queue_page(
+            attachment.attachment_id, limit=limit, cursor=cursor)
+        items = tuple(
+            self._item_info(row, in_flight=False)
+            for row in (page.get("items") or ()))
+        return QueuePage(
+            items=items,
+            next_cursor=page.get("next_cursor"),
+            has_more=bool(page.get("has_more")),
+            depth=int(page.get("depth") or 0))
 
-        canonical typed read 用 `list_items`；`get` 与 `list_items` 同形状。
-        """
+    def list(self, handle: SessionHandle | SessionReadHandle, *,
+             limit: int = QUEUE_LIST_DEFAULT_LIMIT,
+             cursor: str | None = None) -> QueuePage:
+        """pending 队列的有界 typed 游标页（canonical `QueuePage`）。"""
         with _mapped():
-            runtime, attachment = self._service._resolve_handle(handle)
-            return tuple(runtime.queue_pending(attachment.attachment_id))
+            runtime, attachment = self._service._resolve_handle(
+                handle, method="queue.list")
+            return self._page(runtime, attachment, limit=limit, cursor=cursor)
 
-    def list_items(self, handle: SessionHandle) -> tuple[QueueItemInfo, ...]:
-        """canonical typed read：pending 条目的 `QueueItemInfo` 投影。
-
-        与 `get` 返回同一 DTO 形状（含 enqueued_at/ts 与 payload 单源的
-        attachments/media_parts 摘要）；in_flight 条目不在 pending 列表
-        （用 `get` 读取在途条目，`in_flight=True` 只读）。
-        """
+    def list_items(self, handle: SessionHandle | SessionReadHandle, *,
+                   limit: int = QUEUE_LIST_DEFAULT_LIMIT,
+                   cursor: str | None = None) -> QueuePage:
+        """与 `list` 同形同源（canonical typed 分页 `QueuePage`）。"""
         with _mapped():
-            runtime, _attachment = self._service._resolve_handle(handle)
-            queue_obj = getattr(runtime, "input_queue", None)
-            if queue_obj is None:
-                return ()
-            return tuple(
-                self._item_info(row, in_flight=False)
-                for row in queue_obj.list_item_projections())
+            runtime, attachment = self._service._resolve_handle(
+                handle, method="queue.list_items")
+            return self._page(runtime, attachment, limit=limit, cursor=cursor)
 
     def update(self, handle: SessionHandle, item_id: str,
                text: str) -> bool:
         with _mapped():
-            runtime, attachment = self._service._resolve_handle(handle)
+            runtime, attachment = self._service._resolve_handle(
+                handle, on_read_only="mutation", method="queue.update")
             return bool(runtime.queue_update(
                 attachment.attachment_id, str(item_id), str(text)))
 
     def remove(self, handle: SessionHandle, item_id: str) -> bool:
         with _mapped():
-            runtime, attachment = self._service._resolve_handle(handle)
+            runtime, attachment = self._service._resolve_handle(
+                handle, on_read_only="mutation", method="queue.remove")
             removed = bool(runtime.queue_remove(
                 attachment.attachment_id, str(item_id)))
             if removed:
@@ -2530,10 +3001,11 @@ class _QueueAPI:
 
     def clear(self, handle: SessionHandle) -> int:
         with _mapped():
-            runtime, attachment = self._service._resolve_handle(handle)
+            runtime, attachment = self._service._resolve_handle(
+                handle, on_read_only="mutation", method="queue.clear")
             before = [
                 str(row.get("item_id") or "")
-                for row in runtime.queue_pending(attachment.attachment_id)]
+                for row in _iter_queue_rows(runtime, attachment)]
             cleared = int(runtime.queue_clear(attachment.attachment_id))
             if cleared:
                 self._service._discard_drive_slots(runtime, before)
@@ -2623,45 +3095,184 @@ class _MediaAPI:
 # ============================================================
 
 class _EventAPI:
-    """EventLog 派生只读视图（snapshot/since/history；无第二内容源）。"""
+    """EventLog 派生只读视图（snapshot/since/history/detail；无第二内容源）。"""
 
     def __init__(self, service: HarnessService) -> None:
         self._service = service
 
-    def snapshot(self, handle: SessionHandle) -> Any:
+    def _durable_parts(self, handle: SessionReadHandle,
+                       method: str) -> tuple[SessionRef, str, str]:
+        self._service._check_read_only_layer_a(handle, method)
+        ref = handle.session_ref
+        root = self._service._canonical_work_dir(ref.work_dir, required=True)
+        sid = _text(ref.session_id, "session_id", required=True)
+        return SessionRef(root, sid, int(ref.generation or 0)), root, sid
+
+    def _open_durable(self, root: str, sid: str) -> tuple[Any, Any]:
+        catalog = self._service._catalog(root)
+        access = catalog.open_read_access(sid)
+        if access.error:
+            self._service.session._raise_view_error(access, sid=sid)
+        return catalog, access
+
+    @staticmethod
+    def _durable_corrupt(sid: str, exc: BaseException) -> HarnessError:
+        return HarnessError(
+            "session_corrupt", f"会话数据损坏：{sid!r}",
+            details={"session_id": sid,
+                     "detail": f"{type(exc).__name__}: {exc}"})
+
+    def snapshot(self, handle: SessionHandle | SessionReadHandle) -> Any:
         with _mapped():
+            if isinstance(handle, SessionReadHandle):
+                if self._service._read_handle_claims_live(handle):
+                    runtime, attachment = self._service._resolve_handle(
+                        handle, method="event.snapshot")
+                    return runtime.session_snapshot(attachment.attachment_id)
+                ref, root, sid = self._durable_parts(handle, "event.snapshot")
+                catalog, access = self._open_durable(root, sid)
+                try:
+                    config = catalog.display_config()
+                    try:
+                        from deeparche.product.orch.transcript_view import (
+                            TranscriptWindow)
+                        window = TranscriptWindow(
+                            access.journal,
+                            page_events=int(config.display_event_page_size),
+                            max_cached_pages=int(
+                                config.display_event_page_cache_pages))
+                        return snapshot_from_window(
+                            window, ref, config.command_visibility)
+                    except HarnessError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 —— 只读 fail-visible
+                        raise self._durable_corrupt(sid, exc) from exc
+                finally:
+                    access.close()
             runtime, attachment = self._service._resolve_handle(handle)
             return runtime.session_snapshot(attachment.attachment_id)
 
-    def since(self, handle: SessionHandle, cursor: int,
+    def detail(self, handle: SessionHandle | SessionReadHandle, *,
+               event_id: str) -> EventEnvelope:
+        """按 event_id 读取完整原始事件（EventEnvelope；不裁剪）。
+
+        只经索引/端口单源取该事件（不重放全历史；不写盘/不改 runtime）；
+        不存在或非法 event_id ⇒ `HarnessError("event_not_found")`。
+        """
+        with _mapped():
+            if not isinstance(event_id, str) or not event_id.strip():
+                raise HarnessError(
+                    "event_not_found", "event_id 必须是非空字符串")
+            if isinstance(handle, SessionReadHandle):
+                if self._service._read_handle_claims_live(handle):
+                    runtime, attachment = self._service._resolve_handle(
+                        handle, method="event.detail")
+                    return runtime.event_detail(
+                        attachment.attachment_id, event_id)
+                ref, root, sid = self._durable_parts(handle, "event.detail")
+                _catalog, access = self._open_durable(root, sid)
+                try:
+                    try:
+                        return event_detail_from_journal(
+                            access.journal, ref, event_id)
+                    except Exception as exc:  # noqa: BLE001
+                        if is_event_not_found_error(exc):
+                            raise HarnessError(
+                                "event_not_found",
+                                f"事件不存在：{event_id!r}",
+                                details={"event_id": event_id,
+                                         "session_id": sid}) from exc
+                        raise self._durable_corrupt(sid, exc) from exc
+                finally:
+                    access.close()
+            runtime, attachment = self._service._resolve_handle(handle)
+            return runtime.event_detail(
+                attachment.attachment_id, event_id)
+
+    def since(self, handle: SessionHandle | SessionReadHandle, cursor: int,
               limit: int | None = None) -> Any:
         with _mapped():
             if isinstance(cursor, bool) or not isinstance(cursor, int) \
                     or cursor < 0:
                 raise HarnessError(
                     "invalid_argument", "cursor 必须是非负整数")
+            wanted = (EVENTS_SINCE_DEFAULT_LIMIT if limit is None
+                      else validate_events_since_limit(limit))
+            if isinstance(handle, SessionReadHandle):
+                if self._service._read_handle_claims_live(handle):
+                    runtime, attachment = self._service._resolve_handle(
+                        handle, method="event.since")
+                    return runtime.events_since(
+                        attachment.attachment_id, cursor, limit=wanted)
+                ref, root, sid = self._durable_parts(handle, "event.since")
+                _catalog, access = self._open_durable(root, sid)
+                try:
+                    try:
+                        return events_since_from_journal(
+                            access.journal, ref, cursor, wanted)
+                    except Exception as exc:  # noqa: BLE001
+                        raise self._durable_corrupt(sid, exc) from exc
+                finally:
+                    access.close()
             runtime, attachment = self._service._resolve_handle(handle)
-            if limit is None:
-                return runtime.events_since(
-                    attachment.attachment_id, cursor)
             return runtime.events_since(
-                attachment.attachment_id, cursor, limit=int(limit))
+                attachment.attachment_id, cursor, limit=wanted)
 
-    def history(self, handle: SessionHandle, *,
+    def history(self, handle: SessionHandle | SessionReadHandle, *,
                 cursor: int | None = None,
                 direction: str = "before",
                 limit: int | None = None) -> Any:
         with _mapped():
+            if isinstance(handle, SessionReadHandle):
+                if self._service._read_handle_claims_live(handle):
+                    runtime, attachment = self._service._resolve_handle(
+                        handle, method="event.history")
+                    return runtime.history_page(
+                        attachment.attachment_id, cursor=cursor,
+                        direction=str(direction), limit=limit)
+                ref, root, sid = self._durable_parts(handle, "event.history")
+                direction_text = str(direction)
+                if direction_text not in ("before", "after"):
+                    raise ValueError(
+                        f"非法 history direction={direction!r}")
+                size = (None if limit is None
+                        else validate_history_limit(limit))
+                cursor_seq = validate_history_cursor(cursor)
+                catalog, access = self._open_durable(root, sid)
+                try:
+                    config = catalog.display_config()
+                    try:
+                        from deeparche.product.orch.transcript_view import (
+                            TranscriptWindow)
+                        window = TranscriptWindow(
+                            access.journal,
+                            page_events=int(config.display_event_page_size),
+                            max_cached_pages=int(
+                                config.display_event_page_cache_pages))
+                        return history_page_from_window(
+                            window, ref, cursor=cursor_seq,
+                            direction=direction_text, limit=size,
+                            default_page_size=int(
+                                config.display_event_page_size),
+                            command_visibility=config.command_visibility)
+                    except HarnessError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        raise self._durable_corrupt(sid, exc) from exc
+                finally:
+                    access.close()
             runtime, attachment = self._service._resolve_handle(handle)
             return runtime.history_page(
                 attachment.attachment_id, cursor=cursor,
                 direction=str(direction), limit=limit)
 
-    def targets(self, handle: SessionHandle, *, limit: int = 100,
+    def targets(self, handle: SessionHandle | SessionReadHandle, *,
+                limit: int = 100,
                 before_seq: int | None = None) -> dict:
         """fork/revert event 目标分页（完整事件时间线；纯只读）。
 
-        `limit<=0` = 全部（CLI 不截断）；`before_seq` 是更旧一页的 seq 游标。
+        `limit` 必须为 1..EVENT_TARGETS_MAX_LIMIT（默认 100/上限 500）；
+        `limit<=0`/超大/非法 fail-visible；`before_seq` 是更旧一页的 seq 游标。
         实现只转发 runtime 单源（不复制事件/可见性逻辑）。
         """
         with _mapped():
@@ -2669,14 +3280,19 @@ class _EventAPI:
                 raise HarnessError(
                     "invalid_argument",
                     f"limit 必须是整数，收到 {type(limit).__name__}")
+            if limit < 1 or limit > EVENT_TARGETS_MAX_LIMIT:
+                raise HarnessError(
+                    "invalid_argument",
+                    f"limit 必须在 1..{EVENT_TARGETS_MAX_LIMIT}，收到 {limit}")
             if before_seq is not None:
                 before_seq = _nonneg_int(before_seq, "before_seq")
-            runtime, _attachment = self._service._resolve_handle(handle)
+            runtime, _attachment = self._service._resolve_handle(
+                handle, method="event.targets")
             return runtime.event_targets(
                 limit=limit, before_seq=before_seq)
 
-    def stream(self, handle: SessionHandle, cursor: int = 0, *,
-               limit: int | None = None,
+    def stream(self, handle: SessionHandle | SessionReadHandle, cursor: int = 0,
+               *, limit: int | None = None,
                max_batches: int | None = None,
                idle_timeout: float = 0.0,
                poll_interval: float = 0.2) -> Iterator[Any]:
@@ -2696,10 +3312,7 @@ class _EventAPI:
                 raise HarnessError(
                     "invalid_argument", "cursor 必须是非负整数")
             if limit is not None:
-                limit = _nonneg_int(limit, "limit")
-                if limit < 1:
-                    raise HarnessError(
-                        "invalid_argument", "limit 必须是正整数")
+                limit = validate_events_since_limit(limit)
             if max_batches is not None:
                 max_batches = _nonneg_int(max_batches, "max_batches")
             if (isinstance(idle_timeout, bool)
@@ -2712,11 +3325,11 @@ class _EventAPI:
                     or poll_interval <= 0):
                 raise HarnessError(
                     "invalid_argument", "poll_interval 必须为正数")
-            self._service._resolve_handle(handle)
+            self._service._resolve_handle(handle, method="event.stream")
         return self._stream(handle, cursor, limit, max_batches,
                             float(idle_timeout), float(poll_interval))
 
-    def _stream(self, handle: SessionHandle, cursor: int,
+    def _stream(self, handle: SessionHandle | SessionReadHandle, cursor: int,
                 limit: int | None, max_batches: int | None,
                 idle_timeout: float,
                 poll_interval: float) -> Iterator[Any]:
@@ -2727,7 +3340,8 @@ class _EventAPI:
             if max_batches is not None and batches >= max_batches:
                 return
             with _mapped():
-                runtime, attachment = self._service._resolve_handle(handle)
+                runtime, attachment = self._service._resolve_handle(
+                    handle, method="event.stream")
                 batch = (runtime.events_since(
                              attachment.attachment_id, current)
                          if limit is None else
@@ -2753,9 +3367,9 @@ class _EventAPI:
 class _InputAPI:
     """对话输入附件（InputAttachmentService 单源；不是文件管理器）。
 
-    - `attach` 只写 `<work_dir>/.deeparche/uploads/<session>/<attachment>/`；
+    - `attach` 只写 `<sessions>/<session>/attachments/uploads/<attachment>/`；
     - `storage` 只读；`cleanup` 默认 dry_run、`confirm=True` 才执行；
-    - bound 附件不可 drop/cleanup；`session.delete` 不触碰附件。
+    - bound 附件不可 drop/cleanup；`session.delete` 随会话清理本地附件。
     """
 
     def __init__(self, service: HarnessService) -> None:
@@ -2778,10 +3392,13 @@ class _InputAPI:
             return bool(svc.drop(
                 str(runtime.session_ref.session_id), str(attachment_id)))
 
-    def storage(self, handle: SessionHandle) -> InputStorageInfo:
+    def storage(
+            self, handle: SessionHandle | SessionReadHandle
+    ) -> InputStorageInfo:
         """会话附件存储统计（只读；observer 句柄亦可）。"""
         with _mapped():
-            runtime, _attachment = self._service._resolve_handle(handle)
+            runtime, _attachment = self._service._resolve_handle(
+                handle, method="input.storage")
             svc = self._service._input_attachments(runtime)
             return svc.storage(str(runtime.session_ref.session_id))
 
@@ -2813,14 +3430,17 @@ class _AttachmentAPI:
                     "invalid_argument",
                     "controller 只能由 session.open/resume 的 writer lease "
                     "创建；已有 controller 请用 transfer_controller")
-            runtime, _attachment = self._service._resolve_handle(handle)
+            runtime, _attachment = self._service._resolve_handle(
+                handle, on_read_only="mutation", method="attachment.attach")
             return runtime.attach(
                 role="observer",
                 after_seq=_nonneg_int(after_seq, "after_seq"))
 
-    def get(self, handle: SessionHandle, attachment_id: str) -> Attachment:
+    def get(self, handle: SessionHandle | SessionReadHandle,
+            attachment_id: str) -> Attachment:
         with _mapped():
-            runtime, _attachment = self._service._resolve_handle(handle)
+            runtime, _attachment = self._service._resolve_handle(
+                handle, method="attachment.get")
             found = runtime.get_attachment(str(attachment_id))
             if found is None:
                 raise HarnessError(
@@ -2831,7 +3451,8 @@ class _AttachmentAPI:
     def detach(self, handle: SessionHandle, attachment_id: str) -> None:
         """移除 attachment（若移除 handle 的 controller，该句柄停止可写）。"""
         with _mapped():
-            runtime, _attachment = self._service._resolve_handle(handle)
+            runtime, _attachment = self._service._resolve_handle(
+                handle, on_read_only="mutation", method="attachment.detach")
             runtime.detach(str(attachment_id))
 
     def transfer_controller(self, handle: SessionHandle,
@@ -3019,21 +3640,34 @@ class _ApprovalAPI:
                 approver=approver, session_id=session_id,
                 request_id=request_id)
 
-    def list(self, handle: SessionHandle) -> tuple[dict, ...]:
+    def list(self, handle: SessionHandle | SessionReadHandle, *,
+             limit: int = APPROVAL_LIST_DEFAULT_LIMIT,
+             cursor: str | None = None) -> ApprovalPage:
+        """待决审批有界游标页（local+bus 合并；同一 DTO 行形状）。"""
         with _mapped():
-            runtime, attachment = self._service._resolve_handle(handle)
-            return tuple(runtime.approvals(attachment.attachment_id))
+            runtime, attachment = self._service._resolve_handle(
+                handle, method="approval.list")
+            page = runtime.approvals(
+                attachment.attachment_id, limit=limit, cursor=cursor)
+            return ApprovalPage(
+                items=tuple(dict(row) for row in (page.get("items") or ())),
+                next_cursor=page.get("next_cursor"),
+                has_more=bool(page.get("has_more")))
 
-    def get(self, handle: SessionHandle, request_id: str) -> dict:
+    def get(self, handle: SessionHandle | SessionReadHandle,
+            request_id: str) -> dict:
+        """按 request_id 直接查 local/bus（不扫描全部待决列表）。"""
         with _mapped():
-            runtime, attachment = self._service._resolve_handle(handle)
-            for row in runtime.approvals(attachment.attachment_id):
-                if str(row.get("request_id") or "") == str(request_id):
-                    return dict(row)
-            raise HarnessError(
-                "approval_not_found",
-                f"未找到待批：{request_id!r}",
-                details={"request_id": str(request_id)})
+            runtime, attachment = self._service._resolve_handle(
+                handle, method="approval.get")
+            rid = _text(request_id, "request_id", required=True)
+            row = runtime.approval_get(attachment.attachment_id, rid)
+            if row is None:
+                raise HarnessError(
+                    "approval_not_found",
+                    f"未找到待批：{rid!r}",
+                    details={"request_id": rid})
+            return dict(row)
 
     def decide(self, handle: SessionHandle, request_id: str, word: str, *,
                agent_id: str = "") -> dict:
@@ -3083,56 +3717,73 @@ class _ConfigAPI:
     def __init__(self, service: HarnessService) -> None:
         self._service = service
 
-    def source(self, handle: SessionHandle) -> dict:
+    def source(self, handle: SessionHandle | SessionReadHandle) -> dict:
         with _mapped():
-            return dict(self._service._runtime(handle).config_source())
+            return dict(self._service._runtime(
+                handle, method="config.source").config_source())
 
-    def get(self, handle: SessionHandle, key: str, *,
+    def get(self, handle: SessionHandle | SessionReadHandle, key: str, *,
             target: str = "deeparche") -> dict:
         with _mapped():
-            return dict(self._service._runtime(handle).config_get(
+            return dict(self._service._runtime(
+                handle, method="config.get").config_get(
                 str(key), target=str(target)))
 
-    def list(self, handle: SessionHandle, section: str = "", *,
+    def list(self, handle: SessionHandle | SessionReadHandle,
+             section: str = "", *,
              target: str = "deeparche") -> dict:
         with _mapped():
-            return dict(self._service._runtime(handle).config_list(
+            return dict(self._service._runtime(
+                handle, method="config.list").config_list(
                 str(section), target=str(target)))
 
-    def sections(self, handle: SessionHandle, *,
+    def sections(self, handle: SessionHandle | SessionReadHandle, *,
                  target: str = "deeparche") -> tuple[str, ...]:
         with _mapped():
-            return tuple(self._service._runtime(handle).config_sections(
+            return tuple(self._service._runtime(
+                handle, method="config.sections").config_sections(
                 target=str(target)))
 
-    def keys(self, handle: SessionHandle, *,
+    def keys(self, handle: SessionHandle | SessionReadHandle, *,
              target: str = "deeparche") -> tuple[str, ...]:
         with _mapped():
-            return tuple(self._service._runtime(handle).config_keys(
+            return tuple(self._service._runtime(
+                handle, method="config.keys").config_keys(
                 target=str(target)))
 
     def set(self, handle: SessionHandle, key: str, value: Any, *,
             target: str = "deeparche") -> dict:
         with _mapped():
-            return dict(self._service._runtime(handle).config_set(
+            return dict(self._service._runtime(
+                handle, on_read_only="mutation", method="config.set").config_set(
                 str(key), value, target=str(target)))
 
     def unset(self, handle: SessionHandle, key: str, *,
               target: str = "deeparche") -> dict:
         with _mapped():
-            return dict(self._service._runtime(handle).config_unset(
+            return dict(self._service._runtime(
+                handle, on_read_only="mutation", method="config.unset").config_unset(
                 str(key), target=str(target)))
 
-    def backups(self, handle: SessionHandle, *,
-                target: str = "deeparche") -> tuple[dict, ...]:
+    def backups(self, handle: SessionHandle | SessionReadHandle, *,
+                limit: int = CONFIG_BACKUPS_DEFAULT_LIMIT,
+                cursor: str | None = None,
+                target: str = "deeparche") -> BackupsPage:
         with _mapped():
-            return tuple(self._service._runtime(handle).config_backups(
-                target=str(target)))
+            page = self._service._runtime(
+                handle, method="config.backups").config_backups(
+                target=str(target), limit=limit, cursor=cursor)
+            return BackupsPage(
+                items=tuple(dict(row) for row in (page.get("items") or ())),
+                next_cursor=page.get("next_cursor"),
+                has_more=bool(page.get("has_more")),
+            )
 
     def restore(self, handle: SessionHandle, name: str, *,
                 target: str = "deeparche") -> dict:
         with _mapped():
-            return dict(self._service._runtime(handle).config_restore(
+            return dict(self._service._runtime(
+                handle, on_read_only="mutation", method="config.restore").config_restore(
                 str(name), target=str(target)))
 
 
@@ -3142,57 +3793,82 @@ class _CostAPI:
     def __init__(self, service: HarnessService) -> None:
         self._service = service
 
-    def summary(self, handle: SessionHandle,
+    def summary(self, handle: SessionHandle | SessionReadHandle,
                 context_window: int | None = None) -> str:
         with _mapped():
-            return str(self._service._runtime(handle).cost_summary(
+            return str(self._service._runtime(
+                handle, method="cost.summary").cost_summary(
                 context_window=context_window))
 
-    def full(self, handle: SessionHandle,
+    def full(self, handle: SessionHandle | SessionReadHandle,
              context_window: int | None = None) -> str:
         with _mapped():
-            return str(self._service._runtime(handle).cost_full(
+            return str(self._service._runtime(
+                handle, method="cost.full").cost_full(
                 context_window=context_window))
 
-    def report(self, handle: SessionHandle) -> dict:
+    def report(self, handle: SessionHandle | SessionReadHandle, *,
+               include_turn_rows: bool = False,
+               verify: bool = False) -> CostReportInfo:
         with _mapped():
-            return dict(
-                self._service._runtime(handle).cost_report().to_dict())
+            return self._service._runtime(
+                handle, method="cost.report").cost_report(
+                include_turn_rows=include_turn_rows, verify=verify)
 
-    def steps(self, handle: SessionHandle, *,
+    def turns(self, handle: SessionHandle | SessionReadHandle, *,
+              limit: int = 50,
+              before_turn_id: str | None = None,
+              owner: str = "main") -> CostTurnsPage:
+        with _mapped():
+            return self._service._runtime(
+                handle, method="cost.turns").cost_turns(
+                limit=limit, before_turn_id=before_turn_id, owner=owner)
+
+    def steps(self, handle: SessionHandle | SessionReadHandle, *,
               turn_id: str | None = None,
               before_step_id: str | None = None,
               limit: int = 50, owner: str = "main",
               event_id: str | None = None,
-              step_id: str | None = None) -> dict:
+              step_id: str | None = None) -> CostStepsPage:
         """step 成本只读投影（与 `ProductRuntime.cost_steps` 同源同结果）。
 
         `event_id`/`step_id` 走当前 Context 热窗口单事件查询；`turn_id`/
-        无 event 参数保持完整事件页。
+        无 event 参数保持事件页分页。
         """
         with _mapped():
-            return dict(self._service._runtime(handle).cost_steps(
+            return self._service._runtime(
+                handle, method="cost.steps").cost_steps(
                 limit=limit, turn_id=turn_id,
                 before_step_id=before_step_id, owner=owner,
-                event_id=event_id, step_id=step_id))
+                event_id=event_id, step_id=step_id)
 
 
 class _InputHistoryAPI:
-    """工作区输入历史（不进入 EventLog/模型上下文；API 不暴露文件路径）。"""
+    """工作区输入历史（不进入 EventLog/模型上下文；API 不暴露文件路径）。
+
+    已有硬上限：`[display].input_history_max`（默认 200 条）与
+    `input_history_max_bytes`（默认 1MB）；非无界集合，保持 limit 读取，
+    不做 cursor 分页。
+    """
 
     def __init__(self, service: HarnessService) -> None:
         self._service = service
 
-    def list(self, handle: SessionHandle, *,
+    def list(self, handle: SessionHandle | SessionReadHandle, *,
              limit: int | None = None) -> tuple[str, ...]:
         with _mapped():
-            return tuple(self._service._runtime(handle).input_history(
+            return tuple(self._service._runtime(
+                handle, method="input_history.list").input_history(
                 limit=limit))
 
     def record(self, handle: SessionHandle, text: str) -> None:
         with _mapped():
-            self._service._runtime(handle).record_input_history(str(text))
+            self._service._runtime(
+                handle, on_read_only="mutation",
+                method="input_history.record").record_input_history(str(text))
 
     def clear(self, handle: SessionHandle) -> None:
         with _mapped():
-            self._service._runtime(handle).clear_input_history()
+            self._service._runtime(
+                handle, on_read_only="mutation",
+                method="input_history.clear").clear_input_history()

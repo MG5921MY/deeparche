@@ -36,31 +36,31 @@ class TestExternalPathCheck(unittest.TestCase):
     def test_external_ask_when_approval_on(self):
         p = _make_policy(self.work, require_approval=True)
         # 工作区外路径 → ask（reason 标注工作区外）
-        dec, reason = p("file_read", [Resource("fs", self.outside)])
+        dec, reason = p("read", [Resource("fs", self.outside)])
         self.assertEqual(dec, "ask")
         self.assertIn("工作区外", reason)
         # 工作区内 → ask（未匹配——开关开）
         inner = os.path.join(self.work, "a.txt")
-        dec2, _ = p("file_read", [Resource("fs", inner)])
+        dec2, _ = p("read", [Resource("fs", inner)])
         self.assertEqual(dec2, "ask")
 
     def test_external_allow_when_approval_off(self):
         p = _make_policy(self.work)  # 开关关——最小语义
         # 越界 → allow（默认放行）
-        dec, _ = p("file_read", [Resource("fs", self.outside)])
+        dec, _ = p("read", [Resource("fs", self.outside)])
         self.assertEqual(dec, "allow")
 
     def test_rules_override_external(self):
         p = _make_policy(self.work, require_approval=True)
         # 白名单规则显式 allow（fs:**——含越界——规则优先于越界策略）
-        rules = [Rule("file_*", Resource("fs", "**"), "allow")]
+        rules = [Rule("read", Resource("fs", "**"), "allow")]
         p2 = make_checker(self.work, require_approval=True, extra_rules=rules)
-        dec, _ = p2("file_read", [Resource("fs", self.outside)])
+        dec, _ = p2("read", [Resource("fs", self.outside)])
         self.assertEqual(dec, "allow")
         # 黑名单规则 deny（优先于一切）
-        rules_d = [Rule("file_*", Resource("fs", "**"), "deny")]
+        rules_d = [Rule("read", Resource("fs", "**"), "deny")]
         p3 = make_checker(self.work, require_approval=True, extra_rules=rules_d)
-        dec3, _ = p3("file_read", [Resource("fs", self.outside)])
+        dec3, _ = p3("read", [Resource("fs", self.outside)])
         self.assertEqual(dec3, "deny")
 
     def test_builtin_deny_always(self):

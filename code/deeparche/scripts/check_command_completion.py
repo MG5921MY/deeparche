@@ -383,7 +383,8 @@ def main(argv: list[str]) -> int:
     scenarios: list[tuple[str, set[str]]] = [
         ("/persistent show ", {"p-1"}),
         ("/persistent list --", {"--ids"}),
-        ("/sessions list --", {"--ids", "--limit", "--tree", "--flat"}),
+        ("/sessions list --", {"--ids", "--limit", "--cursor",
+                               "--tree", "--flat"}),
         ("/sessions list ", {"main", "subagent", "all"}),
         ("/sessions resume ", {"main", "subagent", "all"}),
         ("/sessions resume main ", {"ses_check01"}),
@@ -406,7 +407,7 @@ def main(argv: list[str]) -> int:
         ("/mcp list", set()),
         ("/mcp restart ", {"mock-server"}),
         ("/workspace list", set()),
-        ("/workspace list --", {"--ids"}),
+        ("/workspace list --", {"--ids", "--limit", "--cursor"}),
         ("/workspace use ", {demo_path}),
         ("/sandbox status", set()),
         ("/sandbox mode ", sandbox_modes),
@@ -428,7 +429,7 @@ def main(argv: list[str]) -> int:
         ("/subagent-cancel --", {"--flush"}),
         ("/pending --", {"--ids"}),
         ("/todo list --", {"--ids"}),
-        ("/config backups --", {"--file", "--ids"}),
+        ("/config backups --", {"--file", "--ids", "--limit", "--cursor"}),
         ("/goal set ", set()),                 # 自由文本位显式无边
         ("/name ", set()),                      # 自由文本位显式无边
     ]

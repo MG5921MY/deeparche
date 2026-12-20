@@ -5,7 +5,7 @@
 **带预算与硬闸门的目标态**：把"我要把这个做完"写成一条**状态**（不是自由文本），
 并给这条状态加**预算**与**硬闸门**——避免"启动目标后无法关闭/暂停导致成本爆炸"。
 
-- **状态落盘（会话级）**：`<sessions_dir>/<session_id>.state/goal.json`——由 `product/orch/session_store.py` 的旁路产物名册整体携带（`/sessions resume` 恢复 · `/sessions fork` 复制 · `/sessions delete` 一并清除）；旧工作区级落点 `<work_dir>/.deeparche/goal.json` **已废弃**（R4 裁定）；
+- **状态落盘（会话级）**：`<sessions_dir>/<session_id>/.state/goal.json`——由 `product/orch/session_store.py` 的旁路产物名册整体携带（`/sessions resume` 恢复 · `/sessions fork` 复制 · `/sessions delete` 一并清除）；旧工作区级落点 `<work_dir>/.deeparche/goal.json` **已废弃**（R4 裁定）；
 - **三条硬闸门**（越界即**自动暂停**，不依赖调用方自觉）：
   1. 轮次上限（`max_rounds`）；2. 成本上限（`max_cost`）；3. 连续无进展（`max_no_progress`）；
 - **同一时刻仅 1 个活跃目标**（多目标并行会把预算摊薄）；

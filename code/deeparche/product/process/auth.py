@@ -24,10 +24,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from deeparche.product.config_path import user_config_dir
 from deeparche.product.orch.config import (
     config_filename,
     local_config_dir_name,
-    user_config_dir,
 )
 from deeparche.product.orch.config_manager import ConfigManager
 from deeparche.product.orch.config_write import atomic_write_text

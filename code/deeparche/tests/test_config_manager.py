@@ -350,6 +350,160 @@ def test_c7_key_path_and_missing():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_c18_backups_cursor_paging():
+    """C18：config backups 稳定排序/游标分页/空/边界/非法 cursor·limit。"""
+    from deeparche.product.orch.session_service import (
+        cursor_scope, encode_page_cursor)
+
+    d = _ws()
+    try:
+        p = d / "deeparche.toml"
+        p.write_text(_BASE, encoding="utf-8")
+        m = ConfigManager(p)
+        assert m.backups() == {"items": [], "next_cursor": None,
+                               "has_more": False}, "不存在目录应为空页"
+        for bad_cursor in ("", "bogus", 123):
+            try:
+                m.backups(cursor=bad_cursor)
+                raise AssertionError(f"非法 cursor 应拒绝: {bad_cursor!r}")
+            except ValueError:
+                pass
+
+        bdir = backup_path(p).parent
+        bdir.mkdir(parents=True, exist_ok=True)
+        assert m.backups() == {"items": [], "next_cursor": None,
+                               "has_more": False}, "空目录应为空页"
+        spec = [("b0", 100.0), ("b1", 200.0), ("b2", 200.0), ("b3", 150.0),
+                ("b4", 300.0), ("b5", 50.0), ("b6", 250.0)]
+        for index, (stem, mtime) in enumerate(spec):
+            f = bdir / f"deeparche.toml.bak.{stem}"
+            f.write_bytes(b"x" * (index + 1))
+            os.utime(f, (mtime, mtime))
+        files_before = {
+            item.name: (item.stat().st_mtime_ns, item.stat().st_size)
+            for item in bdir.iterdir()}
+
+        expected = ["b4", "b6", "b2", "b1", "b3", "b0", "b5"]
+        full = m.backups(limit=50)
+        assert set(full) == {"items", "next_cursor", "has_more"}, full
+        assert full["has_more"] is False and full["next_cursor"] is None
+        assert [item["name"].rsplit(".", 1)[-1]
+                for item in full["items"]] == expected, full
+        assert all(set(item) == {"name", "mtime", "size"}
+                   for item in full["items"]), full
+        assert all(not pathlib.Path(item["name"]).is_absolute()
+                   for item in full["items"])
+        assert full["items"] == sorted(
+            full["items"], key=lambda item: (item["mtime"], item["name"]),
+            reverse=True), "稳定排序=(mtime,name) 倒序"
+        assert full["items"][2]["name"].endswith("b2") and \
+            full["items"][3]["name"].endswith("b1"), \
+            "同 mtime 必须按唯一备份名倒序 tie-break"
+
+        # limit=2 多页：无重复/漏项且游标只在 has_more 时给出。
+        pages: list[str] = []
+        page_sizes: list[int] = []
+        cursor = None
+        while True:
+            page = m.backups(limit=2, cursor=cursor)
+            page_sizes.append(len(page["items"]))
+            pages.extend(item["name"].rsplit(".", 1)[-1]
+                         for item in page["items"])
+            if not page["has_more"]:
+                assert page["next_cursor"] is None
+                break
+            assert page["next_cursor"]
+            cursor = page["next_cursor"]
+        assert pages == expected, pages
+        assert page_sizes == [2, 2, 2, 1], page_sizes
+        assert len(set(pages)) == len(expected)
+
+        # 边界：恰好一页无 has_more；少一条有下一页。
+        exact = m.backups(limit=len(expected))
+        assert exact["has_more"] is False and exact["next_cursor"] is None
+        short = m.backups(limit=len(expected) - 1)
+        assert short["has_more"] is True and short["next_cursor"]
+
+        for bad_limit in (0, -1, 501, True, False, "2", 2.0):
+            try:
+                m.backups(limit=bad_limit)
+                raise AssertionError(f"非法 limit 应拒绝: {bad_limit!r}")
+            except ValueError:
+                pass
+
+        scope = cursor_scope(str(bdir))
+        bad_cursors = [
+            "not-a-cursor",
+            encode_page_cursor({"v": 1, "kind": "session_list",
+                                "scope": scope, "k": [1.0, "b1"]}),
+            encode_page_cursor({"v": 1, "kind": "config_backups",
+                                "scope": "other-workspace",
+                                "k": [1.0, "b1"]}),
+            encode_page_cursor({"v": 1, "kind": "config_backups",
+                                "scope": scope, "k": [1.0]}),
+            encode_page_cursor({"v": 1, "kind": "config_backups",
+                                "scope": scope, "k": ["x", "b1"]}),
+            encode_page_cursor({"v": 1, "kind": "config_backups",
+                                "scope": scope, "k": [True, "b1"]}),
+            encode_page_cursor({"v": 1, "kind": "config_backups",
+                                "scope": scope, "k": [1.0, ""]}),
+        ]
+        for bad_cursor in bad_cursors:
+            try:
+                m.backups(cursor=bad_cursor)
+                raise AssertionError(f"非法 cursor 应拒绝: {bad_cursor!r}")
+            except ValueError:
+                pass
+
+        # 其他类型/目标的 cursor 不适用于当前备份目录。
+        p_perm = d / "permissions.toml"
+        p_perm.write_text("[approval]\nenabled = true\n", encoding="utf-8")
+        m_perm = ConfigManager(p_perm, kind="permissions")
+        pdir = backup_path(p_perm, kind="permissions").parent
+        pdir.mkdir(parents=True, exist_ok=True)
+        for stem, mtime in (("p0", 10.0), ("p1", 20.0)):
+            f = pdir / f"permissions.toml.bak.{stem}"
+            f.write_text("x", encoding="utf-8")
+            os.utime(f, (mtime, mtime))
+        perm_cursor = m_perm.backups(limit=1)["next_cursor"]
+        assert perm_cursor
+        try:
+            m.backups(cursor=perm_cursor)
+            raise AssertionError("其他配置目标的 cursor 应拒绝")
+        except ValueError:
+            pass
+
+        files_after = {
+            item.name: (item.stat().st_mtime_ns, item.stat().st_size)
+            for item in bdir.iterdir()}
+        assert files_before == files_after, "分页读取不得改动备份文件"
+
+        # 默认 limit=50：52 个备份首页 50 条 + has_more，下一页 2 条收尾。
+        p_big = d / "other.toml"
+        m_big = ConfigManager(p_big, kind="other")
+        big_dir = backup_path(p_big, kind="other").parent
+        big_dir.mkdir(parents=True, exist_ok=True)
+        for i in range(52):
+            f = big_dir / f"other.toml.bak.{i:02d}"
+            f.write_text("x", encoding="utf-8")
+            os.utime(f, (1000.0 + i, 1000.0 + i))
+        first = m_big.backups()
+        assert len(first["items"]) == 50, len(first["items"])
+        assert first["has_more"] is True and first["next_cursor"]
+        rest = m_big.backups(cursor=first["next_cursor"])
+        assert len(rest["items"]) == 2 and rest["has_more"] is False
+        assert rest["next_cursor"] is None
+        got_names = [item["name"] for item in first["items"]]
+        got_names += [item["name"] for item in rest["items"]]
+        assert len(got_names) == 52 and len(set(got_names)) == 52
+        assert got_names == [f"other.toml.bak.{i:02d}"
+                             for i in range(51, -1, -1)], got_names[:3]
+        print("✅ C18 backups 游标分页（排序/同 mtime tie-break/多页无重复漏项/"
+              "空/边界/非法 limit·cursor/只读）")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def test_c17_display_page_keys_roundtrip():
     """展示页新键：ConfigManager 写入后可由会话解析器读回。"""
     from deeparche.product.orch.config import resolve_session_config
@@ -385,6 +539,7 @@ if __name__ == "__main__":
              test_c8_set_unset_restore_preserve_mode,
              test_c9_write_sections_backup_and_verify,
              test_c14_explicit_empty_list_roundtrip,
+             test_c18_backups_cursor_paging,
              test_c17_display_page_keys_roundtrip,
              test_c7_noop_write_no_backup,
              test_c7_key_path_and_missing]

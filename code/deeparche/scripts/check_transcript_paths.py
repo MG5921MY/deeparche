@@ -39,7 +39,11 @@ _ALLOWED_PROJECT_ARGS = {
     "_ctx.events": {"orch/runtime.py"},   # 平台 runtime：当前 Context
     "evs": {"orch/session.py"},           # _load_unbounded：显式 UNBOUNDED
     "events": {"product/orch/revert.py",
-               "product/orch/session_branch.py"},  # 当前 Context 内存/新分支路径
+               "product/orch/session_branch.py",
+               "orch/sqlite_session.py"},  # 当前 Context 内存/新分支路径
+    # SQLite 后端 load_window：显式 UNBOUNDED/分支可见集 + 窗口 tail 页
+    # （与 File 后端 _load_unbounded/_load_branch/窗口尾页同语义）。
+    "tail_events": {"orch/sqlite_session.py"},
 }
 
 

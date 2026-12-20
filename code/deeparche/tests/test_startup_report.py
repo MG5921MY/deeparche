@@ -67,7 +67,7 @@ def _report(work_dir: str, notices=(), *, spec=None,
         notices=notices,
         work_dir=work_dir,
         trust_paths=tuple(config_paths(work_dir)),
-        tools=("file_read", "file_write", "subagent"),
+        tools=("fake_read", "fake_write", "subagent"),
         skills_count=7,
         commands=("/help", "/model", "/tools"),
         compaction={"soft": 0.5, "hard": 0.8, "force": 0.9,
@@ -98,14 +98,14 @@ def test_normal_sections_and_values():
                   "7 discovered", "3 · /help", "mcp-a 已连接", "my_tool",
                   "prefix byte-stable", "soft 0.5"):
         assert value in out, f"缺值 {value!r}:\n{out}"
-    assert "file_read" not in out, "normal 密度不展开工具清单"
+    assert "fake_read" not in out, "normal 密度不展开工具清单"
     print("✅ normal：分区齐全 + 关键值映射（不展开全量清单）")
 
 
 def test_verbose_expands_lists():
     rep = _report(tempfile.mkdtemp(prefix="startup_"))
     out = _plain(render(rep, density="verbose", color=False))
-    assert "file_read" in out and "subagent" in out, out
+    assert "fake_read" in out and "subagent" in out, out
     assert "/help" in out and "/model" in out, out
     print("✅ verbose：工具/命令全量清单展开")
 

@@ -165,19 +165,18 @@ def test_resume_attaches_journal_save_and_full_fork():
     from deeparche.core.loop import AgentLoop
     from deeparche.core.tools import ToolRegistry
     from deeparche.core.types import Part, Turn
-    from deeparche.orch.event_journal import EventJournal, load_events
     from deeparche.orch.resume import rebuild_core
-    from deeparche.orch.session import FileSessionStore
     from deeparche.product.orch.actions.base import CommandContext
     from deeparche.product.orch.actions.session import (
         cmd_name, cmd_sessions_fork,
     )
+    from deeparche.product.orch.session_store import make_session_store
 
     root = Path(tempfile.mkdtemp(prefix="resume_journal_")) / "sessions"
     sid = "resumej"
-    store = FileSessionStore(root)
+    store = make_session_store(root)
     ctx0 = ContextManager("SYS")
-    journal = EventJournal(root, sid)
+    journal = store.open_journal(sid)
     ctx0.attach_event_journal(journal)
     ctx0.ensure_epoch("SYS", [])
     for i in range(4):
@@ -197,7 +196,7 @@ def test_resume_attaches_journal_save_and_full_fork():
     loop = AgentLoop(None, ContextManager("SYS"), ToolRegistry())
     context, loop = rebuild_core(
         loaded, loaded["transcript"], 0, loop=loop, tools=ToolRegistry(),
-        require_spec=True)
+        require_spec=True, session_store=store)
     # P1-6：resume 后 Context 挂同一 session 的可写 journal。
     _journal = context.event_journal
     assert _journal is not None and _journal.session_id == sid
@@ -237,7 +236,11 @@ def test_resume_attaches_journal_save_and_full_fork():
     cmd_sessions_fork(cmdctx, [])
     new_sid = cmdctx.current_session_id
     assert new_sid and new_sid != sid
-    forked, _torn = load_events(root, new_sid)
+    _forked_journal = store.open_journal(new_sid, read_only=True)
+    try:
+        forked = list(_forked_journal.iter_events())
+    finally:
+        _forked_journal.close()
     assert [e["event_id"] for e in forked] == [
         e["event_id"] for e in full_before]
     new_journal = cmdctx.context.event_journal
@@ -285,7 +288,8 @@ def test_startup_pending_materializes_on_first_command():
                 assert rt._execute_command_internal("/config") is True
                 journal = rt.context.event_journal
                 assert journal is not None and journal.session_id == sid
-                assert (sdir / sid / "session.json").is_file()
+                assert (sdir / sid / "session.meta.json").is_file()
+                assert (sdir / sid / "session.db").is_file()
                 assert rt.command_context().pending_session is False
 
                 # 只读命令（/help）按“任何命令输入”语义同样已物化。
@@ -301,9 +305,12 @@ def test_startup_pending_materializes_on_first_command():
 
                 loaded = rt.session_mgr.load_window(sid)
                 assert loaded is not None, "首轮前命令应落盘索引"
-                cp = loaded.get("checkpoint") or {}
-                assert cp.get("provider") == "fake", cp
-                assert cp.get("model") == "other-model", cp
+                try:
+                    cp = loaded.get("checkpoint") or {}
+                    assert cp.get("provider") == "fake", cp
+                    assert cp.get("model") == "other-model", cp
+                finally:
+                    loaded["event_archive"].close()
 
                 # /new：新 pending——不建 journal/目录/lock，旧 journal 关闭。
                 assert rt._execute_command_internal("/new") is True
@@ -322,7 +329,8 @@ def test_startup_pending_materializes_on_first_command():
                 assert rt._execute_command_internal("/help") is True
                 assert rt.context.event_journal is not None
                 assert rt.context.event_journal.session_id == new_sid
-                assert (sdir / new_sid / "session.json").is_file()
+                assert (sdir / new_sid / "session.meta.json").is_file()
+                assert (sdir / new_sid / "session.db").is_file()
             finally:
                 rt.close()
 
@@ -374,8 +382,11 @@ def test_pending_first_turn_materializes_through_run_turn():
                 assert rt.context.event_journal.session_id == sid
                 loaded = rt.session_mgr.load_window(sid)
                 assert loaded is not None, "首轮对话必须落盘索引"
-                assert (sdir / sid / "session.json").is_file()
-                assert (sdir / sid / "events.jsonl").is_file()
+                loaded["event_archive"].close()
+                assert (sdir / sid / "session.meta.json").is_file()
+                assert (sdir / sid / "session.db").is_file()
+                assert not (sdir / sid / "events.jsonl").exists(), \
+                    "产品默认 SQLite：不得再写旧 File 事件日志"
             finally:
                 rt.close()
         print("✅ pending 首轮对话：run_turn 通用 ensure 落盘")
@@ -522,7 +533,8 @@ def test_pending_cd_drops_empty_session_without_disk():
                 assert rt._execute_command_internal("/help") is True
                 assert rt.context.event_journal is not None
                 assert rt.context.event_journal.session_id == new_sid
-                assert (target_dir / new_sid / "session.json").is_file()
+                assert (target_dir / new_sid / "session.meta.json").is_file()
+                assert (target_dir / new_sid / "session.db").is_file()
             finally:
                 rt.close()
         print("✅ /cd pending：旧空会话与目标空会话均不落盘；首命令物化")
@@ -867,10 +879,9 @@ def test_resume_recovers_interleaved_tool_batch():
     import deeparche.orch.bootstrap as bs
     from deeparche.core.context import ContextManager
     from deeparche.core.types import Part, Turn
-    from deeparche.orch.event_journal import EventJournal
-    from deeparche.orch.session import FileSessionStore
     from deeparche.product.api import ProductRuntime
-    from deeparche.product.orch.paths import SESSIONS_DIR
+    from deeparche.product.orch.paths import sessions_dir
+    from deeparche.product.orch.session_store import make_session_store
 
     work = _make_workdir()
     orig = _providers_mod.build_adapter
@@ -879,9 +890,9 @@ def test_resume_recovers_interleaved_tool_batch():
         with _isolated_user_config():
             os.environ["FAKE_KEY"] = "k"
             sid = "poisoned"
-            store = FileSessionStore(Path(work) / SESSIONS_DIR)
+            store = make_session_store(sessions_dir(work))
             ctx = ContextManager("SYS")
-            journal = EventJournal(store.sessions_dir, sid)
+            journal = store.open_journal(sid)
             ctx.attach_event_journal(journal)
             ctx.ensure_epoch("SYS", [])
             ctx.reset_with_turns([
@@ -919,10 +930,9 @@ def test_resume_recovers_duplicate_tool_results():
     import deeparche.orch.bootstrap as bs
     from deeparche.core.context import ContextManager
     from deeparche.core.types import Part, Turn
-    from deeparche.orch.event_journal import EventJournal
-    from deeparche.orch.session import FileSessionStore
     from deeparche.product.api import ProductRuntime
-    from deeparche.product.orch.paths import SESSIONS_DIR
+    from deeparche.product.orch.paths import sessions_dir
+    from deeparche.product.orch.session_store import make_session_store
 
     work = _make_workdir()
     orig = _providers_mod.build_adapter
@@ -931,9 +941,9 @@ def test_resume_recovers_duplicate_tool_results():
         with _isolated_user_config():
             os.environ["FAKE_KEY"] = "k"
             sid = "dup-poisoned"
-            store = FileSessionStore(Path(work) / SESSIONS_DIR)
+            store = make_session_store(sessions_dir(work))
             ctx = ContextManager("SYS")
-            journal = EventJournal(store.sessions_dir, sid)
+            journal = store.open_journal(sid)
             ctx.attach_event_journal(journal)
             ctx.ensure_epoch("SYS", [])
             ctx.reset_with_turns([
@@ -981,10 +991,9 @@ def test_resume_recovers_late_after_new_assistant():
     import deeparche.orch.bootstrap as bs
     from deeparche.core.context import ContextManager
     from deeparche.core.types import Part, Turn
-    from deeparche.orch.event_journal import EventJournal
-    from deeparche.orch.session import FileSessionStore
     from deeparche.product.api import ProductRuntime
-    from deeparche.product.orch.paths import SESSIONS_DIR
+    from deeparche.product.orch.paths import sessions_dir
+    from deeparche.product.orch.session_store import make_session_store
 
     work = _make_workdir()
     orig = _providers_mod.build_adapter
@@ -993,9 +1002,9 @@ def test_resume_recovers_late_after_new_assistant():
         with _isolated_user_config():
             os.environ["FAKE_KEY"] = "k"
             sid = "late-poisoned"
-            store = FileSessionStore(Path(work) / SESSIONS_DIR)
+            store = make_session_store(sessions_dir(work))
             ctx = ContextManager("SYS")
-            journal = EventJournal(store.sessions_dir, sid)
+            journal = store.open_journal(sid)
             ctx.attach_event_journal(journal)
             ctx.ensure_epoch("SYS", [])
             ctx.reset_with_turns([
@@ -1519,9 +1528,9 @@ def test_service_restore_product_state_flag():
     显式控制运行时"语义（不注入倾向；provider/model 由构造参数决定）。
     """
     import deeparche.orch.bootstrap as bs
-    from deeparche.orch.session import FileSessionStore
     from deeparche.product.api import ProductRuntime
-    from deeparche.product.orch.paths import SESSIONS_DIR
+    from deeparche.product.orch.paths import sessions_dir
+    from deeparche.product.orch.session_store import make_session_store
 
     work = _make_workdir()
     orig = _providers_mod.build_adapter
@@ -1529,11 +1538,11 @@ def test_service_restore_product_state_flag():
     try:
         with _isolated_user_config():
             os.environ["FAKE_KEY"] = "k"
-            store = FileSessionStore(Path(work) / SESSIONS_DIR)
+            store = make_session_store(sessions_dir(work))
             from deeparche.tests.support.context_fixture import write_event_session
             _hist = [{"role": "user", "content": "hi"},
                      {"role": "assistant", "content": "yo"}]
-            # P2：主路径续接只读 events.jsonl
+            # Phase 2：产品默认 SQLite（meta cache + session.db）
             write_event_session(
                 store, "sess_flag", "SYS（无倾向标记）", _hist,
                 checkpoint={"agent": "code"})
@@ -1666,7 +1675,7 @@ def test_product_runtime_session_state_lands_on_disk():
                                 sandbox_mode="passthrough", load_env=False)
             sid = rt.session_id
             assert sid, "服务面应有会话 id"
-            state = work / ".deeparche" / "sessions" / f"{sid}.state"
+            state = work / ".deeparche" / "sessions" / sid / ".state"
             # todo（builtin——经注册函数参数注入）
             out = rt.master_tools.execute(
                 "todo", {"action": "add", "description": "服务面落盘验证"})
@@ -2074,7 +2083,8 @@ def test_assemble_workspace_transaction_and_real_hot_reload():
                     assert old_mgr._thread is old_thread, "旧热重载线程不得被换掉"
                     assert old_thread.is_alive(), "build 失败不得停止旧热重载"
                     # 旧 attachment 仍属于当前 generation。
-                    assert rt.queue_pending(old_attachment.attachment_id) == []
+                    assert rt.queue_page(
+                        old_attachment.attachment_id)["items"] == []
 
                 # ① build 阶段异常：旧 runtime 完全不变。
                 real_assemble = _assembly.assemble_session
@@ -2169,7 +2179,7 @@ def test_assemble_workspace_transaction_and_real_hot_reload():
                 assert new_thread is not None and new_thread.is_alive(), \
                     "新 manager 应启动真实轮询线程"
                 try:
-                    rt.queue_pending(old_attachment.attachment_id)
+                    rt.queue_page(old_attachment.attachment_id)
                 except StaleGeneration:
                     pass
                 else:
@@ -2745,7 +2755,7 @@ def test_display_attachment_events_and_permissions():
                 for call in (
                     lambda: rt.events_since("missing-att", 0),
                     lambda: rt.session_snapshot("missing-att"),
-                    lambda: rt.queue_pending("missing-att"),
+                    lambda: rt.queue_page("missing-att"),
                 ):
                     try:
                         call()
@@ -2788,7 +2798,15 @@ def test_display_attachment_events_and_permissions():
                         ctrl.attachment_id, 0, limit=2000)
                     assert window_batch.has_more is False
                     assert not hasattr(snap, "version")
-                    assert snap.cursor == window_batch.next_cursor, snap.cursor
+                    # cursor 是页内最新选中 unit 的 end_seq；latest_seq 是
+                    # journal 最新事件 seq（尾部可有非展示事件）。
+                    assert snap.latest_seq == window_batch.next_cursor, (
+                        snap.latest_seq)
+                    seq_by_id = {ev.event_id: ev.seq
+                                 for ev in window_batch.events}
+                    last_record = snap.state["transcript"][-1]
+                    assert snap.cursor == seq_by_id[last_record["event_id"]], (
+                        snap.cursor, last_record["event_id"])
                     assert isinstance(snap.state, dict)
                     assert snap.has_more is (snap.before_cursor is not None)
                     expected = [r.to_dict()
@@ -2845,7 +2863,7 @@ def test_approval_api_local_bus_contract():
                     session_id=rt.session_id, call_id="local-1",
                     tool_name="/x", args={}, requester="main",
                     reason="确认？", kind=KIND_COMMAND)
-                rows = rt.approvals(ctrl.attachment_id)
+                rows = rt.approvals(ctrl.attachment_id)["items"]
                 assert len(rows) == 1, rows
                 row = rows[0]
                 assert row["request_id"] == ticket.request_id
@@ -2854,7 +2872,8 @@ def test_approval_api_local_bus_contract():
                 assert row["approval_source"] == "local"
                 assert row["can_decide"] is True
                 assert row["timeout_s"] is None
-                assert rt.approvals(obs.attachment_id)[0]["can_decide"] is False
+                assert rt.approvals(
+                    obs.attachment_id)["items"][0]["can_decide"] is False
                 try:
                     rt.decide_approval(obs.attachment_id, ticket.request_id,
                                        "allow")
@@ -2868,7 +2887,7 @@ def test_approval_api_local_bus_contract():
                     ctrl.attachment_id, ticket.request_id, "allow")
                 assert ok["accepted"] is True and ok["decision"] == "approve"
                 assert ok["presenter"] == "local"
-                assert rt.approvals(ctrl.attachment_id) == []
+                assert rt.approvals(ctrl.attachment_id)["items"] == []
 
                 # timeout_s 生效：同一 service terminal 写 timeout。
                 import time
@@ -2877,7 +2896,7 @@ def test_approval_api_local_bus_contract():
                     tool_name="/timeout", args={}, requester="main",
                     reason="超时", kind=KIND_COMMAND, timeout_s=0.05)
                 for _ in range(100):
-                    if not rt.approvals(ctrl.attachment_id):
+                    if not rt.approvals(ctrl.attachment_id)["items"]:
                         break
                     time.sleep(0.02)
                 timeout_events = [
@@ -2887,7 +2906,7 @@ def test_approval_api_local_bus_contract():
                 ]
                 assert [e.payload.get("status") for e in timeout_events] == [
                     "requested", "timeout"], timeout_events
-                assert rt.approvals(ctrl.attachment_id) == []
+                assert rt.approvals(ctrl.attachment_id)["items"] == []
                 # timeout 终态在定时器线程写入 audit（pending 先移除、audit
                 # 后落盘）——并行全量调度下需有界等待投影就绪，不降低断言。
                 audit_lines: list[str] = []
@@ -2912,7 +2931,7 @@ def test_approval_api_local_bus_contract():
                 deferred = service.get_pending(deferred_ticket.request_id)
                 assert deferred is not None
                 FileApprovalBus(str(work)).publish(deferred)
-                rows = rt.approvals(ctrl.attachment_id)
+                rows = rt.approvals(ctrl.attachment_id)["items"]
                 assert len(rows) == 1, rows
                 assert rows[0]["request_id"] == deferred.request_id
                 assert rows[0]["presenter"] == "bus"
@@ -2946,7 +2965,7 @@ def test_approval_api_local_bus_contract():
                 assert len([ln for ln in audit_path(str(work)).read_text(
                     encoding="utf-8").splitlines()
                     if deferred.request_id in ln]) == 1
-                assert rt.approvals(ctrl.attachment_id) == []
+                assert rt.approvals(ctrl.attachment_id)["items"] == []
 
                 # deferred + timeout_s：transport 落 timeout，service 写终态。
                 deferred_timeout_ticket = service.request(
@@ -2958,7 +2977,7 @@ def test_approval_api_local_bus_contract():
                 assert deferred_timeout is not None
                 FileApprovalBus(str(work)).publish(deferred_timeout)
                 for _ in range(100):
-                    if not rt.approvals(ctrl.attachment_id):
+                    if not rt.approvals(ctrl.attachment_id)["items"]:
                         break
                     time.sleep(0.02)
                 assert FileApprovalBus(str(work)).get_decision(
@@ -3007,7 +3026,7 @@ def test_attachment_generation_lifecycle():
                 for call in (
                     lambda: rt.events_since(old.attachment_id, 0),
                     lambda: rt.session_snapshot(old.attachment_id),
-                    lambda: rt.queue_pending(old.attachment_id),
+                    lambda: rt.queue_page(old.attachment_id),
                     lambda: rt.submit(old.attachment_id, "user_text",
                                       {"task": "stale"}),
                     lambda: rt.execute_command(old.attachment_id, "/sessions"),
@@ -3048,10 +3067,9 @@ def test_resume_windowed_messages_tail_and_history_page():
 
     from deeparche.core.context import ContextManager
     from deeparche.core.types import Part, Turn, Usage
-    from deeparche.orch.event_journal import EventJournal
-    from deeparche.orch.session import FileSessionStore
     from deeparche.product.api import ProductRuntime
-    from deeparche.product.orch.paths import SESSIONS_DIR
+    from deeparche.product.orch.paths import sessions_dir
+    from deeparche.product.orch.session_store import make_session_store
 
     def _canon(messages):
         return json.dumps(messages, ensure_ascii=False, sort_keys=True,
@@ -3073,9 +3091,9 @@ def test_resume_windowed_messages_tail_and_history_page():
         with _isolated_user_config():
             os.environ["FAKE_KEY"] = "k"
             sid = "win-resume"
-            store = FileSessionStore(Path(work) / SESSIONS_DIR)
+            store = make_session_store(sessions_dir(work))
             ctx = ContextManager("SYS")
-            journal = EventJournal(store.sessions_dir, sid)
+            journal = store.open_journal(sid)
             ctx.attach_event_journal(journal)
             ctx.ensure_epoch("SYS", [])
             user_ids: dict[str, str] = {}
@@ -3116,6 +3134,7 @@ def test_resume_windowed_messages_tail_and_history_page():
                 assert loaded.get("branch") is None
                 assert 0 < len(loaded["transcript"]) < 141, \
                     len(loaded["transcript"])
+                loaded["event_archive"].close()
                 contents = [str(m.get("content") or "")
                             for m in rt.messages_log]
                 assert "u69" in contents and "u0" not in contents, contents[:5]
@@ -3148,11 +3167,10 @@ def test_session_snapshot_tail_and_events_since_cursor():
     import deeparche.orch.event_journal as journal_mod
     from deeparche.core.context import ContextManager
     from deeparche.core.types import Part, Turn
-    from deeparche.orch.event_journal import EventJournal, load_events
-    from deeparche.orch.session import FileSessionStore
     from deeparche.orch.transcript import DisplayProjector
     from deeparche.product.api import ProductRuntime
-    from deeparche.product.orch.paths import SESSIONS_DIR
+    from deeparche.product.orch.paths import sessions_dir
+    from deeparche.product.orch.session_store import make_session_store
 
     work = _make_workdir()
     orig = _providers_mod.build_adapter
@@ -3161,9 +3179,9 @@ def test_session_snapshot_tail_and_events_since_cursor():
         with _isolated_user_config():
             os.environ["FAKE_KEY"] = "k"
             sid = "win-snapshot"
-            store = FileSessionStore(Path(work) / SESSIONS_DIR)
+            store = make_session_store(sessions_dir(work))
             ctx = ContextManager("SYS")
-            journal = EventJournal(store.sessions_dir, sid)
+            journal = store.open_journal(sid)
             ctx.attach_event_journal(journal)
             ctx.ensure_epoch("SYS", [])
             for i in range(120):
@@ -3178,7 +3196,11 @@ def test_session_snapshot_tail_and_events_since_cursor():
                 system_spec=prompt_spec_dict("SYS"),
                 cost_data={}, checkpoint={"usage_ledger": ctx.export_usage()},
                 message_count=240, count_is_estimate=False)
-            events, _half = load_events(store.sessions_dir, sid)
+            _ro = store.open_journal(sid, read_only=True)
+            try:
+                events = list(_ro.iter_events())
+            finally:
+                _ro.close()
             expected = [r.to_dict()
                         for r in DisplayProjector.project(events)]
             expected_seqs = [int(e["seq"]) for e in events]
@@ -3200,9 +3222,11 @@ def test_session_snapshot_tail_and_events_since_cursor():
                     snap = rt.session_snapshot(att.attachment_id)
                     tail = list(snap.state["transcript"])
                     assert snap.cursor == expected_seqs[-1], snap.cursor
-                    assert snap.has_more is True
-                    assert snap.before_cursor is not None
-                    assert 0 < len(tail) < len(expected), (
+                    # 120 个完整 unit 均在默认 8 MiB 页预算内 => 单页尾页；
+                    # limit 仍是内部扫描页大小，不决定响应单元数。
+                    assert snap.has_more is False
+                    assert snap.before_cursor is None
+                    assert len(tail) == len(expected), (
                         len(tail), len(expected))
                     collected = list(tail)
                     cursor = snap.before_cursor
@@ -3247,11 +3271,10 @@ def test_display_page_config_wiring():
     """[display] 页大小/缓存页数 → TranscriptWindow / history_page / Snapshot。"""
     from deeparche.core.context import ContextManager
     from deeparche.core.types import Part, Turn
-    from deeparche.orch.event_journal import EventJournal
-    from deeparche.orch.session import FileSessionStore
     from deeparche.product.api import ProductRuntime
     from deeparche.product.orch.config import load_config, resolve_session_config
-    from deeparche.product.orch.paths import SESSIONS_DIR
+    from deeparche.product.orch.paths import sessions_dir
+    from deeparche.product.orch.session_store import make_session_store
 
     work = _make_workdir()
     write_config(work, "deeparche.toml",
@@ -3267,9 +3290,9 @@ def test_display_page_config_wiring():
                  encoding="utf-8")
 
     sid = "page-config"
-    store = FileSessionStore(Path(work) / SESSIONS_DIR)
+    store = make_session_store(sessions_dir(work))
     ctx = ContextManager("SYS")
-    journal = EventJournal(store.sessions_dir, sid)
+    journal = store.open_journal(sid)
     ctx.attach_event_journal(journal)
     ctx.ensure_epoch("SYS", [])
     for i in range(64):
@@ -3285,12 +3308,13 @@ def test_display_page_config_wiring():
         message_count=128, count_is_estimate=False)
 
     # A4：display.event_page_size=37 只影响 ProductRuntime 展示页；
-    # FileSessionStore.load_window 的模型窗口返回完整当前事件投影（128），
+    # SessionStore.load_window 的模型窗口返回完整当前事件投影（128），
     # 不得被 display 页预算截断。
     loaded = store.load_window(sid)
     assert loaded is not None
     assert loaded["windowed"] is False
     assert len(loaded["transcript"]) == 128, len(loaded["transcript"])
+    loaded["event_archive"].close()
 
     orig = _providers_mod.build_adapter
     _providers_mod.build_adapter = lambda **k: FakeAdapter()
@@ -3309,15 +3333,17 @@ def test_display_page_config_wiring():
 
                 att = rt.attach("controller")
                 tail = rt.history_page(att.attachment_id)
-                assert 0 < len(tail.records) < 128, len(tail.records)
+                # 64 个完整 unit 均在 8 MiB 页预算内 => 单页全量；
+                # event_page_size 只是内部扫描页大小，不是响应预算。
+                assert len(tail.records) == 128, len(tail.records)
+                assert tail.has_more is False and tail.before_cursor is None
                 snap = rt.session_snapshot(att.attachment_id)
                 assert snap.state["transcript"] == tail.records, (
                     len(snap.state["transcript"]), len(tail.records))
-                assert snap.has_more is True
+                assert snap.has_more is False
 
                 small = rt.history_page(att.attachment_id, limit=7)
-                assert 0 < len(small.records) < len(tail.records), (
-                    len(small.records), len(tail.records))
+                assert small.records == tail.records, "limit 不应改变页预算选择"
 
                 # 配置写回/读取：写入后由会话解析器读回（运行期不自动重装配）。
                 res = rt.config_set("display.event_page_size", 55)

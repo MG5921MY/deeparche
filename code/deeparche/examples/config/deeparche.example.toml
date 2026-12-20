@@ -53,7 +53,7 @@
 # max_parallel_tools = 8 # 并行工具执行线程数（>=1）
 # 一轮里模型一次返回多个工具调用时同时执行的线程数；默认 8（单源 =
 # `core.tools.DEFAULT_MAX_PARALLEL_TOOLS`——与 ToolRegistry.execute_parallel
-# 同值）。调大 = 更多工具同时跑（IO 等待型工具如 file_read/搜索/命令更快跑完；
+# 同值）。调大 = 更多工具同时跑（IO 等待型工具如 read/搜索/命令更快跑完；
 # 会同时占用更多文件句柄/子进程）。调小 = 更保守（同轮工具串行化）。
 # 0/负数非法（配置期可见报错）。注意：工具实现自身必须线程安全（内核契约）。
 provider = "mimo"  # 默认供应商 id（缺省 = 注册表第一个 [providers.*] 节）
@@ -397,6 +397,12 @@ models = ["deepseek/deepseek-v4-pro", "deepseek/deepseek-v4.1-flash","xiaomi/mim
 # 默认模型 = `deepseek/deepseek-v4.1-flash`（强 coding）
 default_model = "deepseek/deepseek-v4.1-flash"
 
+# CommandCode Provider API 要求会话/缓存亲和头。
+# 使用 {affinity_key}（主/summarize=会话 id；title/reviewer=隔离 key）；
+# 不要用 {uuid}（每请求变）或 {session_id}（绕过现有亲和分层）。
+[providers.commandcode-gota.headers]
+"CommandCode-Session-Id" = "{affinity_key}"
+
 # OpenDesign-Go：为 MiMo Pro/Flash 精确绑定独立 profile（裁切为用途示例）
 [providers.opendesign-go]
 name = "OpenDesign-Go"
@@ -428,10 +434,10 @@ model_map = { "mimo-v2.6-pro" = "opendesign/mimo-v2.6-pro", "mimo-v2.6-flash" = 
 
 # ── 对话输入附件────────────────────────────────────────
 # 输入附件 = 用户上传给 harness 的文件（不是通用文件管理器）。
-# 落盘 `<work_dir>/.deeparche/uploads/<session>/<attachment>/<safe_name>`；
+# 落盘 `<sessions>/<session>/attachments/uploads/<attachment>/<safe_name>`；
 # 上传返回结构化 ref，回合按 `attachments=[id...]` 顺序绑定一次。
 # 默认不自动清理；bound（已被用户回合引用）永不自动删；
-# `session.delete` 默认保留附件；`input.cleanup` 默认 dry_run。
+# `session.delete` 随会话清理本地附件；`input.cleanup` 默认 dry_run。
 [input.attachments]
 # enabled = true                # 总开关（false = 拒绝 attach/turn 附件）
 # auto_cleanup = false          # 自动清理开关（默认关闭；不启动 daemon）
@@ -883,6 +889,15 @@ event_page_cache_pages = 3
 # ttl_s = 300
 # window_s = 1800
 
+# ── 进程级 StateWatchHub（service.state.watch）────────────────
+# 每进程一个共享轮询线程；每 tick 每个有订阅的会话只 scan 一次。
+# **只读用户级** ~/.deeparche/deeparche.toml 的 [state_watch]；
+# Hub 跨 work_dir 共享，本地级同名节不生效（不是第二真源）。
+[state_watch]
+# max_subscriptions = 8192 # 进程级订阅总数保护线（>= 1）
+# max_sessions = 1024 # 进程级不同会话保护线（>= 1）
+# poll_interval_s = 0.5 # 共享轮询间隔（秒；有限正数）
+
 [tools]
 # 全局工具配置（只放跨工具键）；工具级配置在 [tools.<tool>] 子表。
 # default_async = false
@@ -931,11 +946,11 @@ paths = []
 #   only_packages = ["builtin:file", "builtin:todo"]
 #   exclude_packages = ["builtin:process", "product:goal"]
 # 工具（最终 public name；未知项 warning）：
-#   only_tools = ["file_read", "file_grep", "file_write"]
+#   only_tools = ["read", "grep", "write"]
 #   exclude_tools = ["shell_execute"]
 
 [tools.file]
-# 文件工具过滤（file_read/file_grep/file_glob/file_edit 等）：
+# 文件工具过滤（read/grep/glob/edit 等）：
 # 每项两种模式：extend（默认，内置 + 追加）| replace（完全覆盖；空列表 = 清空）
 # 内置参考：skip_dirs = [".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"]
 # .deeparche 由产品层在 extend 档追加；skip_dirs_mode="replace" 时不注入
@@ -955,8 +970,8 @@ ignore_files = [".gitignore", ".deeparcheignore"]
 # grep_file_max_bytes = 52428800
 # grep_line_max_chars = 1000
 # glob_max_results = 2000
-# text_encodings — 文件文本编码策略（不是仅 file_* 工具私有）：
-# 所有读取用户文本/源码的消费者共享：file_read/grep/edit、repo_map、skills、
+# text_encodings — 文件文本编码策略（不是仅文件工具私有）：
+# 所有读取用户文本/源码的消费者共享：read/grep/edit、repo_map、skills、
 # code_index、instructions、checkpoint 等。放在 [tools.file] 因为这里是文件
 # 文本读取策略的单一配置源；默认只认 UTF-8/BOM，非 UTF-8 必须显式声明，
 # 不读 locale、不自动猜。
@@ -998,7 +1013,7 @@ media_exts = []
 # 默认预算与重启处置。
 # 模型经工具（goal_set）可传**只能收紧**的值（≤ 这里的上限）；放宽仍需用户命令面
 # （`/goal set --rounds N --cost M`）。目标态落在
-# <sessions_dir>/<sid>.state/goal.json（**会话级**）。
+# <sessions_dir>/<sid>/.state/goal.json（**会话级**）。
 # **上限写 0 = 不限**：该键不参与越界判定、也不参与"只能收紧"校验。
 [tools.goal]
 # max_rounds = 0 # 默认轮次上限（0 = 不限——默认；越界自动暂停）
@@ -1030,7 +1045,7 @@ media_exts = []
 # snippet_chars = 500
 
 [tools.repo_map]
-# 发现扫描策略（与 code_index 共用 WorkspaceScanPolicy；file_read/recall 不套用）
+# 发现扫描策略（与 code_index 共用 WorkspaceScanPolicy；read/recall 不套用）
 # skip_dirs = []                 # extend：固定 SKIP_DIRS + 本列表；replace：仅本列表
 # skip_dirs_mode = "extend"
 # skip_files = []
@@ -1202,13 +1217,17 @@ media_exts = []
 # 命令确认（/sessions delete、/sessions revert、/new、/agent 等）仍按 presenter
 # 路由（非 TTY auto -> bus，可由 /decide 作答）。full 不等于所有确认自动 allow。
 # 全局拒绝 = 普通 allow/deny 规则：{ action = "*", resource = "cmd:...", effect = "deny" }
-# 推荐配方（区内文件免审批；区外/未放行操作 → 审批）：
+# 推荐配方（区内文件工具免审批；区外/未放行操作 → 审批）：
 #   [approval]
 #   enabled = true
 #   [permissions]
 #   rules_mode = "extend"
 #   rules = [
-#     { action = "file_*", resource = "fs:**", effect = "allow" },
+#     { action = "read",  resource = "fs:**", effect = "allow" },
+#     { action = "write", resource = "fs:**", effect = "allow" },
+#     { action = "edit",  resource = "fs:**", effect = "allow" },
+#     { action = "grep",  resource = "fs:**", effect = "allow" },
+#     { action = "glob",  resource = "fs:**", effect = "allow" },
 #     # 命令 allow 是用户显式信任决策，不默认授予
 #   ]
 # 注意：手写转义错误（TOML 非法）会告警且该层被跳过；
@@ -1252,7 +1271,7 @@ media_exts = []
 #   [skills]
 #   directories = ["skills/my-skill"]    # 智能体级技能目录
 #   [tools.policy]
-#   only_tools = ["file_read", "file_write", "file_edit", "shell_execute"]
+#   only_tools = ["read", "write", "edit", "shell_execute"]
 # 示例 agents/engineer/system.md：系统提示词全文（固定写入 system identity）
 
 # ============================================================
@@ -1399,6 +1418,9 @@ mode = "auto"
 # api_key = "${COMMANDCODE_GOTA_API_KEY}"
 # protocol = "systemone"
 # default_model = "typesafe/jev"
+# CommandCode Provider API headers（与 commandcode-gota 同一语义）：
+# [providers.commandcode_jev.headers]
+# "CommandCode-Session-Id" = "{affinity_key}"
 # [model_calls.reviewer]
 # enabled = true
 # backend = "discriminator" # "llm"（默认，通道 C 对话型）| "discriminator"

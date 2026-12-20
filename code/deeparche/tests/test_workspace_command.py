@@ -15,6 +15,7 @@ workspaces.json 实验注册表）：
 """
 
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -25,6 +26,8 @@ from deeparche.tests._config_fixture import write_config
 from deeparche.tests.support.context_fixture import write_event_session
 from deeparche.core.tools import ToolRegistry
 from deeparche.product.api.commands import register_commands
+from deeparche.product.orch.paths import sessions_dir
+from deeparche.product.orch.session_store import make_session_store
 from deeparche.product.orch.actions.base import CommandContext
 from deeparche.product.orch.actions.workspace import cmd_workspace
 from deeparche.tests._test_bootstrap import setup_stdout  # noqa: F401
@@ -170,14 +173,12 @@ def test_remove_repo_declared_rejected_with_file_pointer():
 
 def test_tree_shows_sessions_per_workspace():
     """`/workspace tree`：按工作区展示会话树（现算 SessionMeta——零状态字段）。"""
-    from deeparche.orch.session import FileSessionStore
     with tempfile.TemporaryDirectory() as t:
         root = Path(t)
         toml_path = root / "deeparche.toml"
         ws_a, ws_b = root / "A", root / "B"
         for ws, sid in ((ws_a, "s1"), (ws_b, "s2")):
-            (ws / ".deeparche" / "sessions").mkdir(parents=True)
-            store = FileSessionStore(ws / ".deeparche" / "sessions")
+            store = make_session_store(sessions_dir(ws))
             write_event_session(store, sid, "sys", [{"role": "user", "content": "hi"}])
         orig = _isolated_user(toml_path)
         try:
@@ -192,7 +193,77 @@ def test_tree_shows_sessions_per_workspace():
             assert "条" in text, "会话条数应可见"
         finally:
             _isolated_user(orig)
-    print("✅ tree：按工作区展示会话树（现算——零状态字段）")
+    print("✅ tree：按工作区分页摘要展示会话（现算——零状态字段）")
+
+
+def test_workspace_list_tree_pagination_and_limits():
+    """/workspace list|tree：真实 cursor 分页、limit 边界、每区会话有界摘要。"""
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t)
+        toml_path = root / "deeparche.toml"
+        workspaces = [root / name for name in ("A", "B", "C")]
+        for ws in workspaces:
+            ws.mkdir()
+        for ws in workspaces:
+            store = make_session_store(sessions_dir(ws))
+            for idx in (1, 2):
+                write_event_session(
+                    store, f"{ws.name}-s{idx}", "sys",
+                    [{"role": "user", "content": "hi"}])
+        orig = _isolated_user(toml_path)
+        try:
+            ctx, out = _ctx(workspaces[0])
+            for ws in workspaces:
+                cmd_workspace(ctx, f"add {ws}")
+            out.clear()
+            cmd_workspace(ctx, "list --limit 2")
+            text = _text(out)
+            assert "工作区 2 个" in text, text
+            assert os.path.realpath(str(workspaces[0])) in text, text
+            assert os.path.realpath(str(workspaces[1])) in text, text
+            assert os.path.realpath(str(workspaces[2])) not in text, text
+            found = re.search(r"--cursor (\S+)", text)
+            assert found, text
+            out.clear()
+            cmd_workspace(ctx, f"list --ids --limit 2 --cursor {found.group(1)}")
+            ids_text = _text(out)
+            assert os.path.realpath(str(workspaces[2])) in ids_text, ids_text
+            assert os.path.realpath(str(workspaces[0])) not in ids_text
+
+            out.clear()
+            cmd_workspace(ctx, "list --limit 0")
+            assert out and out[-1][0] == "err", out
+            out.clear()
+            cmd_workspace(ctx, "list --cursor bad-cursor")
+            assert out and out[-1][0] == "err", out
+            out.clear()
+            cmd_workspace(ctx, "list --limit 501")
+            assert out and out[-1][0] == "err", out
+
+            # tree：工作区页 + 每区最多 n 条摘要；不构造全树
+            out.clear()
+            cmd_workspace(ctx, "tree 1 --limit 1")
+            tree_text = _text(out)
+            assert tree_text.count("A-s") == 1, tree_text
+            assert "还有更多会话" in tree_text, tree_text
+            assert "B-s" not in tree_text, tree_text
+            found = re.search(r"--cursor (\S+)", tree_text)
+            assert found, tree_text
+            out.clear()
+            cmd_workspace(
+                ctx, f"tree 1 --limit 1 --cursor {found.group(1)}")
+            page2_text = _text(out)
+            assert page2_text.count("B-s") == 1, page2_text
+            assert "A-s" not in page2_text, page2_text
+            out.clear()
+            cmd_workspace(ctx, "tree --cursor bad-cursor")
+            assert out and out[-1][0] == "err", out
+            out.clear()
+            cmd_workspace(ctx, "tree --limit 0")
+            assert out and out[-1][0] == "err", out
+        finally:
+            _isolated_user(orig)
+    print("✅ workspace list/tree：真实分页/cursor/limit 边界/每区有界摘要")
 
 
 def test_path_rest_and_quoted_alias():
@@ -484,6 +555,7 @@ if __name__ == "__main__":
         test_remove_keeps_sessions_and_rejects_foreign,
         test_remove_repo_declared_rejected_with_file_pointer,
         test_tree_shows_sessions_per_workspace,
+        test_workspace_list_tree_pagination_and_limits,
         test_path_rest_and_quoted_alias,
         test_relative_refs_use_work_dir_and_use_requires_exact,
         test_list_tree_marks_exact_current_only,

@@ -32,7 +32,8 @@
   `validate_page_limit`（`core.event_window`——有界事件窗口纯契约；Phase 2 展示页
   读取复用，零 IO/零路径）**、
   **`FileLock`/`FileLockError`/`FileLockTimeout`/`try_lock`/`unlock`（`core.file_lock`——
-  跨进程 OS 锁原语单源；session 租约与输入历史共用，锁文件存在不代表占用）**、
+  跨进程 OS 锁原语单源；session 租约、输入历史与工作区能力快照（work_dir 级
+  共享状态）共用，锁文件存在不代表占用）**、
   `Part`/`Turn`/`Usage`/`StreamEvent`、`EnvDetailsFilter`、
   **`run_stream` 逐步 `usage` 事件（W2 2026-09-24）**——每次 LLM 调用
   （`done.usage` 时点）额外产出 `StreamEvent(type="usage", usage=<单次>)`：
@@ -106,7 +107,7 @@
 
 ## 平台·orch（通用编排）
 
-- 稳定：`build_agent`/`BuildConfig`/`AgentComponents`、`Session`/`SessionStore`/`FileSessionStore`/`EnvironmentSnapshot`、
+- 稳定：`build_agent`/`BuildConfig`/`AgentComponents`、`Session`/`SessionStore`/`FileSessionStore`/`SqliteSessionStore`/`EventJournalPort`/`EnvironmentSnapshot`、
   **会话产物条目化（2026-10-13——"一个会话的产物集合"的通用底座能力）**：
   `SessionEntry`（`rel` 相对 `sessions_dir` 的路径 + `path`）、
   `FileSessionStore.session_entries(id)`（**唯一权威**：平台自有格式 + 构造参数
@@ -162,6 +163,348 @@
   `copy_from` 自动继承）；service 事件 `extra` 扩展
 - 内部：`_RunFrame` 式实现类；`persist`/`messages`/`subagent_*` 的实现函数（调用方应用稳定入口）
 
+### 会话存储端口与字段权威（PLAN-000446 Phase 0.5/1——2026-12-14/15）
+
+> Phase 0.5 定死**存储端口 + 字段权威 + 写入协议**；Phase 1 已实现
+> `SqliteSessionStore` / SQLite 事件端口 / `session.meta.json` + `session.db`
+> schema（`orch/sqlite_session.py`）。Phase 2 已把 product 默认 factory
+> （`make_session_store`）切到 SQLite；Phase 3 提供随版本分发的 0.50.10
+> 显式迁移脚本（产品迁移管理面 `product/migrations/session_storage.py`；
+> 控制台入口 `deeparche-migrate-sessions` /
+> `python -m deeparche.product.migrations.session_storage`；平台 `orch`
+> 不保留 0.50.10 迁移模块）。
+> 运行时对旧 File 目录 fail-visible（提示运行迁移脚本），不做自动兼容读取、
+> 不在启动路径自动迁移、不双写。
+
+**端口（唯一事件入口）**
+
+```text
+SessionStore（orch.session——metadata/discovery/lifecycle）
+  + open_journal(session_id, *, read_only=False, lease=None)
+      -> EventJournalPort
+  + session_entries / session_files / copy_to / delete / reserve_sid /
+    set_name / update_checkpoint / acquire_writer / release_writer /
+    writer_lease / load_detail / load_window / load_window_at /
+    recover_window / clone_session_storage(source_id, target_id, *,
+      through_seq=None) -> CloneStorageResult
+
+EventJournalPort（orch.event_journal——append-only 事件日志）
+  append / append_many / flush / close
+  iter_events / iter_events_by_kinds / count_events_by_kinds /
+  page_user_turn_targets_before / seqs_by_ids / page_before / page_after /
+  get_event
+  earliest_seq / latest_seq / latest_seq_of_kind / latest_event_ts
+  ensure_index / rebuild_index / normalize_torn_tail / repair_dangling /
+  sync_existing
+```
+
+```text
+product / runtime / 第三方存储消费者：
+  不得直接 import/构造 concrete `EventJournal`；
+  只经 SessionStore.open_journal(...) 获取 EventJournalPort。
+FileSessionStore：
+  保留为平台 File 后端，实现同一 SessionStore/EventJournalPort 端口，
+  与 SqliteSessionStore 共享合同测试（tests/test_session_store_contract.py）。
+SqliteSessionStore（orch/sqlite_session.py——Phase 1 实现 / Phase 2 产品默认）：
+  每会话 session.db 内容真源 + session.meta.json A 类 cache；
+  product runtime/session/CLI/API 统一经 SessionStore/EventJournalPort；
+  旧 0.50.10 File 目录 ⇒ fail-visible（提示运行迁移脚本），不自动迁移；
+  FileSessionStore 保留为平台 File 后端，不因产品默认选择而删除。
+无 workspace session-index 树 / 无 index_refresh API：
+  工作区发现 = 扫描 sessions/ 目录；A 类 cache 缺失时单会话从 DB 重建。
+```
+
+**A-E 字段分类与逻辑权威**
+
+| 类 | 内容（覆盖当前 session.json 全部字段） | 逻辑落点 | 权威 | 说明 |
+|---|---|---|---|---|
+| A 发现缓存 | `session_id` / `name` / `role` / 身份标签（`agent_kind`/`parent`/`root`/`depth`/`agent`）/ `fork_*` / `created_at` / `last_active` / `message_count` / `count_is_estimate` | `session.meta.json` | **派生 cache**，权威在 DB `session_meta` | 固定小体积、原子替换、可丢失/可重建；只服务 list/discovery |
+| B 会话状态 | `system_prompt` / `system_spec` / `checkpoint`（`workspace_context`/`baseline`/身份/fork 来源/`model`/`provider`/`thinking_effort`/`persistent`/`turns`/`title_attempted`/`revert_stack`/`usage_ledger` 等）/ `workspace_context` | `session.db.session_state` | DB | 有界但**只为打开会话需要**；不进 meta、不进 list |
+| C 追加内容 | events：`seq` / `event_id` / `kind` / `payload` / `ts`（未来 DB 列可含 `created_at`/`turn_id`） | `session.db.events` | DB | 唯一内容真源；append-only 语义；事件 id/seq 不丢 |
+| D 派生投影 | `cost_data`（含 turn cost）/ `events.jsonl.index` / window / compaction / branch / epoch / messages/parts / 其他读取索引（含 `idx_events_kind_seq`、`idx_events_user_target_seq`） | `session.db` 派生表 | 由 C 重建 | 可重建；**不冒充第二内容真源**；不进 meta |
+| E 附件/大对象 | 对话附件（含 `attachments/uploads/`）、工具大结果、二进制 | `attachments/` 文件 | 文件 | 不塞 DB/meta；DB/meta 只放引用 |
+
+```text
+旧 session.json 字段映射：
+  format/schema_version -> 存储格式自身版本（不属于 A-E 业务字段）
+  meta.*                -> A（身份/fork 字段从 checkpoint/fork 块派生到 A）
+  system_prompt/spec    -> B（不因“不增长”塞 meta）
+  checkpoint            -> B（身份/fork 来源字段同时投影到 A）
+  cost_data             -> D（当前 52MB 主体；从 events 可重建）
+  fork 块               -> A（discovery 摘要）+ B（完整来源状态）
+  events.jsonl.index    -> D（派生索引）
+  <sid>/.state/ / attachments/uploads -> E（文件，生命周期由产物集合/名册携带）
+```
+
+**Phase 1 SQLite schema（session.db——stdlib sqlite3，`PRAGMA user_version=1`）**
+
+```text
+session_meta（A 权威）：
+  session_id PK / name / role / agent_kind / parent_session_id /
+  root_session_id / depth / agent / fork_parent_session_id /
+  fork_root_session_id / forked_from_event_id / forked_at_seq / fork_name /
+  created_at REAL / last_active REAL / message_count /
+  count_is_estimate INTEGER(bool)
+session_state（B）：
+  session_id PK FK session_meta / system_prompt /
+  system_spec_json (NULL=无 spec) / checkpoint_json
+session_derived（D）：
+  session_id PK FK session_meta / cost_data_json（cost 派生缓存，可重建）
+events（C，append-only）：
+  seq INTEGER PK / event_id UNIQUE / kind / payload_json /
+  created_at（事件 ts ISO 串）/ turn_id（payload.turn.event_id，审计列）
+索引/视图（D 查询面，随事件事务维护）：
+  idx_events_kind_seq(events.kind, seq)
+  window_events = sys_compaction / branch_events = sys_branch /
+  epoch_events = epoch
+```
+
+```text
+session.meta.json（A cache；原子替换，固定小体积）：
+  format="session-meta" / schema_version=1 +
+  session_meta 行全字段投影（不含 cost_data/system/checkpoint/events）。
+  权威始终是 session.db.session_meta；cache 可丢失/可重建；
+  list 优先只读 cache，缺失/坏时单会话从 DB 重建（不写盘、不建索引树）。
+```
+
+**唯一权威与写入协议（SQLite 默认后端）**
+
+```text
+session.db = 所有 durable 状态的唯一权威
+             （session_meta / session_state / events / 派生投影）。
+session.meta.json = A 类 discovery cache：从 DB session_meta 派生，
+             可丢失/可重建，不是内容或元数据双真相。
+
+创建：
+  DB transaction(session_meta + session_state) -> COMMIT
+  -> 从 DB 重建 session.meta.json（原子替换）
+  -> meta 写失败：DB 仍有效；cache 待修复（下次 open/list 重建）。
+
+事件/回合：
+  DB transaction(events + meta 摘要 + 派生索引) -> COMMIT
+  -> 刷新 session.meta.json
+  -> meta 刷新失败不回滚事件；cache stale，下次 open/repair 重建。
+
+rename / fork / 身份修改：
+  DB transaction 更新 session_meta/state -> COMMIT -> 原子刷新 meta。
+
+checkpoint / system / cost：
+  只写 DB state/derived；不触碰 session.json/meta（除非 A 类摘要变化）。
+
+session.open：
+  以 DB 为权威；校验/修复 meta cache；不得用 meta 作为内容真源。
+
+session.list：
+  扫描 sessions/ + 读 meta cache；cache 缺失/坏时单会话从 DB 重建；
+  不读 events/cost，不建 workspace index；稳定排序键 =
+  (命名优先, last_active 倒序, session_id 升序 tie-break)；
+  正整数 limit（默认 50、上限 500）+ keyset 不透明 cursor（绑定工作区/视图，
+  非法或跨作用域 fail-visible；追加/排序变化不重复返回已翻页对象，新插入在
+  游标之前的对象不会回填到已翻页的旧游标页）。
+
+失败恢复：
+  禁止 JSON 与 DB 双写同为真相；禁止以 meta 独立接受业务写；
+  DB commit 失败不得留下半写；meta 短暂 stale 只影响 list 展示。
+```
+
+```text
+FileSessionStore 的物理格式是 backend-local（events.jsonl + session.json）：
+  它实现同一端口/合同测试，但产品默认路径不使用它读取 0.50.10 旧目录；
+  旧目录迁移由随版本分发的静态脚本读取 File 格式并转换为新 SQLite 存储
+  （Phase 3；不在启动路径自动迁移，不做运行时旧格式兼容）。
+```
+
+**平台存储克隆原语（PLAN-000449 Phase 1——2026-12-15）**
+
+```text
+SessionStore.clone_session_storage(source_id, target_id, *,
+                                   through_seq=None) -> CloneStorageResult
+  CloneStorageResult（仅诊断字段，不泄漏内部对象/路径）：
+    source_id / target_id / through_seq / events_copied / max_seq /
+    schema_version / source_head / size_bytes
+
+through_seq=None（head）：
+  - SQLite：一致性 SQLite backup -> staging session.db（完整复制
+    session_meta/session_state/session_derived/events 全部行/索引/视图/
+    schema/user_version；禁止裸拷活跃 DB+WAL）；
+  - File：复制当前格式完整结构 events.jsonl +（存在时的）session.json；
+  - 不复制 session.meta.json（SQLite A cache）/attachments/sidecars/extra_entries/
+    .locks/supervisor/派生索引；源只读；不写源 meta/lease。
+
+through_seq=int（prefix，>=0）：
+  - SQLite：在 staging 按平台单源 _SCHEMA_SQL 建当前 schema/索引/视图/
+    user_version；只读 ATTACH source；`INSERT INTO events SELECT ... WHERE seq
+    <= through_seq ORDER BY seq` 原样复制 raw 行（payload_json 字节不变，
+    不经过 Python JSON decode/encode；不复制 >N 事件；不复制 tail/free pages）；
+    不复制 session_meta/session_state/session_derived（目标行数=0）；空 prefix
+    （through_seq=0 或小于首条）复制 0 事件；through_seq>=末条复制全部事件；
+  - File：同语义仅写 events.jsonl（raw 行字节保留、seq<=N 按 seq 升序；
+    不复制 session.json）；空 prefix 为空文件；
+  - 负/bool/非 int through_seq -> ValueError fail-visible；非法 source/target
+    id（空/路径遍历/非法路径字符）-> ValueError；缺失源 -> FileNotFoundError；
+    目标已存在 -> FileExistsError（不覆盖）；旧格式/损坏 schema ->
+    SessionIndexUnsupported；产物校验失败 -> SessionCloneError。
+
+staging / 原子 / 失败清理 / 可见性：
+  - 目标在 sessions_dir 外同卷隐藏 staging 目录构建并校验 schema/索引/外键/
+    计数/prefix 边界；成功后原子目录落位到 target；失败删除 staging（及已发布
+    目标），不留半套；
+  - prefix 产物仅 schema+events（SQLite）或 events.jsonl（File），不是完整会话；
+    调用方必须在不可被 list/scan/runtime 看见的 staging 位置/事务内补齐全部
+    目标状态行（SQLite 经 save_index 写 session_meta/session_state/
+    session_derived；File 经 save_index 写 session.json）后一次性原子发布；
+    半成品不得被 list/scan/runtime 看见（SQLite/File 扫描均跳过 `.` 开头目录，
+    可用隐藏 staging id/目录构建后原子发布）；平台不新增静默降级/产品私有
+    fallback；
+  - SessionService.clone_session_storage 为公开代理（原样返回结果；后端缺方法
+    fail-visible SessionIndexUnsupported）；
+  - SessionStore.finalize_cloned_session(staging_id, target_id) -> None 为公开
+    staging → 最终 sid 原子发布接口：staging 必须已是补齐状态的会话目录
+    （SQLite staging DB 必须已有 target_id 的 session_meta 行；发布前校验
+    schema/foreign_key_check 并派生 `session.meta.json`；File 发布前把 staging
+    `session.json.meta.session_id` 改写为 target_id）；target 不得已存在/
+    已预留（reserve_sid 认领后可 finalize 落位）；非法/相同 id -> ValueError；
+    缺失 staging -> FileNotFoundError；target 已存在 -> FileExistsError；
+    校验失败 fail-visible（SessionCloneError）；rename 失败不覆盖目标且保留
+    staging 供调用方清理/重试；成功后 staging 消失、预留标记释放；
+    SessionService.finalize_cloned_session 为公开代理（缺方法 fail-visible
+    SessionIndexUnsupported）；调用方先写完全部状态行再 finalize，最终 sid
+    半成品不得被 list/scan/runtime 看见；
+  - `fork_session_state(..., metadata_session_id=None)` 复制 attachments/uploads
+    时统一 rebase `.input-attachment.json` 的 `session_id`/`relative_path` 到
+    目标会话（logical/physical 同一路径；staging 目录用 metadata_session_id
+    指向最终 sid；排除 `.locks`/supervisor，以及附件锁
+    `.input-attachment.lock` 与未完成 `.part-*` 临时文件）；
+  - 下游 WebUI 不做兼容。
+
+**物理 fork 硬化（PLAN-000449 Phase 5——2026-12-16）**
+
+```text
+head/event 生产路径均走 SessionStore 物理克隆原语 + hidden staging +
+finalize 原子发布；不存在 logical 全量重建 fallback。
+source flush 后取快照：head 克隆必须匹配 plan 快照 max_seq（并发 append
+⇒ BranchPlanStale fail-visible，不静默纳入未来事件）；task refs 查询限定
+快照边界；event 前缀 SQL/File 只保留 seq <= boundary，未来 append 不可见。
+失败注入（目标冲突/entries/DB rewrite/FK/meta/child/context）清理 staging
+与全部新产品；目标冲突不得删除既有会话；源会话/源 lease/.locks 不变；
+目标继续写从 prefix 边界+1 开始，不带源未来 seq。
+性能边界（96e 临时副本，open 另计）：head ≤5s（整库字节级 copy/backup）、
+event ≤8s（前缀克隆 + 窄扫描重建，无全量前缀事件重放）；2.4GB 合成库
+实测记 REPORT-000765。
+File 合同异常：损坏 events ⇒ EventLogCorrupt；源索引坏格式/非对象/缺
+字段 ⇒ SessionIndexUnsupported；staging 索引类型/格式/meta 缺字段 ⇒
+SessionCloneError；所有失败零半成品可见。
+```
+```
+
+**0.50.10 迁移工具（Phase 3——`product/migrations/session_storage.py`）**
+
+```text
+稳定公共面（D1=A——PROP-000115 / PLAN-000468 R1/R2）：
+  迁移管理面 deeparche.product.migrations（产品层；稳定模块面）
+  控制台入口 deeparche-migrate-sessions（产品 wheel 唯一迁移 console entry）
+  模块入口 python -m deeparche.product.migrations.session_storage
+  静态清单 deeparche.product.migrations.registry（MIGRATIONS / MigrationSpec /
+    get_migration；只登记元数据，不 import 实现、不执行、不自动迁移）
+  报告格式 session-storage-migration/v2（MIGRATION_FORMAT / MIGRATION_VERSION；
+    机器可读迁移报告，不是会话 schema）
+  旧模块路径 deeparche.product.orch.session_migration 已删除，不保留 alias
+入口（仅产品 wheel 提供）：
+  deeparche-migrate-sessions（随产品 wheel 的控制台入口；--workspace 由产品模块
+    直接解析为 <workspace>/.deeparche/sessions，并自动处理
+    <workspace>/.deeparche/uploads；--sessions-dir 为高级入口）
+  python -m deeparche.product.migrations.session_storage（同上；完整核心 + CLI）
+路径规则：
+  --output-dir PATH（隔离输出 sessions 根目录，帮助只展示此主名）；
+  允许源外任意路径及同父目录兄弟目录；
+  output == source / output 位于 source 内 / source 位于 output 内：拒绝，
+    错误列出 source/output resolved path 与合法 sibling 示例。
+  --uploads-dir PATH：仅与 --sessions-dir 搭配；缺省明确报告 uploads
+    未处理（不猜工作区布局）。
+读取（仅本工具）：events.jsonl / events.jsonl.N / events.jsonl.index /
+                  session.json / checkpoint / fork / attachments/ /
+                  <sid>.state/ / workspace uploads/<sid>/
+写出（新格式）：  session.meta.json（A cache）+ session.db（B/C/D 权威）+
+                  attachments/ + <sid>/.state/ + attachments/uploads/
+
+字段：
+  旧 session.json 原值迁入（meta/system_prompt/system_spec/checkpoint/fork/cost_data）；
+  新字段从旧 history 推导：identity（checkpoint）/ fork / created_at / last_active /
+    system_prompt（缺值时取最后 epoch）/ cost_data（缺失或非 schema=2 时从 turn 事件重建）；
+  events-only：session_id 取目录名，name=""、message_count=-1/estimate=true，
+    system_prompt 仅能从 epoch 推导，其余显式 unknown（system_spec/checkpoint/identity/fork/name）；
+  event_id/seq/ts/kind/payload/turn_id 原样保留；torn tail 丢弃计数、seq gap 保留报告；
+  非法索引/未知文件目录/事件损坏 ⇒ 单会话 failed，不猜默认值、不替换目标。
+
+侧状态映射：
+  旧 <sessions>/<sid>.state/        -> <sessions>/<sid>/.state/
+  旧 <workspace>/.deeparche/uploads/<sid>/
+                                   -> <sessions>/<sid>/attachments/uploads/
+  uploads 内 InputAttachment 元数据 relative_path 改写为当前产品布局
+  （.deeparche/sessions/<sid>/attachments/uploads/...），work_dir 在已知
+  工作区时同步；缺少元数据/载荷、schema 不支持、目标已存在 ⇒ conflict，
+  不合并、不伪造。无法关联会话的 uploads/.state 仅报告，不迁移/不删除。
+  sessions/.locks 与 supervisor 永不迁移/复制/删除。
+
+安全语义：
+  dry-run 零写盘（will_migrate/already_migrated/conflict/failed + assets）；
+  逐会话 staging 写 session.db + meta 并校验 DB 事件逐条一致、meta cache 一致；
+  原地：DB/meta 原子替换；.state/uploads 先复制到 staging 再整体 rename 到
+    会话目录内（失败回滚已安装文件/目录）；旧事件/索引/session.json 默认移入
+    <sessions>/.migration-backup/<run>/<sid>/（--keep-old），旧 .state/uploads
+    同样移入该备份目录（state/、uploads/）；--delete-old 显式删除；
+    中断残留（DB 已装、meta 缺失）重跑时按 DB 修复 meta，幂等 already_migrated；
+  隔离输出：--output-dir 只读源，整目录 rename 安装（含 .state/uploads）；
+  不双写 events.jsonl 与 session.db；不建 workspace index；不改 WebUI；不自动启动。
+```
+
+**会话 writer journal 生命周期与删除语义（R1–R3——2026-12-20）**
+
+```text
+主会话 writer EventJournal（内容真源）的唯一 owner = 会话 SessionScope：
+  - 装配 bind_new_session_journal 分支在 ensure_session_journal 成功后
+    scope.own("event_journal", journal, closer=j.close)；登记在
+    approval_pending 之前 ⇒ scope.close 逆序收尾时审批终态仍可写，
+    journal 最后关闭；
+  - resume 重建 Context 后，_rebind_resume_approval 把 rebuild_core 已挂载
+    的 journal 登记到同一 resume scope（与子路径同一 owner 名）；
+  - pending 首轮由平台 ensure_session_journal 在装配 scope 之外挂载，
+    ProductRuntime.close 的兜底 _close_writer_journal 负责 detach + close。
+```
+
+```text
+ProductRuntime.close 收尾顺序（写租约仍有效时 flush）：
+  subagents/MCP/process/hot-reload -> scope.close（writer journal closer）
+  -> 兜底 detach + close 当前 context.event_journal
+  -> display journal close -> session_mgr.close
+  只读 display journal 与可写 writer journal 分开，不混为同一 owner；
+  EventJournal.close 幂等（File/SQLite 均有 _closed 短路），重复 close 不失败。
+```
+
+```text
+会话切换 / 工作区重载：
+  /sessions resume：SessionRuntime._restore 在 rebuild_core 成功后关闭旧
+    context journal（旧/新不同），ProductRuntime 随后释放旧 writable 租约；
+  /cd、/workspace use、reload_workspace：装配提交点关闭旧装配 writer
+    journal；装配失败回滚不关闭旧 journal（事务语义不变）。
+```
+
+```text
+SessionStore.delete 失败语义（SqliteSessionStore——产品默认）：
+  bool 契约不变（是否删除至少一个产物）；失败不静默：
+    busy（Windows WinError 32/5、EACCES/EPERM/EBUSY）⇒ RuntimeWarning
+      含 session id + 理由；目录保留，返回 False；
+    missing（目标本来就不存在，含重复 delete）⇒ RuntimeWarning 含 missing，
+      返回 False；
+    io-error（其他 OSError / 旁路产物仍存在）⇒ RuntimeWarning，返回 False。
+  HarnessService.session.delete：会话仍被 host 打开 ⇒ session_busy；
+  存储返回 False ⇒ HarnessError("session_delete_failed")，不谎报成功。
+Windows：打开会话的 session.db 由 writer journal 的 SQLite 连接持有；
+  必须先 ProductRuntime.close / session.close 释放连接再 delete（否则
+  WinError 32 busy）。删除失败可重试，但根因修复是 journal 生命周期，
+  不是 UI 重试；WebUI _close_state / UI 重试只是下游加固，不属于本契约。
+```
+
 ## 平台·builtin（通用工具——目录显式）
 
 - 稳定：`register_generic_tools`、`register_file_tools`、`register_shell_tool`、
@@ -183,7 +526,7 @@
   `sniff_text`/`normalize_text_encodings`——`[tools.file] text_encodings` 由
   product 解析后传入该纯能力；builtin 不读 TOML、不依赖 product。
 - 稳定（**ignore 语义/发现扫描单源**，2026-10-14 扩）：`ignore_rules.load_ignore_rules` /
-  `IgnoreRules.is_ignored`（gitignore 语义）——`file_grep`/`file_glob`/`file_list`
+  `IgnoreRules.is_ignored`（gitignore 语义）——`grep`/`glob`/`file_list`
   与产品 `code_index` **共享同一份规则**；`repo_map` 与 `code_index` 通过
   `builtin.file_tools.WorkspaceScanPolicy` 共享 skip/ignore/include/exclude/
   no_ignore/max_files 扫描语义。此前 `code_index` 自持一套"目录名跳过"
@@ -220,8 +563,10 @@
   **`product/orch/session_store`（2026-10-13——会话存储**构造单源** + 会话旁路产物
   **名册**）**：`make_session_store`（全部构造点走它 ⇒ 路径锚 + 旁路产物一次到位）、
   `Sidecar`/`register_sidecar`（**新增会话级产物家族只登记一次**）、
-  `fork_sidecars`/`drop_sidecars` ⇒ `/sessions fork`、`/sessions copy`、`/sessions delete`
-  三处**零改动**（接入指南 `docs/extending.md` §1.2）
+  `fork_sidecars`/`fork_session_state`（fork 复制 attachments/uploads + sidecars；
+  附件元数据 `.input-attachment.json` 统一 rebase session_id/relative_path）⇒
+  `/sessions fork`、`/sessions copy`、`/sessions delete` 三处**零改动**
+  （接入指南 `docs/extending.md` §1.2）
 - **Tier 2 低层装配面**：`AssemblyConfig` / `assemble_session` /
   `ProductSessionAssembler` 采用同一导出口径（`deeparche.product` 与
   `deeparche.product.api` 均可取得）：`assemble_session` 是主装配入口，
@@ -274,13 +619,47 @@ from deeparche.orch.service import (
   live 即时命令输出/错误始终显示，不受本策略限制
   EventLog / audit / export 永远完整；模型上下文与 conversation_count 不受影响
 Snapshot = 当前唯一契约（无 version/旧格式回退）
-Snapshot.transcript = tail（before_cursor/has_more）
+Snapshot.transcript = tail（before_cursor/has_more；完整 unit 按 8 MiB 页预算选择）
+Snapshot.view_epoch = HistoryPage.view_epoch 同源（视图读取标识）；
+Snapshot.latest_seq = 当前事件日志最新 seq（event.since 坐标）；
+  snapshot.cursor 是选中完整 unit 的 end_seq，二者可不同、不得互相替代
 Snapshot.state.tool_timings = 尾页工具执行耗时（sys_tool_timing 派生；
   call_id/tool_name/duration_ms/read_only）
+TranscriptWindow.page_base = 只按 PAGE_BASE_KINDS 控制事件与目标
+  event_id 批量 seq 索引查询构建（DisplayProjector.extend_page_base 单源；
+  SQLite 走 idx_events_kind_seq / event_id UNIQUE；File 后端同语义内部回退）；
+  snapshot/history 首查不得全量 iter_events
+event.targets = 可见 user turn target 索引分页（rows/has_more/next_before_seq；
+  limit 默认 EVENT_TARGETS_DEFAULT_LIMIT=100 / 上限 EVENT_TARGETS_MAX_LIMIT=500，
+  必须正整数；limit<=0/超大/非法 before_seq fail-visible；
+  可见性 = TimelineVisibility/TimelineIndex seq 坐标单源（reset/revert/branch）；
+  控制事件 + 候选 user turn 按 D 类派生目标索引
+  idx_events_user_target_seq（events 唯一真源；可写入打开/rebuild_index
+  重建）分批向前读取，首查不得调用 _full_events/_full_events_for_targets
+  或全量 iter_events；File 后端同语义内部流式回退）
 history_page.tool_timings = 同页工具执行耗时（与 records 同页事件范围）
 完整可见历史 = Snapshot + history_page/export
 FileSessionStore.load_window().transcript = orch 内部中性窗口/分支可见投影，
   不是公共完整 transcript；不读取 display 配置；不新增 full/第二读取
+展示记录有界投影（OUT-000719——历史，自 T1 起由下方
+「展示问答对预算契约（DEC-000143 / PLAN-000458 T0）」supersede）：
+  当前行为（T1 起）：
+    单源常量 = product.orch.transcript_view.DISPLAY_FIELD_MAX_BYTES
+      = 4 * 1024 * 1024 UTF-8 字节（仅安全/告警阈值，不裁切）；
+    作用面 = event.snapshot.state["transcript"]、event.history.records、
+      session.show SessionHistoryPage.records（同 display_record）；
+    语义字段（text/tool_result/tool_arguments/compaction.summary/
+      control text）完整返回，不附加 truncated/truncated_fields；
+    大 media_base64 不内联，part 上返回 media_ref
+      （retrieval="event.detail"）；http(s) media_url 原样保留；
+    原始 EventLog/session.db 事件内容/数量/字节不变；event.since/stream
+      保持完整原始 payload（不裁剪）。
+  旧 16KiB 单字段截断/truncated 标记规则只作历史，不再生效。
+event.detail(handle, *, event_id) / ProductRuntime.event_detail(
+  attachment_id, event_id) -> EventEnvelope：经 journal.get_event 端口单源
+  读取单个完整原始事件（不裁剪；不重放全历史；只读不写盘/不改 runtime）；
+  不存在/非法（空/空白/非字符串）event_id -> HarnessError
+  ("event_not_found") fail-visible
 ```
 
 **输入历史（workspace-scoped，2026-12-06）**：
@@ -290,6 +669,8 @@ input_history(*, limit=None) / record_input_history(text) / clear_input_history(
 存储 = <work_dir>/.deeparche/input_history（JSONL，UTF-8）
 上限 = [display].input_history_max（默认 200）/
        [display].input_history_max_bytes（默认 1048576）
+硬上限：非无界集合（最多 200 条 / 1MB；超限丢弃最早记录）；保持 limit
+取最近 N 条，不引入第二存储，不做 cursor 分页。
 不进入 EventLog/session/模型上下文；API 不暴露文件路径。
 CLI 经同一 API 适配 InMemoryHistory；旧包目录 .deeparche_history
 不读取、不迁移、不双读/fallback。
@@ -427,6 +808,10 @@ free_text 由 `CommandDef.grammar`（`core.command_grammar`）声明，handler �
 completion 共用 `parse`/`ParsedArgs`（单一语法源）。返回
 `{mode, command, position, prefix, candidates, unknown_command,
 token_start, token_end, raw_prefix}`，不写盘。
+`token_start/token_end` 在**完整 raw**（命令首行）上按 `core.command_grammar.tokenize`
+计算，覆盖完整 raw token（引号/反斜杠字面/空格/未闭合引号；cursor 在 token 内、
+中间或末尾一致）；`prefix`/`raw_prefix` 与过滤/视图只看 cursor 前文本。
+CLI/调用方直接消费 API span，不再 import core tokenizer 自行补算。
 
 **Tier2 命令宿主面**：`dispatch_command(ctx, spec, text, *, after_sync=None) -> bool`
 ——调用方已通过 registry 命中 `spec`；只填 ctx、调用 `run_command`、可选执行
@@ -464,6 +849,19 @@ context/tools/commands/on_approval`，旧 hot_reload 只在提交时停止）。
 本地级/用户级/内置默认。只读、不写盘、不返回 secret、不暴露 orch `ConfigSource`
 对象；调用方据此展示/路由，不据此改变来源优先级。
 
+**安装期/产品公共配置目录契约**：`deeparche.product`（同源重导出：
+`deeparche.product.channels`、`deeparche.product.process.config_env`）导出
+`ConfigDirInfo(layer, directory, label)` / `resolve_config_dir(work_dir=".", *,
+config_dir=None, include_user=True)` / `channel_config_dir(channel_name, *,
+work_dir=".", include_user=True, create=False)`：
+默认路径复用 `orch.config.resolve_config_source` 单源（`local|user|none` 三态，
+不写盘、不返回 secret/内部 `ConfigSource` 对象、不改变来源优先级）；显式
+`config_dir` 必须存在且为目录（相对路径基于 `work_dir`、`~` 展开），缺失/非法
+（空串、NUL、文件等）`ValueError` fail-visible，且不写入、不改变运行时来源优先级
+（`layer="explicit"`/`label="显式目录"` 仅作路径投影）；`channel_config_dir`
+与渠道激活 `ChannelContext.config_dir` 同源。安装期 helper 不进入
+`product.harness` 运行时。
+
 **配置读写（非交互）**：
 
 | 方法 | 语义 |
@@ -472,12 +870,16 @@ context/tools/commands/on_approval`，旧 hot_reload 只在提交时停止）。
 | `config_list(section="", *, target="deeparche")` | 返回 `{target,section,keys}`；不返回值 |
 | `config_set(key, value, *, target="deeparche")` | 返回 `{target,key,verified,backup,value}`；value 为原始输入值 |
 | `config_unset(key, *, target="deeparche")` | 返回 `{target,key,removed,backup}` |
-| `config_backups(*, target="deeparche")` | 返回 `[{name,mtime,size}]`；不含绝对路径 |
+| `config_backups(*, target="deeparche", limit=50, cursor=None)` | 返回分页 `{items: [{name,mtime,size}], next_cursor, has_more}`；不含绝对路径 |
 | `config_restore(name, *, target="deeparche")` | 只接受备份文件名；返回 `{target,name,verified,pre_backup}`；不返回备份内容 |
 
 `target` **只允许** `deeparche|permissions`（绝对路径/其它值 → ValueError）；
 `config_set/unset` 委托 `ConfigManager`，不复制写/备份逻辑；
-`config_backups` 不做 retention；`config_restore` **仅 name-only 暴露**，不接受路径。
+`config_backups` 为游标分页读取：稳定 keyset `(mtime, name)` 倒序（备份名唯一
+tie-break）、`limit` 默认 50 / 上限 500（`CONFIG_BACKUPS_DEFAULT_LIMIT/MAX_LIMIT`）、
+`limit<=0`/超大/非法类型与非法/跨目录 cursor 均 fail-visible；只限制读取，不做
+retention，不改变备份文件格式/生成路径；`config_restore` **仅 name-only 暴露**，
+不接受路径，restore 语义不变。
 备份不存在/非法 = `user_error`（exit 2），不中止 `--exec` batch；仅未预期内部
 异常才 `internal_error`。
 
@@ -500,10 +902,24 @@ secret 遮蔽/隐藏/可见性策略。未来如需要，必须另立报告、�
 **其余公开成员**：属性 `loop` / `context` / `session` / `tools` / `master_tools` /
 `cost_tracker` / `messages_log`（`tools` = 当前 agent scoped registry——唯一
 能力/命令消费源；`master_tools` = 定义池/诊断，不参与消费）；`cost_summary(context_window=None)` /
-`cost_full(context_window=None)` / `cost_steps(limit=50, turn_id=None,
-before_step_id=None, owner="main")`（**step 成本真源投影**：只读 EventLog
-`step_usages/step_pricing`，返回 completed/partial/cancelled step；不写盘、
-不重算历史、不按当前价重估）；`close()`（保存会话）。
+`cost_full(context_window=None)`（presenter 输出，读取同一账本）；
+`cost_report(*, include_turn_rows=False, verify=False) -> CostReportInfo`
+（默认读取已维护派生成本账本/摘要，不重放全量事件；`include_turn_rows=True`
+有界返回最近 turn rows（超过上限时 `turn_rows_has_more` +
+`turn_rows_next_before_turn_id`）；`verify=True` 显式重放完整事件并以事件
+为真源，非一致写 `cost_data_mismatch` diagnostics）；`cost_turns(limit=50,
+before_turn_id=None, owner="main") -> CostTurnsPage`（派生账本轮次游标分页）；
+`cost_steps(limit=50, turn_id=None, before_step_id=None, owner="main",
+event_id=None, step_id=None) -> CostStepsPage`（**step 成本真源投影**：
+`event_id`/`step_id` 只读当前 Context 热窗口单事件；历史/分页走事件页增量
+读取、不构造全量事件列表；返回 completed/partial/cancelled step；
+不写盘、不重算历史、不按当前价重估）；`close()`（保存会话）。
+
+公开冻结 DTO（`product/harness` 导出，`product/api/display.py` 单源）：
+`UsageInfo` / `TurnCostInfo` / `CostReportInfo` / `CostTurnsPage` /
+`CostStepsPage`（嵌套 `PricingInfo` / `MoneyInfo` / `CostComponentInfo`），
+全部 `to_dict()` JSON 可序列化，不携带内部 `CostTracker` /
+`SessionCostReport` / `CostEntry` / `Usage` 对象。
 
 ### 输入队列契约（InputQueue——批4 2026-09-22）
 
@@ -530,10 +946,13 @@ rt.cancel()                                                   # 取消当前回�
 的 enqueue 在调用方线程（FIFO 顺序确定）。缓存：纯运行期对象——不改
 system/tools 字节。
 
-**队列编辑（WUI4/WUI6）**：`queue_pending`/`queue_update`/`queue_remove`/
+**队列编辑（WUI4/WUI6）**：`queue_page`/`queue_update`/`queue_remove`/
 `queue_clear` 仅作用于 **pending 业务项**；`in_flight` 不可改/删/清空；
 observer attachment 写拒绝（`PermissionDenied`）；空文本拒绝。清空保留
-in_flight，FIFO/控制消息语义不变。
+in_flight，FIFO/控制消息语义不变。`queue_page(attachment_id, *, limit=50,
+cursor=None)` 返回有界页 `{items, next_cursor, has_more, depth}`（默认 50、
+上限 500；稳定 keyset `(seq, item_id)`；`depth` 为精确 pending 总数；
+`limit<=0`/非法 cursor fail-visible；O(limit) 投影不复制队列）。
 
 **队列所有权 = 当前会话（PLAN-000417）**：`InputQueue` 属于会话，`ProductRuntime`
 只是当前 session 的 host。成功切换会话（`/new`、`/sessions resume|fork`、`/cd`、
@@ -558,8 +977,9 @@ InputQueue（不导出 InputQueue/ProductRuntime/process_until）：
 |------|------|
 | `queue.create(handle, kind, payload, *, source="api", attachments=None, attachment_media=None)` | 入队业务项（仅 `user_text` / `command`；`confirm`/`cancel` → `queue_kind_forbidden`）；返回 `QueueAccepted`；`user_text` 与 `turn.submit` **共用同一用户文本入队原语**（附件准备/payload/槽/enqueue/失败回滚）；`command` 不接受附件 |
 | `queue.get(handle, item_id)` | **canonical typed read**：返回 `QueueItemInfo`（pending/in_flight 同一形状，含 `enqueued_at`/`ts` 与 payload 单源的 `attachments`/`media_parts` 摘要；`in_flight=True` 只读）；不存在 → None |
-| `queue.list_items(handle)` | **canonical typed read**：pending → `tuple[QueueItemInfo, ...]`（与 `queue.get` 同一 DTO 形状；不含 in_flight——用 `get` 读取在途条目） |
-| `queue.list(handle)` | **legacy pending 行**：`tuple[dict, ...]`（item_id/kind/text/source/enqueued_at/ts）——CLI 现有消费者兼容，不做 DTO 转换 |
+| `queue.list_items(handle, *, limit=50, cursor=None)` | **canonical typed 游标页**：返回 `QueuePage(items=tuple[QueueItemInfo], next_cursor, has_more, depth)`（与 `queue.get` 同一 DTO 形状；不含 in_flight——用 `get` 读取在途条目；`limit` 1..500 正整数，非法 cursor/limit fail-visible） |
+| `queue.list(handle, *, limit=50, cursor=None)` | 与 `queue.list_items` **同形同源**（`QueuePage`；不再有 legacy dict 行/无界返回）；稳定 keyset 入队序 `(seq, item_id)`；`depth` 精确 pending 总数 |
+| `turn.status(handle, *, limit=50, cursor=None)` | `TurnStatus`：`pending` 为有界首页 `tuple[QueueItemInfo]`，`pending_next_cursor`/`pending_has_more` 支持继续翻页；`depth` 精确 pending 总数；`in_flight`/`driver` 保持；不隐式返回全部 pending |
 | `queue.update/remove/clear` | 现有 pending 语义不变（in_flight 拒绝；observer 写拒绝）；`remove/clear` 同步清理对应 drive 回调槽 |
 | `turn.stream(...).accepted` | `TurnAccepted` 在返回流对象前可见；迭代事件不变；条目不注册可二次 drive 槽（一次性直连回调） |
 | `turn.drive(handle, item_id, ..., confirm=None, select=None, render_history=None)` | 只驱动 FIFO 队首（原子认领；否则 `queue_not_ready`）；user_text → `DisplayEvent`，command → `QueueItemResult`（含 `cancelled`/`status`）；命令上下文与 `command.execute` 同源注入回调；不 enqueue；`accepted.ts` 取目标条目真实受理 ts |
@@ -668,6 +1088,158 @@ from deeparche.product.harness import HarnessService, SessionRef
 - `session.fork(handle, event_id=None)` 复用既有 `fork_session`（event 仅接受
   user turn start）；同一 runtime 切到新 session id/generation，Host 接收
   rekey，旧句柄由 generation 保护失效。
+- `session.state(session_ref | SessionReadHandle)` -> `SessionState`：轻量最新状态
+  （durable：`info` / `latest_seq` / `latest_compaction_seq` / `view_epoch` /
+  `count_state` / `count_is_estimate` / `count_stale` / `last_event_at` /
+  `updated_at`；`runtime` 仅读取 Host 已打开会话的 live 投影，不自动
+  open/创建 runtime 或 lease；传入 durable `SessionReadHandle` 时恒为
+  `runtime=None`；传入 live `SessionReadHandle(live=True/runtime_attached=True)`
+  时 `runtime` 来自其 observer 所附着的同一 runtime）。
+  `latest_seq` 与 `event.since` 同 seq 坐标；`snapshot.cursor` 是选中完整
+  unit 的 end_seq（二者可不同，见《展示问答对预算契约》）；`view_epoch`
+  复用展示 page_base 控制事件投影（与 `HistoryPage` 一致）；`count_state` =
+  `known`（可信）/`estimate`（估算且计数可用）/`unknown`（计数<0 或 stale 不可信）。
+- `state.list/read/watch(session_ref)` -> `StateNamespacePage` / `StateRecord` /
+  `StateWatch`：**只读**工具持久化的会话 `.state/`（`<sessions>/<sid>/.state/`）；
+  与 `session.state`（会话运行态/索引投影）不是同一概念。`session_ref` 只接受
+  `SessionReadHandle` 或经现有 session catalog 校验的 `SessionRef`（裸
+  session_id/任意路径 => `invalid_argument`）；不打开 runtime/lease、不写盘、
+  不写 EventLog/模型上下文、不自动推送 WebUI。`list` 只列 `.state/` 顶层
+  可见普通 JSON 且只给元数据；`read` 返回完整 `data`；`watch` 首项为
+  metadata-only `snapshot`，随后按 revision（文件字节 sha256）去重发
+  `updated`/`deleted`，事件不含完整 data，客户端按 revision 自行 `read`。
+  `watch` 由进程级共享 `StateWatchHub` 提供（每进程一个轮询线程；订阅 key
+  是 canonical 会话 `.state/` 目录，`work_dir` 不是 key）。
+  没有通用 write/delete（工具语义仍归工具自己）；缺 session =>
+  `session_not_found`，缺 state => `state_not_found`，损坏/非信封 =>
+  `state_corrupt`，错误不回传文件路径。
+- `session.get(session_ref)` -> `SessionDetail`：仅 metadata/checkpoint
+  （`session_ref` / `info` / `checkpoint`），不加载历史、不打开 runtime；
+  传 `SessionReadHandle` 按能力矩阵 fail-visible `read_only_unsupported`。
+- `session.show(session_ref | SessionReadHandle, *, limit=20,
+  before_cursor=None)` -> `SessionHistoryPage`：会话只读历史页（durable
+  视图：不打开 runtime/lease；durable/live `SessionReadHandle` 均走同一只读
+  历史投影，live 句柄先校验其 observer attachment 仍有效），
+  与 `event.history` 的
+  `HistoryPage` 同形同源（`records` / `tool_timings` / `cursor` /
+  `before_cursor` / `after_cursor` / `has_more` / `view_epoch`；records 共用
+  完整展示投影 `display_record`（语义字段不裁切；大 media_base64 以
+   `media_ref`/event.detail 表示）；`limit`
+   必须为 1..`MAX_PAGE_LIMIT` 正整数（只控制内部事件扫描页大小，不是
+   返回 unit 数；响应按完整 unit 8 MiB 页预算选择）；
+   `limit=0`/超限/非法 cursor 均 fail-visible；不保留旧 turn_dicts
+   messages/page 形状。
+- **只读会话视图（Layer A durable / Layer B live observer）**：
+  `session.read(session_ref)` -> `SessionReadHandle`（字段仅
+  `session_ref` / `mode="read_only"` / `live` / `runtime_attached`；无
+  lease/owner/attachment，不是 writer `SessionHandle`；缺失/旧格式/损坏
+  fail-visible `session_not_found` / `migration_required` / `session_corrupt`）。
+  `session.read` 只接受 `SessionRef`（传入 `SessionReadHandle` 为
+  `invalid_argument`）。`live=False` / `runtime_attached=False` 是 durable
+  句柄的稳定字段；durable 的 `session.state(...).runtime` 恒为 `None`，
+  runtime-only 读返回 `read_only_live_unavailable`（details 携带
+  `method` / `live` / `runtime_attached`），不伪造 queue / `in_flight` /
+  approvals / 空对象 / 空闲 runtime。
+
+  **能力矩阵**：
+
+  | 调用 | Layer A durable (`live=False`) | Layer B live observer (`live=True`) |
+  |---|---|---|
+  | `session.state/show`、`event.snapshot/history/since/detail` | 支持（只读 durable） | 支持（live runtime 单源） |
+  | `session.restore_info/branch_info`、`turn.status`、`queue.get/list/list_items`、`approval.list/get`、`config.source/get/list/sections/keys/backups`、`cost.summary/full/report/turns/steps`、`input.storage`、`input_history.list`、`attachment.get`、`event.targets/stream`、`command.candidates`、`startup/capabilities` | `read_only_live_unavailable` | 支持（observer 只读） |
+  | controller-only（`turn.user_activity/boundary`） | `read_only_live_unavailable` | `read_only` |
+  | mutations（`turn.submit/stream/run/drive/cancel`、`queue.create/update/remove/clear`、`approval.decide`、`config.set/unset/restore`、`input.attach/drop/cleanup`、`input_history.record/clear`、`attachment.attach/detach/transfer_controller`、`command.execute`、`session.rename/copy/move/delete/open/resume/save/revert_*/fork`、`workspace.use(handle=...)` 等） | `read_only` | `read_only` |
+  | `session.close(read_handle)` | `read_only` | 只 detach 自身 observer attachment（不影响 writer/runtime） |
+  | `session.get(read_handle)` | `read_only_unsupported` | `read_only_unsupported` |
+  | `attachment.list/storage/cleanup` | `unsupported_capability` | `unsupported_capability` |
+
+  - **Layer A durable**（Host 未打开该 runtime ⇒ `live=False` /
+    `runtime_attached=False`）：不自动 open/runtime、不加载工具/模型、不
+    acquire writer lease、不刷新/写 `session.meta.json`/事件日志；仅支持
+    `session.state(read_handle)`、`session.show(read_handle, ...)`、
+    `event.snapshot/history/since/detail(read_handle)`；runtime-only 读按上表
+    `read_only_live_unavailable`；mutation 统一 `read_only`；矩阵外方法
+    fail-visible `read_only_unsupported`。`SessionReadHandle(live=True/
+    runtime_attached=True)` 若并非 `session.read` 在该 Host 已打开 runtime
+    上注册签发的句柄（含伪造句柄/已关闭 live 句柄），读取路径按
+    `read_only_live_unavailable` fail-visible（不伪造 live）。
+    只读参数与错误语义：`event.since/stream` 的 `limit` 严格 1..2000；
+    `event.history` 与 `session.show` 的 cursor/limit 拒绝 bool/float/字符串/
+    负数（`invalid_argument`）；`event.history`/`session.show` 的 `limit`
+    只控制内部事件扫描页大小，响应按完整问答对 8 MiB 页预算选择；
+    `event.detail` 缺失/非法 event_id ->
+    `event_not_found`；缺失会话 -> `session_not_found`。展示投影
+    （snapshot/history/show）返回完整展示 unit：正常语义字段不裁切，
+    大 `media_base64` 以 `media_ref` 表示；原始完整 payload 用
+    `event.detail` 读取；`event.since` 与 `event.detail` 保持完整原始
+    payload（不形成第二内容源）。
+    只读轮询/中断重连：每次 durable 读取按需打开只读 journal 并在返回/失败后
+    关闭；reader 无跨调用状态、不注册 lease/锁；调用方保留返回的
+    `next_cursor`/`before_cursor` 即可在中断或重连（新 `HarnessService` / 新
+    read handle）后无重无漏续读；中间读取失败（数据损坏/读取异常）统一
+    `session_corrupt` fail-visible 且关闭连接，后续重试/重连恢复；不自动
+    rebuild/写索引。
+    跨进程语义：SQLite 只读连接经 WAL `mode=ro` 读已提交事务（writer 活跃/
+    未提交不阻塞且不可见；提交后再次轮询可见；writer 崩溃遗留的未提交 WAL
+    帧同样不可见）；不持/不抢 lease；meta 缓存缺失/损坏时以 DB 状态为准
+    且不重建缓存；不新增 activity persistence/schema、不引入 Host daemon/IPC/
+    第二 runtime/第二真源；只读视图不承诺跨进程 live 运行态（队列/在途/
+    审批/驱动/实时成本均不可用，按上表 fail-visible）。File 后端只读 journal
+    不写盘；`state/show/snapshot/history/since` 依赖现有 `events.jsonl.index`
+    （缺失/损坏 fail-visible `session_corrupt`，不自动 rebuild/写索引），
+    `event.detail` 可只读流式查单事件；不承诺跨进程实时快照一致。
+    子代理示例（与普通 session 同一入口；按 child id 读取，`live` 行为由
+    Host 是否已注册该 child runtime 决定；读取 parent/child 均不
+    acquire/release 任一 writer lease，不影响 writer runtime/lease）：
+
+    ```python
+    from deeparche.product.harness import HarnessService, SessionReadHandle, SessionRef
+
+    service = HarnessService(work)
+    child = service.session.read(SessionRef(work, child_session_id, 0))
+    assert isinstance(child, SessionReadHandle)
+    state = service.session.state(child)
+    assert state.info.agent_kind == "subagent"
+    assert state.info.parent_session_id == parent_session_id
+    ```
+
+  - **Layer B live observer**（Host 已打开该 session 的 runtime ⇒
+    `session.read` 返回 `live=True` / `runtime_attached=True`）：复用现有
+    `Attachment.role="observer"`（多 observer、无 writer lease、无 controller、
+    不增加 tools/model/runtime 装配）；支持上述 durable 方法（`event.*`/
+    `session.state/show` 走该 runtime 单源，`session.state.runtime` 给出 live
+    投影）以及现有只读 Harness API（按上表，observer 权限）。controller-only
+    方法 live 句柄统一 `read_only`；所有 mutation 统一 `read_only`；
+    `session.get(read_handle)` 仍 `read_only_unsupported`，`attachment.list/
+    storage/cleanup` 仍 `unsupported_capability`。若 live observer 的底层
+    attachment 因 controller 转移等不再为 `observer`，读取路径 fail-closed
+    `permission_denied`；read handle 自身不暴露 attachment/lease/owner，也不
+    能发起 controller 转移或任何写操作。live observer 的
+    `session.close(read_handle)` **只 detach 自身 observer attachment**：
+    不释放 writer lease、不关闭/不影响 writer runtime 与其他 observer；重复
+    close 或已失效句柄 fail-visible。Host 无 runtime 时 `session.read` 始终
+    返回 Layer A `live=False`，不暗开 runtime。子代理 session 就是普通 session：
+    Host 已注册其 runtime 时可 live observer，否则按同一 `session.read` 走
+    durable。
+- `session.list(workspace_ref, *, view="main", limit=50, cursor=None)` ->
+  `SessionPage`：cursor 分页 + 诊断（`skipped`/`legacy_ids`/`errors`）保持；
+  稳定排序 `(命名优先, last_active 倒序, session_id 升序 tie-break)`；
+  `limit` 必须为 1..500 正整数（无 `limit=0` 全量语义），非法/跨工作区/
+  跨视图 cursor 或超限 fail-visible；`total_known` 为视图过滤前的有效会话数。
+- `workspace.list(*, limit=50, cursor=None, include_session_count=False)` ->
+  `WorkspacePage(items, next_cursor, has_more)`：置顶优先 + `workspace_id`
+  tie-break；默认不扫描会话目录（`session_count=None` 且
+  `session_count_state="not_requested"`）；`include_session_count=True`
+  时明确 `known`（int）/`unreadable`（None，不猜测 0）；`session_count=None`
+  与不可读/未请求由 `session_count_state` 区分；非法 cursor/limit fail-visible。
+- `workspace.sessions(workspace_ref, *, view="main", limit=50, cursor=None)` ->
+  `SessionPage`：与 `session.list` 同形同源（同一 SessionService 目录/排序/
+  游标/诊断单源），不再只做 `rows[:limit]`；旧无界 `workspace.tree` /
+  `WorkspaceTreeInfo` 已移除（工作区列表 + 工作区会话页组合）。
+- `WorkspaceService.list/tree` 与 CLI `/workspace list|tree`：`list` 真实
+  cursor 分页；`tree` 删除，`/workspace tree` 改为工作区分页 + 每区
+  有界会话摘要（默认每区 5 条，可用 `--limit/--cursor` 翻工作区页）；
+  不构造全工作区×会话树，不新增持久 workspace index。
 - `turn.submit/run/stream(handle, text, *, attachments=None,
   attachment_media=None, media_parts=None, ...)` 复用既有 InputQueue +
   `run_turn` 单源：用户文本入队后由单消费者驱动，逐条产出 `DisplayEvent`
@@ -703,8 +1275,9 @@ from deeparche.product.harness import HarnessService, SessionRef
   （`kind` + `item_id`）。
 - `queue.create(handle, kind, payload, *, source="api", attachments=None,
   attachment_media=None)` / `queue.get(handle, item_id)` /
-  `queue.list_items(handle)` /
-  `queue.list/update/remove/clear` 是 InputQueue 的公共 CRUD（唯一业务
+  `queue.list_items(handle, *, limit=50, cursor=None)` /
+  `queue.list(handle, *, limit=50, cursor=None)` /
+  `queue.update/remove/clear` 是 InputQueue 的公共 CRUD（唯一业务
   队列；不暴露 InputQueue/process_until）：
   - `create` 只接受 `user_text` / `command`（`confirm`/`cancel` 是控制消息，
     渠道创建 → `queue_kind_forbidden`）；`user_text` 与 `turn.submit`
@@ -717,10 +1290,13 @@ from deeparche.product.harness import HarnessService, SessionRef
     display_name/media_type/size_bytes/status）/`media_parts`（type/
     mime_type）摘要——不暴露路径实现、base64 或 TurnInput）；in_flight
     只读，不可 update/remove/clear；
-  - `list_items` 是 pending 的 canonical typed read（与 `get` 同一
-    `QueueItemInfo` 形状）；`list` 保留 legacy pending dict 行（CLI 现有
-    消费者逐字兼容）；`update/remove/clear` 仅作用于 pending 业务项
-    （observer 写拒绝；空文本拒绝；remove/clear 同步清理 drive 回调槽）。
+  - `list`/`list_items` 收敛为同一 canonical typed 分页 `QueuePage`
+    （`items` = `tuple[QueueItemInfo]` 与 `get` 同一形状；`next_cursor`/
+    `has_more`/`depth` 精确；稳定 keyset 入队序 `(seq, item_id)`；`limit`
+    默认 50、上限 500，`limit<=0`/非法/跨会话 cursor fail-visible；
+    不保留 legacy pending dict 行/无界返回）；`update/remove/clear`
+    仅作用于 pending 业务项（observer 写拒绝；空文本拒绝；remove/clear
+    同步清理 drive 回调槽）。
 - `approval.publish(spec)` / `approval.wait(ticket, *, agent_id="", audit=True)`
   是审批**请求方侧** transport 公共面：`ApprovalRequestSpec` →
   `ApprovalTicketInfo` → `ApprovalDecisionInfo`；复用
@@ -730,22 +1306,40 @@ from deeparche.product.harness import HarnessService, SessionRef
   `invalid_argument`）；`timeout`/`cancelled` 不降级为 deny；
   `wait` 默认用 `audit_decision` + `audit_approver_for` 单源落审，
   `audit=False` 仅供已有 ApprovalPort/terminal 审计 owner 的路径
-  （避免同一决策双审计）。`approval.list/get/decide` 保持既有
-  投影/作答语义；harness 不暴露 `FileApprovalBus`。
+  （避免同一决策双审计）。`approval.list(handle, *, limit=50, cursor=None)`
+  -> `ApprovalPage(items, next_cursor, has_more)`：local+bus 合并去重、
+  同一 `ApprovalView` DTO 行形状/presenter 优先级（bus transport 事实优先）、
+  稳定 keyset `(created_at, request_id)`、`limit` 1..500 正整数/非法 cursor
+  fail-visible；`approval.get(handle, request_id)` 按 id 直接查 local/bus
+  （不扫描全部待决列表）；`approval.decide` 仍走既有统一决定/审计单源
+  （不新增第二审批/审计存储）；harness 不暴露 `FileApprovalBus`。
 - `approval.audit_local(*, work_dir=None, tool_name="", decision="",
   summary="", approver="user", session_id="", request_id="")` 是本地
   （TTY）确认决策的审计公共面：不发布审批总线，只经 `audit_decision`
   单源落审；字段与旧 CLI 直连一致（`what` = 命令名/工具名，摘要 = 问句/
   参数，approver 默认 `user`）。CLI 本地路径不再直连
   `approval_pending.audit_decision`。
-- `agents.options(*, work_dir=None, toml_config=None)` 是 agent 候选的
-  **live** 只读投影：每次调用用 `discover_agent_options`（settings +
-  discovery + options 单源）重扫目录并应用调用方当前会话
-  `[agents].directories / directories_mode`（`work_dir` 缺省 = facade
+- `config.backups(handle, *, limit=50, cursor=None, target="deeparche")`
+  -> `BackupsPage(items, next_cursor, has_more)`：备份记录
+  `{name, mtime, size}`（不含绝对路径）；稳定 keyset `(mtime, name)` 倒序、
+  备份名唯一 tie-break；`limit` 默认 50、上限 500，`limit<=0`/超大/非法类型
+  与非法/跨工作区·target cursor fail-visible；备份目录/文件格式/保留策略/
+  restore 语义不变；单次无界返回已移除。CLI `/config backups [--ids]
+  [--limit N] [--cursor C]` 同步改为分页渲染；`/config restore` 补全与
+  `/config show|set|unset|restore` 内部候选遍历为显式分页循环（不隐式全量）。
+- `capabilities(handle)` 保持**单次完整控制快照**（`CapabilitiesInfo`；
+  `CommandDirectory.from_capabilities` / media / CLI 运行需要完整数据），
+  `agents.options(*, work_dir=None, toml_config=None)` 保持**live 完整候选**
+  （`/agent` 补全每次按键需要完整集合；每次调用用 `discover_agent_options`
+  settings + discovery + options 单源重扫目录并应用调用方当前会话
+  `[agents].directories / directories_mode`；`work_dir` 缺省 = facade
   工作区；`toml_config` 缺省 = 空配置默认锚定——不重新 load
-  deeparche.toml）。返回 `AgentInfo` 元组；CLI 补全每次按键传
-  `env.toml_config` 以反映新增/改名/删除预设。`capabilities().agent_options`
-  仍是命令边界快照，二者不构成第二预设源。
+  deeparche.toml）。二者本期不做分页、不改返回形状；`capabilities().agent_options`
+  仍是命令边界快照，与 live `agents.options` 不构成第二预设源。
+- `input_history.list(handle, *, limit=None)` 读取工作区输入历史最近 `limit`
+  条（不进入模型上下文）；**[display].input_history_max（默认 200 条）与
+  `input_history_max_bytes`（默认 1MB）为硬上限**，非无界集合，保持 limit
+  读取，不做 cursor 分页（与 `ProductRuntime.input_history` 同源）。
 - `media.capabilities(model, *, config=None, model_map=None)` 用
   `resolve_model_config` + `media_capabilities` 投影 modalities；
   `media.build(images=..., audio=..., video=..., capabilities=...)`
@@ -754,12 +1348,12 @@ from deeparche.product.harness import HarnessService, SessionRef
   `errors`；返回 `MediaBuildInfo`。CLI/渠道经此入口构建媒体（E4 迁移后
   不直连 `orch.service.media` / `orch.model_config`）。
 - `input.attach(handle, filename, media_type, content)` 流式落盘对话输入附件
-  （`<work_dir>/.deeparche/uploads/<session>/<attachment>/<safe_name>`；
+  （`<sessions_dir>/<session>/attachments/uploads/<attachment>/<safe_name>`；
   safe_name/原子写/sha256/不覆盖；禁止 symlink/路径穿越）。`input.drop` 只
   删除 ready/unbound；`input.storage` 只读统计；`input.cleanup` 显式清理
   未绑定附件，默认 `dry_run=True`、`confirm=True` 才执行。默认
   `auto_cleanup=false`、大小/数量/TTL=0；bound 永不自动删；
-  `session.delete` 默认保留附件。`input` 不是通用文件管理器。
+  `session.delete` 随会话清理本地附件。`input` 不是通用文件管理器。
 - `command.execute(handle, text, *, emit=None, confirm=None, select=None,
   render_history=None)` 复用既有命令注册表/handler/审计单源，返回
   `CommandOutcome`：`ok` / `output` / `request_run` /
@@ -787,39 +1381,170 @@ from deeparche.product.harness import HarnessService, SessionRef
   不暴露 `ProductRuntime` 或内部装配对象。`trust_paths` 与
   `product.orch.workspaces.config_paths` 同源；`snapshot_unavailable_reason`
   与旧 CLI probe 同源（`components.snapshot_unavailable_reason`）。
+- `event.snapshot/history/since/detail(handle | SessionReadHandle, ...)`：
+  runtime 路径走 `ProductRuntime` 单源；`SessionReadHandle`（Layer A durable）
+  走同一完整展示投影（8 MiB 完整 unit 页预算）/事件端口只读适配
+  （无 runtime/tools/lease/写盘）；Layer B
+  live observer `SessionReadHandle` 解析为其 observer attachment 后走 runtime
+  同一单源（`detail` 完整未裁剪；`since/stream` 原始完整 payload）。
+  `event.detail` -> `EventEnvelope`：经
+  `journal.get_event` 端口单源读取单个完整原始事件（payload 不裁剪；
+  不重放全历史；只读不写盘/不改 runtime）；不存在/非法 event_id ->
+  `HarnessError("event_not_found")` fail-visible。`event.since`/`event.stream`
+  保持原始完整 payload（`event.stream` 不在 durable 句柄支持矩阵内）；
+  `event.snapshot`/`event.history`/`session.show` 展示记录共用完整展示投影
+  （records 只含完整 unit；页预算 8 MiB；cursor 只落 unit 边界；
+  见《服务面细则》展示读取与《展示问答对预算契约》）。
 - `event.stream(handle, cursor, *, limit, max_batches, idle_timeout, poll_interval)`
   复用 `EventLog/events_since` 单源，返回 `EventBatch` 迭代器：默认有限消费，
   `idle_timeout` 允许轻量轮询等待新事件，生成器支持 `close()` 提前终止；
   不建立第二事件总线/cursor 语义，不含网络传输。
+- `event.targets(handle, *, limit=100, before_seq=None)` 返回
+  `{rows, has_more, next_before_seq}`：可见 user turn start 索引分页
+  （`limit` 1..500 正整数，默认 100；`limit<=0`/超大 fail-visible）；
+  与 `event.history`/fork/revert 共用 `TimelineVisibility`/`TimelineIndex`
+  可见性单源；首查不构造完整事件列表。
 - 公共值对象：`SessionRef` / `Attachment` / `ApprovalInfo`（复用
   `product.api.display`）、`ApprovalRequestSpec` / `ApprovalTicketInfo` /
-  `ApprovalDecisionInfo`、`BootstrapInfo` / `ConfigSourceInfo` /
-  `WorkspaceInfo` / `WorkspaceBinding` / `SessionInfo` / `SessionDetail` /
-  `SessionPage` / `SessionHandle` / `TurnAccepted` / `TurnStatus` /
-  `TurnResultInfo` / `QueueAccepted` / `QueueItemInfo` / `QueueItemResult` /
-  `CommandOutcome` / `CommandResultInfo` /
+  `ApprovalDecisionInfo` / `ApprovalPage`、`BootstrapInfo` / `BackupsPage` /
+  `ConfigSourceInfo` /
+  `WorkspaceInfo` / `WorkspacePage` / `WorkspaceBinding` / `SessionInfo` / `SessionDetail` /
+  `SessionHistoryPage` / `SessionState` / `SessionRuntimeState` /
+  `SessionPage` / `SessionHandle` / `SessionReadHandle` /
+  `StateAccessService` / `StateRecord` / `StateNamespacePage` / `StateChange` /
+  `StateWatch` / `StateWatchHub` / `StateWatchConfig` / `TurnAccepted` /
+  `TurnStatus` /
+  `TurnResultInfo` / `QueueAccepted` / `QueueItemInfo` / `QueuePage` /
+  `QueueItemResult` / `CommandOutcome` / `CommandResultInfo` /
   `StartupInfo` / `CapabilitiesInfo` / `AgentInfo` / `ModelEffortsInfo` /
   `ProviderInfo` / `MediaCapabilities` / `MediaBuildInfo` /
   `InputAttachmentRef` / `InputStorageInfo` / `CleanupInfo` / `TurnInput`；
   错误统一 `HarnessError(code, message, details)`。
 - `SessionHandle` 只含稳定 DTO 与 writer lease 标识；`open/resume/create/fork`
   不返回 `ProductRuntime` / `CommandContext`；controller attachment 只能由
-  `open/resume/create/fork` 的 writer lease 路径创建，observer 经
-  `attachment.attach`。
+  `open/resume/create/fork` 的 writer lease 路径创建；现有 observer 经
+  `attachment.attach`，按 `session_ref` 的 live observer 经 `session.read`
+  创建并复用同一 observer attachment 权限模型。
 - 运行时 attachment 的 list/storage/cleanup 与 turn idempotency 显式返回
   `unsupported_capability`（`UNSUPPORTED_CAPABILITIES` 同源），不伪造；
   对话输入附件归 `input.*`（InputAttachmentService 单源）。网络
   HTTP/SSE/Auth 不属于本 PyAPI，CLI/Channel 迁移由后续任务承接。
 
+### 工具状态只读访问（State Access——PLAN-000469）
+
+`HarnessService.state` 是**工具持久化 `.state/` 的唯一渠道只读面**，供
+WebUI/渠道读取 todo/goal 等工具自己落盘的状态；不把业务字段解释放进
+Harness，也不建立第二套状态实现。
+
+```python
+service.state.list(session_ref) -> StateNamespacePage
+service.state.read(session_ref, namespace) -> StateRecord
+service.state.watch(session_ref, namespaces=None, *,
+                    include_initial=True) -> StateWatch
+```
+
+`session_ref` 是 `SessionReadHandle`（durable 或 live observer）或经现有
+session catalog 校验的 `SessionRef`。
+
+稳定 DTO / 订阅对象：
+
+- `StateRecord(namespace, schema, updated_at, data, size_bytes, revision)`：
+  `read` 的 `data` 是工具 JSON；`list`/`watch` 恒为 `None`；`revision` =
+  原始文件字节 sha256（变更检测坐标）。
+- `StateNamespacePage(session_ref, namespaces: tuple[StateRecord, ...])`：
+  `namespaces` 按 namespace 升序，metadata-only。
+- `StateChange(kind, namespace, schema, updated_at, size_bytes, revision,
+  records)`：`kind` 仅 `snapshot|updated|deleted`；`snapshot` 的 `records`
+  为 metadata-only 的 `StateRecord` 元组，`updated`/`deleted` 的 `records`
+  为空；任何事件都不含完整 `data`。
+- `StateWatch`：迭代器 + `close()`/上下文管理器；`next(timeout=None)`；
+  `close()` 幂等；关闭后未消费队列仍可读完再 `StopIteration`；扫描失败
+  在下一次 `next()` 抛 `HarnessError`（如 `state_corrupt`）。
+
+语义与边界：
+
+- **只读 / write-absent**：`StateAccessService` 只有 `list/read/watch` 三个
+  公共方法；没有 `write`/`delete`，不提供通用状态写入。工具写语义仍归
+  `product.tools._state.ToolStateStore` 的所属工具。
+- **权限/会话校验**：裸 session_id、跨会话任意路径、路径穿越/非法
+  namespace 均 `invalid_argument`；会话存在性经现有 session catalog
+  （`session.get`）校验。`list`/`read`/`watch` 共用同一只读句柄校验，
+  不因入口放宽：durable 句柄只做结构与 catalog 校验，不要求
+  runtime/observer attachment 在线；live `SessionReadHandle` 复用
+  `_resolve_live_read`——handle 注册身份、runtime 打开、attachment
+  存在且 role=`observer`、attachment/runtime generation 一致；closed/
+  伪造/attachment 失效/generation 变化按 `read_only_live_unavailable` /
+  `attachment_not_found` / `stale_generation` / `permission_denied`
+  fail-visible（`details.method` 标注入口）。`SessionRef` 非零 generation
+  与已知 runtime 当前代不一致同样 `stale_generation`。不打开/创建
+  runtime、不 acquire writer lease、不增加 attachment。
+- **事件语义**：`watch` 不写 EventLog、不产生 `sys_*`/模型事件、不进入
+  `build_messages`/上下文，也不自动推送 WebUI。变更检测由**进程级共享
+  `StateWatchHub`**（`get_default_state_watch_hub()`）提供：每进程一个轮询
+  线程（不是每订阅一个），每 tick 每个有订阅的会话只 scan 一次；订阅 key =
+  canonical 会话 `.state/` 目录 + namespace filter，`work_dir` 只是会话存储
+  根、不是订阅 key；同进程多个 `HarnessService`/`StateAccessService` 共享同一
+  Hub，同 `work_dir` 的多进程各自独立 Hub、只经文件系统感知变化（无跨进程
+  共享内存/IPC）。每订阅独立 snapshot/baseline；首项是 `snapshot`
+  （`include_initial=True`）；snapshot 与 baseline 之间的真实变化按 revision
+  去重后发 `updated`/`deleted`；无订阅者（无 `StateWatch` 实例或已
+  close/回收）停止轮询线程。
+- **watch 生命周期绑定**：每个订阅绑定创建时的 `SessionReadHandle`/
+  `SessionRef`，每 tick 扫描前执行该订阅独立的 `validity_check`。handle
+  close、attachment/observer 失效、generation 变化、会话删除/移动 ⇒ 该
+  订阅在下一次轮询收到 `read_only_live_unavailable` / `stale_generation` /
+  `permission_denied` / `session_not_found` 等可见错误并停止；**不自动
+  rebind** 到新路径/新 generation；兄弟订阅与其他会话继续。调用方必须
+  close 失效 watch，并在重新 `list`/`read` 后显式重新订阅。
+- **合并 / 不可重放**：每订阅队列按 namespace 只保留最新待发 revision；
+  快速连续写会**合并中间写**（中间迁移不保证逐条可见；watch 不是 ordered
+  transition log，也不承担迁移审计）。watch 没有 replay/cursor/补发：
+  断线、重连或进程重启必须重新 `list`/`read` 建立快照后再订阅；watch
+  不替代 EventLog，也不形成第二内容源。
+- **read 语义**：`read` 返回调用时刻**最新**的记录与 `revision`，不是
+  `snapshot@revision` 历史快照；不保存历史 revision，也没有回读旧内容的
+  接口。`revision`（文件字节 sha256）只用于变更检测/去重；需要更强一致性
+  时由调用方比较 revision 后重新 `read`（未来若需 CAS 另立设计，不属于
+  当前契约）。
+- **性能与调用模型**：单 Hub 线程每 tick 按会话**串行** scan（同一会话
+  scan 另有锁）；一个慢会话/慢 `scan()` 会推迟后续会话的本次 tick，不是
+  跨会话并行或严格隔离；订阅大量后台会话或超大 `.state` 时需评估该边界。
+  `StateWatch.next(timeout)` 是**同步阻塞**迭代器；异步框架需自建线程/
+  队列/超时适配。WebUI 的 SSE/WebSocket、多标签广播、面板生命周期与异步
+  调度均属下游适配职责；上游只提供本地只读迭代器，不提供渠道/传输协议、
+  不自动推送。
+- **资源保护与配置**：进程级 `StateWatchConfig` 默认
+  `max_subscriptions=8192`、`max_sessions=1024`、`poll_interval_s=0.5`
+  （具名常量单源）。上限是保护线（不是正常限流），超限 =>
+  `HarnessError("state_watch_limit")`，details 含 `scope`/`current`/`max`，
+  已有订阅继续工作；接近上限 warning 每个维度只发一次。配置只读**用户级**
+  `~/.deeparche/deeparche.toml` 的 `[state_watch]`
+  （`load_state_watch_config`）；`work_dir` 本地同名节不是第二真源（不生效）。
+  测试/嵌入宿主可显式构造 `StateWatchConfig` 注入
+  `StateWatchHub`/`StateAccessService(hub=...)`；`reset_for_tests` 替换进程级
+  默认 Hub。
+- **读取面**：`list`/`watch` 只列 `.state/` 顶层可见普通 JSON（忽略点开头
+  tmp/hidden、子目录、符号链接、当前后缀之外的文件；文件名必须按 key
+  规则原样可反解）；`read` 的 namespace 经 `safe_tool_key`。文件缺信封 /
+  非 JSON / 缺 `schema` / `updated_at` 非法 => `state_corrupt`（可见失败，
+  不静默跳过，不自动迁移/重建）；错误 message/details 不回传文件系统路径。
+- **区别**：`session.state`（`SessionState`）是**会话运行态/索引投影**
+  （info/seq/compaction/view_epoch/计数/runtime 投影）；`service.state`
+  是**工具持久化的 `.state/` 数据**。两者不互相替代，也不共享存储。
+
+`.state` 格式/迁移不在本 API 内：State Access 只读当前契约文件；缺字段的
+旧文件按当前契约 `state_corrupt`（零兼容口径）。
+
 ## 产品·process（auth/config env——2026-12-09 E3）
 
 `deeparche.product.process` 是**进程组合/管理面**（DEC-000126 D1/D4/D6）：
 
-- `config_env.py`：config/env 管理入口——`resolve_work_dir` / 来源判定 /
+- `config_env.py`：config/env 管理入口——`resolve_work_dir` / 来源判定
+  （`resolve_config_dir -> ConfigDirInfo` 公共投影，不暴露内部 ConfigSource）/
   `resolve_session_config` / bootstrap 目标解析与展示 / `load_env` /
-  `load_config` / `init_config`；全部复用 `product.orch.config` /
-  `product.orch.env` / `orch.actions.config` 单源，**不新增第二配置源**，
-  也不复制解析或写入实现。
+  `load_config` / `init_config`；全部复用 `product.config_path` /
+  `product.orch.config` / `product.orch.env` / `orch.actions.config` 单源，
+  **不新增第二配置源**，也不复制解析或写入实现。
 - `auth.py`：auth 管理面——provider 状态识别、凭证/TOML 写入事务、失败
   回滚与审计（`ConfigManager` / 原子写 / `orch.env.write_env_text` /
   `orch.approval.log_auth` 单源）；CLI（`product.cli.auth`）只负责交互、
@@ -947,3 +1672,1021 @@ child 与 ToolHost workers；心跳文件由 `run_turn` 刷新（LLM/工具/审�
 复活，join 超时可见。旧 heartbeat 不得继续写 ts 掩盖后续 hang。真实
 `--supervise --task` E2E 尚未通过，见 TODO；fake child 通过不等于真实
 supervisor 稳定。
+
+## 底座内部分层与平台存储公开能力（追加：PLAN-000453 Phase 0 / DEC-000141——2026-12-16）
+
+> 本节是**追加契约章节**，不删除、不改写上文任何既有契约；与「平台·core / llm /
+> orch / builtin」及「会话存储端口与字段权威」并用。上文既有模块/符号清单仍是
+> 稳定面；本节补充底座内部分层口径，以及 Phase 0 能力分诊后拟公开的存储能力
+> 设计。实现由 OUT-000732..735 分批落地；落地前不得被产品当作既有 API 使用。
+
+### 1. 底座内部分层（DEC-000141）
+
+```text
+Platform Kernel = core / llm：
+  纯机制/协议/通用成本基础；零具体产品约定。
+Platform Orchestration = orch / builtin：
+  面向各种产品的通用会话/编排/通用工具层；
+  可承载通用产品属性（session/fork/transcript/cost/checkpoint/subagent 等），
+  不属于具体产品；不得含产品路径/配置/策略/动作/UI。
+Product = product/*：
+  产品化封装与约定（配置/路径/agents/actions/CLI/API/host/channels/UI/migration）；
+  可二次封装平台公开接口（DTO/门面/factory 等产品化封装合法，不视为第二实现），
+  不得绕契约直接操作平台物理存储或私有符号。
+通用产品设计可上收 orch 并公开契约；具体产品约定留 product；
+平台不得 import product；协议入口 protocols 只依赖 core，不是内核链路。
+```
+
+### 2. 能力分诊原则（实践反作用）
+
+```text
+产品调用平台私有/未列能力，先分诊：
+  通用、跨产品、被多个后端/产品需要 -> 上收为平台通用能力并登记公开契约；
+  产品专属/旧版本格式/UI/策略/配置 -> 留 product；
+  直接 sqlite3 / session.db 物理 schema / PRAGMA / 物理表 SQL / 平台 File staging
+    直写 -> 不是应暴露的通用能力；由平台公开存储 API 负责。
+产品对平台公开接口的 DTO/门面/factory 二次封装合法，不视为第二实现。
+```
+
+### 3. 存储写入 DTO（OUT-000732 实现；本节先定字段权威）
+
+```text
+SessionMetaWrite（A 类全字段；与 session_meta 一一对应）：
+  session_id / name / role / agent_kind / parent_session_id /
+  root_session_id / depth / agent / fork_parent_session_id /
+  fork_root_session_id / forked_from_event_id / forked_at_seq / fork_name /
+  created_at / last_active / message_count / count_is_estimate
+SessionStateWrite（B 类）：
+  system_prompt / system_spec（dict|None）/ checkpoint（dict）
+SessionDerivedWrite（D 类）：
+  cost_data（dict；事件投影缓存，可从 C 重建）
+SessionSnapshotWrite = SessionMetaWrite + SessionStateWrite + SessionDerivedWrite
+```
+
+写入语义：
+
+```text
+SessionStore.write_session_snapshot(session_id, snapshot)：
+  A/B/D 单事务整行 upsert（JSON 字段原子写；保留 C 事件不动）；
+  成功后刷新 A cache；失败回滚（DB/File 无半写）。
+SessionStore.update_session_meta(session_id, *, name=UNSET, role=UNSET,
+                                 last_active=UNSET, message_count=UNSET,
+                                 count_is_estimate=UNSET)：
+  局部更新；UNSET=保留旧值；未知字段拒绝。
+现有 save_index：
+  保留为生命周期/UI 索引写入入口；后续可增加可选 role/last_active 参数
+  （None=保留/新建默认），不改变既有调用语义。迁移/导入/fork 的新格式写入
+  用 SessionSnapshotWrite，不直接 SQL。
+```
+
+### 4. SessionMeta 派生与安全布局/校验
+
+```text
+公共派生（纯函数，不读盘；输入语义子对象，不暴露旧索引形状）：
+  derive_session_identity(checkpoint: Mapping) -> SessionIdentity
+    （agent_kind / parent_session_id / root_session_id / depth / agent）
+  derive_session_fork(fork: Mapping | None) -> SessionFork
+    （fork_parent_session_id / fork_root_session_id / forked_from_event_id /
+      forked_at_seq / fork_name）
+  new_session_id() -> str（12 hex；唯一 id 分配单源）
+
+安全 id/布局/校验（SessionStore 方法；OUT-000732 实现）：
+  validate_session_id(session_id) -> str（非法 ValueError）
+  session_layout(session_id) -> SessionLayout
+    （session_dir / attachments_dir / native / legacy_file / exists）
+  inspect_session_storage(session_id) -> SessionStorageInspection
+    （backend ∈ sqlite|file|legacy|missing；db_schema_version；
+      meta_format / meta_schema_version；meta_cache ∈ ok|missing|stale|invalid；
+      wal_pending；user_version）
+  validate_session_storage(session_id, *, expected_id=None)
+    -> SessionStorageInspection
+    （校验 schema/user_version/索引/视图/FK/WAL/meta cache；失败 fail-visible）
+  repair_meta_cache(session_id) -> bool
+    （从 DB 权威重建 A cache；幂等）
+```
+
+约束：
+
+```text
+产品不得 import DB_FILENAME / META_FILENAME / META_FORMAT / META_SCHEMA_VERSION /
+DB_SCHEMA_VERSION / _safe_id 等原始私有常量；一律经上述公开 introspection/
+layout 能力。SessionLayout 只给安全路径事实，不暴露 SQL/schema 连接；产品不得
+据此直接写物理表。legacy_file 只表示“检测到 0.50.10 旧 File 目录”，运行时仍
+fail-visible；旧格式解析产物仅由产品迁移工具读取。
+```
+
+### 5. typed fork mutation / staged read / event transform
+
+```text
+File + SQLite 共同合同（两者都必须实现；SQLite migration import 不在此列）：
+  read_staged_snapshot(staging_id, *, source_id) -> SessionSnapshot
+    读 staging 中复制自源的 A/B/D；File=session.json，SQLite=DB 行；
+    不写盘，不暴露物理 schema。
+  rewrite_staged_session(staging_id, *, target_id,
+                         snapshot: SessionSnapshotWrite,
+                         event_transform: EventTransform | None = None,
+                         append_events: Sequence[EventWrite] = ()) -> None
+    staging 目标改为 target_id；A/B/D 整行替换；事件只做定向 transform；
+    File 未命中行保持原始字节；SQLite 单事务；失败回滚，staging 不半写。
+  finalize_cloned_session(staging_id, target_id) -> None
+    既有原子发布；校验 schema/FK/meta cache 后 rename；失败不覆盖目标。
+  EventTransform：
+    kinds: tuple[str, ...]（空=全部事件）
+    rewrite(kind, payload) -> dict | None
+    （None=保持原事件；返回 dict=替换 payload）
+    回调是纯语义；平台负责解码/编码、行字节保留、事务/回滚。
+  EventWrite：
+    与当前事件 schema 同形（seq/event_id/kind/payload/ts）；
+    append_events 只允许追加到 staging 末尾，seq/event_id 由平台校验。
+```
+
+约束：
+
+```text
+File 与 SQLite fork 必须共用同一 typed mutation/finalize 合同与合同测试；
+不得在 product 里维护第二套 SQLite/File 写入。
+product 保留 fork 语义（branch plan/cut boundary/fork meta/children/remap/
+attachment rebase/runtime rebind）；平台只提供存储 mutation/finalize 原语。
+现有 clone_session_storage(source_id, target_id, through_seq=) 仍是 staging
+构建入口；typed mutation 在其后写 A/B/D/事件。
+```
+
+### 6. SQLite migration/import API（仅 SQLite）
+
+```text
+SqliteSessionStore（或 SessionStore 可选 capability；File 明确不支持并
+fail-visible）：
+  create_import_staging(staging_id) -> None
+    建当前 schema/索引/视图/user_version 的隐藏 staging；空 A/B/D/C。
+  write_import_snapshot(staging_id, snapshot: SessionSnapshotWrite) -> None
+  append_import_events(staging_id, events: Iterable[EventWrite])
+    -> ImportStats
+    保留 event_id/seq/ts/kind/payload/turn_id；seq 必须递增/唯一；
+    torn tail/gap 由产品报告，平台不猜默认值。
+  validate_import_staging(staging_id, *, target_id)
+    -> SessionStorageInspection
+    校验 schema/user_version/index/view/FK/WAL/meta cache；失败 fail-visible。
+  finalize_import(staging_id, target_id) -> None
+    WAL checkpoint + A cache 派生 + 原子 rename；不覆盖既有目标。
+```
+
+约束：
+
+```text
+0.50.10 File -> 新 SQLite 的旧格式解析/字段映射/迁移报告/备份/CLI 留在 product
+（产品版本化职责）；新格式目标写入/校验/finalize 只经上述 import API。
+FileSessionStore 不实现 migration import；不是“File 也必须同语义”。File 的
+普通 fork 仍由第 5 节 typed fork 合同覆盖。
+产品迁移工具对旧 File 的 session.json/events.jsonl 只读解析合法；不得直接写
+新格式 session.db/session.meta.json/平台 File staging。
+```
+
+### 7. 公开错误/诊断/租约/成本类型
+
+```text
+公开类型（OUT-000732 登记/导出；不得只用实现内部名）：
+  租约：SessionBusy / SessionLeaseLost / SessionLeaseError / lease_is_held
+  存储诊断/错误：SessionScanResult / SessionScanSkip / CloneStorageResult /
+    SessionIndexUnsupported / SessionCloneError / EventLogCorrupt /
+    EventNotFoundError
+  成本投影：rebuild_cost_data（事件→cost_data，schema=2；fork prefix 显式
+    preserve_cache_on_empty=False, include_keepalive=False）
+```
+
+### 8. 守卫分层（hard + soft/ratchet）
+
+```text
+Hard（立即 fail）：
+  1) 平台 import product / 平台出现 .deeparche 字面量（既有）；
+  2) product import sqlite3 / 直接 sqlite3.connect / PRAGMA / session.db /
+     物理表 SQL / 平台 File staging 直写（旧 0.50.10 File 只读解析除外）；
+  3) product→platform 模块 allowlist 保留；正则覆盖 protocols 与顶层
+     deeparche；未授权模块 fail；
+  4) product 新引入平台 `_` 私有符号 fail（历史 3 个私有符号在 P1 清理前
+     grandfather，清理完成即硬禁）；
+  5) purity_whitelist 保持空。
+
+Soft/Ratchet（渐进收敛，不阻断既有合法实践）：
+  - 253 个既有 product→platform 导入符号/151 个未登记符号做 inventory/分类；
+    通用稳定分批登记公开契约，产品专属/内部逐项清理；
+  - 不一次性建 253 符号全局白名单；按模块“符号契约锁”推进：已锁模块的
+    product import 必须命中公开符号集；未锁模块仍按模块 allowlist + 私有符号
+    禁令；
+  - 新增未登记平台符号才阻断；新增公开 API 必须同步符号契约/CONTRACT；
+  - 负向测试覆盖平台反向依赖、product 直接 SQLite/PRAGMA、未授权 protocols、
+    新私有符号；正向测试覆盖合法 product DTO/门面/factory 二次封装。
+```
+
+### 9. 落地拆分（OUT-000732..735）
+
+```text
+OUT-000732 Phase 1：实现第 3/4/5/6/7 节公开 API；File+SQLite 合同/回滚/
+  性能等价比；SQLite import 仅 SQLite；不暴露原始 SQL/schema。
+OUT-000733 Phase 2：session_storage.py（当时名为 session_migration.py）
+  删除 sqlite3/PRAGMA/私有常量/
+  _session_identity_from_index/_session_fork_from_index/_safe_id；目标新格式
+  写入经第 3/6 节 API；保留旧 File 只读解析/报告/备份/CLI。
+OUT-000734 Phase 3：session_branch.py 删除 sqlite3/DB_SCHEMA_VERSION/直接
+  session.db/PRAGMA/SQL/_read_staged_durable/_rewrite_staged_*；改用第 4/5
+  节 API；修正 protocols 正则；加 hard/soft 守卫与负向/正向测试。
+OUT-000735 Phase 4：硬化/closeout；核对 product 无物理存储直写与新私有符号；
+  更新符号 inventory；L1/L2/L3 与 96e/2.4GB 等价/性能验收。
+```
+
+## Phase 1 公共存储 API 实现补充（追加：OUT-000732——2026-12-16）
+
+> 本节只追加实现口径与 OUT-000733/734 约束，不删除、不改写上文。实现位置：
+> `deeparche.orch.session`（DTO/派生/File）与 `deeparche.orch.sqlite_session`
+> （SQLite）；`deeparche.orch` 顶层重新导出下列公开符号。产品仍须在
+> OUT-000733/734 完成调用方切换，本节实现不切换产品调用方。
+
+### 1. 已实现的公开符号
+
+```text
+派生/安全 id：
+  SessionIdentity / SessionFork / derive_session_identity /
+  derive_session_fork / validate_session_id / new_session_id
+A/B/D DTO：
+  SessionMetaWrite / SessionStateWrite / SessionDerivedWrite /
+  SessionSnapshot / SessionSnapshotWrite（别名）/ UNSET
+staged mutation：
+  EventWrite / EventTransform / ImportStats / read_staged_snapshot /
+  rewrite_staged_session
+存储检查：
+  SessionLayout / SessionStorageInspection / session_layout /
+  inspect_session_storage / validate_session_storage / repair_meta_cache /
+  write_session_snapshot / update_session_meta
+SQLite migration import（File 明确不支持）：
+  create_import_staging / write_import_snapshot / append_import_events /
+  validate_import_staging / finalize_import
+错误/诊断/成本：
+  SessionIndexUnsupported / SessionCloneError / SessionScanResult /
+  SessionScanSkip / CloneStorageResult / EventLogCorrupt /
+  EventNotFoundError / SessionBusy / SessionLeaseLost / SessionLeaseError /
+  lease_is_held / rebuild_cost_data
+```
+
+实现细节：
+
+```text
+File 后端：
+  - session.json 仍是 A/B/D 物理索引；身份/fork 字段由 checkpoint/fork 派生。
+    write_session_snapshot/rewrite_staged_session 要求 SessionMetaWrite 的
+    identity/fork 字段与派生值一致，否则 ValueError（不存第二份身份真源）。
+  - repair_meta_cache 无独立 cache，no-op 返回 False。
+  - inspect meta_cache 由 session.json 的 format/count_is_estimate/session_id
+    状态给出；validate_session_storage 同时解析 events.jsonl（坏行
+    EventLogCorrupt）。
+SQLite 后端：
+  - session_meta 是 A 权威；typed 写入整行保存 identity/role/last_active 等，
+    不重新由 checkpoint 推导（导入/迁移可保留历史字段）。
+  - write_session_snapshot/update_session_meta 单事务 + 提交后刷新
+    session.meta.json；失败回滚。
+  - inspect 只读 PRAGMA user_version/meta cache/WAL 状态；validate 校验对象/
+    索引/foreign_key_check；正常活跃会话的 wal_pending 只报告，不视为错误。
+  - repair_meta_cache 由 DB session_meta 重写 A cache；cache 已一致返回 False。
+save_index（两后端）：
+  - 增加可选 role/last_active（role=None 保留旧角色、新建默认 default；
+    last_active=None 当前时间），既有调用语义不变。
+```
+
+### 2. staged fork mutation 语义（两后端）
+
+```text
+read_staged_snapshot(staging_id, source_id)：
+  - File：有 session.json 则读 A/B/D（身份/fork 由派生补齐）；prefix staging
+    无索引时返回消息数 0 / estimate=True 的默认快照。
+  - SQLite：按 source_id 读 staging 行（head clone 复制源行；prefix staging
+    无行时返回同样默认快照）。
+rewrite_staged_session(staging_id, target_id, snapshot, transform, append)：
+  - snapshot.meta.session_id 必须为空或等于 target_id；staging 行/索引写
+    target_id，finalize 只做原子发布。
+  - 缺 created_at/last_active 时用当前时间；message_count 下限 0。
+  - EventTransform.prefilter_tokens 是廉价子串预筛：File 输入原始事件行文本，
+    SQLite 输入 payload_json 文本；不含 token 的事件保证原字节/raw payload
+    不变。kinds 为空表示全部 kind。
+  - rewrite 返回 None 或 payload 未变化 ⇒ 保留原始行/payload；返回 dict ⇒
+    仅替换 payload；File 未命中行逐字节保持，SQLite 仅 UPDATE 命中行。
+  - append_events 仅允许 seq > 当前 max 且 event_id 唯一（严格递增）；校验在
+    写入前完成，失败不产生半批。
+  - File 事件文件/索引任一写失败都尝试恢复原字节；SQLite 单事务回滚。
+finalize_cloned_session：
+  - 既有原子发布语义不变；staging 的 A 行/session.json 已为 target_id。
+```
+
+### 3. SQLite migration/import 语义（File 不支持）
+
+```text
+staging_id 与目标 session_id 解耦：
+  - create_import_staging(staging_id) 只决定隐藏 staging 目录；
+    write_import_snapshot 的 snapshot.meta.session_id 才是目标 A 行 id；
+    validate/finalize 的 target_id 必须与该行一致。
+  - 迁移工具应使用与 target 不同的隐藏 staging id；不得把 staging 目录当作
+    目标会话直接暴露。
+写入/校验：
+  - write_import_snapshot 写 A/B/D 并刷新 staging meta cache；只允许一个
+    session_meta 行。
+  - append_import_events 保留 event_id/seq/ts/kind/payload 并重算 turn_id；
+    seq 严格递增/event_id 唯一；gap 由产品报告，平台不补默认值；
+    ImportStats=(events_written, min_seq, max_seq, last_event_id) 为累计值。
+  - validate_import_staging 校验 schema/user_version/对象/索引/FK/单一行/
+    target 行/meta cache/WAL；WAL 残留 fail-visible。
+  - finalize_import 先 checkpoint/派生 A cache，再发布：
+      目标目录不存在 ⇒ 原子 rename；
+      目标目录存在但无 session.db/session.meta.json（如原地迁移的旧 File
+      目录）⇒ 逐条目原子搬入、冲突前置拒绝、失败回滚；既有旧文件不动，
+      由产品迁移工具负责备份/清理策略。
+    FileSessionStore 五个 import 方法一律 SessionIndexUnsupported。
+```
+
+### 4. 与 Phase 2/3 的边界
+
+```text
+OUT-000733（迁移）：
+  - 删除 sqlite3/PRAGMA/DB_FILENAME/META_* /_safe_id/_session_*_from_index；
+    旧 File 只读解析/字段映射/报告/备份/CLI 保留在 product。
+  - 目标写入只走 create_import_staging/write_import_snapshot/
+    append_import_events/validate_import_staging/finalize_import；
+    附件/.state 等 E 类暂存路径只经 session_layout(staging).attachments_dir
+    等安全路径，不写物理表。
+OUT-000734（fork）：
+  - 删除 _read_staged_durable/_rewrite_staged_* 与直接 session.db/PRAGMA/SQL；
+    fork 语义（cut boundary/children/remap/epoch/cost/attachment rebase/
+    runtime rebind）仍由产品决定。
+  - 新流程：clone_session_storage → read_staged_snapshot →
+    rewrite_staged_session（EventTransform 做 task ref remap；空前缀
+    append_events 写 epoch）→ finalize_cloned_session。
+    transform 可用 prefilter_tokens=("session=",) 保持 2.4GB 窄扫描等价。
+本阶段不切换产品调用方；产品仍通过旧私有名调用，故私有 wrappers 仅作内部
+过渡，不属于公开符号，OUT-000733/734 完成后禁止新引用。
+```
+
+### 5. 验证口径
+
+```text
+共享合同测试（code/deeparche/tests/test_session_store_contract.py）新增：
+  公开派生/安全 id、layout/inspect/validate/repair、typed snapshot/局部 meta、
+  staged rewrite（raw 保持/append/空前缀/失败回滚/源不变）、SQLite import
+  （批次/WAL/FK/meta cache/finalize/原地合并/冲突）、公开错误/租约/成本、
+  公开 API 无 sqlite3/PRAGMA/物理表/SQL 签名暴露。File/SQLite 同组用例；
+  import API 仅 SQLite。L1/L2/L3 证据见 REPORT-000779。
+```
+
+## Phase 4 硬化与 closeout 补充（追加：OUT-000735——2026-12-16）
+
+> 本节只追加 Phase 2/3 落地后的两处契约收敛与收尾口径，不删除、不改写上文。
+
+### 1. `rewrite_staged_session` 的空 `session_id`
+
+```text
+上文 §2 已规定 snapshot.meta.session_id 允许“为空或等于 target_id”。
+Phase 4 修正实现与契约对齐：
+  - `_require_session_snapshot` 只要求 session_id 是字符串（允许 ""）；
+  - `rewrite_staged_session` 遇到 "" 时绑定 target_id（写 staging 行/索引）；
+  - `write_session_snapshot` 仍要求 snapshot.session_id == 显式 session_id；
+  - `write_import_snapshot` 仍要求 snapshot.session_id 是显式目标 id
+    （空串由 validate_session_id 拒绝）。
+共享合同测试覆盖空串绑定（File + SQLite）。
+```
+
+### 2. SQLite import 的 `message_count=-1`（计数未知哨兵）
+
+```text
+events-only 迁移契约（name=""、message_count=-1、count_is_estimate=true）
+此前由产品在 finalize 后二次调用 update_session_meta 恢复，存在
+“已发布但恢复失败”的窄窗口。Phase 4 收敛为平台 import 直接写：
+  - `write_import_snapshot`（仅 SqliteSessionStore）允许 message_count=-1；
+    小于 -1 的负数 fail-visible（ValueError）；
+  - staging A 行/cache/finalize 全链保留 -1；read_staged_snapshot 原值返回；
+  - `write_session_snapshot`/`rewrite_staged_session` 的 message_count
+    下限仍为 0（fork/普通写入不携带未知哨兵）；
+  - 产品迁移工具不再在 finalize 后二次写入 message_count（窗口消除）。
+共享合同测试覆盖 import -1 直写与 < -1 拒绝；迁移测试以 spy 断言
+write_import_snapshot 收到 -1 且 update_session_meta 调用为 0。
+```
+
+### 3. 守卫与 inventory 最终状态（Phase 4）
+
+```text
+hard（fail）：平台反向 import product/.deeparche；product 直接 sqlite3/
+  PRAGMA/会话表 SQL/新格式 File staging 直写；未授权平台模块/顶层符号/
+  平台 `_` 私有符号；锁定公开存储模块的符号契约外导入；purity_whitelist 非空。
+soft/ratchet：其余历史 product→platform 导入只输出 inventory/分类，不建
+  253 符号全量硬白名单。Phase 4 实测：product files=166、unique pairs=253、
+  platform modules=65、private symbols=0；分类 builtin=30/core=102/llm=17/
+  orch=77/protocol=4/storage-contract=23。收敛计划：新增符号才阻断；锁定
+  模块按需扩公开符号集并同步本节/CONTRACT。
+旧 0.50.10 File 只读解析（product/migrations/session_storage.py）豁免；产品二次封装/DTO/
+  门面/factory 合法，不视为第二实现。
+```
+
+## 计时与内部操作通知契约（追加：PLAN-000454 T0 / OUT-000736——2026-12-16）
+
+> 本节是追加契约章节，不删除、不改写上文任何既有契约；与「平台·core / llm /
+> orch / builtin」「会话存储端口与字段权威」「底座内部分层」章节并用。
+> 依据：PLAN-000454、DEC-000142 D1-D5、REPORT-000783/000784/000793。
+> T0 只冻结字段/状态/时钟/单一来源与展示语义，不改行为代码；
+> T1/T2/T3/T4/T5/T6 按本节接线；发现冲突时停止并回到本节。
+
+### 1. Timing 单一来源与字段权威（D2）
+
+```text
+顶层 sys_turn_meta（现有事件，不新增事件类型）继续 canonical：
+  sys_turn_meta.duration_ms = run_turn wall（time.monotonic()；含模型/工具/
+    审批/压缩等待，不含入队等待；TG1 语义不变）；
+  sys_turn_meta.generation_ms = assistant usage.elapsed * 1000（生成耗时；
+    仅已知时写，0 = 未记录，不猜测；TG1 语义不变）；
+  completed_at/stopped/ui_ts 等既有字段不变。
+
+timing（可选对象，随 assistant target 的同一条 sys_turn_meta 落盘）只新增：
+  queue_wait_ms / tool_total_ms / approval_wait_ms / compaction_ms / steps[]
+禁止：
+  不新增 timing.total_ms；
+  不新增 timing.generation_ms；
+  不新增任何同义 total/generation 副本或第二事件/第二 DB；
+  timing 不得进入模型消息字节（build_messages 不读取）。
+缺失 = unknown：字段不存在表示未记录，不得补 0、不得从 wall 推算；
+0 只表示边界真实测得 0（例如无审批且已知）。
+时长单位 ms（int(round(...))）；duration 只用单调时钟测量；
+wall/ISO 时间只做绝对时间戳，不参与 duration 计算。
+一个 turn 只写一条聚合 timing，不逐阶段 fsync。
+sys_tool_timing 仍是工具**实际执行**耗时的唯一 canonical；
+tool_total_ms 只是 turn 级聚合，不替代/不复制工具事件。
+各 phase 是描述性分解，不保证互斥；读取方不得用子阶段之和对账/替代 duration_ms。
+queue_wait_ms 是 turn wall 之外的前序阶段，不得加进 duration_ms，也不得从
+duration_ms 反推。
+```
+
+### 2. steps[] 只承载 timing（D3）
+
+```text
+steps[] 是 timing 内的 step 级 timing 列表，只含：
+  step_index      int，与 step_usages 下标 / step_ready.extra.step_index 同值；
+  generation_ms   int，本 step 模型生成耗时（未知则省略）；
+  tool_ms         int，本 step 工具执行耗时（未知则省略）。
+禁止复制：
+  step_id / assistant_event_id / turn_id / usage / tokens / cost / pricing /
+  model / role 等身份或 usage 字段；
+  step 身份/usage 的唯一来源继续是 step_usages（assistant 事件）与
+  step_ready（G1-G3 公共通知）；
+  不得另建第二套 step 记录/事件。
+steps[] 只对已有 timing 事实的 step 生成；缺失/空列表 = unknown，
+不得伪造占位 step，不得把 0 当未知。
+```
+
+### 3. queue_wait 单调时钟（D5 / T4）
+
+```text
+InputQueue._Item 增加 enqueued_mono = time.monotonic()（入队时刻）；
+保留 enqueued_at（wall，供展示/审计），不得用 enqueued_at 计算时长。
+claim（claim_head/process_next 等价消费点）后：
+  queue_wait_ms = int(round((time.monotonic() - enqueued_mono) * 1000))
+业务条目 user_text/command 都计算；confirm/cancel 控制消息不走业务队列，不计算。
+queue_wait 由产品计算，经 orch 公开 turn 参数传入；core/loop 不反向依赖 InputQueue。
+跨进程/恢复/会话切换/缺失 enqueued_mono => unknown；
+不得回退 wall 时钟、不得估计。
+```
+
+### 4. 自动压缩 actual attempt 生命周期（D1/D4）
+
+```text
+通道与权限：
+  sys_internal（role=internal，用户可见、模型不可见、durable，critical=True）；
+  kind=compaction；不得使用 system_notice；
+  不得等待 turn_boundary 队列（start/end 在产生点立即 append 并即时展示）；
+  不得进入模型消息字节。
+
+事件形状（start 与 end 同一 operation_id）：
+  kind           = "compaction"
+  operation_id   会话内唯一，start/end 严格配对
+  phase          = "start" | "end"
+  source         = "auto"（手动压缩后续单独定义 source，不复用 auto）
+  status         start="running"；end ∈ "succeeded"|"failed"|"cancelled"|"interrupted"
+  started_at     ISO8601 UTC（Z）；end 可含 finished_at
+  duration_ms    end 可选，int；实际测量，不估算
+  index/max_tokens/api_input   start 上下文（来自真实压缩尝试）
+  before_tokens/after_tokens   可选；只写真实已知值，未知省略
+  tail_count / summary_event_id
+                 end 可选；summary_event_id 只引用 durable sys_compaction，
+                 不复制摘要正文
+  stage          end 失败时 ∈ "summary"|"apply"|"persist"|"projection"
+  error_code     稳定错误码（如 summary_timeout/summary_error/apply_error/
+                 persist_error/projection_error）；不得只写自由文本
+  context_changed
+                 仅 end：true 当且仅当 durable sys_compaction 已写入
+                 （上下文窗口已改变）；摘要失败/写入失败=false；
+                 durable 已写但 evict/projection 失败=true
+  text           产品文案（用户可见）；不是事实来源
+
+start 只在实际尝试：
+  policy 完成 hard/force/经济性/结构性判定并真正进入摘要前才发 start；
+  未越 hard、soft 仅提示、防抖/卡住、below_economy、nothing_older、
+  nothing_foldable、no_turns 等结构跳过 => 无 start、无 end。
+check 脉冲：
+  loop 现有 StreamEvent(type="compaction", delta="start"|"end") 是压缩检查脉冲，
+  不是 actual start；不得显示为用户“压缩开始”，不得映射为 sys_internal
+  start/end，不得作为 durable 事实。
+actual attempt 才发 sys_internal start/end；展示层按 operation_id 去重，
+同一操作只播报一个用户可见生命周期。
+
+最终化归 Loop（D1）：
+  policy 负责实际摘要的 start 事实与 summary 结果（operation_id/start 元数据）；
+  Loop 在 maybe_compact 返回后执行 context.apply_compaction，
+  并在 sys_compaction durable + evict + projection **全部结束**后 finalize end；
+  succeeded 仅当 summary/apply/persist/projection 全部成功；
+  summary 成功但 apply/persist/projection 失败 => end failed + 真实 stage，
+  不得提前 success；
+  cancel/异常/中断进入 end cancelled/failed，不得悬挂；
+  observer/通知回调异常必须隔离，不得改变压缩本体 fail-closed 结果、不得吞掉 end。
+
+读取/恢复：
+  重放按 operation_id 配对；start 无 end => interrupted/unknown，不伪造成功；
+  重复 start/end 不重写 durable 事件，展示层去重；
+  缺少生命周期字段 => unknown，不推断成功；0 兼容：不迁移、不补写历史。
+```
+
+### 5. 禁止与接线
+
+```text
+禁止：
+  新增事件类型（复用 sys_turn_meta + sys_internal）；
+  第二队列/第二事件库/第二 timing 服务/第二通知总线；
+  core import product；产品直接写平台物理存储；
+  把 timing/生命周期写入模型消息；
+  check 脉冲冒充 actual start；失败显示为成功。
+接线（后续任务）：
+  T1 core step/approval timing -> T3 orch TurnTiming；
+  T2 compaction actual attempt observer + Loop finalize -> T5 sys_internal；
+  T4 InputQueue enqueued_mono -> T3 queue_wait；
+  T6 display/transcript/recovery 只读同一投影。
+契约测试：tests/test_timing_notification_contract.py（T0）。
+```
+
+## 会话写栅栏与后台操作 token 契约（追加：PLAN-000455 T0 / OUT-000744——2026-12-17）
+
+> 本节是追加契约章节，不删除、不改写上文任何既有契约；与「平台·core / llm /
+> orch / builtin」「会话存储端口与字段权威」「底座内部分层」章节并用。
+> 依据：PLAN-000455、REPORT-000794/000795/000796、PROP-000106、
+> REPORT-000803（D1-D3 已由用户认可）。
+> T0 只冻结字段/生命周期/错误/接线点，不改行为代码；T1/T2/T3 按本节实现；
+> 发现冲突时停止并回到本节。
+
+### 1. 所有权与不新增原语
+
+```text
+SessionWriteFence、session_generation、BackgroundOperationToken 是
+ContextManager（会话级 Context 所有权）的运行时生命周期属性，
+不是第四原语、不是新服务、不是新事件源、不是新状态库。
+
+- 归属：core.context.ContextManager；由 Context/EventLog 的既有写入边界承载。
+- 不持久化：generation/fence/token 不进入 EventLog、session.json、索引、
+  Telemetry、UI 或模型消息字节。
+- 不跨进程/跨恢复：resume/from_events/from_window 得到的新 Context 从
+  generation=0 开始；不推断、不迁移、不补写历史。
+- 不替代既有 SessionLease（跨进程 writable owner）：SessionLeaseLost/
+  writer_epoch 语义保持；本栅栏只约束进程内会话结构操作与后台派生写入的
+  生命周期，两者可同时生效。
+- 不把“所有后台任务串行化”：多个 BackgroundOperationToken 可并存；
+  只有结构操作 fence 是互斥的，且只作用于 token 生命周期，不阻塞主
+  user/assistant/tool/turn 内容写入。
+```
+
+### 2. session_generation 与 SessionWriteFence
+
+```text
+ContextManager.session_generation: int
+  - 新 Context（新建/resume/from_events/from_window）从 0 开始；
+  - 单调递增，只在 begin_session_mutation() 成功时 +1；
+  - 普通事件 append、内容写入、view_epoch/seq、lease writer_epoch 均不改变它；
+  - 不因 abort/异常回退；generation 永不复用（防 ABA）。
+
+ContextManager.begin_session_mutation(owner: str) -> SessionWriteFence
+  - owner 是稳定归属字符串（如 "session_branch.fork" /
+    "session_branch.revert" / "session_branch.undo"），core 不解释业务名单；
+  - 同一 Context 同时最多一个 active fence；已有 active fence =>
+    raise SessionMutationBusy（不排队、不等待、不自动重试）；
+  - 成功：generation += 1，登记 active fence，返回 SessionWriteFence；
+  - generation 推进与事件 append/token 校验共用同一序列化域
+    （TimelineWriter 锁），禁止“先检查再 append”的两段式；
+  - begin 不阻塞主内容写入；它只使旧 token 失效、阻止新 token 取得。
+
+SessionWriteFence（frozen dataclass）
+  fence_id      会话内唯一（运行时）
+  owner         发起结构操作的产品归属字符串
+  generation    begin 后的 generation
+  context_id    签发 Context 的实例身份（运行时）
+  release()     释放 active fence；同一 fence 幂等；释放不改变 generation。
+                释放外部/未知 fence => SessionMutationError（fail-visible）。
+
+同一会话中结构性 Context 替换（revert/undo 的 from_branch）：
+  新 Context 必须以旧 Context 的 generation（fence 已推进后的值）作为初始
+  generation，不得更低；旧 token 仍因 context_id 不同而无效。
+  fork 产生的新会话是新 Context，generation 从 0 开始。
+```
+
+### 3. BackgroundOperationToken
+
+```text
+ContextManager.acquire_background_token(owner: str) -> BackgroundOperationToken
+  - 仅用于生命周期可能超出当前前台回合的异步派生操作（auto-title 等）；
+    同步回合内 sidecall 不取得 token；
+  - active fence 存在 => raise SessionMutationBusy（不等待）；
+  - 不因取得 token 而阻塞其它 token 或主回合；
+  - 不持久化、不跨 Context/会话/进程复用。
+
+BackgroundOperationToken（frozen dataclass）
+  operation_id  会话内唯一（如 "bg-<hex>"）
+  owner         归属字符串（如 "model_calls.title"）
+  context_id    签发 Context 的实例身份
+  generation    取得时的 session_generation
+
+有效性：
+  ContextManager.validate_background_token(token) -> bool
+  valid iff token.context_id == 当前 Context 实例 identity
+       且 token.generation == 当前 session_generation。
+  fence begin 使 generation +1 => 所有已取得 token 立即且永久失效；
+  普通内容 append 不使 token 失效；
+  过期 token 不得“刷新/续期/重试”；如需继续，产品按自身策略重新取得
+  （title 按 D2 不重试）。
+```
+
+### 4. fenced background append 与错误
+
+```text
+以下入口增加 keyword-only background_token: BackgroundOperationToken | None = None：
+  ContextManager.append_control
+  ContextManager.append_request_intent
+  ContextManager.append_model_result
+（T1 实现；主循环/用户/assistant/tool 路径不传 token，语义不变。）
+
+background_token 存在时：
+  - 在 TimelineWriter 同一锁内校验 context_id/generation，再 append；
+  - token 无效/已过期/外部 Context =>
+    raise SessionWriteFenced（不写事件、不写 journal、不推进 seq）；
+  - token 有效 => 正常 append；事件按原 critical/durable 语义落盘；
+    core 在事件 payload 顶层写入 background_sidecall=true 与
+    background_owner=token.owner（调用方不得自行伪造标记）；
+  - token 本身与 generation 不写入事件（不成为第二权威）。
+background_token 不存在：当前前台写入语义不变，不自动推断 background。
+
+错误（core 定义并公开；不得复用 orch.SessionLeaseLost）：
+  SessionMutationError(RuntimeError)      栅栏协议错误基类
+  SessionMutationBusy(SessionMutationError)
+      begin 时已有 active fence / fence 期间取得 token；
+  SessionWriteFenced(SessionMutationError)
+      token 过期/外部 Context/不得写入；携带 operation_id/owner/reason/
+      expected_generation/current_generation。
+
+调用方策略：
+  - core 不静默丢弃：总是抛类型化错误，由产品决定丢弃/失败呈现；
+  - title：捕获 SessionWriteFenced/SessionMutationBusy，按 D2 丢弃；
+  - 其它后台操作：必须明确处理（丢弃/返回 fallback/可见告警），
+    不得吞掉后继续写第二路径；
+  - SessionLeaseLost 仍由 journal 抛出，与本错误独立；不得互相替代/吞并。
+```
+
+### 5. 事件标记
+
+```text
+background_sidecall: true
+background_owner: "<owner>"
+  - 仅由带有效 token 的 append 写入；顶层字段；
+  - sys_request（sidecall）：标记存在；主循环 sys_request 不标记；
+  - sys_model_result（sidecall）：标记存在；
+  - sys_internal kind=title：与现有 kind/title/text 并存，标记存在；
+  - 标记只做归属/诊断/投影，不作为 stale 放宽的唯一依据；
+    fork/revert 的 freshness 仍由 plan/generation/fence/seq 判定，
+    不得仅凭标记忽略事件；
+  - 仅字面 true + 非空 owner 表示 background；缺失/false/未知值按前台
+    事件处理，不迁移、不推断；
+  - 标记不得进入模型消息字节，不改变 title 用户可见/模型不可见语义。
+```
+
+### 6. D1：fence 覆盖与 plan reservation
+
+```text
+SessionBranchService 的以下操作取得同一个 session mutation fence：
+  fork：plan_fork / plan_fork_event / plan_fork_head -> commit_fork
+        短 fence：plan 前取得，commit 结束（成功/失败）释放；
+  revert：plan_revert / plan_revert_event / plan_revert_turn /
+          plan_revert_checkpoint -> commit_revert
+        reservation 从 plan 持有到 commit 或 abort；用户确认/API 分离期间
+        持续有效；
+  undo：undo_revert 全程持有；空栈 no-op（performed=False）不取得 fence。
+
+plan 规则：
+  BranchPlan 增加 fence_id / expected_generation（T3 接线）；
+  plan 返回前已在 fence 内推进 generation；
+  commit 必须校验 plan.fence_id 仍是当前 active fence 且
+  expected_generation == 当前 generation；否则
+  raise BranchPlanFenceLost(BranchPlanStale)（无 mutation、fail-visible）；
+  没有 reservation 的 plan（旧 plan/被 abort/外部 plan）一律不可 commit，
+  不做兼容推断；
+  abort_branch_plan(plan) 释放 reservation；同一 plan 重复 abort 幂等；
+  任何 plan 之后未 commit 的路径（预览取消/确认拒绝/异常/API 丢弃）
+  必须 abort；产品接线点见第 10 节。
+
+stale 语义不变：
+  - fence 不隐藏主内容变化；fork/revert 仍执行 _check_plan_fresh，
+    真实 user/assistant/tool/turn/compaction/branch/reset 变化仍
+    BranchPlanStale；
+  - fork 仍按 plan boundary clone（head 用 through_seq=expected_max_seq；
+    event 只用目标前缀），不复制 fence 后事件；
+  - 第二个结构操作遇 active fence => SessionMutationBusy，不排队；
+  - fence 释放后新 token 可取得；abort 不回退 generation（旧 token 仍失效）。
+```
+
+### 7. D2：title 被 fence 后丢弃
+
+```text
+maybe_schedule_title：
+  - should_attempt 通过后先置 title_attempted=True，再取得 token；
+  - 取得 token 失败（active fence/其它）=> 不启动后台线程，title 丢弃；
+  - title_attempted 保持 true，不自动重试、不清除、不另排队；
+  - 用户仍可 /name；手动名优先级不变。
+
+title 后台线程：
+  - sys_request/sys_model_result/sys_internal 均携带 token；
+  - 任一步 SessionWriteFenced =>
+    丢弃 title：不再 set_name、不再 append、不 queue、不重试；
+  - 主回合不受影响；title 仍用户可见、模型不可见；
+  - 不新增第二 title 队列/第二事件源/跨会话写入；
+  - 不隐式承诺“下一安全点重排”；若未来需要重排，另立设计。
+```
+
+### 8. D3：set_name 前 token 校验
+
+```text
+_generate_title_bg 在 session_mgr.set_name(...) 之前必须调用
+validate_background_token(token)；无效 =>
+  不 set_name、不 append sys_internal、不 queue title。
+
+说明：set_name 是会话存储副作用，不只是事件保护；仅保护 append
+不足以避免“事件被丢弃但名字已改”的半状态。
+
+边界（如实冻结）：
+  set_name（SessionStore）与 sys_internal append（EventLog）不是同一事务。
+  pre-check 通过后、append 前仍可能发生 fence；此时：
+    - 事件被 SessionWriteFenced 拒绝（不进入 EventLog）；
+    - 名字可能已写（best-effort 元数据）；
+    - 不重试、不回滚名称、不 queue；
+    - EventLog 单一真源与 fork 快照不被破坏。
+  若未来要求名称与事件严格原子，另立产品侧协议；本计划不引入跨存储事务。
+```
+
+### 9. 0 兼容 / legacy unknown
+
+```text
+- 当前只有当前 schema：generation/fence/token 不落盘，无旧字段、无 alias、
+  无双读、无 fallback、无默认值、无迁移器；
+- 缺 background 标记的事件 = 当前前台事件，不是“旧版本”；
+  缺失/false/未知标记不推断为 background；
+- 缺 fence_id/expected_generation 的 BranchPlan 不可 commit，
+  fail-visible 重新 plan，不做兼容；
+- resume/恢复/新进程：generation=0、无 token、无 fence；后台操作不复活；
+- 事件中的标记只做归属/诊断，重放/恢复不据此重建 token/fence/generation；
+- 旧会话/旧索引/旧 branch 输入不读取、不迁移、不告警。
+```
+
+### 10. 接线点（T1/T2/T3）
+
+```text
+T1 core Context：
+  core/context.py：TimelineWriter（序列化域）、ContextManager、
+    append_control / append_request_intent / append_model_result、
+    from_branch（generation 延续）；
+  core/__init__.py 与顶层 deeparche/__init__.py：导出新类型/错误；
+  tests/contracts_snapshot.json：签名变化由
+    scripts/gen_contracts_snapshot.py --update 同步；
+  CONTRACT 本节由 T0 完成。
+
+T2 product title/sidecall：
+  product/orch/model_calls/service.py：sys_request / sys_model_result；
+  product/orch/auto_title.py：maybe_schedule_title / title_attempted /
+    _generate_title_bg / set_name / sys_internal title；
+  product/orch/assembly.py：event_context；
+  sidecall 必须使用取得 token 时的同一 Context；跨 Context 写入按
+  foreign_context 拒绝，禁止 title 写入 fork 后的新会话。
+
+T3 product branch：
+  product/orch/session_branch.py：plan_fork / _check_plan_fresh /
+    commit_fork / _commit_fork_head / plan_revert / commit_revert /
+    undo_revert / _swap_context / _install_forked_context、
+    abort_branch_plan；
+  product/api/runtime.py：fork_session / revert_plan / _branch_plans /
+    revert_commit / revert_undo 的 abort 收口；
+  product/orch/actions/session.py：fork 的 plan→commit abort 收口；
+  product/orch/actions/revert.py：plan/commit/undo 的 abort 收口。
+```
+
+### 11. 禁止与验收
+
+```text
+禁止：
+  新增第四原语/第二事件库/第二状态库/Telemetry DB；
+  把 title 名称/业务策略/固定命令名单放入 core；
+  用 sleep/join/重试掩盖竞争作为修复；
+  把“所有后台任务串行化”或全局长锁写入实现；
+  用 background 标记单独放宽 BranchPlanStale；
+  把 generation/token 写入事件作为第二权威；
+  扩大到 UI/命令并发/压缩算法；
+  修改真实 96e 会话；push/发布。
+
+验收（T1/T2/T3 及 T5）：
+  - 旧 token 在任何 fence 之后都不能写入；
+  - title 在 fork/revert/undo plan→commit 任意时点完成都不导致 stale；
+  - 内容/结构 append 仍 BranchPlanStale；
+  - title 被 fence 后不写旧 timeline、不 set_name（pre-check 后）、不 queue；
+  - 主回合 sys_request 无 background 标记；
+  - fork 分支前缀不含 fence 后事件；
+  - 确定性竞态测试，不依赖 sleep/join；
+  - L1 计数随新增测试更新，不删/跳过/弱化断言。
+```
+
+契约测试：tests/test_write_fence_contract.py（T0）。
+
+---
+
+## 展示问答对预算契约（DEC-000143 / PLAN-000458 T0）
+
+> 状态：frozen（2026-12-17 冻结；T1/T2 实现，T3 公共契约/CLI/文档收口）
+> 取代：自 T1 起，上方「展示记录有界投影（OUT-000719）」的 16KiB 单字段
+>       截断契约由本节 supersede；旧规则只作历史记录，不再生效。
+> 适用：event.snapshot.state["transcript"] / event.history.records /
+>       session.show SessionHistoryPage.records（同一展示投影）。
+> 不适用：event.detail / event.since / EventLog/schema/seq /
+>         模型上下文 compaction；WebUI 属于项目外，不修改、不兼容、不测试。
+
+### 1. 完整展示单元（turn pair unit）
+
+```text
+一个完整展示单元 = 一条可见 user 输入（kind="turn", role="user"）
++ 其后到下一个 user 输入或 reset/revert/branch 可见性边界之前的全部可见记录。
+
+unit 内必须完整、可解析地包含：
+  assistant 文本/推理；全部 tool_call 参数；全部 tool_result；
+  control/notice/turn_meta/compaction 展示元数据；media 引用。
+禁止：
+  半截 JSON/base64/tool_call/tool_result；
+  拆开 assistant(tool_calls) 与对应 tool_result；
+  跨 reset/revert/branch 可见性边界合并。
+
+边界归属：
+  reset/revert/branch 控制记录结束前一个 unit；该控制记录是下一个 unit 的
+  首记录（若其后没有记录，则单独构成一个完整控制 unit）。
+  第一个 user 输入之前的 notice/control/turn_meta/compaction 归属第一个
+  user unit；若整个可见视图没有任何 user 输入，则全部可见记录组成一个
+  完整控制 unit，不丢弃。
+  不可见记录（visible=False / 被 reset/revert 移除）不进入任何 unit。
+```
+
+### 2. 页预算与选择
+
+```text
+DISPLAY_PAGE_MAX_BYTES = 8 * 1024 * 1024   # 8 MiB，单页响应预算
+
+预算单位 = unit 作为展示记录返回时的 JSON 序列化 UTF-8 字节数
+  （含 event_id/ts/kind/role/payload/visible 等封套字段；不是字符数）。
+T0 参考序列化（测试口径）：
+  json.dumps(records, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+  .encode("utf-8")
+T2 必须冻结确定的序列化函数并在实现/报告中登记；同一批记录的预算口径
+不得漂移。
+
+选择规则（tail / before）：
+  1. 从最新完整 unit 向旧选择；
+  2. 已选 >=1 且加入候选会超过预算 => 候选整对退出当前页，停止；
+  3. 预算内尽可能多选完整 unit；恰好等于预算允许；
+  4. 当前页 0 个 unit 且单个 unit 超预算 => 仍完整返回该 unit
+     （允许该页超预算）；
+  5. 选中 unit 按时间正序返回。
+
+选择规则（after）：
+  从 cursor 之后的第一个完整 unit 向新按时间正序选择；其余预算规则同上；
+  候选新 unit 留给下一次 after 的起点。
+
+至少一个的语义：
+  只在“当前页已选 0 个完整 unit”时强制返回至少 1 个完整 unit；
+  已选 >=1 后不再强制——不得为了再塞一个候选而裁切/拆 unit。
+```
+
+### 3. 候选超预算（冻结）
+
+```text
+当前页已选 >=1 个完整 unit，下一个候选 unit 加入会超过
+DISPLAY_PAGE_MAX_BYTES：
+  - 候选 unit 整对退出当前页；
+  - 不裁切候选；
+  - 不跳过候选去取更老/更新的 unit；
+  - 当前页停止，has_more=true；
+  - tail/before 页：before_cursor = 本页最旧选中 unit 的 start_seq；
+    下一次 before(before_cursor) 会进入候选 unit（候选更旧）；
+  - after 页：after_cursor = 本页最新选中 unit 的 end_seq；
+    下一次 after(after_cursor) 会进入候选 unit（候选更新）。
+候选只是“本页放不下”，不是被删除；历史序列不得出现 gap/重复。
+```
+
+### 4. cursor 与 has_more
+
+```text
+所有 cursor（snapshot.cursor / before_cursor / after_cursor）只落在完整
+unit 边界：页面第一条记录 = unit 起点，最后一条记录 = unit 终点；
+不得落在 unit 内部或 tool 批次中间。
+
+tail / before：
+  page.cursor = 本页最新选中 unit 的 end_seq；
+  before_cursor = 本页最旧选中 unit 的 start_seq（仍有更旧 unit 时；
+    否则 None）；
+  has_more = true 表示仍有更旧完整 unit（包括被预算拒绝的候选）；
+  下一次 before(before_cursor) 会进入候选 unit（候选更旧）。
+
+after：
+  after_cursor = 本页最新选中 unit 的 end_seq（仍有更新 unit 时；否则 None）；
+  下一次 after(after_cursor) 会进入候选 unit（候选更新）；
+  has_more 保持既有语义：仍有更旧历史（不是“有新候选”）。
+
+无可见 unit => records=[]、has_more=false、cursor=0、
+before_cursor/after_cursor=None（不伪造 unit）。
+```
+
+### 5. media_ref 与 event.detail
+
+```text
+展示记录不内联大 media_base64；media 部分返回 media_ref：
+  {event_id, part_index, kind="media", media_type, mime_type,
+   retrieval="event.detail"}
+media_url / 小 data URL 可按需保留；大 media_base64 不进入展示页。
+event.detail(event_id) 始终返回完整原始事件（含原始 media_base64/
+media_url/附件），不受 DISPLAY_PAGE_MAX_BYTES / DISPLAY_FIELD_MAX_BYTES
+影响。
+unit 内不得出现半截 base64/data URL；需要原始媒体时走 event.detail。
+```
+
+### 6. DISPLAY_FIELD_MAX_BYTES 安全阈值（不裁切）
+
+```text
+DISPLAY_FIELD_MAX_BYTES = 4 * 1024 * 1024   # 4 MiB，宽松安全/告警阈值
+  - 不再作为正常展示字段的裁剪策略；
+  - text / tool_result / tool_arguments / compaction.summary / media 引用
+    默认完整返回；
+  - 不得为满足页预算裁切任何字段；
+  - 单字段超过 4 MiB 时仍完整返回当前 unit；只有传输硬限制才允许把
+    整条记录/整个 unit 以 reference/stream 形式返回，且必须整条，
+    不得返回半截字段；
+  - 告警/诊断不得改变返回内容。
+旧 16KiB 截断契约自 T1 起 supersede；T3 已迁移公共 DTO/CLI/文档，
+不再读取或输出 truncated/truncated_fields 标记，也不保留字段裁切路径。
+0 兼容：旧字段/旧 WebUI 消费/旧 page 形状
+不读取、不迁移、不双读、不 fallback。
+```
+
+### 7. 既有参数边界
+
+```text
+event_page_size=100：内部扫描页事件条数，不是响应预算；
+MAX_PAGE_LIMIT=1000：内部事件页上限；
+一个完整 unit 可以跨多个事件页读取，必须读完整后再决定是否入页；
+display_event_page_cache_pages=3 保持；缓存按完整 unit/预算管理；
+不重扫全量（tail/before/after 仍走 page_before/page_after 端口）。
+event.since/stream 保持原始完整 payload，不受本契约影响。
+```
+
+### 8. 接线点（T1/T2/T3）
+
+```text
+T1 完整 unit（L3）：
+  product/orch/transcript_view.py：unit 分组/边界；移除语义字段截断；
+  product/api/display.py：snapshot_from_window / history_page_from_window；
+  product/orch/session_service.py：SessionHistoryView records；
+  media_ref 替换大 base64；event.detail 保持完整。
+
+T2 页预算（L3）：
+  product/orch/transcript_view.py：DISPLAY_PAGE_MAX_BYTES、完整 unit 选择、
+  cursor/has_more 候选停止语义（见 §3/§4）；TranscriptWindow
+  tail/before/after 共用；
+  product/api/display.py：Snapshot/HistoryPage 预算字段；
+  bounded_display_record 已删除；display_record 仅保留 4 MiB 安全阈值。
+
+T3 公共 API/下游（L3，已完成）：
+  Snapshot/HistoryPage/SessionHistoryView 文档与字段（完整 unit/8 MiB 页
+  预算/cursor 只落 unit 边界）；
+  CLI `/sessions show` 消费同一契约（无 truncated 标记；--limit 仅内部
+  扫描页大小）；WebUI 不在范围，只输出下游说明；
+  迁移旧 truncated 契约文档与测试；L1/L2/L3。
+```
+
+### 9. 契约验收（T0）
+
+```text
+tests/test_display_turn_pair_budget_contract.py：
+  完整 unit 分组（tool/control/notice/compaction/turn_meta 不拆）；
+  UTF-8 序列化字节预算；
+  至少 1 个；预算内最多；单 unit 超预算整对；
+  已选 >=1 候选超预算：整对退出、不裁切、不跳过；before 页
+    before_cursor=最旧选中 unit 的 start_seq、after 页
+    after_cursor=最新选中 unit 的 end_seq，下一次分页进入候选；
+  before/after 连续（无重复/无 gap）；
+  media_ref/event.detail；cursor 只落 unit 边界；
+  DISPLAY_PAGE_MAX_BYTES=8 * 1024 * 1024 /
+  DISPLAY_FIELD_MAX_BYTES=4 * 1024 * 1024 冻结文本。
+```

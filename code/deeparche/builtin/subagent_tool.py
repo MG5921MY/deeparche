@@ -747,7 +747,7 @@ def register_subagent_tool(registry: ToolRegistry, manager: Any, *,
     from deeparche.core.command_grammar import A, F, G
     registry.add_command(CommandDef(
         "/subagent-cancel",
-        "取消后台子代理任务（[--flush] 取回部分产出）",
+        "取消后台子代理任务：/subagent-cancel <task_id> [--flush]",
         _cmd_subagent_cancel,
         grammar=G(positionals=(A("subagent_tasks", name="task",
                                   required=True),),

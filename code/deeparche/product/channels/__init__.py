@@ -1,5 +1,10 @@
 """产品渠道扩展契约（Registry/Launcher/contract）。"""
 
+from deeparche.product.config_path import (
+    ConfigDirInfo,
+    channel_config_dir,
+    resolve_config_dir,
+)
 from .builtin import builtin_cli_channel
 from .contract import (
     ADDRESS_CHANNEL,
@@ -57,6 +62,9 @@ __all__ = [
     "ChannelCapabilities",
     "ChannelCapability",
     "ChannelContext",
+    "ConfigDirInfo",
+    "channel_config_dir",
+    "resolve_config_dir",
     "ChannelConverter",
     "ChannelDescriptor",
     "ChannelLaunchError",

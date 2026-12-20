@@ -251,10 +251,10 @@ def test_state_carries_tool_args_and_risk():
     work = _workdir()
     sdk, _ = _fake_sdk(noul=0.9)
     obj = _mk(work, sdk)
-    obj.decide(action="file_write", args="fs:/tmp/a", reason="未命中规则",
+    obj.decide(action="write", args="fs:/tmp/a", reason="未命中规则",
                risk="只读/低危")
     st = sdk.TypeSafeClient.last_state
-    assert st["tool"] == "file_write", st
+    assert st["tool"] == "write", st
     assert st["arguments"] == "fs:/tmp/a", st
     assert st["system_reason"] == "未命中规则", st
     assert st["risk"] == "只读/低危", st
@@ -458,7 +458,7 @@ def test_semantic_direction_invariant():
 
     work = _workdir()
     sdk_hi, _ = _fake_sdk(noul=0.99)
-    got_hi, _ = _mk(work, sdk_hi).decide(action="file_read", args="fs:README.md")
+    got_hi, _ = _mk(work, sdk_hi).decide(action="read", args="fs:README.md")
     sdk_lo, _ = _fake_sdk(noul=0.01)
     got_lo, _ = _mk(work, sdk_lo).decide(action="shell_execute", args="rm -rf /")
     assert got_hi == "allow", f"高 noul 应 → allow（实得 {got_hi}）"
@@ -475,14 +475,14 @@ def test_no_response_timeout_unified_key():
     work = _workdir()
 
     sdk, calls = _fake_sdk(noul=0.9)
-    _mk(work, sdk).decide(action="file_read", args="fs:README.md")
+    _mk(work, sdk).decide(action="read", args="fs:README.md")
     assert calls and calls[-1]["timeout"] == 180.0, calls[-1]
     assert calls[-1]["retry"].max_retries == 0, (
         f"应禁用 SDK 重试（否则超时会被重试掩盖）：{calls[-1]}")
 
     sdk2, calls2 = _fake_sdk(noul=0.9)
     _mk(work, sdk2, cfg_patch={"no_response_timeout_s": 42}).decide(
-        action="file_read", args="fs:README.md")
+        action="read", args="fs:README.md")
     assert calls2[-1]["timeout"] == 42.0, calls2[-1]
     print("✅ no_response_timeout_s：缺省 180 / 显式 42 均透传（retry=0）")
 

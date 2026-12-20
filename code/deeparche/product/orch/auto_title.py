@@ -47,7 +47,15 @@ import threading
 import warnings
 from typing import Any, Callable
 
+from deeparche.core.context import (
+    BackgroundOperationToken,
+    SessionMutationBusy,
+    SessionWriteFenced,
+)
+
 TITLE_SPEC = "title"
+#: 后台派生归属（PLAN-000455 T2）：token owner 与事件 background_owner 同源。
+TITLE_OWNER = "model_calls.title"
 TITLE_MAX_CHARS = 48        # 输出长度上限（超长 → 截断规范化；2026-10-19：24→48）
 TITLE_INPUT_MAX = 500       # 首条用户文本截断
 SUMMARY_MAX = 200           # 助手摘要截断
@@ -140,10 +148,19 @@ def session_name(*, session_mgr: Any, session_id: str, session: Any = None) -> s
                 raise TypeError(
                     "SessionStore 必须实现 load_window(session_id)")
             data = loader(sid) or {}
-            meta = data.get("meta") if isinstance(data, dict) else None
-            name = str(getattr(meta, "name", "") or "").strip()
-            if name:
-                return name
+            try:
+                meta = data.get("meta") if isinstance(data, dict) else None
+                name = str(getattr(meta, "name", "") or "").strip()
+                if name:
+                    return name
+            finally:
+                archive = (data.get("event_archive")
+                           if isinstance(data, dict) else None)
+                if archive is not None:
+                    try:
+                        archive.close()
+                    except Exception:      # noqa: BLE001 —— 读名失败不阻断
+                        pass
         except Exception:  # noqa: BLE001 —— 读存储失败退回内存值（仍保守）
             pass
     return str(getattr(session, "name", "") or "").strip()
@@ -180,8 +197,13 @@ def maybe_schedule_title(*, session: Any, session_mgr: Any, session_id: str,
                          context: Any = None) -> bool:
     """触发判定 + 标记 + **异步**生成（回合收尾后调用——**唯一触发实现**）。
 
+    PLAN-000455 T2（D2）：`title_attempted` 置位后、启动线程前**取得**
+    `BackgroundOperationToken`；取得失败（active session mutation fence）
+    或拿不到 token（无 Context）⇒ title best-effort 丢弃：不启动线程、
+    不重试，`title_attempted` 保持 true，用户仍可 `/name`。
+
     Returns:
-        是否已排入生成（False = 未触发——原因见 `should_attempt`）
+        是否已排入生成（False = 未触发/被 fence 丢弃——原因见 `should_attempt`）
     """
     try:
         ok, _reason = should_attempt(session=session, session_mgr=session_mgr,
@@ -201,10 +223,20 @@ def maybe_schedule_title(*, session: Any, session_mgr: Any, session_id: str,
         if not ok:
             return False
         session.checkpoint["title_attempted"] = True
+    # D2：标记先写，再取得后台 token。无 Context/active fence ⇒ 丢弃
+    # （不排队、不等待；token 失败不让主回合感知）。
+    acquire = getattr(context, "acquire_background_token", None)
+    if not callable(acquire):
+        return False
+    try:
+        token = acquire(TITLE_OWNER)
+    except SessionMutationBusy:
+        return False
     first_text, summary = _title_inputs(messages_log)
     _thread = threading.Thread(target=_generate_title_bg,
                                args=(model_calls, session_mgr, session_id,
                                      first_text, summary, context),
+                               kwargs={"background_token": token},
                                name="auto-title", daemon=True)
     _PENDING.append(_thread)
     _thread.start()
@@ -238,15 +270,23 @@ def make_after_turn(model_calls: Any) -> Callable[..., None]:
 
 def _generate_title_bg(model_calls: Any, session_mgr: Any, session_id: str,
                        first_text: str, summary: str,
-                       context: Any = None) -> None:
-    """后台生成（失败 → 不改名；可见告警由通道 C 落）。"""
+                       context: Any = None, *,
+                       background_token: BackgroundOperationToken) -> None:
+    """后台生成（失败 → 不改名；可见告警由通道 C 落）。
+
+    PLAN-000455 T2：`background_token` 贯穿 sidecall 的
+    sys_request/sys_model_result（model_calls）与 sys_internal title；
+    D3 在 `set_name` 前校验 token——token 失效 ⇒ 不 set_name、不 append、
+    不 queue（任一步 SessionWriteFenced ⇒ 按 D2 丢弃，不重试）。
+    """
     try:
         if model_calls is None:
             return
         if not model_calls.is_enabled(TITLE_SPEC):
             return
         value = model_calls.invoke(TITLE_SPEC, first_user_message=first_text,
-                                   assistant_summary=summary)
+                                   assistant_summary=summary,
+                                   background_token=background_token)
         title = normalize_title(value)
         if not title:
             return                                  # fallback 空 → 保持 id/旧名
@@ -255,6 +295,11 @@ def _generate_title_bg(model_calls: Any, session_mgr: Any, session_id: str,
             return
         # 手动优先（竞态兜底：生成期间用户 /name → 不覆盖）
         if session_name(session_mgr=session_mgr, session_id=sid):
+            return
+        # D3：set_name 也是后台副作用——写入名称前必须校验 token；
+        # stale ⇒ 不 set_name、不 append、不 queue（不重试）。
+        validate = getattr(context, "validate_background_token", None)
+        if not callable(validate) or not validate(background_token):
             return
         if session_mgr.set_name(sid, title):
             # 2026-10-17（用户裁定）：命名结果**给用户看、模型不可见** ⇒ 经
@@ -266,14 +311,24 @@ def _generate_title_bg(model_calls: Any, session_mgr: Any, session_id: str,
             # Phase B：生成点即落事件（唯一真源；critical=True 保证存活）。
             append = getattr(context, "append_control", None)
             if callable(append):
-                append("sys_internal",
-                       {"kind": "title", "text": f"会话已命名：{title}",
-                        "title": title}, critical=True)
+                try:
+                    append("sys_internal",
+                           {"kind": "title", "text": f"会话已命名：{title}",
+                            "title": title}, critical=True,
+                           background_token=background_token)
+                except (SessionWriteFenced, SessionMutationBusy):
+                    # pre-check 后仍被 fence：事件拒绝、名字可能已写
+                    # （契约冻结的 best-effort 边界）⇒ 不重试/不回滚/不 queue。
+                    return
             # 队列只作边界展示（persisted=True ⇒ 边界不再二次落事件）。
             from deeparche.product.orch.internal_events import queue
 
             queue("title", f"会话已命名：{title}", title=title,
                   persisted=True)
+    except (SessionWriteFenced, SessionMutationBusy):
+        # D2：sidecall 任一步被会话栅栏拒绝 ⇒ 丢弃 title（不重试、不 queue、
+        # 不写旧 timeline；主回合不受影响）。
+        return
     except Exception as exc:  # noqa: BLE001 —— 命名失败绝不影响会话
         warnings.warn(f"[model_calls.title] 命名失败（保持原 id/名）: "
                       f"{type(exc).__name__}: {exc}", RuntimeWarning, stacklevel=2)

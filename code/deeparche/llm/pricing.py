@@ -1089,6 +1089,7 @@ class CostTracker:
         # OUT-389：keepalive 的 capture-time structured entries（可选；
         # 旧缓存无此项 = 只保留旧展示账本，不伪造快照）。
         self.keepalive_entries: list[CostEntry] = []
+        self.ledger_diagnostics: list[dict] = []
 
     def add(self, usage: Usage | None, *,
             at: float | None = None,
@@ -1741,8 +1742,15 @@ class CostTracker:
         data = data if isinstance(data, dict) else {}
         # M6/B6：只有规范 int 2 才加载；2.0/True/"2"/2.1/None 均拒绝。
         if not is_current_cost_schema(data.get("schema")):
-            return cls(pricing=pricing if pricing is not None
-                       else ModelPricing.unpriced())
+            tracker = cls(pricing=pricing if pricing is not None
+                          else ModelPricing.unpriced())
+            if data:
+                tracker.ledger_diagnostics.append({
+                    "kind": "cost_ledger_schema_invalid",
+                    "message": "cost_data schema 非当前格式——未加载",
+                    "schema": data.get("schema"),
+                })
+            return tracker
         if pricing is None:
             p = data.get("pricing")
             p = p if isinstance(p, dict) else {}
@@ -1777,12 +1785,51 @@ class CostTracker:
         # 结构化恢复（schema=2）；展示行由 structured 派生，不读顶层
         # turn_costs（旧字段即使存在也忽略）。
         _structured = data.get("structured")
+        _structured_valid = isinstance(_structured, dict)
         _structured = _structured if isinstance(_structured, dict) else {}
         _st_turns = _structured.get("turn_costs")
+        _st_turns_valid = isinstance(_st_turns, list)
         _st_turns = _st_turns if isinstance(_st_turns, list) else []
         tracker.structured_turns = [
             t for t in (TurnCost.from_dict(x) for x in _st_turns
                         if isinstance(x, dict)) if t is not None]
+        raw_entry_count = sum(
+            len(x.get("entries") or [])
+            for x in _st_turns
+            if isinstance(x, dict) and isinstance(x.get("entries"), list))
+        parsed_entry_count = sum(len(t.entries)
+                                 for t in tracker.structured_turns)
+        if (not _structured_valid or not _st_turns_valid
+                or len(tracker.structured_turns) != len(_st_turns)
+                or parsed_entry_count != raw_entry_count):
+            tracker.ledger_diagnostics.append({
+                "kind": "cost_ledger_malformed",
+                "message": "cost_data structured 账本损坏或条目丢失",
+                "raw_turns": len(_st_turns),
+                "parsed_turns": len(tracker.structured_turns),
+                "raw_entries": raw_entry_count,
+                "parsed_entries": parsed_entry_count,
+            })
+        if len(tracker.per_turn) != len(tracker.structured_turns):
+            tracker.ledger_diagnostics.append({
+                "kind": "cost_ledger_inconsistent",
+                "message": "cost_data per_turn 与 structured.turn_costs 轮数不一致",
+                "per_turn": len(tracker.per_turn),
+                "structured_turns": len(tracker.structured_turns),
+            })
+        _agg = Usage()
+        for _u in tracker.per_turn:
+            _agg.add(_u)
+        _fields = ("input_tokens", "output_tokens", "reasoning_tokens",
+                   "cache_read_tokens", "cache_miss_tokens",
+                   "cache_write_tokens", "image_tokens", "audio_tokens",
+                   "video_tokens", "calls")
+        if (any(getattr(_agg, f) != getattr(tracker.total, f) for f in _fields)
+                or bool(_agg.estimated) != bool(tracker.total.estimated)):
+            tracker.ledger_diagnostics.append({
+                "kind": "cost_ledger_inconsistent",
+                "message": "cost_data total 与 per_turn 汇总不一致",
+            })
         tracker.turn_costs = _display_rows_from_structured(
             tracker.structured_turns)
         _ka = data.get("keepalive")
@@ -1790,10 +1837,19 @@ class CostTracker:
         tracker.keepalive_usage = Usage.from_dict(_ka.get("usage"))
         tracker.keepalive_cost = float(_ka.get("cost", 0.0) or 0.0)
         tracker.keepalive_pings = int(_ka.get("pings", 0) or 0)
+        _ka_entries_raw = _ka.get("entries")
         tracker.keepalive_entries = [
             e for e in (CostEntry.from_dict(x)
-                        for x in (_ka.get("entries") or [])
+                        for x in (_ka_entries_raw or [])
                         if isinstance(x, dict)) if e is not None]
+        if isinstance(_ka_entries_raw, list) and (
+                len(tracker.keepalive_entries) != len(_ka_entries_raw)):
+            tracker.ledger_diagnostics.append({
+                "kind": "cost_ledger_malformed",
+                "message": "cost_data keepalive entries 损坏或丢失",
+                "raw_entries": len(_ka_entries_raw),
+                "parsed_entries": len(tracker.keepalive_entries),
+            })
         # 2026-10-30：上下文快照与 totals 分离；旧数据无键不伪造。
         tracker.last_ctx_input = int(data.get("last_ctx_input", 0) or 0)
         _last_call = data.get("last_call_usage")
@@ -1826,3 +1882,4 @@ class CostTracker:
         self.last_ctx_input = other.last_ctx_input
         self.last_call_usage = other.last_call_usage
         self._inconsistent = other._inconsistent
+        self.ledger_diagnostics = list(other.ledger_diagnostics)

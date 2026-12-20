@@ -257,8 +257,11 @@ def _probe_quit_exits() -> dict[str, Any]:
         def close(self) -> None:
             self.close_calls += 1
 
-        def queue_pending(self) -> tuple:
-            return ()
+        def iter_queue_items(self):
+            return iter(())
+
+        def iter_approvals(self):
+            return iter(())
 
         def queue_remove(self, item_id: str) -> bool:
             return True
@@ -300,8 +303,11 @@ def _probe_force_exit_consumed() -> dict[str, Any]:
         def close(self) -> None:
             pass
 
-        def queue_pending(self) -> tuple:
-            return ()
+        def iter_queue_items(self):
+            return iter(())
+
+        def iter_approvals(self):
+            return iter(())
 
         def queue_remove(self, item_id: str) -> bool:
             return True
@@ -381,19 +387,19 @@ def _probe_continuation() -> dict[str, Any]:
         def __init__(self) -> None:
             self.removed: list[str] = []
 
-        def queue_pending(self) -> tuple:
-            return ({
-                "item_id": "in-cont", "text": "CAPTURE-NEXT",
-                "source": "continuation", "interval_s": 0.05,
-                "reason": "capture reason",
-            },)
+        def iter_queue_items(self):
+            return iter((SimpleNamespace(
+                item_id="in-cont", text="CAPTURE-NEXT",
+                source="continuation", interval_s=0.05,
+                reason="capture reason",
+            ),))
+
+        def iter_approvals(self):
+            return iter(())
 
         def queue_remove(self, item_id: str) -> bool:
             self.removed.append(item_id)
             return True
-
-        def approvals(self) -> tuple:
-            return ()
 
         def user_activity(self, *, reason: str = "") -> tuple:
             return ()

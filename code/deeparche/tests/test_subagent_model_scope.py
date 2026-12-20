@@ -57,7 +57,7 @@ def _mgr(subagent_cfg=None, active_spec=None, **policy_kw):
     """测试用管理器。`policy_kw` 覆盖 `SubAgentPolicy` 字段（S2：
     enabled/max_depth/depth 等创建闸字段同样可覆盖）。"""
     reg = ToolRegistry()
-    reg.add(name="file_read", description="读",
+    reg.add(name="read", description="读",
             parameters={"type": "object", "properties": {},
                         "required": []},
             fn=lambda: "x", read_only=True, risk_level="low")

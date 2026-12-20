@@ -27,11 +27,12 @@ from deeparche.product.orch.actions.base import (
 )
 from deeparche.product.orch.actions.helpers import (
     emit_session_ref_error,
+    emit_session_scan_diagnostics,
     fmt_session_time,
-    resolve_session_id,
 )
 from deeparche.product.orch.command_args import AUTH_SUBCOMMANDS, SESSION_VIEWS
 from deeparche.product.orch.session_service import (
+    SESSION_LIST_DEFAULT_LIMIT,
     SessionService,
     find_session_meta as _find_session_meta,
     session_kind as _session_kind,
@@ -39,8 +40,9 @@ from deeparche.product.orch.session_service import (
 )
 
 _SESSIONS_USAGE = (
-    "用法：/sessions list [main|subagent|all] [--limit N] [--tree|--flat] "
-    "[--ids] | resume <main|subagent|all> [<完整id>] [--detach|--promote] | "
+    "用法：/sessions list [main|subagent|all] [--limit N] [--cursor C] "
+    "[--tree|--flat] [--ids] | resume <main|subagent|all> [<完整id>] "
+    "[--detach|--promote] | "
     "show <完整id> [--limit N] | rename <完整id> <名称> | "
     "copy [<完整id>] --to <工作区> [--move] | delete <完整id> | "
     "fork [event <user_event_id>] | "
@@ -55,14 +57,16 @@ _RESUME_USAGE = (
 _SHOW_DEFAULT_LIMIT = 20
 
 
-def _limit_value(ctx: CommandContext, raw: str) -> int | None:
+def _limit_value(ctx: CommandContext, raw: str, *,
+                 positive: bool = False) -> int | None:
+    label = "正整数" if positive else "非负整数"
     try:
         value = int(str(raw or "").strip())
     except (TypeError, ValueError):
-        ctx.emit(f"  --limit 需要非负整数：{raw!r}", L_ERR)
+        ctx.emit(f"  --limit 需要{label}：{raw!r}", L_ERR)
         return None
-    if value < 0:
-        ctx.emit(f"  --limit 需要非负整数：{raw!r}", L_ERR)
+    if value < 0 or (positive and value == 0):
+        ctx.emit(f"  --limit 需要{label}：{raw!r}", L_ERR)
         return None
     return value
 
@@ -78,20 +82,39 @@ def cmd_save(ctx: CommandContext, arg: str) -> CommandResult:
 
 def _sessions_list(ctx: CommandContext, *, ids_only: bool = False,
                    view: str = "main", tree: bool = False,
-                   limit: int = 0) -> CommandResult:
+                   limit: int = SESSION_LIST_DEFAULT_LIMIT,
+                   cursor: str | None = None) -> CommandResult:
     from deeparche.product.orch.actions.helpers import fmt_message_count
-    page = SessionService(
-        ctx.session_mgr, work_dir=ctx.work_dir).list(
-            view=view, limit=limit, tree=tree, ids=ids_only)
+    try:
+        page = SessionService(
+            ctx.session_mgr, work_dir=ctx.work_dir).list(
+                view=view, limit=limit, cursor=cursor,
+                tree=tree, ids=ids_only)
+    except ValueError as exc:
+        ctx.emit(f"  {exc}", L_ERR)
+        return CommandResult.user_error("invalid_argument", "")
     sessions = page.sessions
     if ids_only:
         for s in sessions:
             ctx.emit(s.session_id, L_INFO)
+        emit_session_scan_diagnostics(
+            ctx, legacy_ids=page.legacy_ids, errors=page.errors)
+        if page.has_more:
+            ctx.emit(
+                f"  还有更多会话：下一页使用 --cursor {page.next_cursor}",
+                L_DIM)
         return CommandResult.ok_result()
     if not sessions:
-        ctx.emit("  没有保存的会话" if not page.total_known else
-                 f"  没有匹配的会话（视图 {view}）", L_DIM)
+        if cursor is not None:
+            ctx.emit("  没有更多会话（已到末页）", L_DIM)
+        else:
+            ctx.emit("  没有保存的会话" if not page.total_known else
+                     f"  没有匹配的会话（视图 {view}）", L_DIM)
+        emit_session_scan_diagnostics(
+            ctx, legacy_ids=page.legacy_ids, errors=page.errors)
         return CommandResult.ok_result()
+    emit_session_scan_diagnostics(
+        ctx, legacy_ids=page.legacy_ids, errors=page.errors)
     for s in sessions:
         name_part = f" ({s.name})" if s.name else ""
         t = fmt_session_time(s.last_active)
@@ -110,6 +133,9 @@ def _sessions_list(ctx: CommandContext, *, ids_only: bool = False,
                       f" | from: seq {int(getattr(s, 'forked_at_seq', 0) or 0)}")
         ctx.emit(f"  {prefix}{s.session_id}{name_part} | {s.role}{extra} | "
                  f"{fmt_message_count(s)} msgs | {t}", L_DIM)
+    if page.has_more:
+        ctx.emit(
+            f"  还有更多会话：下一页使用 --cursor {page.next_cursor}", L_DIM)
     return CommandResult.ok_result()
 
 
@@ -176,7 +202,8 @@ def _sessions_list_cmd(ctx: CommandContext, rest: list[str]) -> CommandResult:
     ids_only = False
     tree = False
     flat = False
-    limit = 0
+    limit = SESSION_LIST_DEFAULT_LIMIT
+    cursor: str | None = None
     positionals: list[str] = []
     i = 0
     while i < len(rest):
@@ -194,10 +221,16 @@ def _sessions_list_cmd(ctx: CommandContext, rest: list[str]) -> CommandResult:
             if i + 1 >= len(rest):
                 ctx.emit("  --limit 缺少取值", L_ERR)
                 return CommandResult.user_error("missing_value", "")
-            value = _limit_value(ctx, rest[i + 1])
+            value = _limit_value(ctx, rest[i + 1], positive=True)
             if value is None:
                 return CommandResult.user_error("invalid_choice", "")
             limit = value
+            i += 2
+        elif tok == "--cursor":
+            if i + 1 >= len(rest):
+                ctx.emit("  --cursor 缺少取值", L_ERR)
+                return CommandResult.user_error("missing_value", "")
+            cursor = rest[i + 1]
             i += 2
         elif tok.startswith("-"):
             ctx.emit(f"  未知选项：{tok}", L_ERR)
@@ -217,7 +250,7 @@ def _sessions_list_cmd(ctx: CommandContext, rest: list[str]) -> CommandResult:
         ctx.emit("  --tree 与 --flat 互斥", L_ERR)
         return CommandResult.user_error("unexpected_argument", "")
     return _sessions_list(ctx, ids_only=ids_only, view=view,
-                          tree=tree, limit=limit)
+                          tree=tree, limit=limit, cursor=cursor)
 
 
 def _sessions_resume_parse(ctx: CommandContext,
@@ -291,16 +324,22 @@ def _sessions_resume(ctx: CommandContext, rest: list[str]) -> CommandResult:
     if parsed is None:
         return CommandResult.user_error("missing_value", "")
     view, ref, detach, promote = parsed
-    sessions = ctx.session_mgr.list_sessions()
+    service = SessionService(
+        ctx.session_mgr, work_dir=getattr(ctx, "work_dir", ""))
+    scan = service.scan()
+    sessions = list(scan.sessions)
     sid = ""
     if ref:
-        sid, error = resolve_session_id(
-            ctx, sessions, ref, action="恢复会话", allow_missing=True)
-        if error:
-            return CommandResult.user_error(error, "")
+        resolution = service.resolve(ref, allow_missing=True)
+        if resolution.error:
+            emit_session_ref_error(ctx, resolution, action="恢复会话")
+            return CommandResult.user_error(resolution.error, "")
+        sid = resolution.session_id
         if not _validate_view_target(ctx, view, sid, sessions):
             return CommandResult.user_error("invalid_choice", "")
     else:
+        emit_session_scan_diagnostics(
+            ctx, legacy_ids=scan.legacy_ids, errors=scan.errors)
         candidates = [s for s in sessions if _view_match(view, s)]
         if not candidates:
             ctx.emit("  没有保存的会话" if not sessions else
@@ -415,6 +454,11 @@ def _sessions_resume(ctx: CommandContext, rest: list[str]) -> CommandResult:
 
 
 def _sessions_show(ctx: CommandContext, rest: list[str]) -> CommandResult:
+    """`/sessions show <完整id> [--limit N]`——只读尾页（完整问答对预算）。
+
+    `--limit` 只控制内部事件扫描页大小（1..MAX_PAGE_LIMIT），不是响应
+    unit 数；响应按 `DISPLAY_PAGE_MAX_BYTES`（8 MiB）完整 unit 预算选择。
+    """
     positionals: list[str] = []
     limit = _SHOW_DEFAULT_LIMIT
     i = 0
@@ -424,7 +468,7 @@ def _sessions_show(ctx: CommandContext, rest: list[str]) -> CommandResult:
             if i + 1 >= len(rest):
                 ctx.emit("  --limit 缺少取值", L_ERR)
                 return CommandResult.user_error("missing_value", "")
-            value = _limit_value(ctx, rest[i + 1])
+            value = _limit_value(ctx, rest[i + 1], positive=True)
             if value is None:
                 return CommandResult.user_error("invalid_choice", "")
             limit = value
@@ -438,15 +482,27 @@ def _sessions_show(ctx: CommandContext, rest: list[str]) -> CommandResult:
     if len(positionals) != 1:
         ctx.emit("用法：/sessions show <完整id> [--limit N]", L_ERR)
         return CommandResult.user_error("missing_value", "")
-    view = SessionService(
-        ctx.session_mgr, work_dir=ctx.work_dir).show(
-            positionals[0], limit=limit)
+    try:
+        view = SessionService(
+            ctx.session_mgr, work_dir=ctx.work_dir).show(
+                positionals[0], limit=limit)
+    except ValueError as exc:
+        ctx.emit(f"  {exc}", L_ERR)
+        return CommandResult.user_error("invalid_argument", "")
     if view.resolution.error:
         emit_session_ref_error(ctx, view.resolution, action="查看会话")
         return CommandResult.user_error(view.resolution.error, "")
     if view.error == "unavailable":
-        ctx.emit("  会话存储不支持 load_window（只读查看）", L_ERR)
+        ctx.emit("  会话存储不支持轻量只读查询（只读查看）", L_ERR)
         return CommandResult.user_error("unavailable", "")
+    if view.error == "migration_required":
+        detail = str(getattr(view, "detail", "") or "")
+        if detail:
+            ctx.emit(f"  {detail}", L_ERR)
+        else:
+            emit_session_ref_error(
+                ctx, view.resolution, action="查看会话")
+        return CommandResult.user_error("migration_required", "")
     if view.error == "corrupt_session":
         ctx.emit(f"  会话 {view.session_id} 不可读：{view.detail}", L_ERR)
         return CommandResult.user_error("corrupt_session", "")
@@ -480,22 +536,36 @@ def _sessions_show(ctx: CommandContext, rest: list[str]) -> CommandResult:
                  f" | root {getattr(meta, 'fork_root_session_id', '') or '-'}"
                  f" | from {_fork_from or '-'}"
                  f" @ seq {int(getattr(meta, 'forked_at_seq', 0) or 0)}", L_DIM)
-    messages = view.messages
-    if not messages:
+    from deeparche.orch.transcript import turn_from_payload
+
+    dialogue: list[tuple[dict, Any]] = []
+    for rec in view.records:
+        if not rec.get("visible"):
+            continue
+        if rec.get("role") == "control" or rec.get("kind") == "notice":
+            continue
+        turn = turn_from_payload(rec.get("payload") or {})
+        if turn is not None:
+            dialogue.append((rec, turn))
+    if not dialogue:
         # A1 空态：会话可能只有命令/通知等控制记录——不能静默显示为空。
         ctx.emit("  （无对话 turn——该会话只有命令/通知等记录）", L_DIM)
         return CommandResult.ok_result()
-    page = view.page
-    for m in page:
-        content = str(m.get("content") or "")
-        if m.get("role") == "assistant" and m.get("tool_calls"):
+    for rec, turn in dialogue:
+        role = str(rec.get("role") or turn.role)
+        content = str(turn.text or "")
+        if role == "assistant" and turn.has_tool_calls:
             content = "tool_calls: " + ", ".join(
-                tc.get("function", {}).get("name", "?")
-                for tc in m["tool_calls"])
-        ctx.emit(f"[{m.get('role')}] {content[:300]}", L_DIM)
-    if limit and len(messages) > limit:
-        ctx.emit(f"…（只读显示最近 {limit} 条；共 {len(messages)} 条——"
-                 "不改会话）", L_DIM)
+                part.tool_name or "?"
+                for part in turn.parts if part.type == "tool_call")
+        line = f"[{role}] {content[:300]}"
+        ctx.emit(line, L_DIM)
+    if view.has_more:
+        from deeparche.product.orch.transcript_view import (
+            DISPLAY_PAGE_MAX_BYTES)
+        budget_mib = DISPLAY_PAGE_MAX_BYTES // (1024 * 1024)
+        ctx.emit(f"…（只读显示最近一页（{budget_mib} MiB 完整问答对页预算）；"
+                 f"共 {count_text} 条——不改会话）", L_DIM)
     return CommandResult.ok_result()
 
 
@@ -586,7 +656,7 @@ def _sessions_delete(ctx: CommandContext, rest: str) -> CommandResult:
 
     语义（精确）：
     - **产物全清**：平台自有格式（manifest/段/WAL）由存储自管；已登记的会话旁路
-      产物（工具状态 `<sid>.state/` 等）经**名册**清理——两者合起来才是"删干净"
+      产物（工具状态 `<sid>/.state/` 等）经**名册**清理——两者合起来才是"删干净"
       （此前 `delete` 只删 manifest + 段：WAL 与 `.state/` 成孤儿）。
     - **拒绝删除当前会话**：它仍在内存里，下一轮 finalize 会把它重新落盘 ⇒
       "删了又回来"是假删除。请先 `/new` 或 `/sessions fork` 切换（可见提示，不静默跳过）。
@@ -823,6 +893,12 @@ def cmd_compact(ctx: CommandContext, arg: str) -> CommandResult:
             return CommandResult.ok_result()
         _lc = getattr(ctx.components.compaction, "last_compaction", None) or {}
         ctx.context.apply_compaction(_lc)
+        # PLAN-000466：apply 成功后旧 usage 不再是新窗口的压缩种子；
+        # 失败路径不 reset（apply 抛错时不会走到这里）。
+        _reset_compaction = getattr(
+            ctx.components.compaction, "reset_after_compaction", None)
+        if callable(_reset_compaction):
+            _reset_compaction()
         # 摘要标记落盘（2026-09-14 修复：与自动压缩路径同源——此前
         # 手动压缩只 append CompactionEvent；messages_log 仅展示 marker（R5）
         # 丢失"摘要+回滚段"语义）
@@ -1216,7 +1292,11 @@ def cmd_sessions_fork(ctx: CommandContext, rest: list[str]) -> CommandResult:
         plan = (service.plan_fork_event(service.session_ref, event_id)
                 if event_id else
                 service.plan_fork_head(service.session_ref))
-        result = service.commit_fork(plan)
+        try:
+            result = service.commit_fork(plan)
+        finally:
+            # PLAN-000455 T3：commit 释放 fence；abort 幂等兜底异常窗口。
+            service.abort_branch_plan(plan)
     except BranchTargetError as exc:
         ctx.emit(f"  无法分叉：{exc}", L_ERR)
         return CommandResult.user_error(exc.code, str(exc))

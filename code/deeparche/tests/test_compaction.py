@@ -123,7 +123,7 @@ def test_tail_skip_oversized_turn_and_media_fold():
     触发由真实 api_input 驱动（非估算）。
     """
     media_turn = Turn(role="tool", parts=[
-        Part(type="tool_result", tool_call_id="c1", tool_name="file_read",
+        Part(type="tool_result", tool_call_id="c1", tool_name="fake_read",
              tool_result="=== x.png ===\n媒体已读取"),
         Part(type="media", media_base64="A" * (5 * 1024 * 1024),
              mime_type="image/png", media_path="x.png")])
@@ -188,7 +188,7 @@ def test_single_track_trigger():
 
     def media_turn(size_mb: int = 2) -> Turn:
         return Turn(role="tool", parts=[
-            Part(type="tool_result", tool_call_id="c1", tool_name="file_read",
+            Part(type="tool_result", tool_call_id="c1", tool_name="fake_read",
                  tool_result="媒体已读取"),
             Part(type="media", media_base64="A" * (size_mb * 1024 * 1024),
                  mime_type="image/png", media_path="x.png")])
@@ -991,8 +991,8 @@ def test_tail_zero_inflight_and_event_replay():
         if with_tool:
             ctx.add_assistant(Turn(role="assistant", parts=[
                 Part(type="tool_call", tool_call_id="c1",
-                     tool_name="file_read", tool_arguments={})]))
-            ctx.add_tool_result("c1", "file_read", "文件内容")
+                     tool_name="fake_read", tool_arguments={})]))
+            ctx.add_tool_result("c1", "fake_read", "文件内容")
         return ctx
 
     def compact(ctx):
@@ -1361,12 +1361,12 @@ def test_tail_rounds_ignore_compaction_marker():
     # 证明压缩标记之后的第二次压缩仍然可达。
     def call(i: int) -> Turn:
         return Turn(role="assistant", parts=[Part(
-            type="tool_call", tool_call_id=f"c{i}", tool_name="file_read",
+            type="tool_call", tool_call_id=f"c{i}", tool_name="fake_read",
             tool_arguments={})])
 
     def result(i: int) -> Turn:
         return Turn(role="tool", parts=[Part(
-            type="tool_result", tool_call_id=f"c{i}", tool_name="file_read",
+            type="tool_result", tool_call_id=f"c{i}", tool_name="fake_read",
             tool_result="填" * 2000)])
 
     def note(i: int) -> Turn:
@@ -1391,12 +1391,12 @@ def test_tail_break_keeps_region_for_heavy_turns():
     """单 user 短会话 nothing_older；多回合重轮 region 仍可压缩。"""
     def call(i: int) -> Turn:
         return Turn(role="assistant", parts=[Part(
-            type="tool_call", tool_call_id=f"c{i}", tool_name="file_read",
+            type="tool_call", tool_call_id=f"c{i}", tool_name="fake_read",
             tool_arguments={})])
 
     def heavy(i: int, n: int = 10000) -> Turn:
         return Turn(role="tool", parts=[Part(
-            type="tool_result", tool_call_id=f"c{i}", tool_name="file_read",
+            type="tool_result", tool_call_id=f"c{i}", tool_name="fake_read",
             tool_result="填" * n)])
 
     def note(i: int) -> Turn:
@@ -1476,14 +1476,14 @@ def test_fold_input_tool_calls_all_results_and_no_tail():
         Turn(role="assistant", parts=[
             Part(type="reasoning", text="REASON-MUST-NOT-ENTER",
                  thinking_signature="SIG-SECRET"),
-            Part(type="tool_call", tool_call_id="c1", tool_name="file_read",
+            Part(type="tool_call", tool_call_id="c1", tool_name="fake_read",
                  tool_arguments={"path": "src/a.py"}),
             Part(type="tool_call", tool_call_id="c2", tool_name="shell",
                  tool_arguments={"command": "pytest -q"}),
         ]),
         Turn(role="tool", parts=[
-            Part(type="tool_result", tool_call_id="c1", tool_name="file_read",
-                 tool_result="RESULT-ONE file_read 事实"),
+            Part(type="tool_result", tool_call_id="c1", tool_name="fake_read",
+                 tool_result="RESULT-ONE fake_read 事实"),
             Part(type="tool_result", tool_call_id="c2", tool_name="shell",
                  tool_result="RESULT-TWO shell 事实"),
         ]),
@@ -1500,7 +1500,7 @@ def test_fold_input_tool_calls_all_results_and_no_tail():
     assert result is not None, why
     blob = json.dumps(rec.messages, ensure_ascii=False)
     # tool_calls 真正进入输入（name + 参数 + id）
-    assert "file_read" in blob and "src/a.py" in blob and "c1" in blob, blob
+    assert "fake_read" in blob and "src/a.py" in blob and "c1" in blob, blob
     assert "shell" in blob and "pytest -q" in blob and "c2" in blob, blob
     # 一个 tool 轮里的多个 tool_result 全部保留（不是只取第一个）
     assert "RESULT-ONE" in blob and "RESULT-TWO" in blob, blob
@@ -1970,10 +1970,10 @@ def test_summary_only_cleanup_removes_reasoning_in_memory():
              mime_type="image/png", media_path="x.png")])
     ctx.add_assistant(Turn(role="assistant", parts=[
         Part(type="reasoning", text="REASON-2", thinking_signature="SIG-2"),
-        Part(type="tool_call", tool_call_id="c1", tool_name="file_read",
+        Part(type="tool_call", tool_call_id="c1", tool_name="fake_read",
              tool_arguments={"path": "x.py"}),
     ]))
-    ctx.add_tool_result("c1", "file_read", "TOOL-FACT: 42")
+    ctx.add_tool_result("c1", "fake_read", "TOOL-FACT: 42")
     ctx.add_user("历史问题 3")
     ctx.add_assistant(Turn(role="assistant", parts=[
         Part(type="reasoning", text="REASON-TAIL", thinking_signature="SIG-3"),
@@ -1999,7 +1999,7 @@ def test_summary_only_cleanup_removes_reasoning_in_memory():
 
     # F：工具事实/最终文本仍存在。
     assert "TOOL-FACT: 42" in blob, blob
-    assert "file_read" in blob and "c1" in blob, blob
+    assert "fake_read" in blob and "c1" in blob, blob
     assert "最终答案 1" in blob, blob
 
     # E：媒体不编码；只出现一次路径标记，不产生 cleanup media 占位。
@@ -2091,6 +2091,343 @@ def test_cleanup_overlay_survives_compaction_pin():
     print("✅ cleanup overlay × compaction pinned（请求投影占位/原文保留）")
 
 
+def _add_usage_round(ctx, index: int, tokens: int, *,
+                     with_steps: bool = True) -> None:
+    """写入真实 user/assistant 回合（assistant 携带真实 usage）。"""
+    ctx.add_user(f"u{index}")
+    usage = Usage(input_tokens=tokens)
+    ctx.add_assistant(
+        Turn(role="assistant",
+             parts=[Part(type="text", text=f"a{index}")]),
+        usage=usage,
+        step_usages=[usage] if with_steps else None,
+    )
+
+
+def _usage_ctx(rounds: int, tokens: int, *, with_steps: bool = True):
+    from deeparche.core.context import ContextManager
+
+    ctx = ContextManager("SYS")
+    for i in range(rounds):
+        _add_usage_round(ctx, i, tokens, with_steps=with_steps)
+    return ctx
+
+
+def _compaction_policy(*, summarizer=None, usage_provider=None):
+    kwargs = {"usage_provider": usage_provider}
+    if summarizer is not None:
+        kwargs["summarizer"] = summarizer
+    return _policy(max_tokens=100000, tail_turns=2, tail_tokens=0,
+                   pinned_user_policy="none", **kwargs)
+
+
+def _compact_and_apply(ctx, policy) -> None:
+    result, why = policy.compact_now(ctx.turns)
+    assert result is not None, why
+    ctx.apply_compaction(policy.last_compaction)
+    policy.reset_after_compaction()
+
+
+def test_cmd_compact_resets_usage_seed():
+    """R2：手工 /compact 成功后旧 usage 不再是下一次自动压缩的种子。
+
+    回归的是 R1 前的真实缺陷：命令层 apply_compaction 后没有 reset
+    policy，旧 api_input 继续驱动下一轮 maybe_compact（无新真实 usage
+    也会再次压缩）。
+    """
+    from types import SimpleNamespace
+
+    from deeparche.core.context import KIND_COMPACTION
+    from deeparche.product.orch.actions.session import cmd_compact
+
+    class _Journal:
+        def __init__(self):
+            self.events = []
+
+        def sync_existing(self, events):
+            self.events = list(events)
+
+        def append(self, ev, critical=None):
+            self.events.append(ev.to_dict())
+
+        def append_many(self, events, critical=None):
+            self.events.extend(ev.to_dict() for ev in events)
+
+        def flush(self):
+            pass
+
+    ctx = _usage_ctx(8, 90000)
+    ctx.attach_event_journal(_Journal())
+    policy = _compaction_policy(usage_provider=ctx.latest_request_usage)
+    policy.api_input = 90000
+    policy.input_source = "live"
+
+    saved = {}
+
+    class _Mgr:
+        def save_index(self, sid, **kw):
+            saved["sid"] = sid
+            saved["kw"] = kw
+
+    emitted = []
+    shell = SimpleNamespace(
+        context=ctx,
+        components=SimpleNamespace(compaction=policy),
+        messages_log=[{"role": "user", "content": "u"},
+                      {"role": "assistant", "content": "a"}],
+        session_mgr=_Mgr(),
+        current_session_id="sess-r2",
+        session=SimpleNamespace(system_message="SYS", checkpoint={}),
+        cost_tracker=None,
+        emit=lambda text, level=None: emitted.append(text),
+    )
+    cmd_compact(shell, "")
+
+    assert saved, "手工 /compact 必须落盘（既有 B5 语义）"
+    assert any("压缩完成" in t for t in emitted), emitted
+    assert policy.api_input is None, \
+        f"手工压缩后旧 api_input 必须失效: {policy.api_input}"
+    assert policy.input_source == "none", policy.input_source
+    floor = ctx.usage_floor_seq
+    assert floor > 0, floor
+    assert ctx.latest_request_usage() is None, \
+        "压缩前 tail assistant usage 不得越过 usage boundary"
+    before = len([e for e in ctx.events if e.kind == KIND_COMPACTION])
+    assert before == 1, before
+    assert policy.maybe_compact(ctx.turns) is None, \
+        "无新真实 usage 时下一次 maybe_compact 必须 None"
+    after = len([e for e in ctx.events if e.kind == KIND_COMPACTION])
+    assert after == before, "不得仅凭旧 usage 再次压缩"
+    print("✅ 手工 /compact：floor 建立 + reset；无新 usage 不重复压缩")
+
+
+def test_manual_compaction_usage_thresholds():
+    """R2：手工压缩后，只有边界之后的新真实 usage 才按 hard 阈值决策。"""
+    from deeparche.core.context import KIND_COMPACTION
+
+    ctx = _usage_ctx(8, 90000)
+    policy = _compaction_policy(usage_provider=ctx.latest_request_usage)
+    policy.api_input = 90000
+    policy.input_source = "live"
+    _compact_and_apply(ctx, policy)
+
+    floor = ctx.usage_floor_seq
+    assert floor > 0, floor
+    seq_by_id = {e.event_id: e.seq for e in ctx.events}
+    tail_assistants = [t for t in ctx.turns
+                       if t.role == "assistant" and t.event_id]
+    assert tail_assistants, "压缩后活动视图应保留 tail assistant"
+    assert all(seq_by_id[t.event_id] <= floor for t in tail_assistants), \
+        "tail assistant 事件必须位于 usage boundary 之前"
+    assert ctx.latest_request_usage() is None
+    assert policy.maybe_compact(ctx.turns) is None
+
+    compactions = len([e for e in ctx.events if e.kind == KIND_COMPACTION])
+    assert compactions == 1, compactions
+
+    _add_usage_round(ctx, 100, 10000)
+    low = ctx.latest_request_usage()
+    assert low is not None and low.input_tokens == 10000, low
+    policy.api_input = 10000
+    policy.input_source = "live"
+    assert policy.maybe_compact(ctx.turns) is None, "低于 hard 不得压缩"
+    assert len([e for e in ctx.events if e.kind == KIND_COMPACTION]) \
+        == compactions, "低于 hard 不得写压缩事件"
+
+    _add_usage_round(ctx, 101, 95000)
+    high = ctx.latest_request_usage()
+    assert high is not None and high.input_tokens == 95000, high
+    policy.api_input = 95000
+    policy.input_source = "live"
+    result = policy.maybe_compact(ctx.turns)
+    assert result is not None, "高于 hard 必须允许压缩"
+    assert policy.last_compaction.get("api_input") == 95000, \
+        policy.last_compaction
+    print("✅ 手工压缩后：无新 usage 不压；10K 不压；95K 允许")
+
+
+def test_auto_compaction_usage_boundary_no_regression():
+    """R2：自动压缩 apply 成功后 reset；新真实 usage 仍按 hard 阈值决策。"""
+    from deeparche.core.context import KIND_COMPACTION
+    from deeparche.core.loop import AgentLoop
+    from deeparche.core.tools import ToolRegistry
+
+    class _NoUsageLLM:
+        def stream(self, messages, tools=None, capabilities=None, **kwargs):
+            yield StreamEvent(type="text", delta="答")
+            yield StreamEvent(type="done", content="答")
+
+    ctx = _usage_ctx(8, 90000)
+    policy = _compaction_policy(usage_provider=ctx.latest_request_usage)
+    policy.api_input = 90000
+    policy.input_source = "live"
+    loop = AgentLoop(llm=_NoUsageLLM(), context=ctx,
+                     tools=ToolRegistry(), compaction=policy)
+    list(loop.run_stream("next"))
+
+    compactions = [e for e in ctx.events if e.kind == KIND_COMPACTION]
+    assert len(compactions) == 1, \
+        f"自动压缩应恰好 apply 一次: {[e.kind for e in ctx.events]}"
+    assert policy.last_compaction, "自动压缩应记录 typed last_compaction"
+    assert policy.api_input is None, policy.api_input
+    assert policy.input_source == "none", policy.input_source
+    floor = ctx.usage_floor_seq
+    assert floor == compactions[0].seq, (floor, compactions[0].seq)
+    assert ctx.latest_request_usage() is None
+    assert policy.maybe_compact(ctx.turns) is None, \
+        "自动压缩后无新 usage 不得再次压缩"
+    assert len([e for e in ctx.events if e.kind == KIND_COMPACTION]) == 1
+
+    _add_usage_round(ctx, 100, 10000)
+    low = ctx.latest_request_usage()
+    assert low is not None and low.input_tokens == 10000, low
+    policy.api_input = 10000
+    policy.input_source = "live"
+    assert policy.maybe_compact(ctx.turns) is None, "低于 hard 不得压缩"
+    assert len([e for e in ctx.events if e.kind == KIND_COMPACTION]) == 1
+
+    _add_usage_round(ctx, 101, 95000)
+    high = ctx.latest_request_usage()
+    assert high is not None and high.input_tokens == 95000, high
+    policy.api_input = 95000
+    policy.input_source = "live"
+    assert policy.maybe_compact(ctx.turns) is not None, \
+        "自动压缩后新 usage 高于 hard 仍必须允许压缩"
+    print("✅ 自动压缩：reset + floor；无新/低 usage 不压；高于 hard 允许")
+
+
+def test_usage_floor_resume_window_branch_reset():
+    """R2：from_events/from_window/from_branch 重建 floor；reset 后归零。"""
+    from deeparche.core.context import KIND_COMPACTION, ContextManager
+
+    ctx = _usage_ctx(8, 90000)
+    policy = _compaction_policy()
+    policy.api_input = 90000
+    policy.input_source = "live"
+    _compact_and_apply(ctx, policy)
+    floor = ctx.usage_floor_seq
+    assert floor > 0, floor
+    events = [e.to_dict() for e in ctx.events]
+    ledger = ctx.export_usage()
+    payload = next(
+        e["payload"] for e in reversed(events)
+        if e["kind"] == KIND_COMPACTION)
+
+    resumed = ContextManager.from_events("SYS", events, ledger)
+    assert resumed.usage_floor_seq == floor, resumed.usage_floor_seq
+    assert resumed.latest_request_usage() is None
+    resumed_policy = _compaction_policy(
+        usage_provider=resumed.latest_request_usage)
+    assert resumed_policy.maybe_compact(resumed.turns) is None, \
+        "resume 不得把压缩前 tail usage 当新窗口种子"
+
+    windowed = ContextManager.from_window("SYS", events, payload, ledger)
+    assert windowed.usage_floor_seq == floor, windowed.usage_floor_seq
+    assert windowed.latest_request_usage() is None
+
+    branch = ContextManager.from_branch(
+        "SYS", events, next_seq=max(e["seq"] for e in events) + 1,
+        usage_ledger=ledger)
+    assert branch.usage_floor_seq == floor, branch.usage_floor_seq
+    assert branch.latest_request_usage() is None
+
+    cleared = ContextManager.from_events("SYS", events, ledger)
+    cleared.clear()
+    assert cleared.usage_floor_seq == 0, cleared.usage_floor_seq
+    assert cleared.latest_request_usage() is None
+
+    reset = ContextManager.from_events("SYS", events, ledger)
+    reset.reset_with_turns([])
+    assert reset.usage_floor_seq == 0, reset.usage_floor_seq
+    assert reset.latest_request_usage() is None
+    _add_usage_round(reset, 200, 12345)
+    usage = reset.latest_request_usage()
+    assert usage is not None and usage.input_tokens == 12345, usage
+    print("✅ from_events/from_window/from_branch floor 重建；reset 归零")
+
+
+def test_ledger_last_and_no_step_usage_boundary():
+    """R2：无 step_usages 事件不得用 None 覆盖 ledger last；边界不误触发。"""
+    from deeparche.core.context import ContextManager
+
+    ctx = ContextManager("SYS")
+    _add_usage_round(ctx, 0, 300, with_steps=False)
+    events = [e.to_dict() for e in ctx.events]
+    ledger = ctx.export_usage()
+    restored = ContextManager.from_events("SYS", events, ledger)
+    usage = restored.latest_request_usage()
+    assert usage is not None and usage.input_tokens == 300, usage
+    assert restored.latest_usage().input_tokens == 300
+
+    no_last = {k: {**v, "last": None} for k, v in ledger.items()}
+    restored2 = ContextManager.from_events("SYS", events, no_last)
+    assert restored2.latest_request_usage() is None, \
+        "无 step_usages 且无 last 时不得回退 total"
+    assert restored2.latest_usage().input_tokens == 300
+
+    ctx2 = _usage_ctx(8, 90000, with_steps=False)
+    policy = _compaction_policy()
+    policy.api_input = 90000
+    policy.input_source = "live"
+    _compact_and_apply(ctx2, policy)
+    floor = ctx2.usage_floor_seq
+    replay = ContextManager.from_events(
+        "SYS", [e.to_dict() for e in ctx2.events], ctx2.export_usage())
+    assert replay.usage_floor_seq == floor, replay.usage_floor_seq
+    assert replay.latest_request_usage() is None, \
+        "无 step_usages 的 tail usage 同样不得越过 boundary"
+    replay_policy = _compaction_policy(
+        usage_provider=replay.latest_request_usage)
+    assert replay_policy.maybe_compact(replay.turns) is None, \
+        "无 step_usages 边界不得误触发压缩"
+    print("✅ ledger last 不被 None 覆盖；无 step_usages 边界不误触发")
+
+
+def test_previous_summary_usage_boundary_replay():
+    """R2：两次压缩后旧事件保留、视图/回放只有新摘要，旧 usage 不越边界。"""
+    from deeparche.core.context import KIND_COMPACTION, ContextManager
+
+    class _Fixed(Summarizer):
+        def __init__(self, text):
+            self._text = text
+
+        def summarize(self, messages, instructions="", **kwargs):
+            return self._text
+
+    ctx = _usage_ctx(4, 90000)
+    p1 = _compaction_policy(summarizer=_Fixed("S1"))
+    p1.api_input = 90000
+    p1.input_source = "live"
+    _compact_and_apply(ctx, p1)
+
+    for i in range(4, 8):
+        _add_usage_round(ctx, i, 90000)
+    p2 = _compaction_policy(summarizer=_Fixed("S2"))
+    p2.api_input = 90000
+    p2.input_source = "live"
+    _compact_and_apply(ctx, p2)
+
+    events = [e for e in ctx.events if e.kind == KIND_COMPACTION]
+    assert len(events) == 2, [e.kind for e in ctx.events]
+    markers = [t.text for t in ctx.turns if t.kind == COMPACTION_KIND]
+    assert markers == ["S2"], markers
+    floor = ctx.usage_floor_seq
+    assert floor == events[-1].seq, (floor, events[-1].seq)
+    assert ctx.latest_request_usage() is None, \
+        "第一次/第二次压缩前 tail usage 都不得越过当前 boundary"
+
+    replay = ContextManager.from_events(
+        "SYS", [e.to_dict() for e in ctx.events], ctx.export_usage())
+    assert [t.text for t in replay.turns
+            if t.kind == COMPACTION_KIND] == ["S2"]
+    assert replay.usage_floor_seq == floor, replay.usage_floor_seq
+    assert replay.latest_request_usage() is None
+    replay_policy = _compaction_policy(
+        usage_provider=replay.latest_request_usage)
+    assert replay_policy.maybe_compact(replay.turns) is None
+    print("✅ previous summary/旧事件保留；活动/回放只有新摘要；usage 边界不回归")
+
+
 if __name__ == "__main__":
     tests = [
         test_compact_basic,
@@ -2137,6 +2474,12 @@ if __name__ == "__main__":
         test_event_context_wired_to_llm_summarizer,
         test_latest_request_usage_uses_last_not_total,
         test_latest_request_usage_legacy_ledger,
+        test_cmd_compact_resets_usage_seed,
+        test_manual_compaction_usage_thresholds,
+        test_auto_compaction_usage_boundary_no_regression,
+        test_usage_floor_resume_window_branch_reset,
+        test_ledger_last_and_no_step_usage_boundary,
+        test_previous_summary_usage_boundary_replay,
         test_compaction_event_observability,
         test_compaction_window_schema_and_missing_refs,
         test_summary_prompt_is_outside_main_context,

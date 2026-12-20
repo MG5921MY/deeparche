@@ -57,6 +57,30 @@ core → llm → orch / builtin → product
 - **缓存友好上下文**：system 会话装配一次，工具面与请求投影分离，尽量保持前缀稳定。
 - **审批与安全**：审批端口、权限规则闭包、沙箱、审计；审批缺失时 fail-closed。
 - **会话与恢复**：会话持久化、恢复、检查点与逐轮回滚。
+- **只读会话视图**：`HarnessService.session.read(SessionRef)` 返回
+  `SessionReadHandle`（`read_only`）——同进程已打开 runtime 复用 observer
+  attachment（`live=True`），否则跨进程 durable（`live=False`，WAL 只读已提交
+  视图，不构造 runtime/工具/lease、不写盘）；runtime-only 读返回
+  `read_only_live_unavailable`，mutation 统一 `read_only`；子代理 parent/child
+  按 id 只读且不影响 writer/lease。能力矩阵/跨进程限制/示例见
+  `code/deeparche/CONTRACT.md` 与 `code/deeparche/README.md`。
+- **工具状态只读访问**：`HarnessService.state.list/read/watch(SessionReadHandle |
+  SessionRef)` 只读工具持久化的会话 `.state/`（`StateRecord`/
+  `StateNamespacePage`/`StateWatch`）——`list`/`watch` 只给元数据、`read` 返回
+  完整 data；无 write/delete，不写 EventLog/模型上下文、不自动推送 UI。
+  `watch` 由进程级共享 `StateWatchHub` 提供：每进程一个轮询线程（不是每订阅
+  一个），订阅 key 是会话 `.state/` 目录（`work_dir` 不是 key），同进程多个
+  service 共享、同 `work_dir` 多进程各自 Hub、只经文件系统感知变化；每订阅
+  独立 baseline；默认 `poll_interval_s=0.5`，保护线
+  `max_subscriptions=8192` / `max_sessions=1024`，
+  `[state_watch]` 只读用户级 `~/.deeparche/deeparche.toml`（本地级同名节不
+  生效）。`read` 是最新值而非 revision 快照；watch 合并中间写、无
+  replay/cursor；`next()` 同步阻塞，单 Hub 线程每 tick 逐会话串行 scan。
+  live handle 的 list/read/watch 复用 observer/attachment/generation 校验
+  （closed/伪造/失效 fail-visible）；watch 绑定 handle/ref 生命周期，
+  handle close/generation 变化/session 删除移动即对该订阅可见失败并停止
+  （不自动 rebind，兄弟订阅继续）。SSE/多标签/异步适配由 WebUI 负责，
+  上游不提供渠道协议。与 `session.state`（会话运行态/索引投影）区分。
 - **展示与渠道边界**：API 拥有业务语义；Channel 只负责发现与启动；Display 负责具体 UI / transport。
 - **产品门面**：CLI 与 `Agent` 门面复用同一装配链与回合编排。
 

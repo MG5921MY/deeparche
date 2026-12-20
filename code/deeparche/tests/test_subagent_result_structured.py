@@ -4,7 +4,7 @@
 覆盖（子代理优化任务书 T1 验收）：
 - ① 兼容性（字节铁律）：三新参缺省 ⇒ 与旧实现逐字节相同（含 session/label 组合）
 - ② 新格式：summary / artifacts / next_suggestions 块顺序与受控枚举
-- ③ extract_artifacts：机械提取（file_write/file_edit 路径去重 + finding 标记）
+- ③ extract_artifacts：机械提取（write/edit 路径去重 + finding 标记）
 
 不改既有测试（G2）；本文件为新增判据。
 """
@@ -91,17 +91,19 @@ def test_empty_blocks_not_injected():
 
 
 def test_extract_artifacts_file_dedup():
-    """③ file_write/file_edit 路径提取 + 去重 + 非文件工具忽略。"""
+    """③ write/edit 路径提取 + 去重 + 非文件工具忽略。"""
     log = [
         {"role": "assistant", "content": None, "tool_calls": [
-            {"function": {"name": "file_write",
+            {"function": {"name": "write",
                           "arguments": '{"path": "a.py"}'}},
-            {"function": {"name": "file_edit",
+            {"function": {"name": "edit",
                           "arguments": '{"path": "b.py"}'}},
-            {"function": {"name": "file_write",
+            {"function": {"name": "write",
                           "arguments": '{"path": "a.py"}'}},   # 重复 → 去重
             {"function": {"name": "shell_execute",
                           "arguments": '{"command": "ls"}'}},   # 非文件工具
+            {"function": {"name": "file_write",
+                          "arguments": '{"path": "legacy.py"}'}},  # 旧名不兼容
         ]},
     ]
     arts = extract_artifacts(log)
@@ -124,7 +126,7 @@ def test_extract_artifacts_robust():
     assert extract_artifacts([]) == []
     assert extract_artifacts([{"role": "user", "content": "hi"}]) == []
     assert extract_artifacts([{"role": "assistant", "tool_calls": [
-        {"function": {"name": "file_write", "arguments": "not-json"}}]}]) == []
+        {"function": {"name": "write", "arguments": "not-json"}}]}]) == []
     assert extract_artifacts([{"role": "assistant", "tool_calls": [None]}]) == []
     print("✅ extract_artifacts：空/畸形输入健壮（不抛）")
 

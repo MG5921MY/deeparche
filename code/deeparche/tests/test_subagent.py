@@ -116,7 +116,7 @@ def _package_scope_builder(*, work_dir: str = ""):
 
 def make_parent(fn_calls=None, llm_factory=None, max_concurrent=2, max_total=10,
                 max_turns_max=0, scope_builder=None, **policy_kw) -> tuple:
-    """构建父级组件：registry（file_read + shell_execute + subagent 工具）+ loop。
+    """构建父级组件：registry（read + shell_execute + subagent 工具）+ loop。
 
     llm_factory: 可选——子代理 LLM 工厂（模型覆盖场景；None = 继承父 llm）
     max_concurrent / max_total: 父侧调用配额（0 = 不限制）
@@ -130,7 +130,7 @@ def make_parent(fn_calls=None, llm_factory=None, max_concurrent=2, max_total=10,
     calls: list[str] = []
 
     registry.add(
-        name="file_read",
+        name="read",
         description="读取文件",
         parameters={"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
         fn=lambda path: f"内容: {path}",
@@ -169,7 +169,7 @@ def make_parent(fn_calls=None, llm_factory=None, max_concurrent=2, max_total=10,
     configs = {
         "research": SubAgentConfig(
             name="research", description="检索类",
-            tool_policy=PolicySpec(only_tools=("file_read",))),
+            tool_policy=PolicySpec(only_tools=("read",))),
         "all": SubAgentConfig(name="all", description="全工具"),
     }
     manager = SubAgentManager(
@@ -237,24 +237,24 @@ def test_child_tools_filter():
     误当能力底。
     """
     loop, registry, context, manager, _ = make_parent()
-    static_pool = registry.clone(allow={"file_read", "shell_execute"})
+    static_pool = registry.clone(allow={"read", "shell_execute"})
     _set_deps(manager, parent_registry=static_pool,
               definition_pool=static_pool)
-    cfg = manager.resolve("research")  # allowlist=["file_read"]
+    cfg = manager.resolve("research")  # allowlist=["read"]
     sub_tools = manager._build_child_tools(cfg)
 
     names = sorted(sub_tools.names)
-    assert names == ["file_read"], f"期望仅 file_read，实际 {names}"
-    # 父注册表未被修改（subagent 族工具仍在，file_read/shell_execute 原样）
+    assert names == ["read"], f"期望仅 read，实际 {names}"
+    # 父注册表未被修改（subagent 族工具仍在，read/shell_execute 原样）
     parent_names = sorted(registry.names)
-    for expected in ("file_read", "shell_execute", "subagent",
+    for expected in ("read", "shell_execute", "subagent",
                      "subagent_wait", "subagent_status", "subagent_cancel"):
         assert expected in parent_names, f"缺 {expected}: {parent_names}"
 
     # 无 allowlist：定义源里的静态工具全部保留（管理族不是静态定义）
     cfg2 = manager.resolve("all")
     names2 = sorted(manager._build_child_tools(cfg2).names)
-    assert names2 == ["file_read", "shell_execute"], f"实际 {names2}"
+    assert names2 == ["read", "shell_execute"], f"实际 {names2}"
     print("✅ 子工具集过滤（allowlist + 父零触碰；管理族不再 hard_exclude）")
 
 
@@ -967,7 +967,7 @@ def test_execution_mode_tool_effect():
     # 覆盖 research 为 sync 约束
     manager._policy.configs["research"] = SubAgentConfig(
         name="research", description="检索",
-        tool_policy=_PS(only_tools=("file_read",)),
+        tool_policy=_PS(only_tools=("read",)),
         execution_mode="sync")
     # 工具 fn 直接调用（模型传 background=true——应被 sync 约束忽略 → 同步执行）
     from deeparche.builtin.subagent_tool import register_subagent_tool
@@ -980,7 +980,7 @@ def test_execution_mode_tool_effect():
     # async 类型：传 background=false 仍后台（占位）
     manager._policy.configs["research"] = SubAgentConfig(
         name="research", description="检索",
-        tool_policy=_PS(only_tools=("file_read",)),
+        tool_policy=_PS(only_tools=("read",)),
         execution_mode="async")
     result2 = reg.get("subagent").fn(task="研究", subagent_type="research", background=False)
     assert "<background_task" in result2, result2
@@ -1815,7 +1815,7 @@ def test_instance_hooks_chain():
         from deeparche.product.orch.hooks_loader import load_hooks
         parent_hooks = load_hooks(["parent_hook.py:ParentHook"], work)
         registry = ToolRegistry()
-        registry.add(name="file_read", description="读",
+        registry.add(name="read", description="读",
                      parameters={"type": "object", "properties": {}},
                      fn=lambda: "x", read_only=True)
         parent_ctx = ContextManager(system_message="父系统")
@@ -1994,7 +1994,7 @@ def test_nested_persistent_session_no_collision():
         sm = FileSessionStore(sessions_dir=Path(work) / "sessions")
         main_sid = "157875cc-main"
         registry = ToolRegistry()
-        registry.add(name="file_read", description="读",
+        registry.add(name="read", description="读",
                      parameters={"type": "object", "properties": {}},
                      fn=lambda: "x", read_only=True)
         loop = AgentLoop(llm=None, context=ContextManager("父"), tools=registry)

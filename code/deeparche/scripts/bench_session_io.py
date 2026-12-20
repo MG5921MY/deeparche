@@ -50,7 +50,7 @@ def _mk_messages(n: int) -> list[dict]:
                      "reasoning": "思考 " * 40})
         if len(msgs) >= n:
             break
-        msgs.append({"role": "tool", "ts": ts, "name": "file_read",
+        msgs.append({"role": "tool", "ts": ts, "name": "read",
                      "content": f"第 {i} 轮工具输出：" + "x" * TOOL_OUT_BYTES})
     return msgs[:n]
 

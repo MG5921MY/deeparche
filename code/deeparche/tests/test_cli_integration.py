@@ -45,7 +45,7 @@ class FakeLLM:
         if self._turn == 1:
             yield StreamEvent(type="reasoning", delta="先读文件")
             yield StreamEvent(type="tool_call", tool_call={
-                "id": "c1", "name": "file_read",
+                "id": "c1", "name": "read",
                 "arguments": {"path": "a.py"}})
             yield StreamEvent(type="done", content=None)
         else:
@@ -169,7 +169,7 @@ def test_turn_three_way_consistency():
     assert turns[0].role == "user" and turns[0].parts[0].text == "读取 a.py"
     assert turns[1].role == "assistant"
     tc = next(p for p in turns[1].parts if p.type == "tool_call")
-    assert tc.tool_name == "file_read" and tc.tool_arguments["path"] == "a.py"
+    assert tc.tool_name == "read" and tc.tool_arguments["path"] == "a.py"
     assert turns[2].role == "tool" and turns[2].parts[0].tool_result
 
     # 事件真源：store.load 的派生 messages 与 messages_log 一致（归一 ts/id）
@@ -350,14 +350,14 @@ def test_display_mode_wiring():
         r = DisplayRenderer(verbose=False, history=None, display_mode=mode)
         buf = io.StringIO()
         with redirect_stdout(buf):
-            r.tool_result("file_read", "l1\nl2\nl3\nl4\nl5", duration_ms=123)
+            r.tool_result("read", "l1\nl2\nl3\nl4\nl5", duration_ms=123)
         return buf.getvalue()
 
     out_compact = preview_output("compact")
     out_normal = preview_output("normal")
     out_verbose = preview_output("verbose")
     # OUT-000233 T3：结果行携带工具名（append-only 关联；不重排事件）
-    assert "file_read | ok" in out_compact, out_compact
+    assert "read | ok" in out_compact, out_compact
     assert "| 5 lines" in out_compact, out_compact
     # PLAN-000401：统一 execution duration（毫秒）由 AgentLoop 提供
     assert "123ms" in out_compact, out_compact
@@ -1591,8 +1591,8 @@ def test_status_indicator():
     si.start("等待模型响应…")
     assert si._active is True and si._text == "等待模型响应…"
     assert si._thread is not None and si._thread.is_alive()
-    si.update("执行工具 file_write…")
-    assert si._text == "执行工具 file_write…"
+    si.update("执行工具 write…")
+    assert si._text == "执行工具 write…"
     si.stop()
     assert si._active is False and si._thread is None
     # stop 恢复原标题（独立通道——主输出流零干扰）
@@ -2711,8 +2711,8 @@ def test_cli_exec_delayed_materialization():
         assert r.returncode == 0, (r.returncode, out[-500:])
         dirs = _sessions(work_cmd)
         assert len(dirs) == 1, (dirs, out[-300:])
-        assert (dirs[0] / "session.json").is_file()
-        assert (dirs[0] / "events.jsonl").is_file()
+        assert (dirs[0] / "session.meta.json").is_file()
+        assert (dirs[0] / "session.db").is_file()
 
         # 启动后第一条命令是生命周期命令（/new）→ 不落盘。
         r2 = _run_in(work_new, "--exec", "/new")
@@ -2731,7 +2731,8 @@ def test_resume_repl_ref_sync():
     from unittest import mock
 
     from deeparche.product.harness import HarnessService
-    from deeparche.orch.session import FileSessionStore
+    from deeparche.product.orch.paths import sessions_dir
+    from deeparche.product.orch.session_store import make_session_store
     from deeparche.product.cli.control import CliControl
 
     work = tempfile.mkdtemp(prefix="resume_ref_harness_")
@@ -2740,7 +2741,7 @@ def test_resume_repl_ref_sync():
                  'base_url = "https://example.invalid/v1"\n'
                  'api_key = "k"\ndefault_model = "m"\n',
                  encoding="utf-8")
-    store = FileSessionStore(Path(work) / ".deeparche" / "sessions")
+    store = make_session_store(sessions_dir(work))
     write_event_session(store, "s-old", "saved-system", [
         {"role": "user", "content": "历史问题"},
         {"role": "assistant", "content": "历史回答"},
@@ -2849,11 +2850,11 @@ def test_exit_saved_session_hint_only_when_durable():
             self._fail = fail
             self.close_calls = 0
 
-        def sessions(self, *, view: str = "all"):
+        def iter_sessions(self, *, view: str = "all"):
             assert view == "all"
             if self._fail:
                 raise RuntimeError("catalog unavailable")
-            return self._rows
+            return iter(self._rows)
 
         def close(self) -> None:
             self.close_calls += 1

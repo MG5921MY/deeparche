@@ -8,7 +8,7 @@
 与相邻模块边界：
 - 本模块不涉及任何协议 wire 格式（协议块构造在 llm/media.py）
 - 本模块不读取配置、不触碰 SDK——core 层零依赖约束
-- builtin 工具层（file_read 媒体检测）与 llm 协议层（media_block）共用本模块
+- builtin 工具层（read 媒体检测）与 llm 协议层（media_block）共用本模块
 
 分层依据：MIME/扩展名是"文件格式知识"而非"协议知识"——放在 core 层
 保证 core 不依赖 llm、builtin 不依赖 llm（check_dependencies 层规则）。

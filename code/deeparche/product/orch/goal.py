@@ -14,7 +14,7 @@
 - **不做唤醒**：唤醒由用户/命令面驱动（`/goal resume`）。本模块只负责"能不能继续"
   （硬闸门判定）——**零自动成本风险**。
 
-数据模型（落点 `<sessions_dir>/<session_id>.state/goal.json`——由 `product/orch/
+数据模型（落点 `<sessions_dir>/<session_id>/.state/goal.json`——由 `product/orch/
 session_store.py` 的旁路产物名册按目录整体携带；本模块只给 key `goal.json`）
 ------------------------------------------------------------------------------------
     {
@@ -289,7 +289,7 @@ class GoalStore:
 
     **状态经 `core.state.StateStore` 读写**（2026-10-12 会话化）：
     - 注入的 `state` = 会话级策略（`product/tools/_state.py` 的 `ToolStateStore`，
-      落点 `<sessions_dir>/<sid>.state/goal.json`）——由装配期注入、运行期取（延迟绑定）；
+      落点 `<sessions_dir>/<sid>/.state/goal.json`）——由装配期注入、运行期取（延迟绑定）；
     - **未注入 ⇒ 内存**（`InMemoryStateStore`）＝底座**默认不落盘**的语义；
     - 旧工作区级落点 `<work_dir>/.deeparche/goal.json` **已废弃**（用户裁定：不做旧版本兼容，
       直接切到最新设计）。

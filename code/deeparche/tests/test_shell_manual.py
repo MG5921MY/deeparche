@@ -71,7 +71,7 @@ def test_shell_execute_description_guidance():
     registry = ToolRegistry()
     register_shell_tool(registry, ".")
     desc = registry._tools["shell_execute"].description
-    assert "file_read" in desc and "repo_map" in desc, "应引导专用工具优先"
+    assert "read" in desc and "repo_map" in desc, "应引导专用工具优先"
     assert "rg" in desc, "应推荐 rg"
     assert "shell_manual" in desc, "应提示按需读手册"
 

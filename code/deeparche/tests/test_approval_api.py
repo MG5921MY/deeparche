@@ -413,9 +413,11 @@ def test_product_api_approval_bridge_agent_and_remember():
         return req
 
     req_a = _publish(requester="agent:a")
-    assert [r["request_id"] for r in rt.approvals(att.attachment_id)] == [
+    assert [r["request_id"]
+            for r in rt.approvals(att.attachment_id)["items"]] == [
         req_a.request_id]
-    assert rt.approvals(att.attachment_id)[0]["presenter"] == "bus"
+    assert rt.approvals(
+        att.attachment_id)["items"][0]["presenter"] == "bus"
 
     denied = rt.decide_approval(
         att.attachment_id, req_a.request_id, "allow", agent_id="a")
@@ -466,7 +468,7 @@ def test_product_api_approval_bridge_agent_and_remember():
                                      ticket_timeout.request_id,
                                      ticket_cancel.request_id))]
     assert len(audit_lines) == 4, audit_lines
-    assert rt.approvals(att.attachment_id) == []
+    assert rt.approvals(att.attachment_id)["items"] == []
     print("✅ API approval：同源拒绝 / 跨 agent / 命令 remember / attachment")
 
 

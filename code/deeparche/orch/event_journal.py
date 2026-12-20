@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import bisect
+from collections import deque
 import json
 import os
 import queue
@@ -20,7 +21,7 @@ import threading
 import time
 import warnings
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping
+from typing import Any, Iterable, Iterator, Mapping, Protocol, runtime_checkable
 
 from deeparche.core.atomic import replace_with_retry
 from deeparche.core.event_window import (
@@ -78,6 +79,58 @@ def _event_shape_ok(rec: Any) -> bool:
             and bool(rec.get("event_id"))
             and isinstance(rec.get("seq"), int)
             and bool(rec.get("kind")))
+
+
+def _is_user_turn_target_record(rec: Mapping[str, Any]) -> bool:
+    """user turn target 索引键判据（与 SQLite 派生部分索引同口径）。"""
+    if str(rec.get("kind") or "") not in ("turn", "sys_recovery"):
+        return False
+    payload = rec.get("payload")
+    if not isinstance(payload, Mapping):
+        return False
+    turn = payload.get("turn")
+    if not isinstance(turn, Mapping):
+        return False
+    return str(turn.get("role") or "") == "user"
+
+
+def _normalize_payload_filter(
+        payload_field: Any, payload_values: Any
+) -> tuple[str | None, tuple[Any, ...]]:
+    """校验可选的 payload 字段/取值过滤（count_events_by_kinds 复用）。"""
+    if payload_field is None:
+        if payload_values is not None:
+            raise ValueError("payload_values 需要同时提供 payload_field")
+        return None, ()
+    if not isinstance(payload_field, str) or not payload_field:
+        raise ValueError(f"非法 payload_field={payload_field!r}")
+    parts = payload_field.split(".")
+    if any(not part.isidentifier() for part in parts):
+        raise ValueError(f"非法 payload_field={payload_field!r}")
+    if payload_values is None:
+        raise ValueError("payload_field 需要同时提供 payload_values")
+    if isinstance(payload_values, (str, bytes, Mapping)):
+        raise ValueError(f"非法 payload_values={payload_values!r}")
+    values: list[Any] = []
+    for value in payload_values:
+        if isinstance(value, (Mapping, list, tuple, set)):
+            raise ValueError(f"非法 payload_values 项={value!r}")
+        if value not in values:
+            values.append(value)
+    return payload_field, tuple(values)
+
+
+def _payload_filter_matches(
+        rec: Mapping[str, Any], field: str, values: tuple[Any, ...]) -> bool:
+    payload = rec.get("payload")
+    if not isinstance(payload, Mapping):
+        return False
+    cur: Any = payload
+    for part in field.split("."):
+        if not isinstance(cur, Mapping) or part not in cur:
+            return False
+        cur = cur[part]
+    return cur in values
 
 
 def _rfind_newline(fh, before: int) -> int:
@@ -464,6 +517,95 @@ def load_events(sessions_dir: Path | str, session_id: str
     return events, torn[0]
 
 
+@runtime_checkable
+class EventJournalPort(Protocol):
+    """会话事件日志端口（调用方唯一可依赖的事件读取/写入契约）。
+
+    2026-12-14（PLAN-000446 Phase 0.5）：`EventJournal` 是 File 后端的
+    concrete 实现；product 与第三方存储消费者**不得**直接 import/构造它。
+    统一经 `SessionStore.open_journal(session_id, read_only=…, lease=…)`
+    取得本端口对象。`SqliteSessionStore`（Phase 1）返回自己的 SQLite
+    实现，调用方零改动。
+
+    语义保持当前事件契约：
+    - append-only（事件 id/seq 不丢）；
+    - 读路径 `iter_events`/`page_*`/`get_event` 不写盘（索引维护仅显式
+      `ensure_index`/`rebuild_index`/`recover` 路径）；
+    - 写租约由 store 的 `acquire_writer`/`release_writer` 提供，journal
+      只校验并拒绝失效租约；
+    - `close()` 幂等。
+    """
+
+    sessions_dir: Path
+    session_id: str
+    lease: Any
+    last_tail_repair: dict
+
+    @property
+    def read_only(self) -> bool:
+        """True = 只读实例（append/repair 等写入口拒绝）。
+
+        维护入口 `ensure_index`/`rebuild_index` 属显式恢复/维护路径，
+        展示读路径不得调用（读路径不写盘是调用方纪律）。
+        """
+        ...
+
+    def append(self, event: Any, *, critical: bool | None = None) -> None: ...
+
+    def append_many(self, events: list, *,
+                    critical: bool | None = None) -> None: ...
+
+    def flush(self) -> None: ...
+
+    def close(self) -> None: ...
+
+    def iter_events(self, *, torn: list[int] | None = None
+                    ) -> Iterator[dict]: ...
+
+    def iter_events_by_kinds(
+            self, kinds: Iterable[str], *, after_seq: int = 0,
+            upto_seq: int | None = None) -> Iterator[dict]: ...
+
+    def count_events_by_kinds(
+            self, kinds: Iterable[str], *, after_seq: int = 0,
+            upto_seq: int | None = None,
+            payload_field: str | None = None,
+            payload_values: Iterable[Any] | None = None) -> int: ...
+
+    def page_user_turn_targets_before(
+            self, *, before_seq: int, limit: int,
+            after_seq: int = 0) -> list[dict]: ...
+
+    def seqs_by_ids(self, event_ids: Iterable[str]) -> dict[str, int]: ...
+
+    def page_before(self, seq: int,
+                    limit: int = DEFAULT_PAGE_LIMIT) -> EventPage: ...
+
+    def page_after(self, seq: int,
+                   limit: int = DEFAULT_PAGE_LIMIT) -> EventPage: ...
+
+    def get_event(self, event_id: str) -> dict: ...
+
+    def earliest_seq(self) -> int | None: ...
+
+    def latest_seq(self) -> int | None: ...
+
+    def latest_seq_of_kind(self, kind: str) -> int | None: ...
+
+    def latest_event_ts(self) -> str | None: ...
+
+    def ensure_index(self) -> dict: ...
+
+    def rebuild_index(self) -> dict: ...
+
+    def normalize_torn_tail(self) -> dict: ...
+
+    def repair_dangling(self, events: Iterable[dict] | None = None
+                        ) -> list[dict]: ...
+
+    def sync_existing(self, events: list[dict]) -> None: ...
+
+
 class EventJournal:
     """单写者事件日志（append-only）。"""
 
@@ -517,6 +659,11 @@ class EventJournal:
             # 事件日志本身损坏：保持“构造只建对象”的既有语义，由
             # page/rebuild 显式 fail-visible，不在这里自动修/吞掉。
             self._index_state = None
+
+    @property
+    def read_only(self) -> bool:
+        """True = 只读实例（EventJournalPort 公开只读位）。"""
+        return self._read_only
 
     # ---- 初始化已有上下文（attach 时） --------------------------------
     def normalize_torn_tail(self) -> dict:
@@ -910,6 +1057,26 @@ class EventJournal:
             last = int(rec["seq"])
         return last
 
+    def latest_seq_of_kind(self, kind: str) -> int | None:
+        if not isinstance(kind, str) or not kind:
+            raise ValueError("kind 不能为空")
+        last: int | None = None
+        for _path, _offset, rec in _iter_all(
+                self.sessions_dir, self.session_id):
+            if str(rec.get("kind") or "") != kind:
+                continue
+            seq = rec.get("seq")
+            if isinstance(seq, int) and not isinstance(seq, bool):
+                last = int(seq)
+        return last
+
+    def latest_event_ts(self) -> str | None:
+        last: str | None = None
+        for _path, _offset, rec in _iter_all(
+                self.sessions_dir, self.session_id):
+            last = str(rec.get("ts") or "") or None
+        return last
+
     def page_before(self, seq: int, limit: int = DEFAULT_PAGE_LIMIT) -> EventPage:
         """从 sparse anchor 起读 seq 之前最近 limit 个事件。"""
         limit = validate_page_limit(limit)
@@ -1032,6 +1199,136 @@ class EventJournal:
         for _path, _offset, rec in _iter_all(
                 self.sessions_dir, self.session_id, torn=torn):
             yield rec
+
+    def iter_events_by_kinds(self, kinds: Iterable[str], *,
+                             after_seq: int = 0,
+                             upto_seq: int | None = None):
+        """按 kind 集合流式读取事件（seq 升序；File 后端内部回退扫描）。
+
+        `after_seq` 为开区间下界（seq > after_seq）；`upto_seq` 为闭区间
+        上界（seq <= upto_seq）。只读路径，不写 index；SQLite 后端走
+        `idx_events_kind_seq` 索引，File 后端保留同语义的流式回退。
+        """
+        wanted = {str(kind) for kind in kinds if str(kind or "")}
+        if not wanted:
+            return
+        if (isinstance(after_seq, bool) or not isinstance(after_seq, int)
+                or after_seq < 0):
+            raise ValueError(f"非法 after_seq={after_seq!r}")
+        if upto_seq is not None and (
+                isinstance(upto_seq, bool) or not isinstance(upto_seq, int)
+                or upto_seq < 0):
+            raise ValueError(f"非法 upto_seq={upto_seq!r}")
+        if upto_seq is not None and upto_seq <= after_seq:
+            return
+        for _path, _offset, rec in _iter_all(
+                self.sessions_dir, self.session_id):
+            seq = rec.get("seq")
+            if not isinstance(seq, int) or isinstance(seq, bool):
+                continue
+            if seq <= after_seq:
+                continue
+            if upto_seq is not None and seq > upto_seq:
+                break
+            if str(rec.get("kind") or "") in wanted:
+                yield rec
+
+    def count_events_by_kinds(
+            self, kinds: Iterable[str], *, after_seq: int = 0,
+            upto_seq: int | None = None,
+            payload_field: str | None = None,
+            payload_values: Iterable[Any] | None = None) -> int:
+        """按 kind 计数（可选 payload 字段取值过滤；File 流式回退）。
+
+        `after_seq` 为开区间下界（seq > after_seq）；`upto_seq` 为闭区间
+        上界（seq <= upto_seq）；`payload_field` 为 `payload` 内点分路径，
+        `payload_values` 为允许取值集合（二者需同时提供）。只读路径，
+        不构造事件列表、不写盘。
+        """
+        field, values = _normalize_payload_filter(
+            payload_field, payload_values)
+        if (isinstance(after_seq, bool) or not isinstance(after_seq, int)
+                or after_seq < 0):
+            raise ValueError(f"非法 after_seq={after_seq!r}")
+        if upto_seq is not None and (
+                isinstance(upto_seq, bool) or not isinstance(upto_seq, int)
+                or upto_seq < 0):
+            raise ValueError(f"非法 upto_seq={upto_seq!r}")
+        wanted = {str(kind) for kind in kinds if str(kind or "")}
+        if not wanted:
+            return 0
+        if upto_seq is not None and upto_seq <= after_seq:
+            return 0
+        if field is not None and not values:
+            return 0
+        count = 0
+        for _path, _offset, rec in _iter_all(
+                self.sessions_dir, self.session_id):
+            seq = rec.get("seq")
+            if not isinstance(seq, int) or isinstance(seq, bool):
+                continue
+            if seq <= after_seq:
+                continue
+            if upto_seq is not None and seq > upto_seq:
+                break
+            if str(rec.get("kind") or "") not in wanted:
+                continue
+            if field is not None and not _payload_filter_matches(
+                    rec, field, values):
+                continue
+            count += 1
+        return count
+
+    def page_user_turn_targets_before(
+            self, *, before_seq: int, limit: int,
+            after_seq: int = 0) -> list[dict]:
+        """user turn target 候选页（seq 降序；D 类目标索引 / File 流式回退）。
+
+        条件：`after_seq < seq < before_seq`，kind ∈ {turn, sys_recovery} 且
+        `payload.turn.role == "user"`。File 后端内部流式过滤且内存仅保留
+        limit 条；SQLite 后端走派生部分索引 `idx_events_user_target_seq`。
+        """
+        limit = validate_page_limit(limit)
+        if (isinstance(before_seq, bool) or not isinstance(before_seq, int)
+                or before_seq < 0):
+            raise ValueError(f"非法 before_seq={before_seq!r}")
+        if (isinstance(after_seq, bool) or not isinstance(after_seq, int)
+                or after_seq < 0):
+            raise ValueError(f"非法 after_seq={after_seq!r}")
+        if before_seq <= after_seq:
+            return []
+        kept: deque[dict] = deque(maxlen=limit)
+        for _path, _offset, rec in _iter_all(
+                self.sessions_dir, self.session_id):
+            seq = rec.get("seq")
+            if not isinstance(seq, int) or isinstance(seq, bool):
+                continue
+            if seq <= after_seq:
+                continue
+            if seq >= before_seq:
+                continue
+            if not _is_user_turn_target_record(rec):
+                continue
+            kept.append(rec)
+        return list(reversed(kept))
+
+    def seqs_by_ids(self, event_ids: Iterable[str]) -> dict[str, int]:
+        """批量解析 event_id → seq（只读；File 流式回退，不逐目标 get_event）。"""
+        wanted = {str(eid) for eid in event_ids if str(eid or "")}
+        if not wanted:
+            return {}
+        out: dict[str, int] = {}
+        for _path, _offset, rec in _iter_all(
+                self.sessions_dir, self.session_id):
+            eid = str(rec.get("event_id") or "")
+            if eid not in wanted:
+                continue
+            seq = rec.get("seq")
+            if isinstance(seq, int) and not isinstance(seq, bool):
+                out[eid] = int(seq)
+                if len(out) >= len(wanted):
+                    break
+        return out
 
     def rebuild_index(self) -> dict:
         """显式重建稀疏索引（损坏索引的唯一恢复入口）。"""

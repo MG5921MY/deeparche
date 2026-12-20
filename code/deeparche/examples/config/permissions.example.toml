@@ -45,15 +45,20 @@ rules_mode = "extend"  # extend（默认）| replace
 # deny     = 直接拒绝
 unobservable = "continue"
 rules = [
- # 工作区内文件族免审批（fs:** 按信任根展开）
-  { action = "file_*", resource = "fs:**", effect = "allow" },
+ # 工作区内文件工具免审批（fs:** 按信任根展开）：
+ # 文件工具五个动作逐条显式列出——权限 action 不做族名通配。
+  { action = "read",  resource = "fs:**", effect = "allow" },
+  { action = "write", resource = "fs:**", effect = "allow" },
+  { action = "edit",  resource = "fs:**", effect = "allow" },
+  { action = "grep",  resource = "fs:**", effect = "allow" },
+  { action = "glob",  resource = "fs:**", effect = "allow" },
 
- # 命令 allow 是用户显式信任决策，不默认授予：
- # { action = "shell_execute", resource = "cmd:git status*", effect = "allow" },
- # 细粒度只读示例（替代 file_* 时取消注释）：
- # { action = "file_read", resource = "fs:**", effect = "allow" },
- # { action = "file_glob", resource = "fs:**", effect = "allow" },
- # { action = "file_grep", resource = "fs:**", effect = "allow" },
+  # 命令 allow 是用户显式信任决策，不默认授予：
+  # { action = "shell_execute", resource = "cmd:git status*", effect = "allow" },
+  # 细粒度只读示例（只放读类三项时取消注释）：
+  # { action = "read", resource = "fs:**", effect = "allow" },
+  # { action = "glob", resource = "fs:**", effect = "allow" },
+  # { action = "grep", resource = "fs:**", effect = "allow" },
 
  # { action = "*", resource = "cmd:rm -rf *", effect = "deny" },
  # { action = "*", resource = "tool:todo", effect = "deny" },
@@ -79,9 +84,9 @@ rules = [
 # 同时失效；用户必须自行承担全部默认安全项。
 # ══════════ 常用场景 ══════════
 # 只开审批（全部未命中弹窗） → [approval] enabled=true；rules 可空
-# 区内文件族免审批（推荐） → 上方 file_* + fs:** allow 规则
+# 区内文件工具免审批（推荐） → 上方 read/write/edit/grep/glob + fs:** allow 规则
 # 指定命令免审批 → shell_execute + cmd:... allow（用户显式信任）
 # 完全禁用工具 → action="*" + tool:<name> deny
 # 拒绝一切命令 → action="*" + cmd:* deny（不是 cmd:**）
-# 只读姿态（区内只读、写面全封） → 只放 file_read/file_glob/file_grep
-# + action="*" + tool:file_write 等 deny
+# 只读姿态（区内只读、写面全封） → 只放 read/glob/grep
+# + action="*" + tool:write / tool:edit 等 deny

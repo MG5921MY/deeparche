@@ -188,7 +188,8 @@ def _restart(store: FileSessionStore, sid: str = "s1"):
     loop = AgentLoop(None, ContextManager("SYS"), ToolRegistry())
     context, loop = rebuild_core(
         loaded, loaded.get("transcript") or [], 0,
-        loop=loop, tools=ToolRegistry(), require_spec=True)
+        loop=loop, tools=ToolRegistry(), require_spec=True,
+        session_store=store)
     return loaded, context, loop
 
 
@@ -689,9 +690,9 @@ def test_revert_file_snapshot_across_window():
         ctx_mgr.add_user(f"u{i}")
         user_ids[i] = str(ctx_mgr.turns[-1].event_id)
         ctx_mgr.add_assistant(Turn(role="assistant", parts=[Part(
-            type="tool_call", tool_call_id=f"c{i}", tool_name="file_write",
+            type="tool_call", tool_call_id=f"c{i}", tool_name="write",
             tool_arguments={"path": "out.txt", "content": f"v{i}"})]))
-        ctx_mgr.add_tool_result(f"c{i}", "file_write", "ok")
+        ctx_mgr.add_tool_result(f"c{i}", "write", "ok")
         ctx_mgr.add_assistant(Turn(role="assistant", parts=[Part(
             type="text", text=f"done{i}")]))
         ctx_mgr.close_turn("test")
@@ -791,9 +792,9 @@ def test_revert_no_snapshot_uses_journal_page_segment():
     for i in range(2):
         ctx_mgr.add_user(f"u{i}")
         ctx_mgr.add_assistant(Turn(role="assistant", parts=[Part(
-            type="tool_call", tool_call_id=f"c{i}", tool_name="file_write",
+            type="tool_call", tool_call_id=f"c{i}", tool_name="write",
             tool_arguments={"path": f"out{i + 1}.txt", "content": "x"})]))
-        ctx_mgr.add_tool_result(f"c{i}", "file_write", "ok")
+        ctx_mgr.add_tool_result(f"c{i}", "write", "ok")
         with open(os.path.join(work, f"out{i + 1}.txt"), "w",
                   encoding="utf-8") as fh:
             fh.write("x")

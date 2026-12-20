@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from deeparche.product.orch.config import channel_config_dir
+from deeparche.product.config_path import channel_config_dir
 
 from .contract import (
     APPROVAL_PRESENTERS,

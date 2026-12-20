@@ -128,17 +128,30 @@ def _config_completion_data(env: "_CliEnv",
     if control is None:
         return empty
     try:
+        from deeparche.product.harness import CONFIG_BACKUPS_MAX_LIMIT
         target = "permissions" if kind == "permissions" else "deeparche"
         handle = control.require_handle()
         api = control.service.config
+        backups: list[str] = []
+        cursor: str | None = None
+        while True:
+            page = api.backups(
+                handle, target=target, limit=CONFIG_BACKUPS_MAX_LIMIT,
+                cursor=cursor)
+            backups.extend(
+                str(row.get("name") or "")
+                for row in page.items
+                if str(row.get("name") or ""))
+            if not page.has_more:
+                break
+            cursor = page.next_cursor
+            if not cursor:
+                raise ValueError(
+                    "config backups page has_more 但缺少 next_cursor")
         return {
             "config_keys": list(api.keys(handle, target=target)),
             "config_sections": list(api.sections(handle, target=target)),
-            "config_backups": [
-                str(row.get("name") or "")
-                for row in api.backups(handle, target=target)
-                if str(row.get("name") or "")
-            ],
+            "config_backups": backups,
         }
     except Exception:                                          # noqa: BLE001
         return empty
@@ -163,17 +176,32 @@ def _runtime_candidates(env: "_CliEnv", text: str,
 def _event_ids_getter(env: "_CliEnv") -> list[tuple[str, str, str]]:
     """`/sessions fork|revert event` 的 event 候选（harness 单源）。
 
-    数据面 = `control.event_targets(limit=0)`：完整事件时间线中可见的
-    user turn start（压缩/窗口裁剪后旧轮仍在），CLI 明确不截断；
-    未开句柄/异常 ⇒ 空候选（候选面不阻断输入）。
+    数据面 = 显式分页循环 `control.event_targets(limit=MAX, before_seq=...)`：
+    完整事件时间线中可见的 user turn start（压缩/窗口裁剪后旧轮仍在），
+    每页有界、按 seq 游标向前拼接；未开句柄/异常 ⇒ 空候选。
     """
+    from deeparche.core.event_window import EVENT_TARGETS_MAX_LIMIT
     control = getattr(env, "control", None)
     if control is None:
         return []
     try:
-        page = control.event_targets(limit=0)
-        rows = page.get("rows") if isinstance(page, dict) else page
-        return list(rows or [])
+        pages: list[list[tuple[str, str, str]]] = []
+        before_seq: int | None = None
+        while True:
+            page = control.event_targets(
+                limit=EVENT_TARGETS_MAX_LIMIT, before_seq=before_seq)
+            if not isinstance(page, dict):
+                rows = list(page or [])
+                pages.append(rows)
+                break
+            pages.append(list(page.get("rows") or []))
+            if not page.get("has_more"):
+                break
+            before_seq = page.get("next_before_seq")
+            if before_seq is None:
+                raise ValueError(
+                    "event_targets has_more=True 但 next_before_seq 为空")
+        return [row for chunk in reversed(pages) for row in chunk]
     except Exception:                                          # noqa: BLE001
         return []
 
@@ -205,7 +233,11 @@ class _CliEnv:
 
 
 class _SessionListAdapter:
-    """补全器只读会话列表适配（Harness `session.list` 单源）。"""
+    """补全器只读会话列表适配（Harness `session.list` 分页单源）。
+
+    补全候选需要完整集合，但必须**显式**按 cursor 分批读取（默认 50 不再
+    代表全量），不依赖旧 `limit=0` 全量语义。
+    """
 
     def __init__(self, control: Any) -> None:
         self._control = control
@@ -213,7 +245,7 @@ class _SessionListAdapter:
     def list_sessions(self) -> list:
         if self._control is None:
             return []
-        return list(self._control.sessions(view="all"))
+        return list(self._control.iter_sessions(view="all"))
 
 
 def _shutdown_session(env: "_CliEnv") -> None:
@@ -263,9 +295,9 @@ def _agent_options_from_harness(control: Any, work_dir: str,
     return [(str(agent.name), str(agent.description)) for agent in rows]
 
 
-def _pending_queue_rows(env: "_CliEnv") -> list[dict]:
+def _pending_queue_rows(env: "_CliEnv") -> list[Any]:
     try:
-        return list(env.control.queue_pending())
+        return list(env.control.iter_queue_items())
     except Exception:                                          # noqa: BLE001
         return []
 
@@ -273,14 +305,15 @@ def _pending_queue_rows(env: "_CliEnv") -> list[dict]:
 def _pending_user_activity(env: "_CliEnv") -> str:
     """待处理用户输入/审批存在时返回可见原因；空串 = 无（B7）。
 
-    只读投影（Harness `queue.list` / `approval.list`）——不持有队列/审批
-    总线对象，也不得复制第二队列。
+    只读投影（Harness `queue.list` / `approval.list` 游标分页）——不持有
+    队列/审批总线对象，也不得复制第二队列。
     """
     rows = _pending_queue_rows(env)
-    if any(str(row.get("source") or "") != "continuation" for row in rows):
+    if any(str(getattr(row, "source", "") or "") != "continuation"
+           for row in rows):
         return "检测到待处理用户输入"
     try:
-        approvals = list(env.control.approvals())
+        approvals = list(env.control.iter_approvals())
     except Exception:                                          # noqa: BLE001
         approvals = []
     if approvals:
@@ -328,16 +361,17 @@ def _maybe_continue(env: "_CliEnv") -> str | None:
     if not rows:
         return None
     candidates = [row for row in rows
-                  if str(row.get("source") or "") == "continuation"]
+                  if str(getattr(row, "source", "") or "")
+                  == "continuation"]
     if not candidates:
         return None
     row = candidates[0]
-    text = str(row.get("text") or "").strip()
-    item_id = str(row.get("item_id") or "")
+    text = str(getattr(row, "text", "") or "").strip()
+    item_id = str(getattr(row, "item_id", "") or "")
     if not text or not item_id:
         return None
     try:
-        interval_s = float(row.get("interval_s") or 0.0)
+        interval_s = float(getattr(row, "interval_s", 0.0) or 0.0)
     except (TypeError, ValueError):
         interval_s = 0.0
     try:
@@ -346,7 +380,8 @@ def _maybe_continue(env: "_CliEnv") -> str | None:
     except Exception:                                          # noqa: BLE001
         return None
     if interval_s > 0:
-        reason = str(row.get("reason") or row.get("source") or "续跑")
+        reason = str(getattr(row, "reason", "")
+                     or getattr(row, "source", "") or "续跑")
         print(f"{DIM}⏱ {reason}：{interval_s:g}s 后继续"
               f"（Ctrl+C 暂停当前续跑）{RESET}")
         try:
@@ -888,7 +923,7 @@ def _setup_prompt_stack(env: _CliEnv):
                         {"id": row.get("request_id", ""),
                          "tool": row.get("tool_name", ""),
                          "requester": row.get("requester", "")}
-                        for row in control.approvals()]
+                        for row in control.iter_approvals()]
                 except Exception:                              # noqa: BLE001
                     return []
 

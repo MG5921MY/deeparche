@@ -119,13 +119,20 @@ def _filter(rows: Iterable[tuple[str, str, str]], prefix: str
             if not low or low in str(v).lower() or low in str(l).lower()]
 
 
-def _current_index(tokens: list[Token], cursor: int) -> int:
+def _cursor_token(tokens: list[Token], cursor: int) -> tuple[int, Token]:
+    """定位 cursor 所在 token（完整文本 token 列表上的光标位置）。
+
+    落回 token 内/末尾时返回该完整 token；cursor 在 token 间空白时按
+    tokenizer 末尾空 token 同语义返回 `(cursor, cursor)` 空 token（不误选
+    光标后的 token）。只在既有 token 列表上做位置选择，不复刻词法规则。
+    """
     if not tokens:
-        return 0
+        return 0, Token("", cursor, cursor)
     for i, token in enumerate(tokens):
         if token.start <= cursor <= token.end:
-            return i
-    return len(tokens) - 1
+            return i, token
+    before = sum(1 for token in tokens if token.end < cursor)
+    return before, Token("", cursor, cursor)
 
 
 def _walk_node(grammar: CommandGrammar, tokens: list[Token],
@@ -197,8 +204,9 @@ def _resolve_completion(text: str, cursor: int | None, registry: Any,
         return CompletionResult("command", "", None, "", (), False)
     head = tokens[0]
     head_prefix = raw[head.start:cursor] if cursor >= head.start else head.value
-    if len(tokens) == 1:
-        # 还在命令名（无参数 token）
+    token_index, current_token = _cursor_token(tokens, cursor)
+    if token_index == 0:
+        # 光标仍在命令名 token 内/末尾（或命令名之前）——命令模式行为不变。
         rows = [(name, name, str(getattr(spec, "help", "") or ""))
                 for name, spec in sorted(specs.items())]
         return CompletionResult(
@@ -212,11 +220,11 @@ def _resolve_completion(text: str, cursor: int | None, registry: Any,
         return CompletionResult("args", head.value, None, "", (), False)
 
     args = tokens[1:]
-    # 相对 args 的当前 token
-    current = max(0, _current_index(tokens, cursor) - 1)
+    # 相对 args 的当前 token；过滤/视图只看 cursor 前文本（完整 raw 只供 span）。
+    current = max(0, token_index - 1)
     if not args:
         return CompletionResult("args", head.value, None, "", (), False)
-    current_token = args[min(current, len(args) - 1)]
+    filter_text = raw[:cursor]
     prefix = _value_prefix(raw, current_token, cursor)
     node, pos_count, pending, invalid, used, flag_nodes = _walk_node(
         grammar, args, current)
@@ -226,7 +234,7 @@ def _resolve_completion(text: str, cursor: int | None, registry: Any,
         if not prefix or not _is_flag(prefix):
             if pending.value_free_text or not pending.value_source:
                 return CompletionResult("args", head.value, pos_count, prefix, (), False)
-            rows = _filter(_rows_for_source(view, pending.value_source, raw), prefix)
+            rows = _filter(_rows_for_source(view, pending.value_source, filter_text), prefix)
             return CompletionResult("args", head.value, pos_count, prefix,
                                     tuple(rows), False)
 
@@ -238,12 +246,12 @@ def _resolve_completion(text: str, cursor: int | None, registry: Any,
     # 当前 token 为空：子命令/下一位位置参数；若已消耗自由文本，则 flags。
     if not prefix:
         if node.subcommands and pos_count == 0:
-            rows = list(_sub_rows(node, view, raw))
+            rows = list(_sub_rows(node, view, filter_text))
             if node.positionals:
                 arg = node.positionals[0]
                 if ((not arg.free_text or arg.source == "paths")
                         and arg.source):
-                    rows.extend(_rows_for_source(view, arg.source, raw))
+                    rows.extend(_rows_for_source(view, arg.source, filter_text))
             return CompletionResult("args", head.value, pos_count, "", tuple(rows), False)
         if pos_count < len(node.positionals):
             arg = node.positionals[pos_count]
@@ -251,7 +259,7 @@ def _resolve_completion(text: str, cursor: int | None, registry: Any,
                     or not arg.source or arg.source in ("", "none")):
                 # 自由文本位显式无边：不把 flags 混进自由文本候选。
                 return CompletionResult("args", head.value, pos_count, "", (), False)
-            rows = _rows_for_source(view, arg.source, raw)
+            rows = _rows_for_source(view, arg.source, filter_text)
             return CompletionResult("args", head.value, pos_count, "", tuple(rows), False)
         if node.rest == "free_text":
             return CompletionResult("args", head.value, pos_count, "", (), False)
@@ -263,12 +271,12 @@ def _resolve_completion(text: str, cursor: int | None, registry: Any,
         if prefix.lower() in node.subcommands:
             return CompletionResult("args", head.value, pos_count, prefix,
                                     (), False)
-        rows = _sub_rows(node, view, raw)
+        rows = _sub_rows(node, view, filter_text)
         if node.positionals:
             arg = node.positionals[0]
             if ((not arg.free_text or arg.source == "paths")
                     and arg.source):
-                rows.extend(_rows_for_source(view, arg.source, raw))
+                rows.extend(_rows_for_source(view, arg.source, filter_text))
         return CompletionResult("args", head.value, pos_count, prefix,
                                 tuple(_filter(rows, prefix)), False)
     if pos_count < len(node.positionals):
@@ -276,7 +284,7 @@ def _resolve_completion(text: str, cursor: int | None, registry: Any,
         if ((arg.free_text and arg.source != "paths")
                 or not arg.source or arg.source in ("", "none")):
             return CompletionResult("args", head.value, pos_count, prefix, (), False)
-        rows = _rows_for_source(view, arg.source, raw)
+        rows = _rows_for_source(view, arg.source, filter_text)
         return CompletionResult("args", head.value, pos_count, prefix,
                                 tuple(_filter(rows, prefix)), False)
     if node.rest == "free_text":
@@ -289,10 +297,12 @@ def _resolve_completion(text: str, cursor: int | None, registry: Any,
 def resolve_completion(text: str, cursor: int | None, registry: Any,
                        view: CompletionView,
                        extra_commands: Iterable[Any] = ()) -> CompletionResult:
-    r"""resolver 公共入口：补齐**当前 raw token span**（含 opening quote）。
+    r"""resolver 公共入口：补齐**当前 raw token 完整 span**（含 opening quote）。
 
-    `prefix` 仍是 token.value 前缀（用于值过滤）；`token_start/raw_prefix`
-    是插入层元数据：替换整个 raw token 才能避免 `""C:\A B"` 双 opening quote。
+    `tokens` 来自完整 raw（核心 tokenizer 单源），`token_start/token_end`
+    覆盖完整 raw token（引号/反斜杠字面/空格/未闭合引号；cursor 在 token
+    内或末尾结果一致）；`prefix` 与过滤仍只取 cursor 前文本。`raw_prefix`
+    是 token.start 到 cursor 的原文（插入层替换整个 raw token）。
     """
     result = _resolve_completion(text, cursor, registry, view, extra_commands)
     if result.mode != "args":
@@ -304,8 +314,7 @@ def resolve_completion(text: str, cursor: int | None, registry: Any,
     tokens = tokenize(raw, cursor=cursor)
     if not tokens:
         return result
-    idx = _current_index(tokens, cursor)
-    token = tokens[min(max(idx, 0), len(tokens) - 1)]
+    _, token = _cursor_token(tokens, cursor)
     raw_prefix = raw[token.start:cursor] if token.start <= cursor else ""
     return replace(result, token_start=token.start, token_end=token.end,
                    raw_prefix=raw_prefix)

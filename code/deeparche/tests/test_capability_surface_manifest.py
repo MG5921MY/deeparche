@@ -130,11 +130,11 @@ def test_declared_changes_pass_with_diff():
 
     # 工具字段变化
     shaped = copy.deepcopy(base)
-    shaped["tools"]["file_read"]["risk"] = _different_risk(
-        shaped["tools"]["file_read"]["risk"])
+    shaped["tools"]["read"]["risk"] = _different_risk(
+        shaped["tools"]["read"]["risk"])
     report = CS.evaluate(shaped, shaped, previous=base)
     assert report.status == "DECLARED", report.describe()
-    assert any(item.change == "changed" and item.name == "file_read"
+    assert any(item.change == "changed" and item.name == "read"
                for item in report.changes), report.describe()
 
     # 命令字段变化
@@ -177,11 +177,11 @@ def test_undeclared_drift_fails():
                if item.name == "mcp_list"), "删除必须标基线过期"
 
     shaped = copy.deepcopy(base)
-    shaped["tools"]["file_read"]["risk"] = _different_risk(
-        shaped["tools"]["file_read"]["risk"])
+    shaped["tools"]["read"]["risk"] = _different_risk(
+        shaped["tools"]["read"]["risk"])
     report = CS.evaluate(shaped, base)
     assert _has(report, "UNDECLARED_TOOL_SHAPE_CHANGED",
-                name="file_read", change="changed"), report.describe()
+                name="read", change="changed"), report.describe()
 
     command_added = copy.deepcopy(base)
     command_added["commands"]["/__probe_cmd__"] = {

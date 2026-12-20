@@ -82,8 +82,8 @@ def _build_media_parts(args, capabilities: Any = None, *,
 def _maybe_hint_media_path(user_input: str) -> None:
     """输入中含媒体文件路径时轻量提示（不自动注入——避免误判路径）。
 
-    设计：媒体路径作为普通文本进入上下文后，模型自驱调用 file_read 读取
-    （file_read 媒体感知返回结构化媒体结果——见 builtin/file_tools.py）；
+    设计：媒体路径作为普通文本进入上下文后，模型自驱调用 read 读取
+    （read 媒体感知返回结构化媒体结果——见 builtin/file_tools.py）；
     本提示仅告知路径可读，不改变输入。
     注：字符类含冒号（Windows 盘符 E:\\...），此前缺冒号导致盘符被截断。
     """
@@ -93,7 +93,7 @@ def _maybe_hint_media_path(user_input: str) -> None:
     for token in re.findall(r"[\w\-. :/\\]+[.]\w{2,5}", user_input):
         token = token.strip().strip("\"'")
         if os.path.isfile(token) and mime_for_path(token) is not None:
-            print(f"{YELLOW}  检测到媒体文件: {token}（模型可调用 file_read 读取分析）{RESET}")
+            print(f"{YELLOW}  检测到媒体文件: {token}（模型可调用 read 读取分析）{RESET}")
             return
 
 def _resolve_paste_markers(text: str, attachments: list[dict]) -> tuple[str, list]:

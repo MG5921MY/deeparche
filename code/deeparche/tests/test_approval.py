@@ -52,7 +52,7 @@ def test_approval_non_tty_deny():
     original = sys.stdin
     sys.stdin = _FakeTTY()
     try:
-        decision = _approval_dialog("file_read", "path: ..", "low | 只读")
+        decision = _approval_dialog("read", "path: ..", "low | 只读")
     finally:
         sys.stdin = original
     assert decision == "deny", f"非 tty 应安全拒绝，实际 {decision}"
@@ -144,7 +144,7 @@ def test_no_input_called():
 
     builtins.input = _boom
     try:
-        decision = _approval_dialog("file_read", "path: ..", "low")
+        decision = _approval_dialog("read", "path: ..", "low")
         result = _confirm_yn("确认？", work_dir=wd)
     finally:
         sys.stdin = original
@@ -222,14 +222,14 @@ def test_tools_accept_reason():
         file_tools.register_file_tools(registry, work_dir=tmp)
         shell_tool.register_shell_tool(registry, work_dir=tmp, sandbox=None)
         # 带 reason 参数调用（模型可能填写）——不应崩
-        r1 = registry.get("file_write").fn(path="a.txt", content="x", reason="写测试文件")
+        r1 = registry.get("write").fn(path="a.txt", content="x", reason="写测试文件")
         assert "Wrote" in r1, r1
-        r2 = registry.get("file_edit").fn(path="a.txt", old_string="x", new_string="y", reason="更新")
+        r2 = registry.get("edit").fn(path="a.txt", old_string="x", new_string="y", reason="更新")
         assert "Replaced" in r2 or "Error" in r2, r2
         r3 = registry.get("shell_execute").fn(command="echo hi", timeout=5, reason="测试")
         assert "hi" in r3, r3
         # 不带 reason（缺省）——兼容
-        r4 = registry.get("file_write").fn(path="b.txt", content="y")
+        r4 = registry.get("write").fn(path="b.txt", content="y")
         assert "Wrote" in r4, r4
     print("✅ 高频工具 fn 接受 reason 参数（可选兼容）")
 
@@ -277,7 +277,7 @@ def test_approval_dialog_reason_lines():
     try:
         sys.stdin = _RealTTY()
         sys.stdout = _FakeStdout()
-        _approval_dialog("file_write", "path: /etc/x",
+        _approval_dialog("write", "path: /etc/x",
                          "medium | 写本地",
                          system_reason="写入工作区外路径，需审批",
                          model_reason="更新系统配置")
@@ -294,7 +294,7 @@ def test_approval_dialog_reason_lines():
     try:
         sys.stdin = _RealTTY()
         sys.stdout = _FakeStdout()
-        _approval_dialog("file_read", "path: a.txt")
+        _approval_dialog("read", "path: a.txt")
     finally:
         sys.stdin = original_stdin
         sys.stdout = original_stdout

@@ -55,12 +55,12 @@ class FakeMgr:
     不再提供 save（平台无兜底）；`sessions` 注入仍用于 /sessions resume 等夹具。
     """
 
-    def __init__(self, sessions=None):
+    def __init__(self, sessions=None, store=None):
         import tempfile as _tf
         from pathlib import Path as _P
         from deeparche.orch.session import FileSessionStore
         self.sessions = sessions or {}
-        self._store = FileSessionStore(
+        self._store = store if store is not None else FileSessionStore(
             sessions_dir=_P(_tf.mkdtemp(prefix="fake_mgr_")) / "sessions")
         self.sessions_dir = self._store.sessions_dir
         self.saved = []
@@ -72,10 +72,21 @@ class FakeMgr:
                       prompt_spec_dict(str(kw.get("system_prompt") or "")))
         return self._store.save_index(sid, **kw)
 
+    def open_journal(self, sid, *, read_only=False, lease=None):
+        """存储端口（Phase 0.5）：包装层同样经真实 File 后端开 journal。"""
+        return self._store.open_journal(
+            sid, read_only=read_only, lease=lease)
+
+    def load_detail(self, sid):
+        return self._store.load_detail(sid)
+
     def load_window(self, sid):
         if sid in self.sessions:
             return self.sessions[sid]
         return self._store.load_window(sid)
+
+    def load_window_at(self, sid, target_seq):
+        return self._store.load_window_at(sid, target_seq)
 
     def recover_window(self, sid):
         if sid in self.sessions:
@@ -93,6 +104,35 @@ class FakeMgr:
 
     def reserve_sid(self, sid):
         return self._store.reserve_sid(sid)
+
+    def clone_session_storage(self, source_id, target_id, *, through_seq=None):
+        return self._store.clone_session_storage(
+            source_id, target_id, through_seq=through_seq)
+
+    def finalize_cloned_session(self, staging_id, target_id):
+        return self._store.finalize_cloned_session(staging_id, target_id)
+
+    def read_staged_snapshot(self, staging_id, *, source_id):
+        return self._store.read_staged_snapshot(
+            staging_id, source_id=source_id)
+
+    def rewrite_staged_session(self, staging_id, *, target_id, snapshot,
+                               event_transform=None, append_events=()):
+        return self._store.rewrite_staged_session(
+            staging_id, target_id=target_id, snapshot=snapshot,
+            event_transform=event_transform, append_events=append_events)
+
+    def acquire_writer(self, sid):
+        return self._store.acquire_writer(sid)
+
+    def release_writer(self, sid):
+        return self._store.release_writer(sid)
+
+    def writer_lease(self, sid):
+        return self._store.writer_lease(sid)
+
+    def delete(self, sid):
+        return self._store.delete(sid)
 
     def close(self):
         pass
@@ -120,14 +160,13 @@ class FakeCost:
 
 
 def make_ctx(work_dir: str, confirm_result: bool = False,
-             with_snapshot: bool = False) -> CommandContext:
-    """构造命令上下文（可配置 confirm 决策 + 快照仓库）。"""
+             with_snapshot: bool = False, store=None) -> CommandContext:
+    """构造命令上下文（可配置 confirm 决策 + 快照仓库 + 会话存储后端）。"""
     loop = AgentLoop(FakeLLM(), ContextManager(system_message="s"),
                      ToolRegistry())
     # P4 复核：命令落盘走事件索引——上下文挂 journal（fake 无 sessions_dir 时跳过）
-    _mgr = FakeMgr()
-    from deeparche.orch.event_journal import EventJournal
-    _journal = EventJournal(_mgr.sessions_dir, "s1")
+    _mgr = FakeMgr(store=store)
+    _journal = _mgr.open_journal("s1")
     loop.context.attach_event_journal(_journal)
     loop.context.ensure_epoch("s", [])
 
@@ -1565,9 +1604,9 @@ def test_revert_hierarchy_modes():
         from deeparche.orch.transcript import DisplayProjector, turn_dicts
         ctx.context.add_user("任务")
         ctx.context.add_assistant(Turn(role="assistant", parts=[Part(
-            type="tool_call", tool_call_id="c1", tool_name="file_write",
+            type="tool_call", tool_call_id="c1", tool_name="write",
             tool_arguments={"path": "out1.txt", "content": "v1"})]))
-        ctx.context.add_tool_result("c1", "file_write", "ok")
+        ctx.context.add_tool_result("c1", "write", "ok")
         ctx.messages_log = turn_dicts(DisplayProjector.project(ctx.context.events))
         ctx.session.checkpoint = {"baseline": base}
         _w(work, "out1.txt", "v1")
@@ -2012,9 +2051,10 @@ def test_sessions_count_single_source_and_empty_state():
             show_text = "\n".join(feedback)
             feedback.clear()
             assert "消息数: 22" in show_text, show_text
-            assert "共 22 条" in show_text, show_text   # footer 与头部同口径
+            # 默认 8 MiB 页预算：22 条对话同页返回；无截断 footer。
+            assert "共 22 条" not in show_text, show_text
             assert "/x" not in show_text, "控制记录不得混入对话显示"
-            assert "[user] q0" not in show_text, "默认 limit=20 应截断"
+            assert "[user] q0" in show_text, show_text
             assert "[user] q10" in show_text, show_text
 
             assert cmd_sessions(ctx, "show cmd-1").ok
@@ -2023,6 +2063,15 @@ def test_sessions_count_single_source_and_empty_state():
             assert "消息数: 0" in empty_text, empty_text
             assert "无对话 turn" in empty_text, empty_text
             assert "[user]" not in empty_text, empty_text
+
+            result = cmd_sessions(ctx, "show mix-1 --limit 0")
+            assert result.ok is False, result
+            assert "正整数" in "\n".join(feedback), feedback
+            feedback.clear()
+            result = cmd_sessions(ctx, "show mix-1 --limit 1001")
+            assert result.ok is False, result
+            assert feedback, "超上限 limit 必须 fail-visible"
+            feedback.clear()
 
             # show 只读：索引/事件字节不变（含 --limit 路径）。
             idx_before = (mix_dir / "session.json").read_bytes()
@@ -2071,13 +2120,30 @@ def test_sessions_list_views_default_main():
         cmd_sessions(ctx, "list subagent --ids")
         assert set(feedback) == {"sub-1", "sub-2"}, feedback
         feedback.clear()
-        cmd_sessions(ctx, "list all --ids --limit 2")
-        assert len(feedback) == 2, feedback
+        assert cmd_sessions(ctx, "list all --ids --limit 2").ok
+        id_lines = [x for x in feedback if not x.strip().startswith("还有更多")]
+        hint = next(
+            (x for x in feedback if "--cursor " in x), "")
+        assert len(id_lines) == 2 and len(set(id_lines)) == 2, feedback
+        assert hint, feedback
+        cursor = hint.split("--cursor ", 1)[1].strip().split()[0]
+        feedback.clear()
+        assert cmd_sessions(
+            ctx, f"list all --ids --limit 2 --cursor {cursor}").ok
+        second_ids = [x for x in feedback if not x.strip().startswith("还有更多")]
+        assert len(second_ids) == 1, feedback
+        assert set(id_lines + second_ids) == {"main-1", "sub-1", "sub-2"}
+        assert not any("还有更多" in x for x in feedback), feedback
+        feedback.clear()
+        assert cmd_sessions(ctx, "list all --ids --limit 0").ok is False
+        assert cmd_sessions(ctx, "list all --ids --limit 501").ok is False
+        assert cmd_sessions(ctx, "list all --ids --cursor bad").ok is False
+        assert cmd_sessions(ctx, "list all --ids --cursor").ok is False
         feedback.clear()
         assert cmd_sessions(ctx, "list all --tree").ok
         assert cmd_sessions(ctx, "list all --flat").ok
         assert cmd_sessions(ctx, "list --tree --flat").ok is False
-        print("✅ /sessions list 默认 main + 视图/limit/tree/flat")
+        print("✅ /sessions list 默认 main + 视图/limit/cursor/tree/flat")
     finally:
         os.chdir(old)
         shutil.rmtree(work, ignore_errors=True)
@@ -2277,9 +2343,9 @@ def test_revert_no_file_change_messages():
     ctx = make_ctx(work, confirm_result=True, with_snapshot=False)
     ctx.context.add_user("任务")
     ctx.context.add_assistant(Turn(role="assistant", parts=[
-        Part(type="tool_call", tool_call_id="c1", tool_name="file_write",
+        Part(type="tool_call", tool_call_id="c1", tool_name="write",
              tool_arguments={"path": "out1.txt", "content": "v1"})]))
-    ctx.context.add_tool_result("c1", "file_write", "ok")
+    ctx.context.add_tool_result("c1", "write", "ok")
     with open(os.path.join(work, "out1.txt"), "w", encoding="utf-8") as f:
         f.write("keep")
     out = []
@@ -2332,9 +2398,9 @@ def test_revert_no_hash_preflight_and_both_context_semantics():
         ctx = make_ctx(work, confirm_result=True, with_snapshot=with_snapshot)
         ctx.context.add_user("任务")
         ctx.context.add_assistant(Turn(role="assistant", parts=[
-            Part(type="tool_call", tool_call_id="c1", tool_name="file_write",
+            Part(type="tool_call", tool_call_id="c1", tool_name="write",
                  tool_arguments={"path": "out1.txt", "content": "v1"})]))
-        ctx.context.add_tool_result("c1", "file_write", "ok")
+        ctx.context.add_tool_result("c1", "write", "ok")
         ctx.messages_log = turn_dicts(
             DisplayProjector.project(ctx.context.events))
         out: list[str] = []

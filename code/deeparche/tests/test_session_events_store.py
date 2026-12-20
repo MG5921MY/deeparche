@@ -203,7 +203,8 @@ def test_new_empty_session_spec_resume():
     # 恢复入口等价：rebuild_core(require_spec=True) 必须接受该会话。
     resumed, _loop = rebuild_core(
         loaded, list(loaded.get("transcript") or []), 0,
-        loop=ctx.loop, tools=ctx.tools, require_spec=True)
+        loop=ctx.loop, tools=ctx.tools, require_spec=True,
+        session_store=st)
     assert resumed.spec is not None, "resume 后 Context 应保留 spec"
     assert resumed.spec.render() == system, resumed.spec.render()
     assert resumed.turns == [], resumed.turns

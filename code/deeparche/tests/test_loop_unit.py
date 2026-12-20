@@ -23,14 +23,14 @@ def test_safety_check():
     
     ctx = ContextManager(system_message="")
     tools = ToolRegistry()
-    # 2026-08-25（权限内核 v3）：注册 file_read（resource_args——path → fs
+    # 2026-08-25（权限内核 v3）：注册 read（resource_args——path → fs
     # 资源——审批接线需要）——旧 pattern "path=*.env" 迁移为 fs 资源
-    tools.add(name="file_read", description="d", parameters={},
+    tools.add(name="read", description="d", parameters={},
               fn=lambda: "", resource_args={"path": "fs"})
 
-    # 创建策略：禁止 file_* 操作 .env 文件
+    # 创建策略：禁止 read 操作 .env 文件
     policy = make_checker(scratch_path("loopunit_wd_"), require_approval=False,
-                        extra_rules=[Rule("file_*", Resource("fs", "*.env"), "deny")])
+                        extra_rules=[Rule("read", Resource("fs", "*.env"), "deny")])
 
     loop = AgentLoop(
         llm=None,  # 不需要 LLM
@@ -42,12 +42,12 @@ def test_safety_check():
     # 测试拒绝（2026-08-26 任务E：契约 = 2 元组 (decision, reason)——
     # 此处原注释"3 元组"系笔误过期；断言去文案耦合——决策值是行为契约，
     # reason 文案非单元契约（只校验非空，避免改文案破坏测试））
-    decision, reason = loop._check_safety("file_read", {"path": "secret.env"})
+    decision, reason = loop._check_safety("read", {"path": "secret.env"})
     assert decision == "deny"
     assert isinstance(reason, str) and reason
 
     # 测试允许（行为锚：无命中 → allow——策略未落 deny 路径不触发）
-    decision, reason = loop._check_safety("file_read", {"path": "config.txt"})
+    decision, reason = loop._check_safety("read", {"path": "config.txt"})
     assert decision == "allow"
 
     print("✅ Safety check method works correctly")

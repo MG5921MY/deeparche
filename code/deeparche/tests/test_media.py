@@ -11,7 +11,7 @@
 - 缓存字节稳定（system 不变量 + 同模型序列化确定性）
 - 媒体 Token 估算（WAV/图片头解析）
 - usage 多模态 token 解析
-- file_read 媒体占位（不读乱码）
+- read 媒体占位（不读乱码）
 """
 import io
 import json
@@ -113,6 +113,8 @@ class TestMediaBlock(unittest.TestCase):
         p = placeholder(IMG)
         self.assertIn("图片", p)
         self.assertIn("a.png", p)
+        self.assertIn("read", p)
+        self.assertNotIn("file_read", p)
         p2 = placeholder(VID)
         self.assertIn("视频", p2)
         # 未知格式媒体
@@ -411,7 +413,7 @@ class TestUsageMediaTokens(unittest.TestCase):
 
 
 class TestFileReadMedia(unittest.TestCase):
-    """file_read 媒体感知（模型自驱读取媒体——无专用工具名）。"""
+    """read 媒体感知（模型自驱读取媒体——无专用工具名）。"""
 
     def _make_tools(self, tmpdir):
         from deeparche.core.tools import ToolRegistry
@@ -428,7 +430,7 @@ class TestFileReadMedia(unittest.TestCase):
             with open(p, "wb") as f:
                 f.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
             reg = self._make_tools(tmp)
-            out = reg.execute("file_read", {"path": "x.png"})
+            out = reg.execute("read", {"path": "x.png"})
             self.assertIsInstance(out, dict)
             self.assertIn("媒体已读取", out["text"])
             self.assertEqual(len(out["media"]), 1)
@@ -444,7 +446,7 @@ class TestFileReadMedia(unittest.TestCase):
             with open(p, "w", encoding="utf-8") as f:
                 f.write("hello world")
             reg = self._make_tools(tmp)
-            out = reg.execute("file_read", {"path": "a.txt"})
+            out = reg.execute("read", {"path": "a.txt"})
             self.assertIn("hello world", out)
 
     def test_tool_media_to_synthetic_user_message(self):
@@ -454,10 +456,10 @@ class TestFileReadMedia(unittest.TestCase):
         ctx.add_user("看一下图片")
         ctx.add_assistant(Turn(role="assistant", parts=[
             Part(type="text", text="我先读取"),
-            Part(type="tool_call", tool_call_id="call_1", tool_name="file_read",
+            Part(type="tool_call", tool_call_id="call_1", tool_name="read",
                  tool_arguments={"path": "x.png"}),
         ]))
-        ctx.add_tool_result("call_1", "file_read", "=== x.png ===\n媒体已编码进上下文",
+        ctx.add_tool_result("call_1", "read", "=== x.png ===\n媒体已编码进上下文",
                             media_parts=[Part(type="media", media_base64="QUJDRA==",
                                               media_path="x.png", mime_type="image/png")])
         msgs = ctx.build_messages()
@@ -479,10 +481,10 @@ class TestFileReadMedia(unittest.TestCase):
         ctx.add_user("看一下图片")
         ctx.add_assistant(Turn(role="assistant", parts=[
             Part(type="text", text="我先读取"),
-            Part(type="tool_call", tool_call_id="call_1", tool_name="file_read",
+            Part(type="tool_call", tool_call_id="call_1", tool_name="read",
                  tool_arguments={"path": "x.png"}),
         ]))
-        ctx.add_tool_result("call_1", "file_read", "已读取",
+        ctx.add_tool_result("call_1", "read", "已读取",
                             media_parts=[Part(type="media", media_base64="QUJDRA==",
                                               media_path="x.png", mime_type="image/png")])
         msgs = ctx.build_messages()

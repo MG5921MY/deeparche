@@ -17,7 +17,7 @@
 F5 2026-10-13：同一批产物只能有一条清理路径）
 
 会话在 `sessions_dir` 下的产物不止平台自有格式（manifest / 段 / WAL）——产品与工具
-还会放自己的会话级产物（如目录形态的 `<sid>.state/`）。这些"谁参与会话生命周期"
+还会放自己的会话级产物（如目录形态的 `<sid>/.state/`）。这些"谁参与会话生命周期"
 此前**没有名册**：`/fork` 里硬编码调一个函数、`/sessions copy` 完全不带（目录产物
 被 `is_file()` 漏掉）、删除只删一半 ⇒ 每加一个家族都要改多处。
 现改为**登记制**：家族实现 `Sidecar` 并登记一次；三个生命周期入口只遍历名册。
@@ -28,7 +28,7 @@ F5 2026-10-13：同一批产物只能有一条清理路径）
 ============================  ==========================================
 新需求                         改动量
 ============================  ==========================================
-新工具要会话级状态             **0**（写 `<sid>.state/<工具>.json` 即被携带——
+新工具要会话级状态             **0**（写 `<sid>/.state/<工具>.json` 即被携带——
                               名册按**目录**枚举，不按工具名清单）
 新家族（非工具）               `register_sidecar(...)` **1 行**（装配期）
 新生命周期动作                 `scan_sidecars` / 底座原语 —— 既有代码 0 改动
@@ -46,6 +46,10 @@ F5 2026-10-13：同一批产物只能有一条清理路径）
 - 本模块只提供**契约**：哪些条目属于会话、新会话的条目怎么改名、会话存储锚哪里。
   产品**调用**底座通用实现，**不重造**搬运逻辑（单源原则闸门）。
 
+**物理 fork 产物复制（PLAN-000449）**：`fork_session_state` 复制
+attachments/uploads + sidecar 名册，统一 rebase attachment metadata，
+排除 `.locks`/supervisor 与 `.input-attachment.lock`/`.part-*` 临时文件。
+
 命名：用 `Sidecar`（会话**旁路产物**）而非 `artifacts` —— 后者已被
 `core/subagent_result.py` 占用为"子代理产出物"，语义不同，避免混淆。
 """
@@ -56,6 +60,7 @@ import json
 import os
 import sys
 import time
+import uuid
 import warnings
 from pathlib import Path
 from typing import Any, Callable, Protocol, runtime_checkable
@@ -66,15 +71,24 @@ from deeparche.orch.session import (
     copy_session_entries,
     remove_session_entries,
 )
+from deeparche.orch.sqlite_session import SqliteSessionStore
 
 __all__ = [
     "Sidecar", "register_sidecar", "sidecars", "clear_sidecars",
     "install_default_sidecars", "sidecar_entries", "make_session_store",
-    "fork_sidecars", "session_active",
+    "fork_sidecars", "fork_session_state", "session_active",
 ]
 
 #: supervisor 心跳的判定窗口（秒）。心跳默认 1s 级；窗口只用于排除陈旧文件。
 _SESSION_ACTIVE_MAX_AGE_S = 600.0
+
+#: 会话产物集合绝不包含的工作区运行期路径（第一层目录名）。
+_EXCLUDED_SESSION_REL_ROOTS = frozenset({".locks", "supervisor"})
+
+
+def _excluded_rel(rel: str) -> bool:
+    """工作区运行期路径（`.locks` / supervisor）不属于会话产物。"""
+    return str(rel).split("/", 1)[0] in _EXCLUDED_SESSION_REL_ROOTS
 
 
 def _pid_alive(pid: int) -> bool:
@@ -156,7 +170,7 @@ class Sidecar(Protocol):
                 session_id: str) -> list[tuple[str, Path]]:
         """该会话在本家族下的**全部条目**：`(rel, path)`。
 
-        - `rel` = **相对 `sessions_dir` 的路径**（含层级，如 `<sid>.state/todo.json`）
+        - `rel` = **相对 `sessions_dir` 的路径**（含层级，如 `<sid>/.state/todo.json`）
           ——决定跨目录搬运时的落点（扁平化会让不同会话的同名产物互撞）；
         - 不存在 ⇒ `[]`（**不要造空目录/空文件**："没有"就是没有）；
         - 枚举失败应抛异常（由名册**可见告警 + 跳过**该家族——见 `sidecar_entries`）。
@@ -166,7 +180,7 @@ class Sidecar(Protocol):
     def fork_rel(self, rel: str, old_sid: str, new_sid: str) -> str:
         """`/fork` 用：把 `rel` 里的旧会话标识换成新会话的（返回新 `rel`）。
 
-        **只有家族知道自己的命名**（`<old>.state/x.json` → `<new>.state/x.json`）；
+        **只有家族知道自己的命名**（`<old>/.state/x.json` → `<new>/.state/x.json`）；
         通用层不做字符串猜测。非本家族前缀 ⇒ 原样返回（不擅自改写别的家族）。
         """
         ...
@@ -213,10 +227,10 @@ def install_default_sidecars() -> None:
 
 
 class _ToolStateSidecar:
-    """`<sid>.state/` 目录（会话级工具状态）——**按目录枚举**。
+    """`<sid>/.state/` 目录（会话内工具状态）——**按目录枚举**。
 
     为什么按目录而不是按工具名清单：这样**新增工具零登记**——任何工具写
-    `<sid>.state/<工具>.json`（落点由 `product/tools/_state.py` 单源决定）
+    `<sid>/.state/<工具>.json`（落点由 `product/tools/_state.py` 单源决定）
     都自动被 fork / 跨工作区复制 / 删除携带。
 
     跳过点开头的文件：原子写的临时文件（`.<name>.xxxx.tmp`）不是产物。
@@ -228,14 +242,13 @@ class _ToolStateSidecar:
 
     def entries(self, sessions_dir: Path,
                 session_id: str) -> list[tuple[str, Path]]:
-        from deeparche.product.tools._state import session_state_dir
-        root = session_state_dir(sessions_dir, session_id)
+        root = Path(sessions_dir) / _session_rel_name(session_id) / ".state"
         if not root.is_dir():
             return []
-        prefix = f"{root.name}/"
+        prefix = _state_rel_dir(session_id) + "/"
         out: list[tuple[str, Path]] = []
         # **递归**枚举（F6 2026-10-13）：此前只 `iterdir()` 一层 ⇒ 嵌套产物
-        # （`<sid>.state/sub/x.json`）在 fork / 复制 / 删除时被静默漏掉
+        # （`<sid>/.state/sub/x.json`）在 fork / 复制 / 删除时被静默漏掉
         # （"按目录枚举 ⇒ 新增工具零登记"的承诺只对**扁平**条目成立）。
         # `rel` 用相对路径（POSIX 分隔符——跨平台 `rel` 语义单一）。
         for p in sorted(root.rglob("*")):
@@ -247,16 +260,76 @@ class _ToolStateSidecar:
         return out
 
     def fork_rel(self, rel: str, old_sid: str, new_sid: str) -> str:
-        old, new = _state_dir_name(old_sid), _state_dir_name(new_sid)
+        old, new = _state_rel_dir(old_sid), _state_rel_dir(new_sid)
         if rel == old or rel.startswith(old + "/"):
             return new + rel[len(old):]
         return rel
 
 
-def _state_dir_name(session_id: str) -> str:
-    """状态目录名（**落点单源** = `_state.session_state_dir`——此处只取末段名）。"""
+def _session_rel_name(session_id: str) -> str:
+    """会话目录名（正常 id 走落点单源；隐藏 staging id 允许 `.` 开头）。"""
+    sid = str(session_id or "")
+    if sid.startswith("."):
+        if (not sid or sid in (".", "..") or ".." in sid
+                or "/" in sid or "\\" in sid or "\x00" in sid):
+            raise ValueError(f"非法 staging 会话 id：{session_id!r}")
+        return sid
     from deeparche.product.tools._state import session_state_dir
-    return session_state_dir(Path(), session_id).name
+    return session_state_dir(Path(), sid).parent.as_posix()
+
+
+def _state_rel_dir(session_id: str) -> str:
+    """状态目录相对 `sessions_dir` 的路径（正常 id 走落点单源）。"""
+    return f"{_session_rel_name(session_id)}/.state"
+
+
+def _atomic_json_write(path: Path, payload: dict) -> None:
+    from deeparche.core.atomic import replace_with_retry
+    tmp = path.with_name(
+        f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp.write_text(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2),
+        encoding="utf-8")
+    try:
+        replace_with_retry(tmp, path)
+    except BaseException:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _rebase_attachment_meta(path: Path, old_sid: str,
+                            new_sid: str) -> bool:
+    """把附件元数据 session_id / relative_path 改写到新会话（返回是否改动）。"""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"附件元数据损坏（{path}）：{exc}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"附件元数据非对象（{path}）")
+    meta = dict(data)
+    changed = False
+    if str(meta.get("session_id") or "") != new_sid:
+        meta["session_id"] = new_sid
+        changed = True
+    rel = meta.get("relative_path")
+    if isinstance(rel, str) and rel:
+        parts = rel.replace("\\", "/").split("/")
+        new_parts = list(parts)
+        for idx in range(len(new_parts) - 1):
+            if new_parts[idx] == old_sid and new_parts[idx + 1] == "attachments":
+                new_parts[idx] = new_sid
+                break
+        new_rel = "/".join(new_parts)
+        if new_rel != rel:
+            meta["relative_path"] = new_rel
+            changed = True
+    if changed:
+        _atomic_json_write(path, meta)
+    return changed
 
 
 # ============================================================
@@ -272,13 +345,21 @@ def sidecar_entries() -> Callable[[Path, str], list[tuple[str, Path]]]:
     """
     def _scan(sessions_dir: Path, session_id: str) -> list[tuple[str, Path]]:
         out: list[tuple[str, Path]] = []
+        seen: set[str] = set()
         for sidecar in sidecars():
             try:
-                out.extend(sidecar.entries(sessions_dir, session_id) or [])
+                entries = sidecar.entries(sessions_dir, session_id) or []
             except Exception as exc:                                # noqa: BLE001
                 warnings.warn(
                     f"会话旁路产物家族 {sidecar.kind!r} 枚举失败（已跳过）：{exc}",
                     RuntimeWarning, stacklevel=2)
+                continue
+            for rel, path in entries:
+                rel_text = str(rel)
+                if _excluded_rel(rel_text) or rel_text in seen:
+                    continue
+                seen.add(rel_text)
+                out.append((rel_text, Path(path)))
         return out
 
     return _scan
@@ -288,16 +369,31 @@ def sidecar_entries() -> Callable[[Path, str], list[tuple[str, Path]]]:
 # 构造单源
 # ============================================================
 
-def make_session_store(sessions_dir: str | Path) -> FileSessionStore:
+def make_session_store(sessions_dir: str | Path) -> SqliteSessionStore:
     """**会话存储的构造单源**（全部构造点走这里——路径锚 + 旁路产物一次到位）。
 
+    - **产品默认后端 = SQLite**（PLAN-000446 Phase 2）：每会话
+      `session.meta.json` + `session.db` + `attachments/`；`session.list`
+      只读 meta cache，`load_window` 走 DB 索引/窗口。
     - **锚**：`sessions_dir` 由调用方**显式**给出（本层不发现路径——与平台
       "零约定"同纪律）；调用方按会话工作区构造（`local_path(work_dir, "sessions")`）。
     - **旁路产物**：装上 `sidecar_entries()` ⇒ 该存储的复制/移动/删除**自动**
       覆盖全部已登记家族（新增家族无需改任何构造点）。
+    - **零兼容**：不探测/回退 0.50.10 File 旧目录；旧格式由迁移脚本处理，
+      运行时遇到旧目录 fail-visible（提示运行迁移脚本）。
     """
     install_default_sidecars()
-    return FileSessionStore(Path(sessions_dir), extra_entries=sidecar_entries())
+    return SqliteSessionStore(
+        Path(sessions_dir), extra_entries=sidecar_entries())
+
+
+def make_legacy_file_store(sessions_dir: str | Path) -> FileSessionStore:
+    """0.50.10 File 格式迁移读取器（仅显式迁移工具使用；不进运行时路径）。
+
+    ``FileSessionStore`` 构造集中在本文件（落点单源守卫）；迁移工具要读取
+    旧 File 物理格式而非产品默认 SQLite，因此经此显式入口取得 File 后端。
+    """
+    return FileSessionStore(Path(sessions_dir))
 
 
 # ============================================================
@@ -309,13 +405,15 @@ def _entries_of(sidecar: Sidecar, sessions_dir: Path,
                 ) -> list[tuple[str, Path]]:
     """取某家族在某会话下的条目；失败 ⇒ 可见告警 + 返回空（不阻断其余家族）。"""
     try:
-        return list(sidecar.entries(sessions_dir, session_id) or [])
+        entries = list(sidecar.entries(sessions_dir, session_id) or [])
     except Exception as exc:                                        # noqa: BLE001
         msg = (f"会话旁路产物家族 {sidecar.kind!r} 枚举失败（已跳过）：{exc}")
         if strict:
             raise RuntimeError(msg) from exc
         warnings.warn(msg, RuntimeWarning, stacklevel=2)
         return []
+    return [(str(rel), Path(path)) for rel, path in entries
+            if not _excluded_rel(str(rel))]
 
 
 def fork_sidecars(sessions_dir: str | Path, old_sid: str, new_sid: str,
@@ -334,19 +432,107 @@ def fork_sidecars(sessions_dir: str | Path, old_sid: str, new_sid: str,
     """
     root = Path(sessions_dir)
     total = 0
-    for sidecar in sidecars():
-        entries = _entries_of(sidecar, root, old_sid, strict=strict)
-        if not entries:
-            continue
-        remapped = [SessionEntry(sidecar.fork_rel(rel, old_sid, new_sid), path)
-                    for rel, path in entries]
-        result = copy_session_entries(remapped, root)
-        if result.get("ok"):
-            total += len(result.get("copied") or [])
-        else:
-            msg = (f"会话旁路产物家族 {sidecar.kind!r} 复制失败"
-                   f"（{result.get('reason')}）——新会话 {new_sid} 该家族状态缺失")
-            if strict:
-                raise RuntimeError(msg)
-            warnings.warn(msg, RuntimeWarning, stacklevel=2)
+    copied_targets: list[SessionEntry] = []
+    try:
+        for sidecar in sidecars():
+            entries = _entries_of(sidecar, root, old_sid, strict=strict)
+            if not entries:
+                continue
+            remapped = [
+                SessionEntry(sidecar.fork_rel(rel, old_sid, new_sid), path)
+                for rel, path in entries]
+            result = copy_session_entries(remapped, root)
+            if result.get("ok"):
+                total += len(result.get("copied") or [])
+                copied_targets.extend(
+                    SessionEntry(e.rel, root / e.rel) for e in remapped)
+            else:
+                msg = (f"会话旁路产物家族 {sidecar.kind!r} 复制失败"
+                       f"（{result.get('reason')}）——新会话 {new_sid} 该家族状态缺失")
+                if strict:
+                    raise RuntimeError(msg)
+                warnings.warn(msg, RuntimeWarning, stacklevel=2)
+    except BaseException:
+        if strict and copied_targets:
+            remove_session_entries(copied_targets, root)
+        raise
+    return total
+
+
+def fork_session_state(sessions_dir: str | Path, old_sid: str, new_sid: str,
+                       *, strict: bool = False,
+                       metadata_session_id: str | None = None) -> int:
+    """`/fork`：复制会话目录内状态（attachments/uploads + sidecars/.state）。
+
+    - **不复制** meta/db 本体（fork 事件 prefix 重建新 DB）；
+    - **不触碰** `sessions/.locks` 与工作区 `supervisor`；附件锁
+      `.input-attachment.lock` 与未完成 `.part-*` 临时文件也不复制；
+    - 附件元数据 `.input-attachment.json` 统一 rebase：`session_id` 与
+      `relative_path` 归属新会话（`metadata_session_id` 缺省 = `new_sid`；
+      staging 目录发布前用该参数指向最终 sid）；
+    - 失败时 `strict=True` 抛出 `RuntimeError`（由调用方清理新会话全部产物）；
+      附件已复制但旁路产物失败时先回滚本次附件副本，不留半套。
+    """
+    from deeparche.product.orch.input_attachment import (
+        LOCK_FILENAME,
+        META_FILENAME,
+    )
+
+    root = Path(sessions_dir)
+    old_name = _session_rel_name(old_sid)
+    new_rel = _session_rel_name(new_sid)
+    old_dir = root / old_name
+    new_dir = root / new_rel
+    meta_sid = (str(metadata_session_id)
+                if metadata_session_id is not None else new_rel)
+    total = 0
+    copied_targets: list[SessionEntry] = []
+    attachments = old_dir / "attachments"
+    if attachments.is_dir():
+        entries: list[SessionEntry] = []
+        att_entries: list[tuple[Path, str]] = []
+        for path in sorted(attachments.rglob("*")):
+            if not path.is_file():
+                continue
+            if (path.name == LOCK_FILENAME
+                    or path.name.startswith(".part-")):
+                continue
+            rel_in = path.relative_to(attachments).as_posix()
+            entries.append(SessionEntry(f"{new_rel}/attachments/{rel_in}", path))
+            att_entries.append((path, rel_in))
+        if entries:
+            result = copy_session_entries(entries, root)
+            if result.get("ok"):
+                total += len(result.get("copied") or [])
+                copied_targets = [SessionEntry(e.rel, root / e.rel)
+                                  for e in entries]
+                try:
+                    for src_path, rel_in in att_entries:
+                        if src_path.name != META_FILENAME:
+                            continue
+                        dst = new_dir / "attachments" / rel_in
+                        _rebase_attachment_meta(
+                            dst, str(old_sid), meta_sid)
+                except BaseException as exc:
+                    if strict and copied_targets:
+                        remove_session_entries(copied_targets, root)
+                    if strict:
+                        raise RuntimeError(
+                            f"会话附件元数据 rebase 失败（{exc}）——"
+                            f"新会话 {new_sid} 附件元数据缺失") from exc
+                    warnings.warn(
+                        f"会话附件元数据 rebase 失败（{exc}）",
+                        RuntimeWarning, stacklevel=2)
+            else:
+                msg = (f"会话附件复制失败（{result.get('reason')}）——"
+                       f"新会话 {new_sid} 附件缺失")
+                if strict:
+                    raise RuntimeError(msg)
+                warnings.warn(msg, RuntimeWarning, stacklevel=2)
+    try:
+        total += fork_sidecars(sessions_dir, old_sid, new_sid, strict=strict)
+    except BaseException:
+        if strict and copied_targets:
+            remove_session_entries(copied_targets, root)
+        raise
     return total

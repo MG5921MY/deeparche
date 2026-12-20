@@ -5,7 +5,7 @@
 ## 阶段 1：制定计划（写工具黑名单强制——不触碰工作区）
 1. 理解用户目标（必要时提问澄清——一次一个关键问题）
 2. 制定执行计划：步骤顺序、每步目标、风险点、验证方式（可用读工具调研：
-   file_read/file_grep/repo_map/webfetch 等——可用 subagent 派调研型子任务）
+   read/grep/repo_map/webfetch 等——可用 subagent 派调研型子任务）
 3. 用 **plan_write 工具**将计划写入 `.deeparche/plans/<名称>.md`（Markdown——
    用户可见可编辑——唯一写通道——仅计划目录——工作区其他文件不可写）
 4. 在回复中**完整呈现计划摘要**，并**明确请求用户批准**：

@@ -12,6 +12,8 @@ from typing import Any, Literal, Protocol
 
 DEFAULT_PAGE_LIMIT = 100
 MAX_PAGE_LIMIT = 1000
+EVENT_TARGETS_DEFAULT_LIMIT = 100
+EVENT_TARGETS_MAX_LIMIT = 500
 PAGE_DIRECTIONS = ("before", "after")
 
 
@@ -466,7 +468,9 @@ def resolve_window_events(
 
 
 __all__ = [
-    "DEFAULT_PAGE_LIMIT", "MAX_PAGE_LIMIT", "PAGE_DIRECTIONS",
+    "DEFAULT_PAGE_LIMIT", "MAX_PAGE_LIMIT",
+    "EVENT_TARGETS_DEFAULT_LIMIT", "EVENT_TARGETS_MAX_LIMIT",
+    "PAGE_DIRECTIONS",
     "EventWindowError", "EventNotFoundError", "EventIndexCorrupt",
     "ContextWindowError", "CONTEXT_WINDOW_CHECKPOINT_FIELDS",
     "BRANCH_MARKER_FIELDS", "BRANCH_REASONS",

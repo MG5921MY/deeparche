@@ -31,7 +31,7 @@ SUBAGENT_RESULT_TEMPLATE = (
 ARTIFACT_TYPES = ("file", "finding", "patch", "data")
 
 # 机械提取产出物的工具（T1/F1——写/改文件 ⇒ type=file）
-_ARTIFACT_FILE_TOOLS = ("file_write", "file_edit")
+_ARTIFACT_FILE_TOOLS = ("write", "edit")
 
 # finding 约定标记（T1/F1——机械扫描；无标记 ⇒ 无 finding）
 _FINDING_MARKER = "[artifact:"
@@ -116,7 +116,7 @@ def extract_artifacts(messages_log: list | None = None,
     """从子代理消息日志**机械**提取产出物（T1/F1——纯机械，不调模型）。
 
     提取规则：
-    - `file_write` / `file_edit` 工具调用的 `path` 参数 ⇒
+    - `write` / `edit` 工具调用的 `path` 参数 ⇒
       `{"type": "file", "path": …}`（按出现顺序去重）；
     - assistant 正文中形如 `[artifact:<text>]` 的**约定标记** ⇒
       `{"type": "finding", "text": <text>}`（无标记 ⇒ 无 finding）。

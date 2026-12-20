@@ -7,8 +7,9 @@
 - P0 缓存友好设计
 - Session 类：环境快照 + 日期锚点 + 系统消息快照
 - EnvironmentSnapshot：环境信息持久化，防止探测结果抖动
-- SessionStore：会话存储协议（后端接口契约——调用方只依赖此协议）
-- FileSessionStore：JSON 文件后端（唯一实现——目录由调用方显式提供；
+- SessionStore：会话存储**端口**（后端接口契约——调用方只依赖此协议；
+  metadata/discovery/lifecycle + `open_journal` 事件端口）
+- FileSessionStore：平台 **File 后端**（保留——目录由调用方显式提供；
 
 核心原则（参考 Reasonix + Kilo + MiMo-Code）：
 - 系统消息在启动时组装一次，会话内字节级相同
@@ -25,28 +26,40 @@
 - 环境快照有 24 小时 TTL
 - 日期锚定到会话创建时间
 - 系统消息在会话内不可变
+
+**物理 clone 原语（PLAN-000449）**：FileSessionStore 实现
+``clone_session_storage`` / ``finalize_cloned_session``（head 验证后按
+原始字节快照复制，event 前缀只保留 ``seq <= through_seq``；隐藏 staging
+原子发布；损坏事件 ``EventLogCorrupt``、源索引 ``SessionIndexUnsupported``、
+staging 索引校验失败 ``SessionCloneError``，均 fail-visible 且无半成品）。
 """
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
 import platform
 import shutil
+import tempfile
 import threading
 import time
 import warnings
 from collections import deque
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Protocol, Sequence
+from typing import (TYPE_CHECKING, Any, Callable, Protocol, Sequence,
+                    runtime_checkable)
 from uuid import uuid4
 
 from deeparche.core.atomic import replace_with_retry
 from deeparche.core.environment import detect_shell_name
 from deeparche.core.types import Turn
+
+if TYPE_CHECKING:
+    from deeparche.orch.event_journal import EventJournalPort
 
 
 # ============================================================
@@ -379,6 +392,108 @@ class SessionIndexUnsupported(RuntimeError):
     """
 
 
+class SessionCloneError(RuntimeError):
+    """平台存储克隆失败（目标/产物校验/IO——fail-visible，不静默降级）。"""
+
+
+@dataclass(frozen=True)
+class CloneStorageResult:
+    """平台存储克隆结果（head/prefix；仅诊断字段，不泄漏内部对象/路径）。"""
+
+    source_id: str
+    target_id: str
+    through_seq: int | None
+    events_copied: int
+    max_seq: int
+    schema_version: int
+    source_head: int
+    size_bytes: int
+
+
+#: File 后端当前物理格式版本（events.jsonl + session.json；clone 结果诊断用）。
+FILE_SCHEMA_VERSION = 1
+
+#: 平台 clone staging 目录前缀（sessions_dir 外同卷隐藏目录；失败清理）。
+CLONE_STAGING_PREFIX = ".clone-staging-"
+
+_INVALID_CLONE_ID_CHARS = frozenset('/\\\x00<>:"|?*')
+
+
+def _validate_clone_session_id(value: Any, *, role: str) -> str:
+    """校验 clone source/target id（拒绝空/路径遍历/非法路径字符）。"""
+    if not isinstance(value, str):
+        raise ValueError(f"{role} session_id 必须是字符串：{value!r}")
+    sid = value
+    if not sid or sid != sid.strip() or sid in (".", "..") or ".." in sid:
+        raise ValueError(f"非法{role} session_id：{value!r}")
+    if any(ch in _INVALID_CLONE_ID_CHARS or ord(ch) < 32 for ch in sid):
+        raise ValueError(f"非法{role} session_id（路径字符）：{value!r}")
+    if (sid.replace("/", "_").replace("\\", "_").replace("..", "_")
+            != sid):
+        raise ValueError(f"非法{role} session_id：{value!r}")
+    return sid
+
+
+def _validate_clone_through_seq(through_seq: int | None) -> int | None:
+    """校验 clone through_seq（None=完整克隆；int>=0=events 前缀上界）。"""
+    if through_seq is None:
+        return None
+    if (isinstance(through_seq, bool) or not isinstance(through_seq, int)
+            or through_seq < 0):
+        raise ValueError(f"非法 through_seq={through_seq!r}")
+    return int(through_seq)
+
+
+def _make_clone_staging_dir(sessions_dir: Path) -> Path:
+    """创建 sessions_dir 外同卷隐藏 staging 目录（成功后原子落位）。"""
+    root = Path(sessions_dir)
+    parent = root.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=CLONE_STAGING_PREFIX,
+                                 dir=str(parent)))
+
+
+def _publish_clone_directory(staging_dir: Path, target_dir: Path) -> None:
+    """原子发布 staging 目录到目标（不覆盖既有目标）。"""
+    if target_dir.exists():
+        raise FileExistsError(f"目标会话已存在：{target_dir.name}")
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+    replace_with_retry(staging_dir, target_dir)
+
+
+def validate_session_id(session_id: Any) -> str:
+    """公开安全 session id 校验（非法 ⇒ ValueError；不静默改写）。
+
+    允许隐藏 staging id（`.` 前缀）；拒绝空/空白/路径遍历/路径分隔符/
+    Windows 非法路径字符。
+    """
+    return _validate_clone_session_id(session_id, role="")
+
+
+@dataclass(frozen=True)
+class SessionLayout:
+    """会话安全路径事实（不暴露 SQL/schema 连接）。"""
+
+    session_dir: Path
+    attachments_dir: Path
+    native: bool
+    legacy_file: bool
+    exists: bool
+
+
+@dataclass(frozen=True)
+class SessionStorageInspection:
+    """会话存储只读检查结果（schema/版本/WAL/meta cache 状态）。"""
+
+    backend: str
+    db_schema_version: int | None
+    meta_format: str | None
+    meta_schema_version: int | None
+    meta_cache: str
+    wal_pending: bool
+    user_version: int | None
+
+
 @dataclass
 class SessionMeta:
     """会话元数据。"""
@@ -413,32 +528,54 @@ class SessionMeta:
     fork_name: str = ""
 
 
-def _session_fork_from_index(idx: Any) -> dict[str, Any]:
-    """从 `session.json` 的 `fork` 块派生分支元数据（旧索引无块 = 普通会话）。"""
-    fork = idx.get("fork") if isinstance(idx, dict) else None
-    if not isinstance(fork, dict) or not fork:
-        return {"fork_parent_session_id": "", "fork_root_session_id": "",
-                "forked_from_event_id": "", "forked_at_seq": 0,
-                "fork_name": ""}
-    return {
-        "fork_parent_session_id": str(fork.get("parent_session_id") or ""),
-        "fork_root_session_id": str(fork.get("root_session_id") or ""),
-        "forked_from_event_id": str(fork.get("from_event_id") or ""),
-        "forked_at_seq": int(fork.get("from_seq") or 0),
-        "fork_name": str(fork.get("name") or ""),
-    }
+@dataclass(frozen=True)
+class SessionIdentity:
+    """会话身份标签（从 checkpoint 派生的公共语义 DTO，A 类字段）。"""
+
+    agent_kind: str = "primary"
+    parent_session_id: str = ""
+    root_session_id: str = ""
+    depth: int = 0
+    agent: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "agent_kind": self.agent_kind,
+            "parent_session_id": self.parent_session_id,
+            "root_session_id": self.root_session_id,
+            "depth": int(self.depth),
+            "agent": self.agent,
+        }
 
 
-def _session_identity_from_index(idx: Any) -> dict[str, Any]:
-    """从 `session.json` 索引派生 SessionMeta 身份字段（不加载 events）。
+@dataclass(frozen=True)
+class SessionFork:
+    """会话分支来源（从 fork 语义块派生的公共语义 DTO，A 类字段）。"""
+
+    fork_parent_session_id: str = ""
+    fork_root_session_id: str = ""
+    forked_from_event_id: str = ""
+    forked_at_seq: int = 0
+    fork_name: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "fork_parent_session_id": self.fork_parent_session_id,
+            "fork_root_session_id": self.fork_root_session_id,
+            "forked_from_event_id": self.forked_from_event_id,
+            "forked_at_seq": int(self.forked_at_seq),
+            "fork_name": self.fork_name,
+        }
+
+
+def derive_session_identity(checkpoint: Mapping | None) -> SessionIdentity:
+    """从 `checkpoint` 语义块派生 SessionMeta 身份字段（纯函数，不读盘）。
 
     主会话（无 `agent_type=subagent`）：primary / 空 parent·root / depth=0；
     子会话：parent=checkpoint.parent、root=checkpoint.root（缺省回落
     parent）、depth=lineage 长度（缺 lineage 时按 1）、agent=checkpoint.agent。
     """
-    cp = idx.get("checkpoint") if isinstance(idx, dict) else None
-    if not isinstance(cp, dict):
-        return {}
+    cp = checkpoint if isinstance(checkpoint, Mapping) else {}
     agent_kind = ("subagent" if cp.get("agent_type") == "subagent"
                   else "primary")
     parent = str(cp.get("parent") or "")
@@ -451,37 +588,231 @@ def _session_identity_from_index(idx: Any) -> dict[str, Any]:
         lineage = cp.get("lineage")
         depth = (len(lineage) if isinstance(lineage, (list, tuple))
                  else (1 if parent else 0))
-    return {
-        "agent_kind": agent_kind,
-        "parent_session_id": parent,
-        "root_session_id": root,
-        "depth": int(depth),
-        "agent": agent,
-    }
+    return SessionIdentity(
+        agent_kind=agent_kind,
+        parent_session_id=parent,
+        root_session_id=root,
+        depth=int(depth),
+        agent=agent,
+    )
 
 
+def derive_session_fork(fork: Mapping | None) -> SessionFork:
+    """从 `fork` 语义块派生分支元数据（None/空块 = 普通会话）。"""
+    block = fork if isinstance(fork, Mapping) else {}
+    if not block:
+        return SessionFork()
+    return SessionFork(
+        fork_parent_session_id=str(block.get("parent_session_id") or ""),
+        fork_root_session_id=str(block.get("root_session_id") or ""),
+        forked_from_event_id=str(block.get("from_event_id") or ""),
+        forked_at_seq=int(block.get("from_seq") or 0),
+        fork_name=str(block.get("name") or ""),
+    )
+
+
+def _session_fork_from_index(idx: Any) -> dict[str, Any]:
+    """内部旧索引投影（仅内部过渡；公共调用用 derive_session_fork）。
+
+    从 `session.json` 的 `fork` 块派生分支元数据（旧索引无块 = 普通会话）。
+    """
+    fork = idx.get("fork") if isinstance(idx, dict) else None
+    if not isinstance(fork, dict) or not fork:
+        return SessionFork().to_dict()
+    return derive_session_fork(fork).to_dict()
+
+
+def _session_identity_from_index(idx: Any) -> dict[str, Any]:
+    """内部旧索引投影（仅内部过渡；公共调用用 derive_session_identity）。"""
+    cp = idx.get("checkpoint") if isinstance(idx, dict) else None
+    if not isinstance(cp, dict):
+        return {}
+    return derive_session_identity(cp).to_dict()
+
+
+#: 局部更新哨兵（`update_session_meta`：UNSET=保留旧值）。
+UNSET = object()
+
+
+@dataclass
+class SessionMetaWrite:
+    """A 类会话元数据写入 DTO（与 session_meta 一一对应）。"""
+
+    session_id: str
+    name: str = ""
+    role: str = "default"
+    agent_kind: str = "primary"
+    parent_session_id: str = ""
+    root_session_id: str = ""
+    depth: int = 0
+    agent: str = ""
+    fork_parent_session_id: str = ""
+    fork_root_session_id: str = ""
+    forked_from_event_id: str = ""
+    forked_at_seq: int = 0
+    fork_name: str = ""
+    created_at: float = 0.0
+    last_active: float = 0.0
+    message_count: int = 0
+    count_is_estimate: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "name": self.name,
+            "role": self.role,
+            "agent_kind": self.agent_kind,
+            "parent_session_id": self.parent_session_id,
+            "root_session_id": self.root_session_id,
+            "depth": int(self.depth),
+            "agent": self.agent,
+            "fork_parent_session_id": self.fork_parent_session_id,
+            "fork_root_session_id": self.fork_root_session_id,
+            "forked_from_event_id": self.forked_from_event_id,
+            "forked_at_seq": int(self.forked_at_seq),
+            "fork_name": self.fork_name,
+            "created_at": float(self.created_at),
+            "last_active": float(self.last_active),
+            "message_count": int(self.message_count),
+            "count_is_estimate": bool(self.count_is_estimate),
+        }
+
+
+@dataclass
+class SessionStateWrite:
+    """B 类会话状态写入 DTO（system/state/checkpoint）。"""
+
+    system_prompt: str = ""
+    system_spec: dict | None = None
+    checkpoint: dict = field(default_factory=dict)
+
+
+@dataclass
+class SessionDerivedWrite:
+    """D 类派生缓存写入 DTO（cost_data；可由事件重建）。"""
+
+    cost_data: dict = field(default_factory=dict)
+
+
+@dataclass
+class SessionSnapshot:
+    """A/B/D 单会话快照（读 staging/整行写入）。"""
+
+    meta: SessionMetaWrite
+    state: SessionStateWrite = field(default_factory=SessionStateWrite)
+    derived: SessionDerivedWrite = field(default_factory=SessionDerivedWrite)
+
+
+#: `SessionSnapshot` 的写入别名（CONTRACT 命名）。
+SessionSnapshotWrite = SessionSnapshot
+
+
+@dataclass(frozen=True)
+class EventWrite:
+    """事件写入 DTO（seq/event_id 由平台校验；与当前事件 schema 同形）。"""
+
+    seq: int
+    event_id: str
+    kind: str
+    payload: dict[str, Any] = field(default_factory=dict)
+    ts: str = ""
+
+
+@dataclass(frozen=True)
+class ImportStats:
+    """import staging 事件写入统计（累计行数 + seq 边界）。"""
+
+    events_written: int
+    min_seq: int
+    max_seq: int
+    last_event_id: str
+
+
+@dataclass(frozen=True)
+class EventTransform:
+    """staged 事件定向变换（纯语义回调；其他事件原字节保持）。
+
+    - `kinds`：只对命中的 kind 调 `rewrite`；空=全部 kind；
+    - `rewrite(kind, payload)`：返回 None=保持原事件；返回 dict=替换 payload；
+    - `prefilter_tokens`：只把原始载荷文本包含任一 token 的事件交给
+      `rewrite`（廉价子串预筛；不包含 token 的事件保证不变——调用方负责
+      回调语义与预筛一致）。File 预筛输入为原始事件行文本，SQLite 为
+      payload_json 文本。
+    """
+
+    rewrite: Callable[[str, dict[str, Any]], dict[str, Any] | None]
+    kinds: tuple[str, ...] = ()
+    prefilter_tokens: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SessionScanSkip:
+    """会话目录扫描跳过的条目诊断（legacy / unrecognized / unreadable）。"""
+
+    session_id: str
+    reason: str
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class SessionScanResult:
+    """会话目录扫描结果：有效会话 + 跳过/旧格式/错误诊断。"""
+
+    sessions: tuple[SessionMeta, ...] = ()
+    skipped: tuple[SessionScanSkip, ...] = ()
+    legacy_ids: tuple[str, ...] = ()
+    errors: tuple[str, ...] = ()
+
+
+@runtime_checkable
 class SessionStore(Protocol):
-    """会话存储协议（2026-09-10——存储层接口化）。
+    """会话存储端口（2026-09-10——存储层接口化；2026-12-14 Phase 0.5 统一）。
 
-    调用方只依赖本协议；未来换后端（SQLite/远程等）实现同一组合即可，
-    调用方零改动。配套合规测试见 `tests/test_session_events_store.py`
-    （事件真源语义）——当前唯一实现：FileSessionStore。
+    调用方只依赖本协议；换后端（File / SQLite / 远程）实现同一组合即可，
+    调用方零改动。配套合规测试：
+    `tests/test_session_events_store.py`（事件真源语义）+
+    `tests/test_session_store_contract.py`（**后端共享合同**：File 与
+    SqliteSessionStore 必须同时通过，BACKENDS 为单一注册表）。
 
-    内容真源 = `<sid>/events.jsonl`；本协议只负责索引/发现/命名/占用
-    （`session.json`）与生命周期，不承载消息内容。
+    **存储端口（唯一事件入口）**：
+    - `open_journal(session_id, read_only=False, lease=None)` 返回
+      `EventJournalPort`；product/runtime/第三方**不得**直接 import/构造
+      concrete `EventJournal`；
+    - 写租约由 `acquire_writer`/`release_writer`/`writer_lease` 归属存储层；
+    - 会话产物集合/生命周期由 `session_entries`/`copy_to`/`delete` 归属
+      存储层（平台搬运原语只负责字节语义）。
+
+    **字段权威（PLAN-000446 Phase 0.5；详见 CONTRACT.md「会话存储端口与
+    字段权威」）**：
+    - A 发现缓存（`session.meta.json`，派生可重建）→ 权威在 DB session_meta；
+    - B 会话状态（system/checkpoint/workspace/model/…）→ `session.db.session_state`；
+    - C 追加内容（events，append-only）→ `session.db.events`；
+    - D 派生投影（cost/window/compaction/branch/epoch/索引）→ 由 events 重建；
+    - E 附件/大对象 → `attachments/` 文件（DB/meta 只放引用）。
+    `FileSessionStore` 是平台 File 后端（backend-local 物理格式），与
+    `SqliteSessionStore`（orch/sqlite_session.py，Phase 1 已实现）一样实现
+    本端口；产品默认后端为 SQLite，但 File 后端保留，不因产品默认选择而移除。
+
+    **当前 File 后端物理格式**：内容真源 `<sid>/events.jsonl` + UI 索引
+    `<sid>/session.json`；SQLite 后端按上述 A-E 字段权威落盘。
 
     读取协议只有窗口/显式 UNBOUNDED：
     - `load_window`：有 durable `sys_branch` 且新于最后窗口 ⇒ 返回分支事件集
       （`branch` 字段；目标分支 + 分支后新事件）；有 window 读窗口 + tail；
       无 window 返回 `windowed=False` / `unbounded=True`（事件经
-      `EventJournal.iter_events` 流式构建）；
+      `EventJournalPort.iter_events` 流式构建）；
     - `load_window_at`：按目标 seq 读回滚分支；
     - `recover_window`：唯一恢复入口（repair 流式扫描后走 `load_window`）。
     不存在公开全量 `load`/`recover`；旧存储缺接口必须 fail-visible。
     """
     sessions_dir: Path
 
-    # 内容真源（events.jsonl）的 UI 索引写入：meta/system/cost/checkpoint。
+    # ---- 事件日志端口（唯一内容/分页入口；product 不得直接构造 concrete） ----
+    def open_journal(self, session_id: str, *, read_only: bool = False,
+                     lease: Any = None) -> "EventJournalPort": ...
+
+    # UI 索引/状态写入（File 后端物理落点是 session.json；SQLite 后端按
+    # A-E 权威拆分——A 刷新 meta.json，B/D 写 DB）。
     def save_index(self, session_id: str, *, name: str = "",
                    system_prompt: str = "", cost_data: dict | None = None,
                    checkpoint: dict | None = None,
@@ -489,10 +820,47 @@ class SessionStore(Protocol):
                    message_count: int = 0,
                    count_is_estimate: bool | None = None,
                    fork: dict | None = None,
-                   created_at: float | None = None) -> None: ...
+                   created_at: float | None = None,
+                   role: str | None = None,
+                   last_active: float | None = None) -> None: ...
     def update_checkpoint(self, session_id: str,
                           checkpoint: dict) -> bool: ...
+    # ---- 公开存储能力（PLAN-000453 Phase 1；typed 写入/校验/staging） ----
+    def validate_session_id(self, session_id: str) -> str: ...
+    def session_layout(self, session_id: str) -> SessionLayout: ...
+    def inspect_session_storage(
+        self, session_id: str) -> SessionStorageInspection: ...
+    def validate_session_storage(
+        self, session_id: str, *,
+        expected_id: str | None = None) -> SessionStorageInspection: ...
+    def repair_meta_cache(self, session_id: str) -> bool: ...
+    def write_session_snapshot(self, session_id: str,
+                               snapshot: SessionSnapshot) -> None: ...
+    def update_session_meta(
+        self, session_id: str, *, name: Any = UNSET, role: Any = UNSET,
+        last_active: Any = UNSET, message_count: Any = UNSET,
+        count_is_estimate: Any = UNSET) -> None: ...
+    def read_staged_snapshot(self, staging_id: str, *,
+                             source_id: str) -> SessionSnapshot: ...
+    def rewrite_staged_session(
+        self, staging_id: str, *, target_id: str,
+        snapshot: SessionSnapshot,
+        event_transform: EventTransform | None = None,
+        append_events: Sequence[EventWrite] = ()) -> None: ...
+    # SQLite migration/import 能力：FileSessionStore 明确不支持（fail-visible）。
+    def create_import_staging(self, staging_id: str) -> None: ...
+    def write_import_snapshot(self, staging_id: str,
+                              snapshot: SessionSnapshot) -> None: ...
+    def append_import_events(
+        self, staging_id: str,
+        events: Sequence[EventWrite]) -> "ImportStats": ...
+    def validate_import_staging(
+        self, staging_id: str, *,
+        target_id: str) -> SessionStorageInspection: ...
+    def finalize_import(self, staging_id: str, target_id: str) -> None: ...
     def list_sessions(self) -> list[SessionMeta]: ...
+    def scan_sessions(self) -> SessionScanResult: ...
+    def load_detail(self, session_id: str) -> dict | None: ...
     def load_window(self, session_id: str) -> dict | None: ...
     def load_window_at(self, session_id: str, target_seq: int) -> dict | None: ...
     def recover_window(self, session_id: str) -> dict | None: ...
@@ -502,6 +870,15 @@ class SessionStore(Protocol):
     def delete(self, session_id: str) -> bool: ...
     def reserve_sid(self, session_id: str) -> bool: ...
     def set_name(self, session_id: str, name: str) -> bool: ...
+    def session_entries(self, session_id: str) -> list["SessionEntry"]: ...
+    def session_files(self, session_id: str) -> list[Path]: ...
+    def copy_to(self, session_id: str, target: "SessionStore", *,
+                move: bool = False) -> dict: ...
+    def clone_session_storage(
+            self, source_id: str, target_id: str, *,
+            through_seq: int | None = None) -> CloneStorageResult: ...
+    def finalize_cloned_session(self, staging_id: str,
+                                target_id: str) -> None: ...
     def close(self) -> None: ...
 
 
@@ -517,7 +894,7 @@ SEGMENT_TAIL_WINDOW = 64 * 1024         # 末段尾部校验窗口（O(1)）
 #
 # 背景（为什么需要）：会话在 `sessions_dir` 下的产物**不止**平台自有格式
 # （events.jsonl / session.json / WAL）——调用方（产品、工具、第三方）还会放自己的
-# 会话级产物（如目录形态的 `<sid>.state/`）。此前"哪些文件属于一个会话"只有
+# 会话级产物（如目录形态的 `<sid>/.state/`）。此前"哪些文件属于一个会话"只有
 # 平台自有格式一个答案，且**只认扁平文件** ⇒ ① 跨工作区复制漏掉目录产物；
 # ② 删除只删一半（WAL 与声明产物成孤儿）；③ 每个生命周期动作各自枚举。
 #
@@ -535,7 +912,7 @@ class SessionEntry:
 
     - `rel`：**相对 `sessions_dir` 的路径**（唯一形态）。扁平文件即文件名
       （`<sid>.json` / `<sid>.seg0001.jsonl`）；目录产物带层级
-      （`<sid>.state/todo.json`）⇒ 跨目录搬运按 `rel` 重建层级，**不会**把子目录
+      （`<sid>/.state/todo.json`）⇒ 跨目录搬运按 `rel` 重建层级，**不会**把子目录
       文件摊平到会话目录根（那会让不同会话的同名产物互撞）。
     - `path`：绝对路径（读写的真实落点）。
     """
@@ -567,19 +944,20 @@ def _cost_from_events(cost_data: dict, events: list[dict], *,
 
     old = dict(cost_data or {})
     cache_ok = is_current_cost_schema(old.get("schema"))
-    base = (CostTracker.from_dict(old) if cache_ok
-            else CostTracker(pricing=ModelPricing.unpriced()))
+    # pricing 回退只依赖 pricing/schema；不为取 pricing 全量反序列化旧账本
+    # （旧账本在 keepalive/cache 关闭的 fork 前缀路径中不参与输出）。
+    base_pricing = ModelPricing.unpriced()
     pricing_cache = (old.get("pricing") if cache_ok
                      and old.get("pricing") is not None
                      else {
-                         "input_price": base.pricing.input_price,
-                         "output_price": base.pricing.output_price,
-                         "reasoning_price": base.pricing.reasoning_price,
-                         "cache_read_price": base.pricing.cache_read_price,
-                         "cache_write_price": base.pricing.cache_write_price,
-                         "symbol": base.pricing.symbol,
-                         "unit": base.pricing.unit,
-                         "priced": base.pricing.priced,
+                         "input_price": base_pricing.input_price,
+                         "output_price": base_pricing.output_price,
+                         "reasoning_price": base_pricing.reasoning_price,
+                         "cache_read_price": base_pricing.cache_read_price,
+                         "cache_write_price": base_pricing.cache_write_price,
+                         "symbol": base_pricing.symbol,
+                         "unit": base_pricing.unit,
+                         "priced": base_pricing.priced,
                      })
     terminals = terminal_turn_events(events)
     total = Usage()
@@ -794,8 +1172,365 @@ def remove_session_entries(entries: "list[SessionEntry]",
     return len(removed)
 
 
+def _file_event_raw_lines(
+        path: Path,
+        raw_bytes: bytes | None = None) -> list[tuple[int, bytes]]:
+    """读取 File events.jsonl 原始行字节（保留原字节；torn tail 丢弃）。
+
+    返回 [(seq, raw_line_bytes)]；中间/归档坏行按 EventLogCorrupt fail-visible。
+    `raw_bytes` 可传入调用方已读到的同一份快照，保证校验与复制字节一致。
+    """
+    from deeparche.orch.event_journal import EventLogCorrupt
+    raw_lines = (path.read_bytes() if raw_bytes is None
+                 else raw_bytes).splitlines(keepends=True)
+    out: list[tuple[int, bytes]] = []
+    for line_no, raw in enumerate(raw_lines, 1):
+        text = raw.decode("utf-8", errors="replace").strip()
+        if not text:
+            continue
+        try:
+            rec = json.loads(text)
+        except json.JSONDecodeError as exc:
+            if not b"".join(raw_lines[line_no:]).strip():
+                break
+            raise EventLogCorrupt(path, line_no, "JSON 解析失败") from exc
+        seq = rec.get("seq") if isinstance(rec, dict) else None
+        ok = (isinstance(rec, dict) and bool(rec.get("event_id"))
+              and isinstance(seq, int) and not isinstance(seq, bool)
+              and seq > 0 and bool(rec.get("kind")))
+        if not ok:
+            if not b"".join(raw_lines[line_no:]).strip():
+                break
+            raise EventLogCorrupt(path, line_no, "事件字段不完整")
+        out.append((int(seq), raw))
+    return out
+
+
+def _require_session_snapshot(snapshot: Any) -> SessionSnapshot:
+    """校验 typed 快照 DTO 形状（fail-visible，不做隐式转换）。
+
+    `session_id` 允许空串：`rewrite_staged_session` 按 CONTRACT 把它绑定到
+    `target_id`；`write_session_snapshot`/`write_import_snapshot` 仍要求显式
+    目标 id（各自校验），本函数不替调用方决定目标。
+    """
+    if not isinstance(snapshot, SessionSnapshot):
+        raise TypeError("snapshot 必须是 SessionSnapshot")
+    if not isinstance(snapshot.meta, SessionMetaWrite) \
+            or not isinstance(snapshot.state, SessionStateWrite) \
+            or not isinstance(snapshot.derived, SessionDerivedWrite):
+        raise TypeError("snapshot 的 meta/state/derived 类型不正确")
+    if not isinstance(snapshot.meta.session_id, str):
+        raise ValueError("snapshot.meta.session_id 必须是字符串")
+    if not isinstance(snapshot.state.checkpoint, dict):
+        raise ValueError("snapshot.state.checkpoint 必须是对象")
+    if snapshot.state.system_spec is not None \
+            and not isinstance(snapshot.state.system_spec, dict):
+        raise ValueError("snapshot.state.system_spec 必须是对象或 None")
+    if not isinstance(snapshot.derived.cost_data, dict):
+        raise ValueError("snapshot.derived.cost_data 必须是对象")
+    return snapshot
+
+
+def _fork_block_from_meta(meta: SessionMetaWrite) -> dict[str, Any]:
+    block = {
+        "parent_session_id": str(meta.fork_parent_session_id or ""),
+        "root_session_id": str(meta.fork_root_session_id or ""),
+        "from_event_id": str(meta.forked_from_event_id or ""),
+        "from_seq": int(meta.forked_at_seq or 0),
+        "name": str(meta.fork_name or ""),
+    }
+    return block if any(block.values()) else {}
+
+
+def _normalize_snapshot_target(snapshot: SessionSnapshot, *,
+                               target_id: str,
+                               default_now: bool = False) -> SessionSnapshot:
+    """把快照绑定到目标 session id；staging rewrite 缺时间时用当前时间。"""
+    _require_session_snapshot(snapshot)
+    meta = snapshot.meta
+    if meta.session_id not in ("", target_id):
+        raise ValueError(
+            "snapshot.meta.session_id 与目标不一致："
+            f"{meta.session_id!r} != {target_id!r}")
+    created = float(meta.created_at or 0.0)
+    last = float(meta.last_active or 0.0)
+    if default_now:
+        now = time.time()
+        if created <= 0:
+            created = now
+        if last <= 0:
+            last = now
+    new_meta = replace(
+        meta, session_id=target_id, created_at=created, last_active=last,
+        message_count=max(0, int(meta.message_count or 0)),
+        count_is_estimate=bool(meta.count_is_estimate))
+    return SessionSnapshot(
+        meta=new_meta,
+        state=SessionStateWrite(
+            system_prompt=str(snapshot.state.system_prompt or ""),
+            system_spec=snapshot.state.system_spec,
+            checkpoint=dict(snapshot.state.checkpoint or {})),
+        derived=SessionDerivedWrite(
+            cost_data=dict(snapshot.derived.cost_data or {})))
+
+
+def _check_file_snapshot_identity(snapshot: SessionSnapshot) -> None:
+    """File 后端身份/fork 列由 checkpoint/fork 派生；写入必须一致。"""
+    meta = snapshot.meta
+    identity = derive_session_identity(snapshot.state.checkpoint).to_dict()
+    for key in ("agent_kind", "parent_session_id", "root_session_id",
+                "depth", "agent"):
+        want = identity[key]
+        got = getattr(meta, key)
+        if got != want:
+            raise ValueError(
+                f"File 后端 {key} 必须与 checkpoint 派生值一致："
+                f"{got!r} != {want!r}")
+    fork = derive_session_fork(_fork_block_from_meta(meta)).to_dict()
+    for key in ("fork_parent_session_id", "fork_root_session_id",
+                "forked_from_event_id", "forked_at_seq", "fork_name"):
+        want = fork[key]
+        got = getattr(meta, key)
+        if got != want:
+            raise ValueError(
+                f"File 后端 {key} 必须与 fork 派生值一致："
+                f"{got!r} != {want!r}")
+
+
+def _index_payload_from_snapshot(snapshot: SessionSnapshot) -> dict:
+    """SessionSnapshot -> File `session.json` 当前格式（原子替换载荷）。"""
+    _check_file_snapshot_identity(snapshot)
+    meta = snapshot.meta
+    payload = {
+        "format": "session-index",
+        "meta": {
+            "session_id": meta.session_id,
+            "role": str(meta.role or "default"),
+            "created_at": float(meta.created_at or 0.0),
+            "last_active": float(meta.last_active or 0.0),
+            "message_count": max(0, int(meta.message_count or 0)),
+            "count_is_estimate": bool(meta.count_is_estimate),
+            "name": str(meta.name or ""),
+        },
+        "system_prompt": str(snapshot.state.system_prompt or ""),
+        "system_spec": snapshot.state.system_spec,
+        "cost_data": dict(snapshot.derived.cost_data or {}),
+        "checkpoint": dict(snapshot.state.checkpoint or {}),
+    }
+    fork_block = _fork_block_from_meta(meta)
+    if fork_block:
+        payload["fork"] = fork_block
+    return payload
+
+
+def _validate_meta_update_values(*, name: Any, role: Any, last_active: Any,
+                                 message_count: Any,
+                                 count_is_estimate: Any) -> None:
+    if name is not UNSET and not isinstance(name, str):
+        raise ValueError("name 必须是字符串")
+    if role is not UNSET and not isinstance(role, str):
+        raise ValueError("role 必须是字符串")
+    if last_active is not UNSET:
+        if isinstance(last_active, bool) or not isinstance(
+                last_active, (int, float)):
+            raise ValueError("last_active 必须是数字")
+    if message_count is not UNSET:
+        if isinstance(message_count, bool) or not isinstance(
+                message_count, int):
+            raise ValueError("message_count 必须是整数")
+    if count_is_estimate is not UNSET \
+            and not isinstance(count_is_estimate, bool):
+        raise ValueError("count_is_estimate 必须是布尔值")
+
+
+def _apply_meta_patch(meta: dict, *, name: Any, role: Any,
+                      last_active: Any, message_count: Any,
+                      count_is_estimate: Any) -> dict:
+    _validate_meta_update_values(
+        name=name, role=role, last_active=last_active,
+        message_count=message_count,
+        count_is_estimate=count_is_estimate)
+    out = dict(meta)
+    if name is not UNSET:
+        out["name"] = str(name)
+    if role is not UNSET:
+        out["role"] = str(role or "default")
+    if last_active is not UNSET:
+        out["last_active"] = float(last_active)
+    if message_count is not UNSET:
+        out["message_count"] = int(message_count)
+    if count_is_estimate is not UNSET:
+        out["count_is_estimate"] = bool(count_is_estimate)
+    return out
+
+
+def _validated_event_writes(
+        events: "Sequence[EventWrite]", *, max_seq: int,
+        seen_ids: set[str]) -> list[EventWrite]:
+    """校验批量事件写入（seq 严格递增 / event_id 唯一 / payload 对象）。"""
+    rows: list[EventWrite] = []
+    previous = int(max_seq)
+    for event in events:
+        if not isinstance(event, EventWrite):
+            raise TypeError("events 必须是 EventWrite 序列")
+        seq = event.seq
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq <= 0:
+            raise ValueError(f"非法事件 seq={seq!r}")
+        if seq <= previous:
+            raise ValueError(
+                f"事件 seq 必须严格递增：{seq} <= {previous}")
+        event_id = str(event.event_id or "")
+        if not event_id:
+            raise ValueError("事件 event_id 不能为空")
+        if event_id in seen_ids:
+            raise ValueError(f"事件 event_id 重复：{event_id}")
+        kind = str(event.kind or "")
+        if not kind:
+            raise ValueError("事件 kind 不能为空")
+        if not isinstance(event.payload, Mapping):
+            raise ValueError(f"事件 payload 必须是对象（seq={seq}）")
+        rows.append(EventWrite(
+            seq=seq, event_id=event_id, kind=kind,
+            payload=dict(event.payload), ts=str(event.ts or "")))
+        seen_ids.add(event_id)
+        previous = seq
+    return rows
+
+
+def _event_transform_validated(transform: Any) -> EventTransform | None:
+    if transform is None:
+        return None
+    if not isinstance(transform, EventTransform):
+        raise TypeError("event_transform 必须是 EventTransform")
+    if not callable(transform.rewrite):
+        raise ValueError("EventTransform.rewrite 必须可调用")
+    for name in ("kinds", "prefilter_tokens"):
+        values = getattr(transform, name)
+        if not isinstance(values, tuple) or any(
+                not isinstance(value, str) or not value for value in values):
+            raise ValueError(f"EventTransform.{name} 必须是非空字符串元组")
+    return transform
+
+
+def _rewrite_file_events(raw_bytes: bytes, *,
+                         transform: EventTransform | None,
+                         append_events: "Sequence[EventWrite]") -> bytes:
+    """File staging 事件定向变换 + 末尾追加（未命中行原字节保持）。
+
+    只对预筛命中且 kind 命中的事件解析/调用回调；返回 None 或 payload
+    未变化时保留原始行字节。append 事件由调用方先完成 seq/event_id 校验。
+    """
+    if transform is None and not append_events:
+        return raw_bytes
+    out: list[bytes] = []
+    for raw in raw_bytes.splitlines(keepends=True):
+        if transform is None:
+            out.append(raw)
+            continue
+        stripped = raw.strip()
+        if not stripped:
+            out.append(raw)
+            continue
+        if transform.prefilter_tokens and not any(
+                token.encode("utf-8") in raw
+                for token in transform.prefilter_tokens):
+            out.append(raw)
+            continue
+        try:
+            text = raw.decode("utf-8")
+            event = json.loads(text)
+        except (UnicodeDecodeError, ValueError):
+            out.append(raw)
+            continue
+        if not isinstance(event, dict):
+            out.append(raw)
+            continue
+        kind = str(event.get("kind") or "")
+        if transform.kinds and kind not in transform.kinds:
+            out.append(raw)
+            continue
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            out.append(raw)
+            continue
+        original_payload = dict(payload)
+        rewritten = transform.rewrite(kind, copy.deepcopy(payload))
+        if rewritten is None:
+            out.append(raw)
+            continue
+        if not isinstance(rewritten, Mapping):
+            raise ValueError(
+                f"EventTransform.rewrite 返回非对象（kind={kind!r}）")
+        new_payload = dict(rewritten)
+        if new_payload == original_payload:
+            out.append(raw)
+            continue
+        event["payload"] = new_payload
+        ending = b"\r\n" if raw.endswith(b"\r\n") else b"\n"
+        out.append(json.dumps(event, ensure_ascii=False).encode("utf-8")
+                   + ending)
+    if append_events:
+        if out and not out[-1].endswith(b"\n"):
+            out.append(b"\n")
+        for event in append_events:
+            out.append(json.dumps(
+                {"event_id": event.event_id, "seq": int(event.seq),
+                 "kind": event.kind, "payload": dict(event.payload),
+                 "ts": event.ts}, ensure_ascii=False).encode("utf-8")
+                + b"\n")
+    return b"".join(out)
+
+
+def _write_file_event_lines(path: Path, payload: "object") -> None:
+    """原子写 File events.jsonl（staging 失败不半写）。"""
+    import uuid as _uuid
+    tmp = path.with_name(
+        f".{path.name}.{os.getpid()}.{_uuid.uuid4().hex[:8]}.tmp")
+    try:
+        if isinstance(payload, str):
+            tmp.write_text(payload, encoding="utf-8")
+        else:
+            tmp.write_bytes(bytes(payload))
+        replace_with_retry(tmp, path)
+    except BaseException:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _file_index_inspection(path: Path, session_id: str) -> tuple[str, str | None]:
+    """File session.json 状态：("ok"|"missing"|"invalid"|"stale", format)。"""
+    if not path.is_file():
+        return "missing", None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "invalid", None
+    if not isinstance(data, dict):
+        return "invalid", None
+    fmt = data.get("format")
+    if fmt != "session-index":
+        return "invalid", (str(fmt) if fmt is not None else None)
+    meta = data.get("meta")
+    if not isinstance(meta, dict) or "count_is_estimate" not in meta:
+        return "invalid", "session-index"
+    if str(meta.get("session_id") or "") != str(session_id):
+        return "stale", "session-index"
+    return "ok", "session-index"
+
+
 class FileSessionStore:
-    """会话存储——**events.jsonl 内容真源 + session.json UI 索引**（唯一实现）。
+    """平台 **File 后端**（events.jsonl 内容真源 + session.json UI 索引）。
+
+    2026-12-14（PLAN-000446 Phase 0.5）：本后端**保留**，与
+    `SqliteSessionStore`（orch/sqlite_session.py，Phase 1）一样实现统一
+    `SessionStore` / `EventJournalPort` 端口；`open_journal()` 是外部调用方
+    获取事件端口的唯一入口。File 物理格式属于 backend-local（产品默认
+    SQLite；0.50.10 旧 File 目录由静态迁移脚本转为新存储，运行时不做旧格式
+    兼容读取）。
 
     设计原理（P4 2026-10-22：旧 manifest/分段已物理退役）：
     - 内容真源：`<sid>/events.jsonl`（append-only 领域事件；崩溃可重放）；
@@ -906,6 +1641,24 @@ class FileSessionStore:
             self._reserved.add(session_id)
             return True
 
+    def open_journal(self, session_id: str, *, read_only: bool = False,
+                     lease: Any = None) -> "EventJournalPort":
+        """打开（并返回）该会话的事件日志端口。
+
+        外部调用方（product/runtime/第三方）**只应**经此入口获取
+        `EventJournalPort`；不得直接 import/构造 concrete `EventJournal`。
+
+        - `read_only=True`：纯读实例（不建目录/不维护索引；append/repair
+          等写入口拒绝；展示读路径不得调用 ensure_index/rebuild_index）；
+        - `read_only=False`：可写实例，构造时维护派生索引（File 后端）；
+        - `lease`：可写实例的 OS 写租约（由本 store 的
+          `acquire_writer` 提供；只读实例不得传租约——concrete 实现
+          fail-visible）。
+        """
+        from deeparche.orch.event_journal import EventJournal
+        return EventJournal(self.sessions_dir, session_id,
+                            read_only=read_only, lease=lease)
+
     def _index_lock_for(self, session_id: str) -> threading.RLock:
         """同一 session 的索引 RMW 锁（save_index/set_name 共用）。"""
         key = str(session_id)
@@ -927,13 +1680,16 @@ class FileSessionStore:
         except Exception as exc:
             raise SessionIndexUnsupported(
                 f"会话索引不可读（unsupported）: {session_id}") from exc
+        if not isinstance(idx, dict):
+            raise SessionIndexUnsupported(
+                f"会话索引非对象（unsupported）: {session_id}")
         fmt = idx.get("format")
         if fmt != "session-index":
             raise SessionIndexUnsupported(
                 f"会话索引格式不受支持: {fmt!r}（{session_id}）；"
                 "当前格式为 'session-index'，请删除或重建该会话")
-        meta = idx.get("meta") or {}
-        if "count_is_estimate" not in meta:
+        meta = idx.get("meta")
+        if not isinstance(meta, dict) or "count_is_estimate" not in meta:
             raise SessionIndexUnsupported(
                 "会话索引不支持：缺少 count_is_estimate"
                 f"（{session_id}）；请删除或重建该会话")
@@ -946,7 +1702,9 @@ class FileSessionStore:
                    message_count: int = 0,
                    count_is_estimate: bool | None = None,
                    fork: dict | None = None,
-                   created_at: float | None = None) -> None:
+                   created_at: float | None = None,
+                   role: str | None = None,
+                   last_active: float | None = None) -> None:
         """写 UI 索引；保存与 finalize 走同一 per-session RMW 锁。
 
         `count_is_estimate=None` 仅对**已存在当前索引**有效（保留旧 flag）；
@@ -954,6 +1712,8 @@ class FileSessionStore:
         `fork=None` = 保留索引既有 fork 块（普通会话/旧索引为空）。
         `created_at` 只对**新建索引**生效（fork 物理复制源 created_at；
         既有索引仍保留原值——创建时间不可改）。
+        `role=None` = 保留既有角色（新建默认 "default"）；
+        `last_active=None` = 当前时间。
         """
         with self._index_lock_for(session_id):
             self._save_index_locked(
@@ -961,7 +1721,8 @@ class FileSessionStore:
                 cost_data=cost_data, checkpoint=checkpoint,
                 system_spec=system_spec, message_count=message_count,
                 count_is_estimate=count_is_estimate, fork=fork,
-                created_at=created_at)
+                created_at=created_at, role=role,
+                last_active=last_active)
 
     def _write_index_payload(self, session_id: str, payload: dict) -> None:
         """原子写 session.json（save_index / update_checkpoint 共用）。"""
@@ -993,13 +1754,232 @@ class FileSessionStore:
             self._write_index_payload(session_id, payload)
             return True
 
+    # ---- 公开存储能力（PLAN-000453 Phase 1） -------------------------
+    def validate_session_id(self, session_id: str) -> str:
+        return validate_session_id(session_id)
+
+    def session_layout(self, session_id: str) -> SessionLayout:
+        sid = validate_session_id(session_id)
+        directory = self.sessions_dir / self._safe_id(sid)
+        events = directory / "events.jsonl"
+        index = directory / "session.json"
+        return SessionLayout(
+            session_dir=directory,
+            attachments_dir=directory / "attachments",
+            native=bool(events.is_file() or index.is_file()),
+            # File 后端即当前 File 物理格式；legacy 只由 SQLite 后端判定。
+            legacy_file=False,
+            exists=directory.exists())
+
+    def inspect_session_storage(
+            self, session_id: str) -> SessionStorageInspection:
+        sid = validate_session_id(session_id)
+        directory = self.sessions_dir / self._safe_id(sid)
+        index = directory / "session.json"
+        events = directory / "events.jsonl"
+        meta_cache, meta_format = _file_index_inspection(index, sid)
+        backend = ("file" if (events.is_file() or index.is_file())
+                   else "missing")
+        return SessionStorageInspection(
+            backend=backend,
+            db_schema_version=None,
+            meta_format=meta_format,
+            meta_schema_version=None,
+            meta_cache=meta_cache,
+            wal_pending=False,
+            user_version=None)
+
+    def validate_session_storage(
+            self, session_id: str, *,
+            expected_id: str | None = None) -> SessionStorageInspection:
+        sid = validate_session_id(session_id)
+        layout = self.session_layout(sid)
+        if not layout.native:
+            raise FileNotFoundError(f"会话不存在：{sid}")
+        events = layout.session_dir / "events.jsonl"
+        if not events.is_file():
+            raise SessionIndexUnsupported(
+                f"File 会话缺少 events.jsonl：{sid}")
+        _file_event_raw_lines(events)
+        index = layout.session_dir / "session.json"
+        if not index.is_file():
+            raise SessionIndexUnsupported(f"File 会话缺少 session.json：{sid}")
+        idx = self._read_current_index(sid)
+        assert idx is not None
+        actual = str((idx.get("meta") or {}).get("session_id") or "")
+        want = str(expected_id) if expected_id is not None else sid
+        if actual != want:
+            raise SessionCloneError(
+                f"会话索引 id 不匹配：{actual!r} != {want!r}")
+        return self.inspect_session_storage(sid)
+
+    def repair_meta_cache(self, session_id: str) -> bool:
+        """File 后端没有独立 A cache（session.json 即索引）；no-op。"""
+        sid = validate_session_id(session_id)
+        if not self.session_layout(sid).native:
+            raise FileNotFoundError(f"会话不存在：{sid}")
+        return False
+
+    def write_session_snapshot(self, session_id: str,
+                               snapshot: SessionSnapshot) -> None:
+        sid = validate_session_id(session_id)
+        snap = _require_session_snapshot(snapshot)
+        if snap.meta.session_id != sid:
+            raise ValueError(
+                f"snapshot.session_id 不匹配：{snap.meta.session_id!r} != "
+                f"{sid!r}")
+        payload = _index_payload_from_snapshot(snap)
+        with self._index_lock_for(sid):
+            self._write_index_payload(sid, payload)
+
+    def update_session_meta(
+            self, session_id: str, *, name: Any = UNSET, role: Any = UNSET,
+            last_active: Any = UNSET, message_count: Any = UNSET,
+            count_is_estimate: Any = UNSET) -> None:
+        sid = validate_session_id(session_id)
+        with self._index_lock_for(sid):
+            old = self._read_current_index(sid)
+            if old is None:
+                raise SessionIndexUnsupported(
+                    f"会话索引不存在：{sid}")
+            payload = dict(old)
+            payload["meta"] = _apply_meta_patch(
+                dict(payload.get("meta") or {}), name=name, role=role,
+                last_active=last_active, message_count=message_count,
+                count_is_estimate=count_is_estimate)
+            self._write_index_payload(sid, payload)
+
+    def read_staged_snapshot(self, staging_id: str, *,
+                             source_id: str) -> SessionSnapshot:
+        sid = validate_session_id(staging_id)
+        src = validate_session_id(source_id)
+        idx = self._read_current_index(sid)
+        if idx is None:
+            return SessionSnapshot(
+                meta=SessionMetaWrite(
+                    session_id=src, message_count=0,
+                    count_is_estimate=True))
+        raw_meta = idx.get("meta") or {}
+        checkpoint = idx.get("checkpoint")
+        checkpoint = dict(checkpoint) if isinstance(checkpoint, dict) else {}
+        raw_fork = idx.get("fork")
+        fork_block = dict(raw_fork) if isinstance(raw_fork, dict) else {}
+        spec = idx.get("system_spec")
+        if spec is not None and not isinstance(spec, dict):
+            raise SessionIndexUnsupported(
+                f"staging system_spec 非对象：{sid}")
+        cost = idx.get("cost_data")
+        cost_data = dict(cost) if isinstance(cost, dict) else {}
+        meta = SessionMetaWrite(
+            session_id=str(raw_meta.get("session_id") or src),
+            name=str(raw_meta.get("name") or ""),
+            role=str(raw_meta.get("role") or "default"),
+            created_at=float(raw_meta.get("created_at") or 0.0),
+            last_active=float(raw_meta.get("last_active") or 0.0),
+            message_count=int(raw_meta.get("message_count") or 0),
+            count_is_estimate=bool(
+                raw_meta.get("count_is_estimate", False)),
+            **derive_session_identity(checkpoint).to_dict(),
+            **derive_session_fork(fork_block).to_dict())
+        return SessionSnapshot(
+            meta=meta,
+            state=SessionStateWrite(
+                system_prompt=str(idx.get("system_prompt") or ""),
+                system_spec=spec,
+                checkpoint=checkpoint),
+            derived=SessionDerivedWrite(cost_data=cost_data))
+
+    def rewrite_staged_session(
+            self, staging_id: str, *, target_id: str,
+            snapshot: SessionSnapshot,
+            event_transform: EventTransform | None = None,
+            append_events: Sequence[EventWrite] = ()) -> None:
+        sid = validate_session_id(staging_id)
+        tgt = validate_session_id(target_id)
+        if sid == tgt:
+            raise ValueError(f"staging 与目标 session_id 不能相同：{sid!r}")
+        snap = _normalize_snapshot_target(
+            snapshot, target_id=tgt, default_now=True)
+        transform = _event_transform_validated(event_transform)
+        events = list(append_events or ())
+        directory = self.sessions_dir / self._safe_id(sid)
+        events_path = directory / "events.jsonl"
+        if not events_path.is_file():
+            raise FileNotFoundError(f"staging 会话缺少 events.jsonl：{sid}")
+        original_events = events_path.read_bytes()
+        index_path = directory / "session.json"
+        original_index = (index_path.read_bytes()
+                          if index_path.is_file() else None)
+        max_seq = 0
+        seen_ids: set[str] = set()
+        if events:
+            for seq, raw in _file_event_raw_lines(events_path,
+                                                  original_events):
+                max_seq = max(max_seq, int(seq))
+                try:
+                    rec = json.loads(raw.decode("utf-8", errors="replace"))
+                except ValueError:
+                    continue
+                if isinstance(rec, dict):
+                    event_id = str(rec.get("event_id") or "")
+                    if event_id:
+                        seen_ids.add(event_id)
+        rows = _validated_event_writes(
+            events, max_seq=max_seq, seen_ids=seen_ids)
+        new_events = _rewrite_file_events(
+            original_events, transform=transform, append_events=rows)
+        payload = _index_payload_from_snapshot(snap)
+        try:
+            _write_file_event_lines(events_path, new_events)
+            self._write_index_payload(sid, payload)
+        except BaseException:
+            # staging 不半写：事件/索引任一失败都回到调用前状态。
+            try:
+                _write_file_event_lines(events_path, original_events)
+                if original_index is None:
+                    index_path.unlink(missing_ok=True)
+                else:
+                    _write_file_event_lines(index_path, original_index)
+            except OSError:
+                pass
+            raise
+
+    # ---- SQLite migration/import（File 明确不支持；fail-visible） ----
+    def create_import_staging(self, staging_id: str) -> None:
+        raise SessionIndexUnsupported(
+            "FileSessionStore 不提供 SQLite migration import"
+            "（目标新格式只由 SqliteSessionStore 写入）")
+
+    def write_import_snapshot(self, staging_id: str,
+                              snapshot: SessionSnapshot) -> None:
+        raise SessionIndexUnsupported(
+            "FileSessionStore 不提供 SQLite migration import")
+
+    def append_import_events(
+            self, staging_id: str,
+            events: Sequence[EventWrite]) -> ImportStats:
+        raise SessionIndexUnsupported(
+            "FileSessionStore 不提供 SQLite migration import")
+
+    def validate_import_staging(
+            self, staging_id: str, *,
+            target_id: str) -> SessionStorageInspection:
+        raise SessionIndexUnsupported(
+            "FileSessionStore 不提供 SQLite migration import")
+
+    def finalize_import(self, staging_id: str, target_id: str) -> None:
+        raise SessionIndexUnsupported(
+            "FileSessionStore 不提供 SQLite migration import")
+
     def _save_index_locked(self, session_id: str, *, name: str,
                            system_prompt: str, cost_data: dict | None,
                            checkpoint: dict | None, system_spec: dict | None,
                            message_count: int,
                            count_is_estimate: bool | None,
                            fork: dict | None = None,
-                           created_at: float | None = None) -> None:
+                           created_at: float | None = None,
+                           role: str | None = None,
+                           last_active: float | None = None) -> None:
         old = self._read_current_index(session_id)
         if old is None and count_is_estimate is None:
             raise SessionIndexUnsupported(
@@ -1010,6 +1990,10 @@ class FileSessionStore:
         now = time.time()
         created = float(old_meta.get("created_at")
                         or (created_at if created_at is not None else now))
+        _role = (str(role) if role is not None
+                 else str(old_meta.get("role") or "default"))
+        _last_active = (float(last_active) if last_active is not None
+                        else now)
         # 名称未显式传入 ⇒ 保留索引既有名（自动标题/手动 /name 不被逐轮
         # save_index 清空）。
         _name = name or str(old_meta.get("name") or "")
@@ -1023,8 +2007,8 @@ class FileSessionStore:
                  if fork is None else dict(fork or {}))
         payload = {
             "format": "session-index",
-            "meta": {"session_id": session_id, "role": "default",
-                     "created_at": created, "last_active": now,
+            "meta": {"session_id": session_id, "role": _role,
+                     "created_at": created, "last_active": _last_active,
                      "message_count": int(message_count),
                      "count_is_estimate": bool(count_is_estimate),
                      "name": _name},
@@ -1586,6 +2570,38 @@ class FileSessionStore:
         """当前索引门禁：存在则必须 format/count flag 合法；无索引仍返回。"""
         self._read_current_index(session_id)
 
+    def load_detail(self, session_id: str) -> dict | None:
+        """轻量读取会话 metadata + checkpoint（不读事件、不扫历史）。"""
+        from deeparche.orch.event_journal import events_path
+        ev_path = events_path(self.sessions_dir, session_id)
+        if not ev_path.is_file():
+            return None
+        idx = self._read_current_index(session_id)
+        try:
+            mtime = ev_path.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        if idx is None:
+            meta = SessionMeta(
+                session_id=session_id, role="default",
+                created_at=mtime, last_active=mtime,
+                message_count=-1, name="", count_is_estimate=True)
+            checkpoint: dict = {}
+        else:
+            im = idx.get("meta") or {}
+            meta = SessionMeta(
+                session_id=session_id,
+                role=str(im.get("role") or "default"),
+                created_at=float(im.get("created_at") or mtime),
+                last_active=float(im.get("last_active") or mtime),
+                message_count=int(im.get("message_count") or 0),
+                name=str(im.get("name") or ""),
+                count_is_estimate=bool(im.get("count_is_estimate", False)),
+                **_session_identity_from_index(idx),
+                **_session_fork_from_index(idx))
+            checkpoint = dict(idx.get("checkpoint") or {})
+        return {"meta": meta, "checkpoint": checkpoint}
+
     def load_window(self, session_id: str) -> dict | None:
         """窗口化加载（Phase 3b——有 window 的会话不读全量事件）。
 
@@ -1896,7 +2912,8 @@ class FileSessionStore:
         # 阶段 A：事件日志目录（无 manifest 也可被发现——崩溃前 manifest 不存在）
         known = {m.session_id for m in sessions}
         try:
-            dirs = [d for d in self.sessions_dir.iterdir() if d.is_dir()]
+            dirs = [d for d in self.sessions_dir.iterdir()
+                    if d.is_dir() and not d.name.startswith(".")]
         except OSError:
             dirs = []
         for d in dirs:
@@ -1950,8 +2967,13 @@ class FileSessionStore:
         sessions.sort(key=lambda m: (
             0 if m.name else 1,          # 一级：命名会话优先
             -(m.last_active or 0.0),     # 二级：最近活跃倒序
+            str(m.session_id),           # 三级：session_id 升序 tie-break
         ))
         return sessions
+
+    def scan_sessions(self) -> SessionScanResult:
+        """File 后端扫描结果（有效会话；Native File 列表即完整集合）。"""
+        return SessionScanResult(sessions=tuple(self.list_sessions()))
 
     def delete(self, session_id: str) -> bool:
         """删除会话——**清掉该会话的全部产物**（manifest + 段 + WAL + 声明产物）。
@@ -1965,7 +2987,7 @@ class FileSessionStore:
 
         返回：
             **是否删掉了任何产物**（F8 2026-10-13）。此前返回"manifest 原本是否存在"
-            ⇒ 一个只有旁路产物（如 `<sid>.state/`）、没有 manifest 的会话被删干净后
+            ⇒ 一个只有旁路产物（如 `<sid>/.state/`）、没有 manifest 的会话被删干净后
             仍返回 `False`，调用方打印"删除失败"——**与事实相反**（提示语误导）。
             删干净才算成功，语义与调用方的展示一致。
         """
@@ -2056,7 +3078,7 @@ class FileSessionStore:
            `<sid>.jsonl*` / `<sid>.json.*`）——**不用** `glob(f"{sid}.*")`：那会把
            同前缀 id（`abc` vs `abc.def`）的文件误收进来。`rel` = 文件名。
         2. **调用方声明的额外产物**：构造参数 `extra_entries` 给的 `(rel, path)`；
-           平台不解释其语义、不校验其命名 ⇒ 目录形态产物（如 `<sid>.state/x.json`）
+           平台不解释其语义、不校验其命名 ⇒ 目录形态产物（如 `<sid>/.state/x.json`）
            由调用方以自己的约定接入（ROADMAP §零：底座能力经参数使用）。
 
         顺序：按 `rel` 排序（**确定性**——复制/回滚/测试断言都不依赖文件系统顺序）。
@@ -2086,7 +3108,143 @@ class FileSessionStore:
         """
         return [e.path for e in self.session_entries(session_id)]
 
-    def copy_to(self, session_id: str, target: "FileSessionStore", *,
+    def clone_session_storage(
+            self, source_id: str, target_id: str, *,
+            through_seq: int | None = None) -> CloneStorageResult:
+        """平台存储克隆（File 后端同语义合同；非性能路径）。
+
+        - `through_seq=None`（head）：复制当前物理格式完整结构
+          （events.jsonl + 存在时的 session.json）；不复制 extra_entries/
+          attachments/sidecars/.locks/supervisor/派生索引。
+        - `through_seq=int`（prefix）：仅创建当前格式的 events.jsonl（原始
+          行字节按 seq 保留 `seq <= through_seq`，按 seq 升序），不复制
+          session.json（A/B/D 状态由调用方后续补齐）；空 prefix = 空文件。
+        - staging 在 sessions_dir 外同卷隐藏目录构建后原子落位；失败清理；
+          源只读；目标已存在/路径非法/负 through_seq fail-visible。
+        """
+        from deeparche.orch.event_journal import events_path
+
+        src = _validate_clone_session_id(source_id, role="源")
+        dst = _validate_clone_session_id(target_id, role="目标")
+        seq = _validate_clone_through_seq(through_seq)
+        src_ev = events_path(self.sessions_dir, src)
+        if not src_ev.is_file():
+            raise FileNotFoundError(f"源会话不存在：{src}")
+        src_dir = src_ev.parent
+        src_index = src_dir / "session.json"
+        if src_index.is_file():
+            self._read_current_index(src)
+        target_dir = self.sessions_dir / self._safe_id(dst)
+        if target_dir.exists():
+            raise FileExistsError(f"目标会话已存在：{dst}")
+        with self._reserve_lock:
+            if dst in self._reserved:
+                raise FileExistsError(f"目标会话已存在：{dst}")
+        staging_dir = _make_clone_staging_dir(self.sessions_dir)
+        published = False
+        try:
+            raw_bytes = src_ev.read_bytes()
+            raw_lines = _file_event_raw_lines(src_ev, raw_bytes)
+            source_head = max((item[0] for item in raw_lines), default=0)
+            staged_events = staging_dir / "events.jsonl"
+            if seq is None:
+                staged_events.write_bytes(raw_bytes)
+                if src_index.is_file():
+                    shutil.copy2(src_index, staging_dir / "session.json")
+                events_copied = len(raw_lines)
+                max_seq = source_head
+            else:
+                kept = sorted(
+                    (item for item in raw_lines if item[0] <= seq),
+                    key=lambda item: item[0])
+                with staged_events.open("wb") as fh:
+                    for idx, (_seq, raw) in enumerate(kept):
+                        fh.write(raw)
+                        if not raw.endswith(b"\n") and idx < len(kept) - 1:
+                            fh.write(b"\n")
+                events_copied = len(kept)
+                max_seq = kept[-1][0] if kept else 0
+            size_bytes = sum(
+                p.stat().st_size for p in staging_dir.iterdir()
+                if p.is_file())
+            _publish_clone_directory(staging_dir, target_dir)
+            published = True
+            return CloneStorageResult(
+                source_id=src, target_id=dst, through_seq=seq,
+                events_copied=events_copied, max_seq=max_seq,
+                schema_version=FILE_SCHEMA_VERSION,
+                source_head=source_head, size_bytes=size_bytes)
+        except BaseException:
+            if published:
+                shutil.rmtree(target_dir, ignore_errors=True)
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
+
+    def finalize_cloned_session(self, staging_id: str,
+                                target_id: str) -> None:
+        """把隐藏 staging 会话原子发布为最终 `target_id`。
+
+        契约：
+        - `staging_id` 必须是 `clone_session_storage` 成功落位的完整/已补齐
+          staging 会话目录（File：events.jsonl + 存在的 session.json）；
+        - `target_id` 不得已存在或已预留；任何校验在 rename 前完成；
+        - File 后端发布前把 staging `session.json.meta.session_id` 改写为
+          `target_id`（cloning 后 target 尚未可见，不得提前暴露最终 sid）；
+        - rename 失败不删除 staging（由调用方统一清理）；成功后 staging
+          目录不再存在。
+        """
+        src = _validate_clone_session_id(staging_id, role="staging")
+        dst = _validate_clone_session_id(target_id, role="目标")
+        if src == dst:
+            raise ValueError(f"staging 与目标 session_id 不能相同：{src!r}")
+        staging_dir = self.sessions_dir / self._safe_id(src)
+        target_dir = self.sessions_dir / self._safe_id(dst)
+        if not staging_dir.is_dir():
+            raise FileNotFoundError(f"staging 会话不存在：{src}")
+        if not (staging_dir / "events.jsonl").is_file():
+            raise SessionCloneError(
+                f"staging 缺少 events.jsonl：{src}")
+        if target_dir.exists():
+            raise FileExistsError(f"目标会话已存在：{dst}")
+        idx_path = staging_dir / "session.json"
+        if idx_path.is_file():
+            try:
+                payload = json.loads(idx_path.read_text(encoding="utf-8"))
+            except Exception as exc:                         # noqa: BLE001
+                raise SessionCloneError(
+                    f"staging 索引损坏（{src}）：{exc}") from exc
+            if not isinstance(payload, dict):
+                raise SessionCloneError(f"staging 索引非对象：{src}")
+            if payload.get("format") != "session-index":
+                raise SessionCloneError(
+                    f"staging 索引格式不受支持：{src}")
+            raw_meta = payload.get("meta")
+            if raw_meta is not None and not isinstance(raw_meta, dict):
+                raise SessionCloneError(f"staging 索引 meta 非对象：{src}")
+            meta = dict(raw_meta or {})
+            if "count_is_estimate" not in meta:
+                raise SessionCloneError(
+                    f"staging 索引缺少 count_is_estimate：{src}")
+            meta["session_id"] = dst
+            payload["meta"] = meta
+            tmp = idx_path.with_name(
+                f".{idx_path.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
+                           encoding="utf-8")
+            try:
+                replace_with_retry(tmp, idx_path)
+            except BaseException:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except OSError:
+                    pass
+                raise
+        _publish_clone_directory(staging_dir, target_dir)
+        with self._reserve_lock:
+            self._reserved.discard(dst)
+
+    def copy_to(self, session_id: str, target: "SessionStore", *,
                 move: bool = False) -> dict:
         """跨工作区**复制**会话产物（定稿 1 #2 / 定稿 4——`/sessions copy` 存储层）。
 
@@ -2104,7 +3262,7 @@ class FileSessionStore:
         entries = self.session_entries(session_id)
         result = copy_session_entries(entries, target.sessions_dir, move=move)
         if result.get("moved"):
-            # 移动后清理源侧空掉的父目录（`<sid>.state/` 等）——本原语**不认识根**
+            # 移动后清理源侧空掉的父目录（`<sid>/.state/` 等）——本原语**不认识根**
             # （条目是绝对路径）⇒ 由拥有根的存储负责收尾（不留空壳）
             _prune_empty_parents(self.sessions_dir, [e.path for e in entries])
             self._drop_derived_index(session_id)

@@ -49,7 +49,7 @@ class RecordingLLM:
             # 前两轮都调工具 ⇒ 循环继续到第 3 轮（注入消费点）
             yield SE(type="text", delta=f"第{self._t}轮")
             yield SE(type="tool_call", tool_call={
-                "id": f"c{self._t}", "name": "file_read",
+                "id": f"c{self._t}", "name": "read",
                 "arguments": {"path": "a"}})
         else:
             yield SE(type="text", delta=f"第{self._t}轮")
@@ -58,7 +58,7 @@ class RecordingLLM:
 
 def _make(llm):
     reg = ToolRegistry()
-    reg.add(name="file_read", description="读",
+    reg.add(name="read", description="读",
             parameters={"type": "object",
                         "properties": {"path": {"type": "string"}},
                         "required": ["path"]},

@@ -11,10 +11,12 @@ CLI 交互 · CLI `--exec "/workspace add ."` 全部同源到达；与列表/信
 键控条目**，2026-10-02 替换 workspaces.json 实验注册表：不迁移、不兼容）。
 
 语义（定稿 1/4 + 2026-10-02 定案——**登记 = 信任 = 允许 harness 操作该目录树**）：
-- `/workspace tree [n]`：**按工作区展示会话树**（每工作区列会话——现算
-  `SessionMeta`，零机写状态）；n = 每区最多显示条数（缺省 5）
-- `/workspace`（无参）/ `list`：列表——名称 · **别名** · 路径 · **信任=是** ·
-  **是否当前** · 置顶 · 缺失（置顶为**手写声明**字段，非机写状态）
+- `/workspace tree [n] [--limit N] [--cursor C]`：按工作区**分页摘要**展示
+  会话（工作区页默认 50/上限 500；每区仅取前 n 条会话，缺省 5——不再构造
+  全工作区×会话树；需完整列表用 `/sessions list` 分页）
+- `/workspace`（无参）/ `list [--ids] [--limit N] [--cursor C]`：分页列表——
+  名称 · **别名** · 路径 · **信任=是** · **是否当前** · 置顶 · 缺失
+  （置顶为**手写声明**字段，非机写状态）
 - `add [路径]`：登记路径（缺省 = 当前工作目录 `ctx.work_dir`）——**去重**
   （realpath + Windows 大小写归一；已存在 → 不重复登记，可见提示）。
   写**用户级** deeparche.toml（config_write 单源——行级手术保注释）
@@ -43,6 +45,7 @@ from deeparche.product.orch.actions.base import (
 )
 from deeparche.core.command_grammar import CommandResult, has_unclosed_quote, tokenize
 from deeparche.product.orch.workspace_service import (
+    WORKSPACE_LIST_DEFAULT_LIMIT,
     WorkspaceAliasConflict,
     WorkspacePathMissing,
     WorkspaceService,
@@ -61,19 +64,40 @@ def _current_mark(service: WorkspaceService, entry) -> str:
     return " ← 当前" if service.trust_status(entry.path).active else ""
 
 
-def _tree(ctx: CommandContext, limit: int) -> CommandResult:
-    """/workspace tree —— 按工作区展示会话树（现算 SessionMeta——零机写状态）。"""
+def _positive_limit(ctx: CommandContext, raw: str) -> int | None:
+    try:
+        value = int(str(raw or "").strip())
+    except (TypeError, ValueError):
+        ctx.emit(f"  --limit 需要正整数：{raw!r}", L_ERR)
+        return None
+    if value < 1:
+        ctx.emit(f"  --limit 需要正整数：{raw!r}", L_ERR)
+        return None
+    return value
+
+
+def _tree(ctx: CommandContext, session_limit: int, *,
+          limit: int = WORKSPACE_LIST_DEFAULT_LIMIT,
+          cursor: str | None = None) -> CommandResult:
+    """/workspace tree —— 工作区分页 + 每区会话摘要（不再构造全树）。"""
     from deeparche.product.orch.actions.helpers import (
         fmt_message_count, fmt_session_time)
 
     service = WorkspaceService(ctx.work_dir)
-    rows = service.tree()
-    if not rows:
-        ctx.emit("（未登记工作区）——用 `/workspace add [路径]` 登记"
-                 "（缺省 = 当前目录）", L_DIM)
+    try:
+        page = service.list(limit=limit, cursor=cursor)
+    except ValueError as exc:
+        ctx.emit(f"  {exc}", L_ERR)
+        return CommandResult.user_error("invalid_argument", "")
+    if not page.entries:
+        if cursor is not None:
+            ctx.emit("（没有更多工作区）", L_DIM)
+        else:
+            ctx.emit("（未登记工作区）——用 `/workspace add [路径]` 登记"
+                     "（缺省 = 当前目录）", L_DIM)
         return CommandResult.ok_result()
-    for row in rows:
-        e = row.entry
+    size = max(1, session_limit)
+    for e in page.entries:
         mark = _current_mark(service, e)
         pinned = " [置顶]" if e.pinned else ""
         alias = f"（{e.alias}）" if e.alias else ""
@@ -82,19 +106,113 @@ def _tree(ctx: CommandContext, limit: int) -> CommandResult:
             continue
         ctx.emit(f"{e.display}{alias}  {e.path}{pinned}{mark}",
                  L_INFO if mark else L_DIM)
-        if not row.readable:
+        try:
+            sessions_page = service.sessions(e.path, view="all", limit=size)
+        except Exception:  # noqa: BLE001 —— 会话目录损坏不阻断其它工作区
             ctx.emit("    （会话目录不可读）", L_DIM)
             continue
-        if not row.sessions:
+        if sessions_page.legacy_ids:
+            ctx.emit(
+                f"    （已跳过 {len(sessions_page.legacy_ids)} 个旧格式会话）",
+                L_DIM)
+        for err in tuple(str(item) for item in sessions_page.errors
+                         if str(item or ""))[:3]:
+            ctx.emit(f"    会话目录诊断: {err}", L_DIM)
+        if not sessions_page.sessions:
             ctx.emit("    （无会话）", L_DIM)
             continue
-        for s in row.sessions[: max(1, limit)]:
+        for s in sessions_page.sessions:
             name = f"（{s.name}）" if s.name else ""
             ctx.emit(f"    {s.session_id}{name}  {fmt_session_time(s.last_active)}"
                      f"  {fmt_message_count(s)} 条", L_DIM)
-        if len(row.sessions) > max(1, limit):
-            ctx.emit(f"    … 还有 {len(row.sessions) - max(1, limit)} 个", L_DIM)
+        if sessions_page.has_more:
+            ctx.emit("    … 还有更多会话（用 /sessions list 分页查看）", L_DIM)
+    if page.has_more:
+        ctx.emit(
+            f"  还有更多工作区：下一页使用 --cursor {page.next_cursor}", L_DIM)
     return CommandResult.ok_result()
+
+
+def _parse_tree_args(ctx: CommandContext, rest: list[str]
+                     ) -> tuple[int, int, str | None] | None:
+    session_limit = 5
+    limit = WORKSPACE_LIST_DEFAULT_LIMIT
+    cursor: str | None = None
+    positionals: list[str] = []
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--limit":
+            if i + 1 >= len(rest):
+                ctx.emit("  --limit 缺少取值", L_ERR)
+                return None
+            value = _positive_limit(ctx, rest[i + 1])
+            if value is None:
+                return None
+            limit = value
+            i += 2
+        elif tok == "--cursor":
+            if i + 1 >= len(rest):
+                ctx.emit("  --cursor 缺少取值", L_ERR)
+                return None
+            cursor = rest[i + 1]
+            i += 2
+        elif tok.startswith("-"):
+            ctx.emit(f"  未知选项：{tok}", L_ERR)
+            return None
+        else:
+            positionals.append(tok)
+            i += 1
+    if len(positionals) > 1:
+        ctx.emit("用法：/workspace tree [n] [--limit N] [--cursor C]"
+                 "（只接受一个数量）", L_ERR)
+        return None
+    if positionals:
+        try:
+            session_limit = int(positionals[0])
+        except ValueError:
+            session_limit = 5
+    return session_limit, limit, cursor
+
+
+def _parse_list_args(ctx: CommandContext, rest: list[str]
+                     ) -> tuple[bool, int, str | None] | None:
+    ids_only = False
+    limit = WORKSPACE_LIST_DEFAULT_LIMIT
+    cursor: str | None = None
+    positionals: list[str] = []
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--ids":
+            ids_only = True
+            i += 1
+        elif tok == "--limit":
+            if i + 1 >= len(rest):
+                ctx.emit("  --limit 缺少取值", L_ERR)
+                return None
+            value = _positive_limit(ctx, rest[i + 1])
+            if value is None:
+                return None
+            limit = value
+            i += 2
+        elif tok == "--cursor":
+            if i + 1 >= len(rest):
+                ctx.emit("  --cursor 缺少取值", L_ERR)
+                return None
+            cursor = rest[i + 1]
+            i += 2
+        elif tok.startswith("-"):
+            ctx.emit(f"  未知选项：{tok}", L_ERR)
+            return None
+        else:
+            positionals.append(tok)
+            i += 1
+    if positionals:
+        ctx.emit("用法：/workspace list [--ids] [--limit N] [--cursor C]"
+                 "（不接受尾随参数）", L_ERR)
+        return None
+    return ids_only, limit, cursor
 
 
 def cmd_workspace(ctx: CommandContext, arg: str) -> CommandResult:
@@ -109,28 +227,38 @@ def cmd_workspace(ctx: CommandContext, arg: str) -> CommandResult:
     rest_path = " ".join(rest).strip()
 
     if action == "tree":
-        if len(rest) > 1:
-            ctx.emit("用法：/workspace tree [n]（只接受一个数量）", L_ERR)
+        parsed = _parse_tree_args(ctx, rest)
+        if parsed is None:
             return CommandResult.user_error("unexpected_argument", "")
-        try:
-            limit = int(rest[0]) if rest else 5
-        except ValueError:
-            limit = 5
-        return _tree(ctx, limit)
+        session_limit, limit, cursor = parsed
+        return _tree(ctx, session_limit, limit=limit, cursor=cursor)
 
     if action in ("list", ""):
-        if rest and rest != ["--ids"]:
-            ctx.emit("用法：/workspace list [--ids]（不接受尾随参数）", L_ERR)
+        parsed = _parse_list_args(ctx, rest)
+        if parsed is None:
             return CommandResult.user_error("unexpected_argument", "")
+        ids_only, limit, cursor = parsed
         service = WorkspaceService(ctx.work_dir)
-        rows = service.list()
-        if "--ids" in rest:
+        try:
+            page = service.list(limit=limit, cursor=cursor)
+        except ValueError as exc:
+            ctx.emit(f"  {exc}", L_ERR)
+            return CommandResult.user_error("invalid_argument", "")
+        rows = page.entries
+        if ids_only:
             for e in rows:
                 ctx.emit(e.path, L_INFO)
+            if page.has_more:
+                ctx.emit(
+                    f"  还有更多工作区：下一页使用 --cursor "
+                    f"{page.next_cursor}", L_DIM)
             return CommandResult.ok_result()
         if not rows:
-            ctx.emit("（未登记工作区）——用 `/workspace add [路径]` 登记"
-                     "（缺省 = 当前目录）", L_DIM)
+            if cursor is not None:
+                ctx.emit("（没有更多工作区）", L_DIM)
+            else:
+                ctx.emit("（未登记工作区）——用 `/workspace add [路径]` 登记"
+                         "（缺省 = 当前目录）", L_DIM)
             return CommandResult.ok_result()
         ctx.emit(f"工作区 {len(rows)} 个（声明：deeparche.toml [workspace] "
                  "两级——本地 > 用户）", L_DIM)
@@ -146,6 +274,10 @@ def cmd_workspace(ctx: CommandContext, arg: str) -> CommandResult:
             src = f"（{e.source}层声明）" if e.source and e.source != "user" else ""
             ctx.emit(f"  {e.display}{alias_part}  信任=是{tag}  {e.path}{src}{mark}",
                      L_INFO if mark else L_DIM)
+        if page.has_more:
+            ctx.emit(
+                f"  还有更多工作区：下一页使用 --cursor {page.next_cursor}",
+                L_DIM)
         return CommandResult.ok_result()
 
     if action == "add":

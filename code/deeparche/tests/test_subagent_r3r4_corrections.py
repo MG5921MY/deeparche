@@ -54,7 +54,7 @@ class PartialLLM:
         if self._t == 1:
             yield SE(type="text", delta=_PARTIAL)
             yield SE(type="tool_call", tool_call={
-                "id": "tc1", "name": "file_read",
+                "id": "tc1", "name": "read",
                 "arguments": {"path": "a"}})
         else:
             yield SE(type="text", delta="后续内容")
@@ -63,7 +63,7 @@ class PartialLLM:
 
 def _make(gate):
     reg = ToolRegistry()
-    reg.add(name="file_read", description="读文件",
+    reg.add(name="read", description="读文件",
             parameters={"type": "object",
                         "properties": {"path": {"type": "string"}},
                         "required": ["path"]},

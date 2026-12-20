@@ -32,8 +32,8 @@ def _work(root: Path, body: str = BASE) -> Path:
 
 def _decision(ws: Path, mode: str):
     checker = make_checker(str(ws), include_user=False, effective_mode=mode)
-    return checker("file_write", [
-        Resource("tool", "file_write"),
+    return checker("write", [
+        Resource("tool", "write"),
         Resource("fs", MEM),
     ])
 
@@ -59,7 +59,7 @@ def test_memory_uses_ordinary_permission_path():
         write_config(ws, "permissions.toml", BASE + f"""
 [permissions]
 rules = [
-  {{ action = "file_write", resource = "fs:{ws.as_posix()}/.deeparche/memory/*", effect = "deny" }},
+  {{ action = "write", resource = "fs:{ws.as_posix()}/.deeparche/memory/*", effect = "deny" }},
 ]
 """, encoding="utf-8")
         decision, reason = _decision(ws, "manual")
@@ -69,7 +69,7 @@ rules = [
         write_config(ws, "permissions.toml", BASE + f"""
 [permissions]
 rules = [
-  {{ action = "file_write", resource = "fs:{ws.as_posix()}/.deeparche/memory/*", effect = "allow" }},
+  {{ action = "write", resource = "fs:{ws.as_posix()}/.deeparche/memory/*", effect = "allow" }},
 ]
 """, encoding="utf-8")
         decision, reason = _decision(ws, "manual")

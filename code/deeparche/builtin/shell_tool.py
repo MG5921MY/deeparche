@@ -153,7 +153,7 @@ def register_shell_tool(
         name="shell_execute",
         description=(
             f"执行 shell 命令（{shell_desc}），返回 stdout + stderr。"
-            "文件读写/搜索优先用专用工具（file_read/file_write/file_edit、repo_map），"
+            "文件读写/搜索优先用专用工具（read/write/edit、repo_map），"
             "内容搜索用 rg（三端互通）勿用 grep；目录树用 Get-ChildItem -Recurse 勿用 tree；"
             "不确定命令用法或推荐命令时先调用 shell_manual 阅读手册。"
         ),

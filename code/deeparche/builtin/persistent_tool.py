@@ -8,7 +8,7 @@ persistent 管理工具族（2026-08-24——模型侧——agent 级——权�
   显示内容——用户确认——非隐蔽——与工具审批一致）
 - **阈值锚点化**：persistent_add 校验内容 ≤ persistent_max_tokens（默认
   2048 可配置）——超限拒绝并提示锚点化（注入引用路径——完整内容放文档）
-- **摘要语义**：注入内容应为摘要/锚点（具体信息放文档——模型 file_read
+- **摘要语义**：注入内容应为摘要/锚点（具体信息放文档——模型 read
   按需查看——防每轮膨胀）
 
 context_getter 经装配注入（duck-typing——不 import orch/core 具体类）。
@@ -100,7 +100,7 @@ def register_persistent_tools(
         name="persistent_add",
         description=(
             "注入持久化内容（agent 级——每条新 user 消息前缀——经权限审批）。"
-            "约束：内容应为**摘要/锚点**（具体信息放文档——模型 file_read "
+            "约束：内容应为**摘要/锚点**（具体信息放文档——模型 read "
             f"按需查看）——单条 ≤ {max_tokens} tokens（超限拒绝——请改为"
             "注入文档路径引用）。用途：计划执行锚点/会话级状态（如"
             "\"计划执行中——文件: <计划文件路径>\"）。审批：调用时"

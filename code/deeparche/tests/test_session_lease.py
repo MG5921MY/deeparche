@@ -48,7 +48,9 @@ from deeparche.orch.session_lock import (  # noqa: E402
     owner_path,
     read_owner,
 )
+from deeparche.product.orch.paths import sessions_dir  # noqa: E402
 from deeparche.product.orch.session_store import (  # noqa: E402
+    make_session_store,
     session_active,
 )
 from deeparche.tests.support.context_fixture import (  # noqa: E402
@@ -269,16 +271,16 @@ def test_cross_process_busy_release_and_crash():
 
 def test_readonly_load_and_startup_preflight_do_not_block():
     work = Path(tempfile.mkdtemp(prefix="lease_ro_"))
-    root = work / ".deeparche" / "sessions"
-    store = FileSessionStore(root)
+    store = make_session_store(sessions_dir(work))
     sid = write_event_session(store, "ro1", "SYS", [
         {"role": "user", "content": "只读查看"},
         {"role": "assistant", "content": "可以"},
     ])
-    proc = _spawn_holder(root, sid)
+    proc = _spawn_holder(store.sessions_dir, sid)
     try:
         loaded = store.load_window(sid)
         assert loaded is not None and loaded.get("events"), loaded
+        loaded["event_archive"].close()
         # --session 启动预检 = 只读 load_window（不 acquire、不 repair）。
         from deeparche.tests.support.session_lease_fixture import (
             startup_preflight,

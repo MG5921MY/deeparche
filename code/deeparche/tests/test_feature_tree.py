@@ -47,7 +47,12 @@ def test_render_contains_fact_sections():
     assert "### 分层模块树" in body, "缺模块树段"
     assert "### 接入点总览" in body, "缺接入点段"
     assert "#### 业务命令" in body and "/agent" in body, "缺命令表"
-    assert "#### 模型可见工具" in body and "file_read" in body, "缺工具表"
+    assert "#### 模型可见工具" in body, "缺工具表"
+    tool_section = body.split("#### 模型可见工具", 1)[1].split("####", 1)[0]
+    for name in ("read", "write", "edit", "grep", "glob"):
+        assert f"| `{name}` |" in tool_section, f"工具表缺 canonical 名: {name}"
+    for legacy in ("file_read", "file_write", "file_edit", "file_grep", "file_glob"):
+        assert f"| `{legacy}` |" not in tool_section, f"工具表仍含旧名: {legacy}"
     assert "#### 配置键" in body and "[providers" in body, "缺配置键树"
     assert "#### 环境变量" in body and "DACH_CONFIG_FILE" in body, "缺环境变量"
     assert "### Mermaid" in body and "graph LR" in body, "缺 Mermaid 依赖图"

@@ -19,7 +19,7 @@
 
     register(registry, *, work_dir) -> None     # work_dir = 装配期工作目录
 
-**状态落点**（2026-10-13 校准）：`<sessions_dir>/<session_id>.state/goal.json` ——
+**状态落点**（2026-10-13 校准）：`<sessions_dir>/<session_id>/.state/goal.json` ——
 **会话级**，由 `product/orch/session_store.py` 的旁路产物名册按目录整体携带
 （`/sessions resume` 恢复 · `/sessions fork` 复制 · `/sessions delete` 一并清除）。
 旧工作区级落点 `<work_dir>/.deeparche/goal.json` **已废弃**（R4 裁定，不做旧版本兼容）。

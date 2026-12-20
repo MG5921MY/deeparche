@@ -55,7 +55,12 @@ from typing import Any, Generator
 
 from deeparche.core.approval import APPROVED as APPROVAL_APPROVED
 from deeparche.core.approval import CANCELLED as APPROVAL_CANCELLED
-from deeparche.core.compaction import COMPACT_SKIP_TEXT, CompactionPolicy
+from deeparche.core.compaction import (COMPACT_SKIP_TEXT,
+                                       COMPACTION_STAGE_APPLY,
+                                       COMPACTION_STAGE_PERSIST,
+                                       COMPACTION_STAGE_PROJECTION,
+                                       COMPACTION_STAGE_SUMMARY,
+                                       CompactionPolicy)
 from deeparche.core.context import ContextManager
 from deeparche.core.turn_token import TurnToken, TurnCancelled, TurnBusyError
 from deeparche.core.turn_transaction import TurnTransaction
@@ -188,6 +193,61 @@ def _estimate_request_bytes(turns: list) -> int:
 
 
 
+@dataclass(frozen=True)
+class StepTiming:
+    """单次模型调用的计时事实（T1/PLAN-000454——只承载 timing）。
+
+    `step_index` 与 `step_usages` 下标 / `step_ready.extra.step_index` 同值；
+    step 身份/usage 继续由 step_usages/step_ready 提供，本对象不复制。
+    `generation_ms` 由 Loop 用单调时钟实测（模型调用开始→完成）；
+    未知则 None——不伪造 0，也不与 turn wall/generation 混用。
+    """
+
+    step_index: int
+    generation_ms: int | None = None
+
+
+@dataclass
+class LoopTiming:
+    """回合内 in-memory 计时事实（T1/PLAN-000454——不落事件/不进模型消息）。
+
+    orch 读取 `AgentLoop.last_timing` 聚合为 turn 级 timing（T3）；
+    本对象不是 durable 事实，也不是第二事件源。
+
+    - steps：只含已有 timing 事实的 step（与 step_usages 下标对齐）；
+      取消/异常/空回复/无 usage 不生成占位 step（缺失 = unknown）。
+    - approval_wait_ms：本回合审批请求→决策的累计实测等待（毫秒）；
+      无已完成审批 = None（unknown），不用 0 伪装。
+    - approval_wait_incomplete：true = 有审批请求未在回合内到达决策
+      （取消/中断/无决策）——已决策段保留实测值，但不冒充完整等待。
+    """
+
+    steps: list[StepTiming] = field(default_factory=list)
+    approval_wait_ms: int | None = None
+    # True = 本回合至少有一次审批请求未在回合内到达决策（取消/中断/无决策）；
+    # T3 聚合时可把 approval_wait 视为 unknown，不把部分等待当完整。
+    approval_wait_incomplete: bool = False
+
+    def add_step(self, step_index: int,
+                 generation_ms: int | None = None) -> None:
+        """追加一个已测得（或显式未知）的 step generation 事实。"""
+        self.steps.append(StepTiming(step_index=int(step_index),
+                                     generation_ms=generation_ms))
+
+    def mark_approval_pending(self) -> None:
+        """审批请求已建立、尚未到达决策（取消/中断时保持 incomplete）。"""
+        self.approval_wait_incomplete = True
+
+    def mark_approval_resolved(self) -> None:
+        """本次审批已到达真实决策（等待段完整）。"""
+        self.approval_wait_incomplete = False
+
+    def add_approval_wait(self, wait_ms: int) -> None:
+        """累计一次审批请求→决策的实测等待（毫秒）。"""
+        base = self.approval_wait_ms or 0
+        self.approval_wait_ms = base + max(0, int(wait_ms))
+
+
 @dataclass
 class _RunFrame:
     """run_stream 运行期状态载体（2026-08-26 任务A 拆分引入）。
@@ -200,6 +260,9 @@ class _RunFrame:
     total_usage: Any = None
     last_call_usage: Any = None
     turn_gen_elapsed: float = 0.0
+    # 本回合 in-memory 计时事实（T1）——由 `_run_stream_impl` 绑定到
+    # `AgentLoop.last_timing`（同一对象）；不落事件、不进模型消息。
+    timing: LoopTiming = field(default_factory=LoopTiming)
     # 本轮**逐次调用** usage（2026-10-11 多轨计费）：非线性定价（规模档
     # ctx_over）必须逐次算钱——"累计 usage 一次算价"仅对线性单价等价。
     # 与 total_usage 同生命周期（run_stream 内累计；begin_turn 不重置）。
@@ -260,6 +323,11 @@ def _canonical(value: Any) -> str:
 
 def _sha16(value: Any) -> str:
     return hashlib.sha256(_canonical(value).encode("utf-8")).hexdigest()[:16]
+
+
+def _elapsed_ms(start_mono: float) -> int:
+    """单调时钟毫秒差（duration 只用单调时钟；wall 只做绝对时间戳）。"""
+    return int(round((time.monotonic() - start_mono) * 1000))
 
 
 def _config_dict(value: Any) -> Any:
@@ -462,6 +530,10 @@ class AgentLoop:
         self.recycle_max_per_turn = DEFAULT_RECYCLE_MAX_PER_TURN
         # 回合终止原因（error-abort 与用户取消**语义分离**——None = 正常/取消）
         self.last_abort_reason: str | None = None
+        # 最近一次 run_stream 的 in-memory 计时事实（T1/PLAN-000454）：
+        # 每次回合开始替换为新对象；取消/异常保留已测得的真实部分；
+        # 不落事件、不进模型消息、不跨 loop 复制（copy_from 默认 None）。
+        self.last_timing: LoopTiming | None = None
         # confirm 审批状态（M1.2c：ticket/outcome 由 port 产生；生成器恢复时消费）
         self._confirm_ticket: Any = None
         self._confirm_outcome: Any = None
@@ -791,6 +863,62 @@ class AgentLoop:
         view = self.context.build_request(epoch=epoch, mark_sent=False)
         return {"messages": view.messages, "tools": view.tools}
 
+    def set_compaction_observer(self, observer: Any) -> None:
+        """注入实际压缩尝试观察者（产品层 T5 接线点；None = 关闭）。
+
+        观察者实现 `on_compaction_start(attempt)` /
+        `on_compaction_end(attempt, result)`（core.compaction.CompactionAttempt/
+        CompactionAttemptResult）。观察者异常被隔离，不改变压缩 fail-closed；
+        resume/copy_from 不继承（同 prefix_provider——绑定具体 loop 的生命周期）。
+        """
+        if self.compaction is not None:
+            self.compaction.attempt_observer = observer
+
+    def _finalize_compaction_attempt(
+            self, *, status: str, stage: str = "", error_code: str = "",
+            context_changed: bool = False,
+            summary_event_id: str | None = None,
+            tail_count: int | None = None) -> None:
+        """Loop finalize：apply/persist/projection 结束后统一发 end（T2/D1）。
+
+        无未决 actual attempt（未触发/soft/结构性跳过）时由 policy no-op；
+        finalize/观察者异常被隔离——但原压缩结果/异常必须原样保留。
+        """
+        finalize = getattr(
+            self.compaction, "finalize_compaction_attempt", None)
+        if not callable(finalize):
+            return
+        try:
+            finalize(status=status, stage=stage, error_code=error_code,
+                     context_changed=context_changed,
+                     summary_event_id=summary_event_id,
+                     tail_count=tail_count)
+        except Exception as exc:  # noqa: BLE001 —— 通知不得改变压缩结果
+            warnings.warn(
+                f"[loop] compaction attempt finalize 失败（已隔离——"
+                f"不影响压缩结果）: {type(exc).__name__}: {exc}",
+                RuntimeWarning)
+
+    def _compaction_attempt_error_code(self) -> str:
+        """摘要阶段失败码（由 policy 在失败时写回未决 attempt）。"""
+        attempt = getattr(self.compaction, "pending_attempt", None)
+        return str(getattr(attempt, "summary_error", "") or "summary_error")
+
+    @staticmethod
+    def _compaction_failure_stage(exc: BaseException) -> tuple[str, str]:
+        """apply_compaction 异常 → (真实 stage, 稳定 error_code)（T2）。
+
+        阶段标签由 `ContextManager.apply_compaction` 在真实事务边界附加；
+        未标注（写入前校验失败）= apply。未知标签按 apply 处理（fail-visible
+        仍由环境降级/re-raise 保留，不伪造更细的阶段）。
+        """
+        stage = str(getattr(exc, "compaction_stage", "") or
+                    COMPACTION_STAGE_APPLY)
+        if stage not in (COMPACTION_STAGE_APPLY, COMPACTION_STAGE_PERSIST,
+                         COMPACTION_STAGE_PROJECTION):
+            stage = COMPACTION_STAGE_APPLY
+        return stage, f"{stage}_error"
+
     def _hook_ctx(self, turn: int) -> HookContext:
         """创建钩子上下文。
 
@@ -1086,6 +1214,7 @@ class AgentLoop:
         tool_calls = []
         usage = None
         call_start = time.time()
+        call_start_mono: float | None = None
         call_first_token: float | None = None
         # A（B++）：请求意图必须在发送前 durable；写失败 ⇒ 不发送。
         try:
@@ -1125,6 +1254,9 @@ class AgentLoop:
                     _accepts = False
                 if _accepts:
                     stream_kwargs["reasoning"] = reasoning
+            # T1（PLAN-000454）：generation 计时的起点 = 真正发起模型调用
+            # （不含 sys_request 落盘/参数准备；单调时钟，不与 wall 混用）。
+            call_start_mono = time.monotonic()
             for event in self.llm.stream(**stream_kwargs):
                 # 取消即时中断：每事件检查——取消后不再消费 LLM 流
                 if self._turn_token.cancelled:
@@ -1204,6 +1336,14 @@ class AgentLoop:
                         _step_usage = copy.copy(event.usage)
                         fr.step_usages.append(_step_usage)
                         self._capture_step_pricing(fr, _step_usage)
+                        # T1（PLAN-000454）：本 step 的 generation duration
+                        # （模型调用开始→done；单调时钟实测）。只有真实
+                        # usage 的完成 step 才记录——step 身份继续复用
+                        # step_usages 下标；未知/失败不伪造。
+                        fr.timing.add_step(
+                            len(fr.step_usages) - 1,
+                            (_elapsed_ms(call_start_mono)
+                             if call_start_mono is not None else None))
                         # W2（批 W12 2026-09-24）：**逐步 usage 透传**——step 级
                         # 成本/审计的单源信号（内核只透传实报值——不做成本业务；
                         # 展示层可忽略：orch StreamSession 消费为 WAL cost 记录）
@@ -1520,12 +1660,16 @@ class AgentLoop:
                         tool_result=result, tool_status="error",
                         error_code=PERMISSION_DENIED)
                     continue
+                _approval_wait_started: float | None = None
                 try:
                     ticket = port.request(
                         session_id=self.context.session_id, call_id=call_id,
                         tool_name=name, args=args_dict,
                         requester=self.approval_requester, reason=reason,
                         kind="tool")
+                    # T1（PLAN-000454）：approval_wait 起点 = 审批请求已
+                    # 建立（ticket 可见）；终点 = 决策 outcome 到达。
+                    _approval_wait_started = time.monotonic()
                 except Exception as exc:  # noqa: BLE001
                     from deeparche.core.errors import PERMISSION_DENIED
                     result = f"Error: 审批请求落盘失败，拒绝执行（{exc}）"
@@ -1539,6 +1683,8 @@ class AgentLoop:
                 self._confirm_ticket = ticket
                 self._confirm_outcome = None
                 self._confirm_error = None
+                # T1：审批已建立、等待决策——取消/中断时保持 incomplete。
+                fr.timing.mark_approval_pending()
                 yield StreamEvent(
                     type="confirm_request",
                     tool_name=name,
@@ -1554,6 +1700,13 @@ class AgentLoop:
                 self._confirm_ticket = None
                 self._confirm_outcome = None
                 self._confirm_error = None
+                # T1：只在**真实决策**（outcome 到达且无错误）时记录等待；
+                # 请求失败/无决策/中断 => unknown（不补 0、不估计）。
+                if (_approval_wait_started is not None
+                        and outcome is not None and not error):
+                    fr.timing.add_approval_wait(
+                        _elapsed_ms(_approval_wait_started))
+                    fr.timing.mark_approval_resolved()
                 if outcome is None or error:
                     from deeparche.core.errors import PERMISSION_DENIED
                     result = (f"Error: 审批决策落盘失败，拒绝执行"
@@ -1889,6 +2042,9 @@ class AgentLoop:
         token = parent_token.child() if parent_token is not None else TurnToken()
         token.turn_id = f"turn-{uuid.uuid4().hex[:12]}"
         self._turn_token = token
+        # T1：每个用户回合一份新的计时事实（取消/异常保留已测得部分——
+        # 不残留上一回合、不用 0/占位伪造未知）。
+        self.last_timing = LoopTiming()
         txn = TurnTransaction(token.turn_id, token, self.context)
         self._turn_txn = txn
         try:
@@ -2027,7 +2183,11 @@ class AgentLoop:
                 )
 
         # 跨 LLM 调用累积容器（多轮工具循环）——_RunFrame 单载体
-        fr = _RunFrame()
+        timing = self.last_timing
+        if timing is None:
+            timing = LoopTiming()
+            self.last_timing = timing
+        fr = _RunFrame(timing=timing)
         self.last_abort_reason = None  # 回合终止原因（崩溃回收语义分离）
 
         for turn in count():
@@ -2068,6 +2228,10 @@ class AgentLoop:
 
             # 上下文压缩（调用 LLM 前检查）
             # C1 压缩事件成对 yield——无论是否触发（未触发瞬间无感知）；不落消息字节
+            # T2（PLAN-000454）：check 脉冲（下面两个 StreamEvent）不是 actual
+            # attempt；actual start/summary 事实由 policy 经 observer 发出，end
+            # 必须在本 Loop 完成 apply_compaction（sys_compaction durable +
+            # evict + projection）后 finalize——不得提前 success。
             if self.compaction and hasattr(self.context, 'turns'):
                 # D1 注入式压缩（2026-10-16）：把**会话真前缀**提供给压缩
                 # 策略（幂等——每次压缩前确保已绑定；policy 可能被替换）。
@@ -2076,51 +2240,105 @@ class AgentLoop:
                 # P0-4：首次跨过软阈值 ⇒ 可见提示（消费 `soft_exceeded`）
                 _soft_before = getattr(self.compaction, "soft_exceeded", False)
                 _stuck_before = getattr(self.compaction, "stuck_reason", "")
-                compacted = self.compaction.maybe_compact(self.context.turns)
-                if (not _soft_before
-                        and getattr(self.compaction, "soft_exceeded", False)):
-                    _mx = getattr(self.compaction, "max_tokens", 0) or 0
-                    _api = getattr(self.compaction, "api_input", None) or 0
-                    _sr = getattr(self.compaction, "soft_ratio", 0.0) or 0.0
-                    _pct = int(_api * 100 / _mx) if _mx > 0 else 0
+                try:
+                    compacted = self.compaction.maybe_compact(self.context.turns)
+                except BaseException:
+                    # 摘要阶段异常/中断：先 finalize 再原样抛出——不得悬挂 start。
+                    self._finalize_compaction_attempt(
+                        status="failed", stage=COMPACTION_STAGE_SUMMARY,
+                        error_code=self._compaction_attempt_error_code())
+                    raise
+                try:
+                    if (not _soft_before
+                            and getattr(self.compaction, "soft_exceeded", False)):
+                        _mx = getattr(self.compaction, "max_tokens", 0) or 0
+                        _api = getattr(self.compaction, "api_input", None) or 0
+                        _sr = getattr(self.compaction, "soft_ratio", 0.0) or 0.0
+                        _pct = int(_api * 100 / _mx) if _mx > 0 else 0
+                        yield StreamEvent(
+                            type="warn",
+                            delta=self._messages[
+                                "compaction_soft_notice"].format(
+                                    percent=_pct, soft=int(_sr * 100)))
+                    # 结构性放弃告警（2026-10-18）：实计**已越 hard** 却压不动
+                    # （`nothing_older` / `nothing_foldable` / `below_economy`）——
+                    # 此前**完全静默** ⇒ "压缩永久失效"无人察觉（实测 40 轮长跑
+                    # ctx 涨到 194.3K/262.1K、0 次压缩）。原因**变化时**上报一次
+                    # （同一原因不重复刷屏；回落/成功即清空 ⇒ 再越阈会再报）。
+                    # 事件流——不进消息字节 ⇒ 缓存零影响。
+                    _stuck_now = getattr(self.compaction, "stuck_reason", "")
+                    if _stuck_now and _stuck_now != _stuck_before:
+                        yield StreamEvent(
+                            type="warn",
+                            delta=self._messages[
+                                "compaction_stuck_notice"].format(
+                                    reason=COMPACT_SKIP_TEXT.get(
+                                        _stuck_now, _stuck_now)))
+                    # CMP-2A：摘要/来源/序号全部来自 typed `last_compaction`
+                    # （成功压缩才读取——未触发时不得复用上一次的旧摘要）。
+                    _lc = (getattr(self.compaction, "last_compaction", None) or {}
+                           if compacted is not None else {})
+                    # 压缩元信息（**视图锚点** 2026-10-19）：`tail_count` = 逐字保留
+                    # 的 recent 条数——消费方以"标记自身位置 + 本回数"装配视图
+                    # （typed CompactionEvent 的 event_id 锚点）。不再有 `tail_start` /
+                    # `view_len`（视图坐标与消息流坐标不同基准——已删）。
+                    _extra: dict = {"summary": _lc.get("summary"),
+                                    "source": _lc.get("source", "unknown"),
+                                    "index": _lc.get("index", 0),
+                                    "tail_count": _lc.get("tail_count", 0),
+                                    "pinned_msgs": _lc.get("pinned_msgs", []),
+                                    "max_tokens": int(getattr(
+                                        self.compaction, "max_tokens", 0) or 0),
+                                    "api_input": getattr(
+                                        self.compaction, "api_input", None),
+                                    "input_source": getattr(
+                                        self.compaction, "input_source", "none")}
                     yield StreamEvent(
-                        type="warn",
-                        delta=self._messages["compaction_soft_notice"].format(
-                            percent=_pct, soft=int(_sr * 100)))
-                # 结构性放弃告警（2026-10-18）：实计**已越 hard** 却压不动
-                # （`nothing_older` / `nothing_foldable` / `below_economy`）——
-                # 此前**完全静默** ⇒ "压缩永久失效"无人察觉（实测 40 轮长跑
-                # ctx 涨到 194.3K/262.1K、0 次压缩）。原因**变化时**上报一次
-                # （同一原因不重复刷屏；回落/成功即清空 ⇒ 再越阈会再报）。
-                # 事件流——不进消息字节 ⇒ 缓存零影响。
-                _stuck_now = getattr(self.compaction, "stuck_reason", "")
-                if _stuck_now and _stuck_now != _stuck_before:
-                    yield StreamEvent(
-                        type="warn",
-                        delta=self._messages["compaction_stuck_notice"].format(
-                            reason=COMPACT_SKIP_TEXT.get(_stuck_now, _stuck_now)))
-                # CMP-2A：摘要/来源/序号全部来自 typed `last_compaction`
-                # （成功压缩才读取——未触发时不得复用上一次的旧摘要）。
-                _lc = (getattr(self.compaction, "last_compaction", None) or {}
-                       if compacted is not None else {})
-                # 压缩元信息（**视图锚点** 2026-10-19）：`tail_count` = 逐字保留
-                # 的 recent 条数——消费方以"标记自身位置 + 本回数"装配视图
-                # （typed CompactionEvent 的 event_id 锚点）。不再有 `tail_start` /
-                # `view_len`（视图坐标与消息流坐标不同基准——已删）。
-                _extra: dict = {"summary": _lc.get("summary"),
-                                "source": _lc.get("source", "unknown"),
-                                "index": _lc.get("index", 0),
-                                "tail_count": _lc.get("tail_count", 0),
-                                "pinned_msgs": _lc.get("pinned_msgs", []),
-                                "max_tokens": int(getattr(
-                                    self.compaction, "max_tokens", 0) or 0),
-                                "api_input": getattr(
-                                    self.compaction, "api_input", None),
-                                "input_source": getattr(
-                                    self.compaction, "input_source", "none")}
-                yield StreamEvent(type="compaction", delta="end", extra=_extra)
-                if compacted is not None:
-                    self.context.apply_compaction(_lc)
+                        type="compaction", delta="end", extra=_extra)
+                    if compacted is not None:
+                        # D1：apply/persist/evict/projection 的事务边界在 Loop——
+                        # 只有全部成功才 succeeded；失败按真实 stage 进 end 后原样抛出
+                        # （fail-closed/异常类型不变）。
+                        try:
+                            _summary_event_id = self.context.apply_compaction(_lc)
+                        except BaseException as exc:
+                            _stage, _error_code = (
+                                self._compaction_failure_stage(exc))
+                            _event_id = getattr(
+                                exc, "compaction_event_id", None)
+                            self._finalize_compaction_attempt(
+                                status="failed", stage=_stage,
+                                error_code=_error_code,
+                                context_changed=bool(_event_id),
+                                summary_event_id=(str(_event_id)
+                                                  if _event_id else None))
+                            raise
+                        self._finalize_compaction_attempt(
+                            status="succeeded", context_changed=True,
+                            summary_event_id=(str(_summary_event_id)
+                                              if _summary_event_id else None),
+                            tail_count=int(_lc.get("tail_count") or 0))
+                        # PLAN-000466：压缩成功 ⇒ 旧 api_input/阈值临时状态
+                        # 失效；下一次自动判定只接受新窗口之后的真实 usage
+                        # （失败路径不 reset——不得伪造成功）。
+                        _reset_compaction = getattr(
+                            self.compaction, "reset_after_compaction", None)
+                        if callable(_reset_compaction):
+                            _reset_compaction()
+                    else:
+                        # 实际摘要已开始但未产出压缩结果（summary 失败）——
+                        # 无未决 attempt 时 policy no-op（结构性跳过不得伪造 end）。
+                        self._finalize_compaction_attempt(
+                            status="failed", stage=COMPACTION_STAGE_SUMMARY,
+                            error_code=self._compaction_attempt_error_code())
+                finally:
+                    # 消费方在 start/end 之间关闭/中断（GeneratorExit）且未走
+                    # 上述 finalize ⇒ 按 cancelled 收口，不得留下悬挂 start；
+                    # context_changed=false（apply 未发生）。
+                    if getattr(
+                            self.compaction, "pending_attempt", None) is not None:
+                        self._finalize_compaction_attempt(
+                            status="cancelled")
 
             # 思考：流式调用 LLM（分段一）——R1：system/tools/messages 同源
             tool_schemas = self.tools.list_schemas()

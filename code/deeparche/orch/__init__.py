@@ -39,19 +39,65 @@ from deeparche.orch.service import (
     media_capabilities,
     truncate,
 )
-from deeparche.orch.session import (
-    FileSessionStore,
-    Session,
-    SessionStore,
-    new_session_id,
+from deeparche.orch.event_journal import (
+    EventJournalPort,
+    EventLogCorrupt,
+    EventNotFoundError,
 )
+from deeparche.orch.session_lock import (
+    SessionBusy,
+    SessionLeaseError,
+    SessionLeaseLost,
+    lease_is_held,
+)
+from deeparche.orch.session import (
+    CloneStorageResult,
+    EventTransform,
+    EventWrite,
+    FileSessionStore,
+    ImportStats,
+    Session,
+    SessionCloneError,
+    SessionDerivedWrite,
+    SessionFork,
+    SessionIdentity,
+    SessionIndexUnsupported,
+    SessionLayout,
+    SessionMetaWrite,
+    SessionScanResult,
+    SessionScanSkip,
+    SessionSnapshot,
+    SessionSnapshotWrite,
+    SessionStateWrite,
+    SessionStorageInspection,
+    SessionStore,
+    UNSET,
+    derive_session_fork,
+    derive_session_identity,
+    new_session_id,
+    rebuild_cost_data,
+    validate_session_id,
+)
+from deeparche.orch.sqlite_session import SqliteSessionStore
 
 __all__ = [
     "AgentComponents", "BuildConfig", "build_agent", "default_safety_checker",
     "resolve_model_config", "model_context_limit",
     "SessionRuntime", "run_agent_once", "default_consume",
     "ProviderSpec", "load_providers", "resolve_api_key", "select_model",
-    "Session", "FileSessionStore", "SessionStore", "new_session_id",
+    "Session", "FileSessionStore", "SqliteSessionStore", "SessionStore",
+    "EventJournalPort", "new_session_id",
+    # 平台存储公开能力（PLAN-000453 Phase 1）
+    "SessionIdentity", "SessionFork", "derive_session_identity",
+    "derive_session_fork", "validate_session_id",
+    "SessionMetaWrite", "SessionStateWrite", "SessionDerivedWrite",
+    "SessionSnapshot", "SessionSnapshotWrite", "EventWrite",
+    "EventTransform", "ImportStats", "SessionLayout",
+    "SessionStorageInspection", "UNSET", "rebuild_cost_data",
+    "SessionIndexUnsupported", "SessionCloneError", "SessionScanResult",
+    "SessionScanSkip", "CloneStorageResult",
+    "SessionBusy", "SessionLeaseError", "SessionLeaseLost",
+    "lease_is_held", "EventLogCorrupt", "EventNotFoundError",
     # 平台 headless 服务契约（orch/service）
     "DisplayEvent", "StreamSession", "SessionLog",
     "escape_markup", "truncate", "build_media_parts", "media_capabilities",

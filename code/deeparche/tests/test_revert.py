@@ -5,7 +5,7 @@
 
 覆盖：
 - SnapshotRepo：baseline / checkpoint / revert（恢复/删除/边界）/ diff_files
-- extract_changed_files：变更文件提取（file_write/file_edit/去重/容错）
+- extract_changed_files：变更文件提取（write/edit/去重/容错）
 - Context 公共投影：消息 → Turn 结构（缓存字节一致）
 - record_turn_snapshot：轮次快照（**seq** 去重 / 变更文件）
 - nearest_snapshot：turns > points > baseline 优先级（seq 坐标）
@@ -87,8 +87,79 @@ def read(work_dir: str, rel: str) -> str:
         return f.read()
 
 
+def _old_never_snapshotted_oracle(repo: SnapshotRepo, rel: str) -> bool:
+    """旧逐文件判据（oracle）：`git rev-list --all -- rel`（失败/空 ⇒ 从未）。"""
+    code, out, _ = repo._git("rev-list", "--all", "--", rel)
+    if code != 0:
+        return True
+    return not (out or "").strip()
+
+
+def _old_revert_oracle(repo: SnapshotRepo, snapshot_hash: str,
+                       files: list[str]) -> RevertResult:
+    """OUT-000726 前逐文件 git 实现（oracle——只用于对照输出/顺序/失败语义）。"""
+    result = RevertResult()
+    for file in files:
+        try:
+            abs_file = file if os.path.isabs(file) else os.path.join(
+                repo.work_dir, file)
+            try:
+                rel = os.path.relpath(abs_file, repo.work_dir)
+            except ValueError:
+                rel = os.path.abspath(abs_file)
+        except ValueError:
+            result.failed.append(str(file))
+            continue
+        if rel.startswith("..") or os.path.isabs(rel):
+            result.failed.append(str(file))
+            continue
+        rel = rel.replace("\\", "/")
+        target = os.path.join(repo.work_dir, rel)
+        code, out, _ = repo._git("ls-tree", snapshot_hash, "--", rel)
+        if code != 0:
+            result.failed.append(rel)
+            continue
+        exists_in_snapshot = bool(out.strip())
+        if exists_in_snapshot:
+            code, _, _ = repo._git("checkout", snapshot_hash, "--", rel)
+            if code == 0:
+                result.restored.append(rel)
+            else:
+                result.failed.append(rel)
+        elif _old_never_snapshotted_oracle(repo, rel):
+            result.skipped.append(rel)
+        else:
+            try:
+                if os.path.exists(target):
+                    os.remove(target)
+                    result.deleted.append(rel)
+                else:
+                    result.restored.append(rel)
+            except OSError:
+                result.failed.append(rel)
+    return result
+
+
+def _worktree_state(work_dir: str) -> dict[str, bytes]:
+    """工作树文件状态（相对路径 → 原始字节；用于 oracle 等价对照）。"""
+    state: dict[str, bytes] = {}
+    for root, dirs, files in os.walk(work_dir):
+        dirs.sort()
+        for name in sorted(files):
+            full = os.path.join(root, name)
+            rel = os.path.relpath(full, work_dir).replace("\\", "/")
+            with open(full, "rb") as fh:
+                state[rel] = fh.read()
+    return state
+
+
+def _result_buckets(res: RevertResult) -> dict[str, list[str]]:
+    return {"restored": res.restored, "deleted": res.deleted,
+            "failed": res.failed, "skipped": res.skipped}
+
+
 def make_messages(n_turns: int = 2) -> list[dict]:
-    """构造 n 轮会话消息（user → assistant(file_write) → tool）。"""
+    """构造 n 轮会话消息（user → assistant(write) → tool）。"""
     messages = []
     for i in range(1, n_turns + 1):
         messages.append({"role": "user", "content": f"任务 {i}"})
@@ -100,20 +171,20 @@ def make_messages(n_turns: int = 2) -> list[dict]:
                 "id": f"c{i}",
                 "type": "function",
                 "function": {
-                    "name": "file_write",
+                    "name": "write",
                     "arguments": f'{{"path": "out{i}.txt", "content": "v{i}"}}',
                 },
             }],
         })
         messages.append({
-            "role": "tool", "tool_call_id": f"c{i}", "name": "file_write",
+            "role": "tool", "tool_call_id": f"c{i}", "name": "write",
             "content": f"已写入 out{i}.txt",
         })
     return messages
 
 
 def make_session(n_turns: int = 2):
-    """构造 n 轮**事件流**（user → assistant(tool_call file_write) → tool）。
+    """构造 n 轮**事件流**（user → assistant(tool_call write) → tool）。
 
     T4：回滚引擎只认 EventLog（event_id/seq）——测试不能再用裸 messages 列表。
     """
@@ -124,9 +195,9 @@ def make_session(n_turns: int = 2):
     for i in range(1, n_turns + 1):
         ctx.add_user(f"任务 {i}")
         ctx.add_assistant(Turn(role="assistant", parts=[Part(
-            type="tool_call", tool_call_id=f"c{i}", tool_name="file_write",
+            type="tool_call", tool_call_id=f"c{i}", tool_name="write",
             tool_arguments={"path": f"out{i}.txt", "content": f"v{i}"})]))
-        ctx.add_tool_result(f"c{i}", "file_write", f"已写入 out{i}.txt")
+        ctx.add_tool_result(f"c{i}", "write", f"已写入 out{i}.txt")
     return ctx, list(ctx.events)
 
 
@@ -217,16 +288,18 @@ def test_snapshot_repo_revert():
 # ============================================================
 
 def test_extract_changed_files():
-    """变更文件提取：file_write/file_edit 提取、去重、JSON 容错。"""
+    """变更文件提取：write/edit 提取、去重、JSON 容错。"""
     messages = [
         {"role": "assistant", "tool_calls": [
-            {"function": {"name": "file_write",
+            {"function": {"name": "write",
                           "arguments": '{"path": "a.py", "content": "1"}'}},
-            {"function": {"name": "file_edit",
+            {"function": {"name": "edit",
                           "arguments": '{"path": "a.py", "old_string": "1"}'}},
-            {"function": {"name": "file_read",   # 只读不算
+            {"function": {"name": "read",   # 只读不算
                           "arguments": '{"path": "a.py"}'}},
-            {"function": {"name": "file_write",  # 坏 JSON 容错
+            {"function": {"name": "file_write",  # 旧名不兼容
+                          "arguments": '{"path": "legacy.py"}'}},
+            {"function": {"name": "write",  # 坏 JSON 容错
                           "arguments": "{broken"}},
         ]},
     ]
@@ -249,7 +322,7 @@ def test_context_projection_turn_structure():
     part_types = [p.type for p in turns[1].parts]
     assert "reasoning" in part_types and "tool_call" in part_types
     tc = next(p for p in turns[1].parts if p.type == "tool_call")
-    assert tc.tool_name == "file_write" and tc.tool_arguments["path"] == "out1.txt"
+    assert tc.tool_name == "write" and tc.tool_arguments["path"] == "out1.txt"
     assert turns[2].role == "tool" and turns[2].parts[0].tool_result == "已写入 out1.txt"
     print("✅ Context 公共投影（user/assistant(reasoning+tool)/tool 结构）")
 
@@ -502,7 +575,7 @@ def test_revert_turns_no_snapshot():
     checkpoint = {}
     steps, all_files, final = revert_turns(events, checkpoint, FakeComponents(None), 1)
     assert len(steps) == 1
-    assert steps[0].files == ["out2.txt"]   # 事件派生 fallback（file_write 参数）
+    assert steps[0].files == ["out2.txt"]   # 事件派生 fallback（write 参数）
     assert steps[0].hash is None            # 无 pre-revert（无 repo）
     assert checkpoint["revert_stack"][0]["target_event_id"] == head_event(events, 1).event_id
     print("✅ revert_turns 无快照降级（事件派生 fallback；坐标仍为 event_id）")
@@ -825,6 +898,381 @@ def test_revert_keeps_never_snapshotted_files():
             "曾在快照中的文件应被删除（恢复'当时不存在'）"
         assert res.deleted == ["b.txt"], res.deleted
         print("✅ revert 护栏（不删从未入过快照的文件；保留现状并可见报告）")
+
+
+def test_revert_batched_git_oracle_and_process_count():
+    """OUT-000726：批量 revert 与旧逐文件实现 oracle 等价 + git 子进程数显著减少。
+
+    覆盖：大量文件、修改/未修改、新增删除、重命名、已存在缺失、从未快照
+    （未跟踪/策略排除/不存在）、空格/中文/方括号路径、工作区外相对/绝对
+    路径、重复路径；输出四桶（顺序/重复）与工作树字节状态逐项对照旧实现。
+    """
+    if shutil.which("git") is None:
+        print("  [跳过] git 不可用")
+        return
+
+    roots: list[str] = []
+
+    def build(prefix: str):
+        root = tempfile.mkdtemp(prefix=prefix)
+        roots.append(root)
+        ws = os.path.join(root, "ws")
+        os.makedirs(ws)
+        repo = make_repo(ws)
+        base_content = {
+            "keep 1.txt": "base-keep\n",
+            "中文 文件.txt": "base-中文\n",
+            "dir/nested file.py": "base-nested\n",
+            "br[1].txt": "base-br\n",
+            "hold.txt": "base-hold\n",
+            "old name.txt": "base-old\n",
+        }
+        for i in range(7):
+            base_content[f"src/f{i:02d}.txt"] = f"base-{i}\n"
+        for rel, text in base_content.items():
+            write(ws, rel, text)
+        base = repo.baseline()
+        # cp1 捕获：修改 / 新增 / 重命名（旧名删除 + 新名新增）
+        for rel in ("keep 1.txt", "中文 文件.txt",
+                    "dir/nested file.py", "br[1].txt"):
+            write(ws, rel, f"cp-{rel}\n")
+        for i in range(7):
+            write(ws, f"src/f{i:02d}.txt", f"cp-{i}\n")
+        os.remove(os.path.join(ws, "old name.txt"))
+        write(ws, "新 name.txt", "cp-new-name\n")
+        write(ws, "new 中文.txt", "cp-new\n")
+        write(ws, "gone later.txt", "cp-gone\n")
+        cp = repo.checkpoint("cp1")
+        assert cp and cp != base
+        # cp1 之后的工作树脏状态（revert 目标 = base）
+        for rel in ("keep 1.txt", "中文 文件.txt",
+                    "dir/nested file.py", "br[1].txt"):
+            write(ws, rel, f"dirty-{rel}\n")
+        write(ws, "新 name.txt", "dirty-new-name\n")
+        os.remove(os.path.join(ws, "hold.txt"))
+        os.remove(os.path.join(ws, "gone later.txt"))
+        write(ws, "untracked 文件.txt", "untracked\n")
+        write(ws, "node_modules/pkg/excluded.js", "excluded\n")
+        outside_rel = "../escape 中文.txt"
+        outside_abs = os.path.join(root, "abs escape.txt")
+        with open(os.path.join(root, "escape 中文.txt"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("outside-rel\n")
+        with open(outside_abs, "w", encoding="utf-8") as fh:
+            fh.write("outside-abs\n")
+        files = [
+            "keep 1.txt", "中文 文件.txt", "dir/nested file.py",
+            "br[1].txt", "hold.txt", "old name.txt", "新 name.txt",
+            "new 中文.txt", "gone later.txt", "untracked 文件.txt",
+            "node_modules/pkg/excluded.js", "never ghost.txt",
+            outside_rel, outside_abs, "keep 1.txt",
+        ] + [f"src/f{i:02d}.txt" for i in range(7)]
+        return root, ws, repo, base, files, outside_rel, outside_abs
+
+    try:
+        root_old, ws_old, repo_old, base_old, files_old, rel_old, abs_old = \
+            build("revold_")
+        root_new, ws_new, repo_new, base_new, files_new, rel_new, abs_new = \
+            build("revnew_")
+        assert base_old and base_new
+
+        old_cmds: list[str] = []
+        orig_old = repo_old._git
+
+        def spy_old(*args, **kw):
+            old_cmds.append(args[0] if args else "")
+            return orig_old(*args, **kw)
+
+        repo_old._git = spy_old
+        res_old = _old_revert_oracle(repo_old, base_old, files_old)
+
+        new_cmds: list[str] = []
+        orig_new = repo_new._git
+
+        def spy_new(*args, **kw):
+            new_cmds.append(args[0] if args else "")
+            return orig_new(*args, **kw)
+
+        repo_new._git = spy_new
+        res_new = repo_new.revert(base_new, files_new)
+
+        def norm(res: RevertResult, root: str) -> dict[str, list[str]]:
+            got = _result_buckets(res)
+            return {k: [x.replace(root, "<ROOT>") for x in v]
+                    for k, v in got.items()}
+
+        assert norm(res_new, root_new) == norm(res_old, root_old), (
+            norm(res_new, root_new), norm(res_old, root_old))
+        assert _worktree_state(ws_new) == _worktree_state(ws_old), \
+            "批量 revert 与旧实现工作树结果必须逐字节一致"
+        assert read(ws_new, "keep 1.txt") == "base-keep\n"
+        assert read(ws_new, "中文 文件.txt") == "base-中文\n"
+        assert read(ws_new, "old name.txt") == "base-old\n"
+        assert read(ws_new, "hold.txt") == "base-hold\n"
+        assert read(ws_new, "untracked 文件.txt") == "untracked\n"
+        assert read(ws_new, "node_modules/pkg/excluded.js") == "excluded\n"
+        assert not os.path.exists(os.path.join(ws_new, "新 name.txt"))
+        assert not os.path.exists(os.path.join(ws_new, "new 中文.txt"))
+        assert res_new.restored.count("keep 1.txt") == 2, res_new.restored
+        assert {"新 name.txt", "new 中文.txt"} <= set(res_new.deleted)
+        assert {"untracked 文件.txt", "node_modules/pkg/excluded.js",
+                "never ghost.txt"} <= set(res_new.skipped)
+        assert rel_new in res_new.failed and abs_new in res_new.failed
+        for root in (root_old, root_new):
+            with open(os.path.join(root, "escape 中文.txt"), encoding="utf-8") as fh:
+                assert fh.read() == "outside-rel\n"
+            with open(os.path.join(root, "abs escape.txt"), encoding="utf-8") as fh:
+                assert fh.read() == "outside-abs\n"
+
+        valid_count = 20
+        assert len(old_cmds) == 2 * valid_count, len(old_cmds)
+        assert new_cmds.count("ls-tree") == 1, new_cmds
+        assert new_cmds.count("log") == 1, new_cmds
+        assert new_cmds.count("rev-list") == 0, new_cmds
+        assert len(new_cmds) <= 5, new_cmds
+        assert len(old_cmds) > len(new_cmds) * 5, (old_cmds, new_cmds)
+        print(f"✅ revert 批量化 oracle（{valid_count} 有效文件："
+              f"旧 {len(old_cmds)} git 进程 → 新 {len(new_cmds)}；结果/顺序/字节一致）")
+    finally:
+        for root in roots:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def test_revert_batch_failure_semantics():
+    """OUT-000726 失败注入：批量 ls-tree / checkout / history 失败语义与旧实现一致。
+
+    - 批量 ls-tree 失败（含真实坏 hash）⇒ 全部 failed、不删不改；
+    - 批量 checkout 失败 ⇒ 逐路径回退精确定位（好文件 restored / 坏文件 failed）；
+    - 批量 log 失败 ⇒ 逐路径 rev-list 回退，护栏结果不变；
+    - log + rev-list 均失败 ⇒ 保守按“从未入过快照”跳过（不删）；
+    - 空 files ⇒ 零 git 进程。
+    """
+    if shutil.which("git") is None:
+        print("  [跳过] git 不可用")
+        return
+
+    # A. 批量 ls-tree 失败 / 真实坏 hash：全部 failed，工作树不动
+    work = tempfile.mkdtemp(prefix="revfail_")
+    try:
+        repo = make_repo(work)
+        write(work, "a.txt", "base\n")
+        base = repo.baseline()
+        write(work, "a.txt", "dirty\n")
+        calls: list[tuple] = []
+        orig = repo._git
+
+        def spy_tree(*args, **kw):
+            calls.append(args)
+            if args and args[0] == "ls-tree":
+                return 1, "", "fatal: injected ls-tree failure"
+            return orig(*args, **kw)
+
+        repo._git = spy_tree
+        res = repo.revert(base, ["a.txt", "../outside.txt"])
+        assert _result_buckets(res) == {
+            "restored": [], "deleted": [], "skipped": [],
+            "failed": ["a.txt", "../outside.txt"]}, _result_buckets(res)
+        assert read(work, "a.txt") == "dirty\n"
+        assert [a[0] for a in calls].count("ls-tree") == 1
+
+        repo._git = orig
+        bad = repo.revert("not-a-valid-snapshot-hash",
+                          ["a.txt", "../outside.txt"])
+        assert bad.failed == ["a.txt", "../outside.txt"], bad.failed
+        assert read(work, "a.txt") == "dirty\n"
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+    # B. 批量 checkout 失败 → 逐路径回退，精确归属 restored/failed
+    work2 = tempfile.mkdtemp(prefix="revfail2_")
+    try:
+        repo2 = make_repo(work2)
+        for name in ("a.txt", "b.txt", "c.txt"):
+            write(work2, name, f"base-{name}\n")
+        base2 = repo2.baseline()
+        for name in ("a.txt", "b.txt", "c.txt"):
+            write(work2, name, f"dirty-{name}\n")
+        calls2: list[tuple] = []
+        orig2 = repo2._git
+
+        def spy_checkout(*args, **kw):
+            calls2.append(args)
+            if args and args[0] == "checkout":
+                paths = args[3:]
+                if len(paths) > 1 and "b.txt" in paths:
+                    return 1, "", "error: injected batch checkout failure"
+                if paths == ("b.txt",):
+                    return 1, "", "error: injected single checkout failure"
+            return orig2(*args, **kw)
+
+        repo2._git = spy_checkout
+        res2 = repo2.revert(base2, ["c.txt", "b.txt", "a.txt"])
+        assert res2.restored == ["c.txt", "a.txt"], res2.restored
+        assert res2.failed == ["b.txt"], res2.failed
+        assert read(work2, "c.txt") == "base-c.txt\n"
+        assert read(work2, "a.txt") == "base-a.txt\n"
+        assert read(work2, "b.txt") == "dirty-b.txt\n"
+        checkout_calls = [a for a in calls2 if a and a[0] == "checkout"]
+        assert len(checkout_calls) == 4, checkout_calls
+        assert len(checkout_calls[0][3:]) == 3, checkout_calls[0]
+    finally:
+        shutil.rmtree(work2, ignore_errors=True)
+
+    # C. 批量 log 失败 → rev-list 回退；结果与正常护栏一致
+    work3 = tempfile.mkdtemp(prefix="revfail3_")
+    try:
+        repo3 = make_repo(work3)
+        write(work3, "keep.txt", "keep\n")
+        base3 = repo3.baseline()
+        write(work3, "added.txt", "added\n")
+        repo3.checkpoint("cp1")
+        write(work3, "untracked.txt", "untracked\n")
+        calls3: list[tuple] = []
+        orig3 = repo3._git
+
+        def spy_log(*args, **kw):
+            calls3.append(args)
+            if args and args[0] == "log":
+                return 1, "", "fatal: injected log failure"
+            return orig3(*args, **kw)
+
+        repo3._git = spy_log
+        res3 = repo3.revert(base3, ["added.txt", "untracked.txt"])
+        assert res3.deleted == ["added.txt"], res3.deleted
+        assert res3.skipped == ["untracked.txt"], res3.skipped
+        assert not os.path.exists(os.path.join(work3, "added.txt"))
+        assert read(work3, "untracked.txt") == "untracked\n"
+        cmds3 = [a[0] for a in calls3]
+        assert cmds3.count("log") == 1 and cmds3.count("rev-list") == 2, cmds3
+    finally:
+        shutil.rmtree(work3, ignore_errors=True)
+
+    # D. log + rev-list 均失败 → 保守跳过（不删）；空 files 零 git
+    work4 = tempfile.mkdtemp(prefix="revfail4_")
+    try:
+        repo4 = make_repo(work4)
+        write(work4, "keep.txt", "keep\n")
+        base4 = repo4.baseline()
+        write(work4, "added.txt", "added\n")
+        repo4.checkpoint("cp1")
+        write(work4, "untracked.txt", "untracked\n")
+        calls4: list[tuple] = []
+        orig4 = repo4._git
+
+        def spy_hist(*args, **kw):
+            calls4.append(args)
+            if args and args[0] in ("log", "rev-list"):
+                return 1, "", "fatal: injected history failure"
+            return orig4(*args, **kw)
+
+        repo4._git = spy_hist
+        res4 = repo4.revert(base4, ["added.txt", "untracked.txt"])
+        assert res4.deleted == [], res4.deleted
+        assert res4.skipped == ["added.txt", "untracked.txt"], res4.skipped
+        assert read(work4, "added.txt") == "added\n"
+        assert read(work4, "untracked.txt") == "untracked\n"
+        cmds4 = [a[0] for a in calls4]
+        assert cmds4.count("log") == 1 and cmds4.count("rev-list") == 2, cmds4
+        assert repo4._never_snapshotted("any.txt") is True
+
+        repo4._git = orig4
+        calls5: list[tuple] = []
+
+        def spy_empty(*args, **kw):
+            calls5.append(args)
+            return orig4(*args, **kw)
+
+        repo4._git = spy_empty
+        empty = repo4.revert(base4, [])
+        assert _result_buckets(empty) == {
+            "restored": [], "deleted": [], "skipped": [], "failed": []}
+        assert calls5 == [], calls5
+    finally:
+        shutil.rmtree(work4, ignore_errors=True)
+    print("✅ revert 批量失败注入（ls-tree/坏 hash 全 failed；checkout 回退精确归属；"
+          "log 回退 rev-list；双失败保守跳过；空 files 零 git）")
+
+
+def test_revert_closeout_path_and_guard_residuals():
+    """OUT-000727 收尾：目录路径/glob 元字符护栏/目录不误删与失败可见。"""
+    if shutil.which("git") is None:
+        print("  [跳过] git 不可用")
+        return
+    with tempfile.TemporaryDirectory() as d:
+        repo = make_repo(d)
+        if not repo.available:
+            print("⚠️ 无 git——跳过收尾护栏回归")
+            return
+        write(d, "glob1.txt", "base-glob\n")
+        write(d, "dir/sub/a.txt", "base-a\n")
+        write(d, "dir/sub/b.txt", "base-b\n")
+        base = repo.baseline()
+        assert base, "基线创建失败"
+        # 目录路径（文件前缀）：恢复目录下文件，保持既有目录语义
+        write(d, "dir/sub/a.txt", "dirty-a\n")
+        write(d, "dir/sub/b.txt", "dirty-b\n")
+        res_dir = repo.revert(base, ["dir/sub"])
+        assert res_dir.restored == ["dir/sub"], res_dir
+        assert read(d, "dir/sub/a.txt") == "base-a\n"
+        assert read(d, "dir/sub/b.txt") == "base-b\n"
+        # 目录路径被快照删除分支命中时：不得递归误删，必须 failed 可见
+        write(d, "newdir/f.txt", "new\n")
+        assert repo.checkpoint("cp-dir")
+        res_del_dir = repo.revert(base, ["newdir"])
+        assert res_del_dir.deleted == [], res_del_dir
+        assert res_del_dir.failed == ["newdir"], res_del_dir
+        assert read(d, "newdir/f.txt") == "new\n"
+        # glob 元字符 untracked 路径恰好匹配历史文件：保守 skipped 不删
+        write(d, "glob[1].txt", "untracked-glob\n")
+        res_glob = repo.revert(base, ["glob[1].txt"])
+        assert res_glob.deleted == [], res_glob
+        assert res_glob.skipped == ["glob[1].txt"], res_glob
+        assert read(d, "glob[1].txt") == "untracked-glob\n"
+        print("✅ revert 收尾：目录路径 restore/目录不误删 + glob 元字符跳过护栏")
+
+
+def test_diff_git_batching_constant_process_count():
+    """OUT-000726：diff_files/diff_stat/diff_text 批量化 git diff（与文件数无关）。"""
+    if shutil.which("git") is None:
+        print("  [跳过] git 不可用")
+        return
+    with tempfile.TemporaryDirectory() as d:
+        repo = make_repo(d)
+        for i in range(30):
+            write(d, f"f{i:02d}.txt", f"base-{i}\n")
+        base = repo.baseline()
+        assert base
+        for i in range(10):
+            write(d, f"f{i:02d}.txt", f"changed-{i}\n")
+        os.remove(os.path.join(d, "f10.txt"))
+        for i in range(30, 35):
+            write(d, f"f{i:02d}.txt", f"new-{i}\n")
+        cmds: list[str] = []
+        orig = repo._git
+
+        def spy(*args, **kw):
+            cmds.append(args[0] if args else "")
+            return orig(*args, **kw)
+
+        repo._git = spy
+        files = repo.diff_files(base)
+        assert cmds == ["diff"], cmds
+        assert "f00.txt" in files and "f10.txt" in files, files
+        cmds.clear()
+        stat = repo.diff_stat(base, include_untracked=True)
+        assert cmds == ["diff", "diff", "ls-files"], cmds
+        stat_paths = {it["path"] for it in stat}
+        assert {"f00.txt", "f10.txt", "f30.txt"} <= stat_paths, stat_paths
+        cmds.clear()
+        one = repo.diff_text(base, path="f00.txt")
+        assert cmds == ["diff"], cmds
+        assert "+changed-0" in one, one
+        cmds.clear()
+        whole = repo.diff_text(base, include_untracked=True)
+        assert cmds == ["diff", "ls-files"], cmds
+        assert "f30.txt" in whole and "f00.txt" in whole, whole[:200]
+        print("✅ diff 批量化（30 文件：diff_files 1 / diff_stat 3 / "
+              "diff_text 1 / +untracked 2 个 git 进程；无逐文件）")
 
 
 # ============================================================
@@ -1308,6 +1756,10 @@ if __name__ == "__main__":
         testwindows_pid_alive_contract,
         test_finalize,
         test_revert_keeps_never_snapshotted_files,
+        test_revert_batched_git_oracle_and_process_count,
+        test_revert_batch_failure_semantics,
+        test_revert_closeout_path_and_guard_residuals,
+        test_diff_git_batching_constant_process_count,
         test_revert_scope_three_modes,
         test_revert_undo_across_scopes,
         test_branch_append_failure_has_no_half_state,

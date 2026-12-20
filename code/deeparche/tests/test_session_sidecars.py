@@ -36,6 +36,7 @@ from deeparche.orch.session import (  # noqa: E402
     SessionEntry,
     copy_session_entries,
 )
+from deeparche.orch.session_lock import SessionLease  # noqa: E402
 from deeparche.product.orch.session_store import (  # noqa: E402
     clear_sidecars,
     fork_sidecars,
@@ -59,6 +60,19 @@ def _write(path: Path, data: bytes = b"x") -> Path:
     return path
 
 
+def _snapshot_files(root: Path) -> dict:
+    out: dict = {}
+    for p in root.rglob("*"):
+        if not p.is_file():
+            continue
+        try:
+            data = p.read_bytes()
+        except PermissionError:
+            data = None          # Windows 活跃 OS 锁文件不可读；只比名字/大小
+        out[p.relative_to(root).as_posix()] = (p.stat().st_size, data)
+    return out
+
+
 # ---- 1) 扁平产物：rel == 文件名（历史语义逐字一致）----
 
 def test_flat_rel_is_filename():
@@ -66,13 +80,14 @@ def test_flat_rel_is_filename():
     store = make_session_store(d)
     write_event_session(store, "s1", "sys", [{"role": "user", "content": "m"}])
     entries = store.session_entries("s1")
-    assert entries, "会话本体应有条目（events + session.json）"
-    assert {e.rel for e in entries} == {"s1/events.jsonl", "s1/session.json"}, entries
+    assert entries, "会话本体应有条目（session.meta.json + session.db）"
+    assert {e.rel for e in entries} == {
+        "s1/session.meta.json", "s1/session.db"}, entries
     assert {e.rel for e in entries} == {
         e.relative_to(store.sessions_dir).as_posix()
         for e in store.session_files("s1")}, "session_files 应仍是同一集合"
     assert store.session_entries("no-such") == []
-    print("✅ 扁平产物 rel == 文件名（session_files 语义不变）")
+    print("✅ 会话产物 rel = <sid>/...（session.meta.json + session.db）")
 
 
 # ---- 2) `.state/`：按目录枚举 + 不造空目录 + 跳过临时文件 ----
@@ -88,8 +103,9 @@ def test_state_dir_enumeration():
     session_tool_state(d, "s1", tool="todo").write("todo", {"seq": 1})
     session_tool_state(d, "s1", tool="brand_new_tool").write("brand_new_tool", {"x": 1})
     rels = [e.rel for e in store.session_entries("s1")]
-    assert "s1.state/todo.json" in rels, rels
-    assert "s1.state/brand_new_tool.json" in rels, rels
+    assert "s1/.state/todo.json" in rels, rels
+    assert "s1/.state/brand_new_tool.json" in rels, rels
+    assert not any(r.startswith("s1.state/") for r in rels), rels
     # 原子写的临时文件（点开头）不是产物
     _write(session_state_dir(d, "s1") / ".todo.json.abcd.tmp")
     assert not any(e.rel.endswith(".tmp") for e in store.session_entries("s1"))
@@ -98,7 +114,7 @@ def test_state_dir_enumeration():
     _write(session_state_dir(d, "s1") / "sub" / "deep.json", b'{"x": 1}')
     _write(session_state_dir(d, "s1") / ".hidden" / "h.json", b'{"y": 2}')
     rels2 = [e.rel for e in store.session_entries("s1")]
-    assert "s1.state/sub/deep.json" in rels2, rels2
+    assert "s1/.state/sub/deep.json" in rels2, rels2
     assert not any("/.hidden/" in r for r in rels2), rels2   # 点开头目录整体跳过
     print("✅ .state/ 按目录**递归**枚举（新增工具零登记 + 嵌套不漏 + 跳过临时/隐藏）")
 
@@ -115,7 +131,7 @@ def test_copy_carries_state():
     result = src.copy_to("s1", dst)
     assert result["ok"], result
     rels = [rel for rel, _ in result["copied"]]
-    assert "s1.state/goal.json" in rels, rels
+    assert "s1/.state/goal.json" in rels, rels
     for rel, digest in result["copied"]:
         assert hashlib.sha256((Path(b) / rel).read_bytes()).hexdigest() == digest, rel
     assert session_tool_state(b, "s1", tool="goal").read("goal") == {"id": "g1"}
@@ -133,19 +149,20 @@ def test_move_and_no_overwrite():
     write_event_session(src, "s1", "sys", [{"role": "user", "content": "m"}])
     session_tool_state(a, "s1", tool="todo").write("todo", {"seq": 1})
     dst = make_session_store(b)
-    # 目标已有同名旁路产物 ⇒ 拒绝（不覆盖、零写入）
-    _write(Path(b) / "s1.state" / "todo.json", b"{}")
+    # 目标已有同名旁路产物（会话目录内）⇒ 拒绝（不覆盖、零写入）
+    _write(Path(b) / "s1" / ".state" / "todo.json", b"{}")
     result = src.copy_to("s1", dst)
     assert result["ok"] is False and result["reason"] == "exists", result
-    assert not (Path(b) / "s1.json").exists(), "拒绝时不得写入任何文件"
+    assert not (Path(b) / "s1" / "session.meta.json").exists(), "拒绝时不得写入会话文件"
+    assert not (Path(b) / "s1" / "session.db").exists(), "拒绝时不得写入会话文件"
+    assert (Path(b) / "s1" / ".state" / "todo.json").read_bytes() == b"{}"
     assert session_tool_state(a, "s1", tool="todo").read("todo") == {"seq": 1}
-    # 清目标 ⇒ 显式移动（源旁路产物一并移除）
-    shutil.rmtree(Path(b) / "s1.state")
-    for p in sorted(Path(b).glob("s1*")):
-        p.unlink()
+    # 清目标 ⇒ 显式移动（源 .state 一并移除，不留会话目录空壳）
+    shutil.rmtree(Path(b) / "s1", ignore_errors=True)
     moved = src.copy_to("s1", dst, move=True)
     assert moved["ok"] and moved["moved"], moved
-    assert not (Path(a) / "s1.state").exists(), "--move 后源旁路产物应移除"
+    assert not (Path(a) / "s1" / ".state").exists(), "--move 后源旁路产物应移除"
+    assert not (Path(a) / "s1").exists(), "--move 后源会话目录不留孤儿"
     print("✅ 目标同名 ⇒ 拒绝（零写入）；--move ⇒ 源旁路产物一并移除")
 
 
@@ -244,6 +261,143 @@ def test_registry_is_zero_change_extension():
         clear_sidecars()
         install_default_sidecars()
     print("✅ 登记制：新家族 ⇒ copy/fork/delete 三入口零改动自动覆盖")
+
+
+class _DupAndLockSidecar:
+    """测试用脏家族：重复平台条目 + 试图携带 `.locks` / `supervisor`。"""
+
+    kind = "dup_lock_probe"
+
+    def entries(self, sessions_dir, session_id):
+        root = Path(sessions_dir)
+        return [
+            (f"{session_id}/session.meta.json",
+             root / session_id / "session.meta.json"),
+            (f"{session_id}/.state/todo.json",
+             session_state_dir(root, session_id) / "todo.json"),
+            (".locks/locked/writer.lock", root / ".locks" / "locked" / "writer.lock"),
+            ("supervisor/heartbeat.json", root / "supervisor" / "heartbeat.json"),
+        ]
+
+    def fork_rel(self, rel, old_sid, new_sid):
+        return rel
+
+
+def test_sidecar_dedup_and_excludes_locks_supervisor():
+    d = _tmp("dedup")
+    register_sidecar(_DupAndLockSidecar())
+    try:
+        store = make_session_store(d)
+        write_event_session(store, "s1", "sys",
+                            [{"role": "user", "content": "m"}])
+        session_tool_state(d, "s1", tool="todo").write("todo", {"n": 1})
+        _write(Path(d) / ".locks" / "locked" / "writer.lock", b"lock")
+        _write(Path(d) / "supervisor" / "heartbeat.json", b"{}")
+        entries = store.session_entries("s1")
+        rels = [e.rel for e in entries]
+        assert rels.count("s1/session.meta.json") == 1, rels
+        assert rels.count("s1/.state/todo.json") == 1, rels
+        assert not any(r.startswith(".locks/") for r in rels), rels
+        assert not any(r.startswith("supervisor/") for r in rels), rels
+        meta_entry = next(e for e in entries if e.rel == "s1/session.meta.json")
+        assert meta_entry.path == Path(d) / "s1" / "session.meta.json"
+    finally:
+        clear_sidecars()
+        install_default_sidecars()
+    print("✅ sidecar_entries 与 SqliteSessionStore 去重；不携带 .locks/supervisor")
+
+
+def test_complete_tree_copy_move_delete_and_locks():
+    """attachments/uploads/.state 完整覆盖；copy/move/delete 不触碰 .locks/supervisor。"""
+    work_a = Path(_tmp("treeA"))
+    sessions_a = work_a / ".deeparche" / "sessions"
+    store_a = make_session_store(sessions_a)
+    write_event_session(store_a, "s1", "sys",
+                        [{"role": "user", "content": "m"}])
+    session_tool_state(sessions_a, "s1", tool="todo").write("todo", {"n": 1})
+    uploads = sessions_a / "s1" / "attachments" / "uploads" / "att-1"
+    _write(uploads / "notes.txt", b"hello")
+    lease = SessionLease.acquire(sessions_a, "other-session")
+    try:
+        supervisor = work_a / ".deeparche" / "supervisor" / "heartbeat.json"
+        _write(supervisor, b'{"pid": 1}')
+        locks = sessions_a / ".locks"
+        lock_before = _snapshot_files(locks)
+        entries = {e.rel for e in store_a.session_entries("s1")}
+        assert {
+            "s1/session.meta.json",
+            "s1/session.db",
+            "s1/attachments/uploads/att-1/notes.txt",
+            "s1/.state/todo.json",
+        } <= entries, entries
+        assert not any(r.startswith((".locks/", "supervisor/"))
+                       for r in entries), entries
+
+        work_b = Path(_tmp("treeB"))
+        sessions_b = work_b / ".deeparche" / "sessions"
+        store_b = make_session_store(sessions_b)
+        copied = store_a.copy_to("s1", store_b)
+        assert copied["ok"], copied
+        assert (sessions_b / "s1" / ".state" / "todo.json").is_file()
+        assert (sessions_b / "s1" / "attachments" / "uploads" / "att-1"
+                / "notes.txt").read_bytes() == b"hello"
+        assert not (sessions_b / ".locks").exists(), "copy 不得复制 .locks"
+        assert not (work_b / ".deeparche" / "supervisor").exists()
+        source_win = store_a.load_window("s1")
+        assert source_win is not None, "copy 保留源"
+        source_win["event_archive"].close()
+
+        work_c = Path(_tmp("treeC"))
+        sessions_c = work_c / ".deeparche" / "sessions"
+        store_c = make_session_store(sessions_c)
+        moved = store_a.copy_to("s1", store_c, move=True)
+        assert moved["ok"] and moved["moved"], moved
+        assert not (sessions_a / "s1").exists(), "move 后源会话目录无孤儿"
+        assert (sessions_c / "s1" / ".state" / "todo.json").is_file()
+        assert (sessions_c / "s1" / "attachments" / "uploads" / "att-1"
+                / "notes.txt").read_bytes() == b"hello"
+        lock_after = _snapshot_files(locks)
+        assert lock_after == lock_before, (lock_before, lock_after)
+        assert supervisor.read_bytes() == b'{"pid": 1}'
+
+        target_lease = SessionLease.acquire(sessions_b, "s1")
+        try:
+            target_locks = sessions_b / ".locks"
+            target_before = _snapshot_files(target_locks)
+            assert store_b.delete("s1") is True
+            assert not (sessions_b / "s1").exists()
+            assert store_b.session_entries("s1") == []
+            target_after = _snapshot_files(target_locks)
+            assert target_after == target_before, "delete 不得触碰 .locks"
+        finally:
+            target_lease.release()
+    finally:
+        lease.release()
+    print("✅ 物理操作完整覆盖 attachments/uploads/.state；不触碰 .locks/supervisor")
+
+
+def test_new_runtime_ignores_old_sibling_state():
+    """新运行时不得自动读取旧 `<sessions>/<sid>.state`（Phase 3 迁移）。"""
+    sessions = Path(_tmp("legacy_state"))
+    store = make_session_store(sessions)
+    write_event_session(store, "s1", "sys",
+                        [{"role": "user", "content": "m"}])
+    old_state = sessions / "s1.state"
+    _write(old_state / "todo.json", b'{"data":{"old":1}}')
+    assert session_state_dir(sessions, "s1") == sessions / "s1" / ".state"
+    st = session_tool_state(sessions, "s1", tool="todo")
+    assert st.read("todo") is None, "不应读取旧 sibling .state"
+    st.write("todo", {"new": 2})
+    assert (sessions / "s1" / ".state" / "todo.json").is_file()
+    assert (old_state / "todo.json").read_bytes() == b'{"data":{"old":1}}'
+    rels = {e.rel for e in store.session_entries("s1")}
+    assert "s1/.state/todo.json" in rels, rels
+    assert not any(r.startswith("s1.state/") for r in rels), rels
+    assert fork_sidecars(sessions, "s1", "s2") == 1
+    assert (sessions / "s2" / ".state" / "todo.json").is_file()
+    assert not (sessions / "s2.state").exists()
+    assert [m.session_id for m in store.list_sessions()] == ["s1"]
+    print("✅ 新运行时忽略旧 sibling .state（不读/不复制；列表仍可用）")
 
 
 # ---- 9) 构造单源的意义（依赖倒置）----

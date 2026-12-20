@@ -3,9 +3,9 @@
 简单 eval 基准（2026-08-14 生产就绪——回归门雏形，mock LLM 确定性）。
 
 3 个固定场景任务（mock LLM 脚本化——零网络、可重复）：
-1. 读取文件并总结：模型调 file_read → 得到内容 → 最终回答含总结
+1. 读取文件并总结：模型调 read → 得到内容 → 最终回答含总结
 2. 执行 shell 列出目录：模型调 shell_execute → 得到列表 → 最终回答
-3. 多轮工具调用收敛：两轮工具调用（file_read + file_grep）→ 最终回答
+3. 多轮工具调用收敛：两轮工具调用（read + grep）→ 最终回答
 
 断言任务成功完成（工具调用收敛 + 最终回答含预期内容）——作为
 "agent 完成任务"的最小可量化回归门。
@@ -86,7 +86,7 @@ def task_read_and_summarize() -> tuple[bool, str]:
 
     script = [
         [StreamEvent(type="tool_call", tool_call={
-            "id": "c1", "name": "file_read",
+            "id": "c1", "name": "read",
             "arguments": {"path": "data.txt"}}),
          StreamEvent(type="done", usage=Usage(), finish_reason="tool_calls")],
         [StreamEvent(type="text", delta="文件内容是：DeepArche 是四层架构的 AI Agent 框架。"),
@@ -96,7 +96,7 @@ def task_read_and_summarize() -> tuple[bool, str]:
     ]
     final_text, calls = _run_task(script, tools, "读取 data.txt 并总结")
     ok = calls == 1 and "四层架构" in final_text
-    return ok, f"file_read 调用 {calls} 次 + 总结含关键词 -> {final_text[:40]!r}"
+    return ok, f"read 调用 {calls} 次 + 总结含关键词 -> {final_text[:40]!r}"
 
 
 def task_shell_list() -> tuple[bool, str]:
@@ -120,7 +120,7 @@ def task_shell_list() -> tuple[bool, str]:
 
 
 def task_multi_tool_convergence() -> tuple[bool, str]:
-    """任务 3：多轮工具调用收敛（file_read → file_grep → 最终回答）。"""
+    """任务 3：多轮工具调用收敛（read → grep → 最终回答）。"""
     tmp = tempfile.mkdtemp(prefix="eval_", dir=str(scratch_dir()))
     (Path(tmp) / "a.py").write_text("def foo(): pass\n", encoding="utf-8")
     (Path(tmp) / "b.py").write_text("def foo(): pass\n", encoding="utf-8")
@@ -131,11 +131,11 @@ def task_multi_tool_convergence() -> tuple[bool, str]:
 
     script = [
         [StreamEvent(type="tool_call", tool_call={
-            "id": "c1", "name": "file_grep",
+            "id": "c1", "name": "grep",
             "arguments": {"path": ".", "query": "foo"}}),
          StreamEvent(type="done", usage=Usage(), finish_reason="tool_calls")],
         [StreamEvent(type="tool_call", tool_call={
-            "id": "c2", "name": "file_read",
+            "id": "c2", "name": "read",
             "arguments": {"path": "a.py"}}),
          StreamEvent(type="done", usage=Usage(), finish_reason="tool_calls")],
         [StreamEvent(type="text", delta="找到 2 处定义，已读取 a.py。"),

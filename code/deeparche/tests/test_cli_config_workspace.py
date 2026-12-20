@@ -40,8 +40,7 @@ from deeparche.tests._test_bootstrap import setup_stdout  # noqa: E402,F401
 from deeparche.tests._config_fixture import write_config  # noqa: E402
 from deeparche.core.context import ContextManager  # noqa: E402
 from deeparche.core.types import Part, Turn, Usage  # noqa: E402
-from deeparche.orch.event_journal import EventJournal  # noqa: E402
-from deeparche.orch.session import FileSessionStore  # noqa: E402
+from deeparche.product.orch.session_store import make_session_store  # noqa: E402
 from deeparche.product.orch.paths import sessions_dir  # noqa: E402
 from deeparche.tests.support.context_fixture import prompt_spec_dict  # noqa: E402
 
@@ -127,10 +126,10 @@ def _config_files(root: Path) -> list[str]:
 
 def _make_session(proj: Path, sid: str = "sess-fixed",
                   checkpoint: dict | None = None) -> Path:
-    """写一个最小可恢复会话（真实 events.jsonl + index）。"""
-    store = FileSessionStore(sessions_dir(str(proj)))
+    """写一个最小可恢复会话（Phase 2：产品默认 SQLite 后端）。"""
+    store = make_session_store(sessions_dir(str(proj)))
     ctx = ContextManager("SYS")
-    journal = EventJournal(store.sessions_dir, sid)
+    journal = store.open_journal(sid)
     ctx.attach_event_journal(journal)
     ctx.ensure_epoch("SYS", [])
     ctx.add_user("hello")
@@ -307,7 +306,7 @@ def test_cli_exec_batch_continues_on_user_state_errors():
         try:
             cases = (
                 (["--exec", "/config restore definitely-missing.bak",
-                  "--exec", "/help"], 2, "配置操作失败"),
+                  "--exec", "/help"], 2, "备份不存在"),
                 (["--exec", "/sessions revert both turn 1", "--exec", "/help"], 2,
                  "当前仅 0 轮"),
                 (["--exec", "/sessions revert undo abc", "--exec", "/help"], 2,
@@ -335,6 +334,23 @@ def test_cli_exec_batch_continues_on_user_state_errors():
         finally:
             os.environ.pop("CLI_CFG_KEY", None)
     print("✅ --exec batch：D2/D3/D4 user_error 继续 · D5 无参 add 成功")
+
+
+def test_cli_workdir_file_or_missing_is_clean_error():
+    """P1：--work-dir 指向文件/不存在目录 → 干净 Error + EXIT=2（无 traceback）。"""
+    _seed_user_level()
+    proj = Path(tempfile.mkdtemp(prefix="cli_wd_invalid_"))
+    file_target = proj / "not_a_dir.txt"
+    file_target.write_text("x", encoding="utf-8")
+    for target in (file_target, proj / "no-such-dir"):
+        rc, out = _run_argv(
+            proj, ["--work-dir", str(target), "--exec", "/help"])
+        assert rc == 2, (target, out[-800:])
+        assert "Error: 工作目录不存在或不可用" in out, (target, out[-800:])
+        assert "workspace_not_found" in out, (target, out[-800:])
+        assert "Traceback" not in out and "HarnessError" not in out, (
+            target, out[-800:])
+    print("✅ --work-dir 文件/不存在目录：干净 Error + EXIT=2（无 traceback）")
 
 
 def test_cli_bootstrap_flags_rejected():
@@ -657,12 +673,22 @@ def test_cli_session_startup_restore():
             proj, ["--session", "missing-id", "--exec", "/cost"])
         assert rc == 2 and "不存在" in out, out[-800:]
         _make_session(proj, "corrupt-id")
-        (sessions / "corrupt-id" / "session.json").write_text(
-            "{bad json\n", encoding="utf-8")
+        (sessions / "corrupt-id" / "session.db").write_bytes(
+            b"not-a-sqlite-db")
         rc, out = _run_argv(
             proj, ["--session", "corrupt-id", "--exec", "/cost"])
         assert rc == 2 and ("损坏" in out or "不可恢复" in out), out[-800:]
-        shutil.rmtree(sessions / "corrupt-id", ignore_errors=True)
+        # SQLite 读连接/OS 文件句柄可能瞬时占用：重试清理，避免半删目录
+        # （缺 session.meta.json + 坏 session.db）污染后续 list。
+        import gc
+        gc.collect()
+        for _ in range(20):
+            shutil.rmtree(sessions / "corrupt-id", ignore_errors=True)
+            if not (sessions / "corrupt-id").exists():
+                break
+            time.sleep(0.05)
+        assert not (sessions / "corrupt-id").exists(), \
+            "损坏会话目录清理失败（测试夹具）"
         rc, out = _run_argv(proj, ["--session-id", "sess-fixed"])
         assert rc == 2 and "unrecognized" in out.lower(), out[-800:]
         rc, out = _run_argv(proj, ["--session", ""])
@@ -677,10 +703,14 @@ def test_cli_session_startup_restore():
         rc, out = _run_argv(
             proj, ["--session", "sub-child", "--exec", "/cost"])
         assert rc == 0 and "恢复会话: sub-child" in out, out[-1200:]
-        child_idx = json.loads(
-            (sessions / "sub-child" / "session.json")
-            .read_text(encoding="utf-8"))
-        assert child_idx["checkpoint"].get("agent_type") == "subagent", child_idx
+        _child_store = make_session_store(sessions)
+        _child_loaded = _child_store.load_window("sub-child")
+        assert _child_loaded is not None
+        try:
+            child_cp = _child_loaded["checkpoint"]
+        finally:
+            _child_loaded["event_archive"].close()
+        assert child_cp.get("agent_type") == "subagent", child_cp
         assert "0.45.7" not in out, out[-800:]
 
         # S4：父活跃（同工作区 supervisor 心跳）⇒ 拒绝并提示 --detach
@@ -796,6 +826,7 @@ def test_cli_removed_config_override_flags_fail_visible():
         ("--compact-tail", "1"),
         ("--compact-tail-turns", "1"),
         ("--replay", None),
+        ("--auto-title", None),
     )
     for flag, value in removed:
         argv = [flag] if value is None else [flag, value]
@@ -815,7 +846,7 @@ def test_cli_removed_model_flags_unknown_not_invalid_choice():
     proj = Path(tempfile.mkdtemp(prefix="cli_model_flags_removed_"))
     for flag, value in (("--agent", "code"), ("--provider", "mimo"),
                         ("--model", "fake-model"), ("--thinking", "high"),
-                        ("--max-turns", "3")):
+                        ("--max-turns", "3"), ("--auto-title", "x")):
         rc, out = _run_argv(proj, [flag, value])
         assert rc == 2, (flag, out[-300:])
         assert f"unrecognized arguments: {flag}" in out.lower(), \
@@ -900,6 +931,7 @@ if __name__ == "__main__":
         test_cli_init_local_shadow_gate,
         test_cli_session_startup_restore,
         test_cli_invocation_plan_repeated_tasks_and_mixed,
+        test_cli_workdir_file_or_missing_is_clean_error,
         test_cli_removed_config_override_flags_fail_visible,
         test_cli_removed_model_flags_unknown_not_invalid_choice,
         test_cli_allow_workdir_audit_keeps_long_path_tail,

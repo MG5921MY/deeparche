@@ -515,7 +515,10 @@ def test_config_info_current_templates_and_ownership():
     assert "\n[mcp.servers]\n" not in mcp, mcp[:500]
 
     perm = _info(work, topic="permissions", key="rules")
-    assert 'resource = "fs:**"' in perm and "file_*" in perm, perm[:500]
+    assert 'resource = "fs:**"' in perm, perm[:500]
+    for action in ("read", "write", "edit", "grep", "glob"):
+        assert f'action = "{action}"' in perm, (action, perm[:500])
+    assert "file_*" not in perm, perm[:500]
     assert "shell_execute" not in perm, "active rules 不应包含注释示例"
     assert "rules = [{" in perm or "rules = [" in perm, perm[:500]
 

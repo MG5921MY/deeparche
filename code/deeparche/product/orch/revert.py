@@ -24,10 +24,30 @@ undo 仅限**发新消息之前**：`prepare_turn` 在回合开始调用 `finali
 
 from __future__ import annotations
 
+from bisect import bisect_left
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
 
+from deeparche.core.compaction import COMPACTION_KIND
+from deeparche.core.context import (
+    KIND_BRANCH, KIND_COMPACTION, KIND_NOTICE, KIND_RECOVERY, KIND_RESET,
+    KIND_REVERT)
+from deeparche.core.event_window import EventNotFoundError
+from deeparche.orch.transcript import (
+    CONTROL_KINDS, ROLE_CONTROL, DisplayPageBase, DisplayProjector)
 from deeparche.product.orch.checkpoint import SnapshotRepo
+
+#: 可见性控制事件 kind（OUT-711 控制投影与 OUT-714 TimelineVisibility 单源）。
+TIMELINE_VISIBILITY_KINDS = (KIND_RESET, KIND_REVERT, KIND_BRANCH)
+
+#: 非控制时间线节点 kind（与 timeline_node_from_fields 分类同源）。
+_NONCONTROL_NODE_KINDS = frozenset({
+    KIND_NOTICE, KIND_COMPACTION, "turn", KIND_RECOVERY,
+})
+
+#: 索引化倒序页扫批大小（有界内存；不读全量事件）。
+_NODE_SCAN_PAGE = 16
 
 #: 回退**范围**（2026-10-17 用户裁定：默认绑定安全，但允许显式只做一边）。
 #:
@@ -101,6 +121,47 @@ class TimelineNode:
     residual: bool = False
 
 
+@dataclass
+class TimelineVisibility:
+    """时间线可见性的**唯一**状态机（seq 坐标；无完整事件序列依赖）。
+
+    - reset(seq)：隐藏 `seq <= last_reset_seq` 的非控制记录；
+    - revert/branch(seq, target_seq)：仅隐藏 `cut_seq < seq <= cut_at_seq`
+      的非控制记录（`target_seq=None` ⇒ 空视图 `cut_seq=-1`）；
+    - control 记录恒可见。
+    全量 `TimelineIndex` 与索引化 event.targets 读取共用本状态机。
+    """
+
+    view_epoch: int = 0
+    last_reset_seq: int | None = None
+    cut_seq: int | None = None
+    cut_at_seq: int | None = None
+
+    def apply_reset(self, seq: int) -> None:
+        self.view_epoch += 1
+        self.last_reset_seq = int(seq)
+        self.cut_seq = self.cut_at_seq = None
+
+    def apply_revert(self, seq: int, target_seq: int | None) -> None:
+        self.view_epoch += 1
+        self.cut_seq = -1 if target_seq is None else int(target_seq)
+        self.cut_at_seq = int(seq)
+
+    def is_visible(self, seq: int, *, control: bool = False) -> bool:
+        if control:
+            return True
+        seq = int(seq)
+        if (self.last_reset_seq is not None
+                and seq <= int(self.last_reset_seq)):
+            return False
+        return not (self.cut_seq is not None and self.cut_at_seq is not None
+                    and int(self.cut_seq) < seq <= int(self.cut_at_seq))
+
+    def is_cut_hidden(self, seq: int) -> bool:
+        return (self.cut_seq is not None and self.cut_at_seq is not None
+                and int(self.cut_seq) < int(seq) <= int(self.cut_at_seq))
+
+
 def _timeline_view(ev: Any) -> tuple[str, int, str, Any]:
     """事件 → `(event_id, seq, kind, payload)`（不复制 payload）。"""
     if hasattr(ev, "event_id") and hasattr(ev, "kind"):
@@ -108,12 +169,71 @@ def _timeline_view(ev: Any) -> tuple[str, int, str, Any]:
                 int(getattr(ev, "seq", 0) or 0),
                 str(getattr(ev, "kind", "") or ""),
                 getattr(ev, "payload", None))
-    if isinstance(ev, dict):
+    if isinstance(ev, Mapping):
         return (str(ev.get("event_id") or ""), int(ev.get("seq") or 0),
                 str(ev.get("kind") or ""), ev.get("payload"))
     if hasattr(ev, "to_dict"):
         return _timeline_view(ev.to_dict())
     return "", 0, "", None
+
+
+def timeline_event_view(ev: Any) -> tuple[str, int, str, Any]:
+    """事件 → `(event_id, seq, kind, payload)`（不复制 payload 的单一视图）。"""
+    return _timeline_view(ev)
+
+
+def timeline_control_action(
+        kind: str, payload: Any) -> tuple[str, str | None] | None:
+    """控制事件 → 可见性动作 `("reset", None)` / `("revert", target_id|None)`。"""
+    if kind == KIND_RESET:
+        return ("reset", None)
+    if kind in (KIND_REVERT, KIND_BRANCH):
+        body = payload if isinstance(payload, Mapping) else {}
+        target = body.get("target_event_id")
+        return ("revert", None if target is None else str(target))
+    return None
+
+
+def timeline_node_from_fields(
+        eid: str, seq: int, kind: str, payload: Any, *,
+        order: int = 0) -> TimelineNode | None:
+    """事件字段 → 时间线节点（回滚/目标候选共用同一分类规则）。"""
+    body = payload if isinstance(payload, Mapping) else {}
+    if kind in CONTROL_KINDS:
+        return TimelineNode(
+            event_id=eid, seq=seq, kind=kind, role=ROLE_CONTROL,
+            order=order, control=True)
+    if kind == KIND_NOTICE:
+        return TimelineNode(
+            event_id=eid, seq=seq, kind="notice", role="user", order=order)
+    if kind == KIND_COMPACTION:
+        return TimelineNode(
+            event_id=eid, seq=seq, kind=COMPACTION_KIND, role="user",
+            order=order)
+    if kind in ("turn", KIND_RECOVERY):
+        turn = body.get("turn")
+        if not isinstance(turn, Mapping):
+            return None
+        role = str(turn.get("role") or "")
+        if role not in ("user", "assistant", "tool"):
+            return None
+        residual = role == "tool"
+        if role == "assistant" and not residual:
+            residual = any(
+                isinstance(part, Mapping)
+                and part.get("type") == "tool_call"
+                for part in (turn.get("parts") or []))
+        return TimelineNode(
+            event_id=eid, seq=seq, kind="turn", role=role,
+            order=order, residual=residual)
+    return None
+
+
+def timeline_node_for_event(ev: Any, *, order: int = 0) -> TimelineNode | None:
+    """事件 → 时间线节点（与 `TimelineIndex.from_events` 同一分类规则）。"""
+    eid, seq, kind, payload = _timeline_view(ev)
+    return timeline_node_from_fields(
+        eid, seq, kind, payload, order=order)
 
 
 class TimelineIndex:
@@ -132,23 +252,12 @@ class TimelineIndex:
         self._order_by_id: dict[str, int] = {}
         self._seq_by_id: dict[str, int] = {}
         self._hidden_ids: set[str] = set()
-        self._view_epoch = 0
-        self._cut: int | None = None
-        self._cut_at: int | None = None
+        self._visibility = TimelineVisibility()
         self._order = 0
         self._max_seq = 0
 
     @classmethod
     def from_events(cls, events: Iterable[Any]) -> "TimelineIndex":
-        from collections.abc import Mapping
-
-        from deeparche.orch.transcript import CONTROL_KINDS
-        from deeparche.core.compaction import COMPACTION_KIND
-        from deeparche.core.context import (
-            KIND_BRANCH, KIND_COMPACTION, KIND_NOTICE, KIND_RESET,
-            KIND_REVERT)
-        from deeparche.orch.transcript import ROLE_CONTROL
-
         index = cls()
         for ev in events:
             eid, seq, kind, payload = _timeline_view(ev)
@@ -159,57 +268,30 @@ class TimelineIndex:
                 index._order_by_id[eid] = order
                 index._seq_by_id[eid] = seq
             body = payload if isinstance(payload, Mapping) else {}
-            if kind == KIND_RESET:
-                index._view_epoch += 1
-                index._hidden_ids.update(
-                    n.event_id for n in index._nodes
-                    if not n.control and n.event_id)
-                index._nodes = [n for n in index._nodes if n.control]
-                index._cut = index._cut_at = None
-                continue
-            if kind in (KIND_REVERT, KIND_BRANCH):
-                index._view_epoch += 1
-                target = body.get("target_event_id")
+            action = timeline_control_action(kind, payload)
+            if action is not None:
+                op, target = action
+                if op == "reset":
+                    index._visibility.apply_reset(seq)
+                    index._hidden_ids.update(
+                        n.event_id for n in index._nodes
+                        if not n.control and n.event_id)
+                    index._nodes = [n for n in index._nodes if n.control]
+                    continue
+                assert op == "revert"
                 if target is None:
-                    index._cut, index._cut_at = -1, order
+                    index._visibility.apply_revert(seq, None)
                 else:
-                    tid = str(target)
-                    limit = index._order_by_id.get(tid)
-                    if limit is None:
-                        raise ValueError(f"Revert/Branch 目标不存在: {tid}")
-                    index._cut, index._cut_at = limit, order
+                    limit_seq = index._seq_by_id.get(target)
+                    if limit_seq is None:
+                        raise ValueError(
+                            f"Revert/Branch 目标不存在: {target}")
+                    index._visibility.apply_revert(seq, limit_seq)
                 continue
-            if kind in CONTROL_KINDS:
-                index._nodes.append(TimelineNode(
-                    event_id=eid, seq=seq, kind=kind, role=ROLE_CONTROL,
-                    order=order, control=True))
-                continue
-            if kind == KIND_NOTICE:
-                index._nodes.append(TimelineNode(
-                    event_id=eid, seq=seq, kind="notice", role="user",
-                    order=order))
-                continue
-            if kind == KIND_COMPACTION:
-                index._nodes.append(TimelineNode(
-                    event_id=eid, seq=seq, kind=COMPACTION_KIND, role="user",
-                    order=order))
-                continue
-            if kind in ("turn", "sys_recovery"):
-                turn = body.get("turn") if isinstance(body, Mapping) else None
-                if not isinstance(turn, Mapping):
-                    continue
-                role = str(turn.get("role") or "")
-                if role not in ("user", "assistant", "tool"):
-                    continue
-                residual = role == "tool"
-                if role == "assistant" and not residual:
-                    residual = any(
-                        isinstance(part, Mapping)
-                        and part.get("type") == "tool_call"
-                        for part in (turn.get("parts") or []))
-                index._nodes.append(TimelineNode(
-                    event_id=eid, seq=seq, kind="turn", role=role,
-                    order=order, residual=residual))
+            node = timeline_node_from_fields(
+                eid, seq, kind, body, order=order)
+            if node is not None:
+                index._nodes.append(node)
         return index
 
     # -- 查询 ------------------------------------------------------------
@@ -224,10 +306,7 @@ class TimelineIndex:
         return self._seq_by_id.get(str(event_id))
 
     def _visible(self, node: TimelineNode) -> bool:
-        if node.control:
-            return True
-        return not (self._cut is not None and self._cut_at is not None
-                    and self._cut < node.order <= self._cut_at)
+        return self._visibility.is_visible(node.seq, control=node.control)
 
     def records(self) -> list[TimelineNode]:
         """可见记录（含控制记录；与 DisplayProjector 的 visible 过滤同义）。"""
@@ -302,7 +381,7 @@ class TimelineIndex:
     @property
     def view_epoch(self) -> int:
         """reset/branch 次数（与展示 `DisplayPageBase.view_epoch` 同口径）。"""
-        return self._view_epoch
+        return self._visibility.view_epoch
 
     def node(self, event_id: str | None) -> TimelineNode | None:
         """event_id → 可见节点（非记录/未知返回 None）。"""
@@ -325,11 +404,10 @@ class TimelineIndex:
         eid = str(event_id)
         if eid in self._hidden_ids:
             return False
-        order = self._order_by_id.get(eid)
-        if order is None:
+        seq = self._seq_by_id.get(eid)
+        if seq is None:
             return False
-        return not (self._cut is not None and self._cut_at is not None
-                    and self._cut < order <= self._cut_at)
+        return not self._visibility.is_cut_hidden(seq)
 
     def previous_visible(self, event_id: str) -> TimelineNode | None:
         """目标事件**之前**最近一条可见记录（cut-before 的保留边界）。"""
@@ -344,6 +422,455 @@ class TimelineIndex:
         """当前视图最后一条记录（含控制记录）。"""
         records = self.records()
         return records[-1] if records else None
+
+
+class IndexedTimeline:
+    """journal 索引化时间线视图（与 `TimelineIndex` 逐例同语义，不全量重放）。
+
+    - 可见性：只读 `TIMELINE_VISIBILITY_KINDS` 控制事件，经 OUT-711
+      `DisplayProjector.extend_page_base` 控制投影 + OUT-714
+      `TimelineVisibility` 单源状态机计算；
+    - 节点分类：复用 `timeline_node_from_fields`/`timeline_control_action`
+      单源；只按 seq 倒序 `page_before` / D 类目标索引读取边界所需事件；
+    - cut 计数：`count_events_by_kinds` 索引计数（不物化全量节点/不读
+      全量事件）；`order` 字段使用 seq 坐标（排序仍由 seq 决定）。
+    """
+
+    def __init__(self, journal: Any) -> None:
+        self._journal = journal
+        latest = journal.latest_seq()
+        self._latest_seq = int(latest) if latest is not None else 0
+        self._seq_by_id: dict[str, int] = {}
+        self._event_cache: dict[str, dict | None] = {}
+        self._control_nodes_cache: list[TimelineNode] | None = None
+        self._control_seqs_cache: list[int] | None = None
+        self._head_resolved = False
+        self._head_node: TimelineNode | None = None
+        self._visibility = self._load_visibility()
+
+    # -- 基线与可见性 ----------------------------------------------------
+
+    def _load_visibility(self) -> TimelineVisibility:
+        if self._latest_seq <= 0:
+            return TimelineVisibility()
+        controls = list(self._journal.iter_events_by_kinds(
+            TIMELINE_VISIBILITY_KINDS, after_seq=0,
+            upto_seq=self._latest_seq))
+        action_targets: list[tuple[str, str | None, int]] = []
+        target_ids: list[str] = []
+        for ev in controls:
+            _eid, seq, kind, payload = timeline_event_view(ev)
+            action = timeline_control_action(kind, payload)
+            if action is None:
+                continue
+            op, target = action
+            action_targets.append((op, target, int(seq)))
+            if target is not None:
+                target_ids.append(target)
+        raw_resolved = (dict(self._journal.seqs_by_ids(target_ids))
+                        if target_ids else {})
+        resolved: dict[str, int] = {}
+        for eid, seq in raw_resolved.items():
+            if isinstance(seq, int) and not isinstance(seq, bool):
+                resolved[str(eid)] = int(seq)
+        for _op, target, seq in action_targets:
+            if target is None:
+                continue
+            target_seq = resolved.get(target)
+            if target_seq is None or target_seq > seq:
+                raise ValueError(f"Revert/Branch 目标不存在: {target}")
+        base = DisplayProjector.extend_page_base(
+            DisplayPageBase(), controls,
+            seq_by_id=resolved, through_seq=self._latest_seq)
+        return TimelineVisibility(
+            view_epoch=int(base.view_epoch),
+            last_reset_seq=(int(base.last_reset_seq)
+                            if base.last_reset_seq is not None else None),
+            cut_seq=(int(base.cut_seq)
+                     if base.cut_seq is not None else None),
+            cut_at_seq=(int(base.cut_at_seq)
+                        if base.cut_at_seq is not None else None))
+
+    @property
+    def view_epoch(self) -> int:
+        return int(self._visibility.view_epoch)
+
+    @property
+    def max_seq(self) -> int:
+        return int(self._latest_seq)
+
+    # -- 单事件 / 节点查询 ----------------------------------------------
+
+    def seq_of(self, event_id: str | None) -> int | None:
+        if not event_id:
+            return None
+        eid = str(event_id)
+        if eid in self._seq_by_id:
+            return self._seq_by_id[eid]
+        resolved = self._journal.seqs_by_ids([eid]) or {}
+        seq = resolved.get(eid)
+        if isinstance(seq, int) and not isinstance(seq, bool):
+            self._seq_by_id[eid] = int(seq)
+            return int(seq)
+        return None
+
+    def knows_event(self, event_id: str | None) -> bool:
+        return self.seq_of(event_id) is not None
+
+    def _get_event(self, event_id: str | None) -> dict | None:
+        if not event_id:
+            return None
+        eid = str(event_id)
+        if eid in self._event_cache:
+            return self._event_cache[eid]
+        try:
+            ev = self._journal.get_event(eid)
+        except EventNotFoundError:
+            ev = None
+        if isinstance(ev, Mapping):
+            rec: dict | None = dict(ev)
+        elif ev is None:
+            rec = None
+        else:
+            rec = {"event_id": str(getattr(ev, "event_id", eid) or eid),
+                   "seq": int(getattr(ev, "seq", 0) or 0),
+                   "kind": str(getattr(ev, "kind", "") or ""),
+                   "payload": getattr(ev, "payload", None)}
+        self._event_cache[eid] = rec
+        if rec is not None:
+            seq = rec.get("seq")
+            if isinstance(seq, int) and not isinstance(seq, bool):
+                self._seq_by_id[eid] = int(seq)
+        return rec
+
+    def _node_retained(self, node: TimelineNode) -> bool:
+        if node.control:
+            return True
+        last = self._visibility.last_reset_seq
+        return last is None or int(node.seq) > int(last)
+
+    def _classify_event(self, ev: Any) -> TimelineNode | None:
+        eid, seq, kind, payload = timeline_event_view(ev)
+        if timeline_control_action(kind, payload) is not None:
+            return None
+        return timeline_node_from_fields(
+            eid, seq, kind, payload, order=seq)
+
+    def _probe_event(self, ev: Any) -> tuple[TimelineNode | None, bool]:
+        """事件 → `(保留节点|None, resolve_event 可见判据)`。"""
+        eid, seq, kind, payload = timeline_event_view(ev)
+        if timeline_control_action(kind, payload) is not None:
+            return None, not self._visibility.is_cut_hidden(seq)
+        node = timeline_node_from_fields(
+            eid, seq, kind, payload, order=seq)
+        if node is None:
+            return None, not self._visibility.is_cut_hidden(seq)
+        if node.control:
+            return node, True
+        if not self._node_retained(node):
+            return None, False
+        return node, self._visibility.is_visible(seq, control=False)
+
+    def probe_event(self, ev: Any) -> tuple[TimelineNode | None, bool]:
+        """事件 → `(保留节点|None, resolve_event 可见判据)`。"""
+        return self._probe_event(ev)
+
+    def node(self, event_id: str | None) -> TimelineNode | None:
+        ev = self._get_event(event_id)
+        if ev is None:
+            return None
+        node = self._classify_event(ev)
+        if node is None or not self._node_retained(node):
+            return None
+        return node
+
+    def is_visible_node(self, node: TimelineNode) -> bool:
+        return self._visibility.is_visible(node.seq, control=node.control)
+
+    def is_visible_event(self, event_id: str | None) -> bool:
+        if not event_id:
+            return False
+        eid = str(event_id)
+        ev = self._get_event(eid)
+        if ev is None:
+            return False
+        _eid, seq, kind, payload = timeline_event_view(ev)
+        if timeline_control_action(kind, payload) is None:
+            node = timeline_node_from_fields(
+                eid, seq, kind, payload, order=seq)
+            last = self._visibility.last_reset_seq
+            if (node is not None and not node.control
+                    and last is not None and int(node.seq) <= int(last)):
+                return False
+        return not self._visibility.is_cut_hidden(seq)
+
+    # -- 控制节点 / 可见边界 --------------------------------------------
+
+    def _control_nodes(self) -> tuple[list[TimelineNode], list[int]]:
+        if self._control_nodes_cache is None:
+            nodes: list[TimelineNode] = []
+            seqs: list[int] = []
+            if self._latest_seq > 0 and CONTROL_KINDS:
+                for ev in self._journal.iter_events_by_kinds(
+                        CONTROL_KINDS, after_seq=0,
+                        upto_seq=self._latest_seq):
+                    eid, seq, kind, payload = timeline_event_view(ev)
+                    node = timeline_node_from_fields(
+                        eid, seq, kind, payload, order=seq)
+                    if node is not None and node.control:
+                        nodes.append(node)
+                        seqs.append(int(node.seq))
+            self._control_nodes_cache = nodes
+            self._control_seqs_cache = seqs
+        return (self._control_nodes_cache,
+                self._control_seqs_cache or [])
+
+    def _last_control_before(self, upper_exclusive: int) -> TimelineNode | None:
+        nodes, seqs = self._control_nodes()
+        if not nodes:
+            return None
+        idx = bisect_left(seqs, int(upper_exclusive)) - 1
+        return nodes[idx] if idx >= 0 else None
+
+    def _visible_noncontrol_ranges(
+            self, lo_exclusive: int, hi_exclusive: int
+    ) -> list[tuple[int, int]]:
+        floor = max(int(lo_exclusive), 0,
+                    int(self._visibility.last_reset_seq or 0))
+        hi = int(hi_exclusive)
+        if hi <= floor + 1:
+            return []
+        cut_seq = self._visibility.cut_seq
+        cut_at = self._visibility.cut_at_seq
+        if cut_seq is None or cut_at is None:
+            return [(floor, hi)]
+        ranges: list[tuple[int, int]] = []
+        high_lo = max(int(cut_at), floor)
+        if hi > high_lo + 1:
+            ranges.append((high_lo, hi))
+        low_hi = min(int(cut_seq) + 1, hi)
+        if low_hi > floor + 1:
+            ranges.append((floor, low_hi))
+        return ranges
+
+    def _scan_last_noncontrol_in_range(
+            self, lo: int, hi: int) -> TimelineNode | None:
+        cursor = int(hi)
+        lower = int(lo)
+        while cursor > lower + 1:
+            page = self._journal.page_before(
+                cursor, limit=_NODE_SCAN_PAGE)
+            events = getattr(page, "events", ()) or ()
+            if not events:
+                return None
+            for ev in reversed(events):
+                eid, seq, kind, payload = timeline_event_view(ev)
+                if seq <= lower:
+                    return None
+                if kind not in _NONCONTROL_NODE_KINDS:
+                    continue
+                node = timeline_node_from_fields(
+                    eid, seq, kind, payload, order=seq)
+                if node is None or node.control:
+                    continue
+                if self._visibility.is_visible(node.seq, control=False):
+                    return node
+            first_seq = int(timeline_event_view(events[0])[1])
+            if (first_seq <= lower or first_seq >= cursor
+                    or not bool(getattr(page, "has_before", False))):
+                return None
+            cursor = first_seq
+        return None
+
+    def _last_noncontrol_before(
+            self, upper_exclusive: int) -> TimelineNode | None:
+        upper = min(int(upper_exclusive), self._latest_seq + 1)
+        for lo, hi in self._visible_noncontrol_ranges(0, upper):
+            node = self._scan_last_noncontrol_in_range(lo, hi)
+            if node is not None:
+                return node
+        return None
+
+    def _last_visible_before(
+            self, upper_exclusive: int) -> TimelineNode | None:
+        upper = min(int(upper_exclusive), self._latest_seq + 1)
+        if upper <= 0:
+            return None
+        control = self._last_control_before(upper)
+        noncontrol = self._last_noncontrol_before(upper)
+        if control is None:
+            return noncontrol
+        if noncontrol is None:
+            return control
+        return control if int(control.seq) > int(noncontrol.seq) else noncontrol
+
+    def previous_visible_before_seq(self, seq: int) -> TimelineNode | None:
+        return self._last_visible_before(int(seq))
+
+    def previous_visible(self, event_id: str) -> TimelineNode | None:
+        node = self.node(event_id)
+        if node is None or not self.is_visible_node(node):
+            return None
+        return self.previous_visible_before_seq(int(node.seq))
+
+    def head(self) -> TimelineNode | None:
+        if not self._head_resolved:
+            self._head_node = self._last_visible_before(
+                self._latest_seq + 1)
+            self._head_resolved = True
+        return self._head_node
+
+    # -- 计数（索引聚合，不物化全量节点） ------------------------------
+
+    def _count_visible_nodes(
+            self, after_seq: int, upto_seq: int, *,
+            kinds: tuple[str, ...],
+            payload_field: str | None = None,
+            payload_values: tuple[str, ...] | None = None) -> int:
+        lo = max(int(after_seq),
+                 int(self._visibility.last_reset_seq or 0))
+        hi = min(int(upto_seq), self._latest_seq)
+        if hi <= lo:
+            return 0
+        total = int(self._journal.count_events_by_kinds(
+            kinds, after_seq=lo, upto_seq=hi,
+            payload_field=payload_field,
+            payload_values=payload_values))
+        cut_seq = self._visibility.cut_seq
+        cut_at = self._visibility.cut_at_seq
+        if cut_seq is not None and cut_at is not None:
+            hidden_lo = max(lo, int(cut_seq))
+            hidden_hi = min(hi, int(cut_at))
+            if hidden_hi > hidden_lo:
+                total -= int(self._journal.count_events_by_kinds(
+                    kinds, after_seq=hidden_lo, upto_seq=hidden_hi,
+                    payload_field=payload_field,
+                    payload_values=payload_values))
+        return total
+
+    def visible_after(self, seq: int) -> int:
+        """`seq` 之后仍可见的非控制记录数（索引计数，不重放全量）。"""
+        total = self._count_visible_nodes(
+            int(seq), self._latest_seq,
+            kinds=(KIND_NOTICE, KIND_COMPACTION))
+        total += self._count_visible_nodes(
+            int(seq), self._latest_seq,
+            kinds=("turn", KIND_RECOVERY),
+            payload_field="turn.role",
+            payload_values=("user", "assistant", "tool"))
+        return total
+
+    def _visible_user_count(self) -> int:
+        return self._count_visible_nodes(
+            0, self._latest_seq,
+            kinds=("turn", KIND_RECOVERY),
+            payload_field="turn.role",
+            payload_values=("user",))
+
+    # -- 目标解析（与 TimelineIndex 同返回形状） ------------------------
+
+    def _iter_visible_user_nodes_desc(self, upper_exclusive: int):
+        upper = min(int(upper_exclusive), self._latest_seq + 1)
+        if upper <= 0:
+            return
+        for lo, hi in self._visible_noncontrol_ranges(0, upper):
+            cursor = int(hi)
+            lower = int(lo)
+            while cursor > lower + 1:
+                rows = self._journal.page_user_turn_targets_before(
+                    before_seq=cursor, limit=_NODE_SCAN_PAGE,
+                    after_seq=lower)
+                if not rows:
+                    break
+                for rec in rows:
+                    eid, seq, kind, payload = timeline_event_view(rec)
+                    if seq >= cursor or seq <= lower:
+                        continue
+                    if not self._visibility.is_visible(
+                            seq, control=False):
+                        continue
+                    node = timeline_node_from_fields(
+                        eid, seq, kind, payload, order=seq)
+                    if (node is not None and not node.control
+                            and node.kind == "turn"
+                            and node.role == "user"):
+                        yield node
+                last_seq = int(timeline_event_view(rows[-1])[1])
+                if len(rows) < _NODE_SCAN_PAGE or last_seq >= cursor:
+                    break
+                cursor = last_seq
+
+    def _last_visible_user_at_or_before(
+            self, seq_limit: int) -> TimelineNode | None:
+        upper = min(int(seq_limit) + 1, self._latest_seq + 1)
+        if upper <= 0:
+            return None
+        return next(self._iter_visible_user_nodes_desc(upper), None)
+
+    def _last_visible_node_at_or_before(
+            self, seq_limit: int) -> TimelineNode | None:
+        upper = min(int(seq_limit) + 1, self._latest_seq + 1)
+        return self._last_visible_before(upper) if upper > 0 else None
+
+    def turn_targets(self, n: int) -> list[dict]:
+        if n < 1:
+            raise ValueError("轮数必须 >= 1")
+        total = self._visible_user_count()
+        if n > total:
+            raise ValueError(f"当前仅 {total} 轮用户输入，无法回退 {n} 轮")
+        users: list[TimelineNode] = []
+        for node in self._iter_visible_user_nodes_desc(
+                self._latest_seq + 1):
+            users.append(node)
+            if len(users) >= n:
+                break
+        if len(users) < n:
+            raise ValueError(f"当前仅 {total} 轮用户输入，无法回退 {n} 轮")
+        head = self.head()
+        out: list[dict] = []
+        for rec in users:
+            prev = self.previous_visible_before_seq(int(rec.seq))
+            out.append({
+                "target_event_id": prev.event_id if prev is not None else None,
+                "target_seq": prev.seq if prev is not None else 0,
+                "branch_head_event_id": (head.event_id
+                                         if head is not None else None),
+                "branch_head_seq": head.seq if head is not None else 0,
+                "user_event_id": rec.event_id,
+                "user_seq": rec.seq,
+            })
+            head = prev
+        return out
+
+    def checkpoint_target(self, checkpoint: dict, label: str) -> dict:
+        point = next((pc for pc in (checkpoint.get("points") or [])
+                      if pc.get("label") == label), None)
+        if point is None:
+            raise KeyError(label)
+        head = self.head()
+        target_eid = str(point.get("event_id") or "")
+        rec: TimelineNode | None = None
+        if target_eid:
+            node = self.node(target_eid)
+            if node is not None and self.is_visible_node(node):
+                rec = node
+        if rec is None:
+            rec = self._last_visible_node_at_or_before(
+                int(point.get("seq") or 0))
+        if rec is None:
+            raise KeyError(label)
+        if rec.residual:
+            user_node = self._last_visible_user_at_or_before(int(rec.seq))
+            if user_node is None:
+                raise KeyError(label)
+            rec = self.previous_visible_before_seq(int(user_node.seq))
+        return {
+            "target_event_id": rec.event_id if rec is not None else None,
+            "target_seq": rec.seq if rec is not None else 0,
+            "head_event_id": head.event_id if head is not None else None,
+            "head_seq": head.seq if head is not None else 0,
+            "hash": str(point.get("hash") or ""),
+        }
 
 
 def record_turn_snapshot(checkpoint: dict, components, last_seq: int) -> None:
@@ -462,24 +989,14 @@ def segment_files(checkpoint: dict, target_seq: int, head_seq: int,
     from deeparche.product.orch.transcript_view import to_messages
     if journal is not None:
         from deeparche.orch.transcript import (
-            DisplayPageBase, DisplayProjector)
+            DisplayPageBase, DisplayProjector, PAGE_BASE_KINDS)
 
-        def _resolve_seq(event_id: str) -> int | None:
-            try:
-                rec = journal.get_event(event_id)
-            except Exception:            # noqa: BLE001 —— 目标缺失交给页投影
-                return None
-            seq = rec.get("seq") if isinstance(rec, dict) else None
-            return int(seq) if isinstance(seq, int) else None
-
-        def _until_head():
-            for rec in journal.iter_events():
-                if int(rec.get("seq") or 0) > int(head_seq):
-                    return
-                yield rec
-
+        controls = list(journal.iter_events_by_kinds(
+            PAGE_BASE_KINDS, after_seq=0, upto_seq=int(head_seq)))
         base = DisplayProjector.extend_page_base(
-            DisplayPageBase(), _until_head(), resolve_seq=_resolve_seq)
+            DisplayPageBase(), controls,
+            resolve_seqs=journal.seqs_by_ids,
+            through_seq=int(head_seq))
         segment = read_seq_range(journal, target_seq, head_seq)
         if not segment:
             return []
@@ -498,8 +1015,12 @@ def segment_files(checkpoint: dict, target_seq: int, head_seq: int,
     return list(dict.fromkeys(files))
 
 
-def _as_timeline(source: Iterable[Any] | TimelineIndex) -> TimelineIndex:
-    return source if isinstance(source, TimelineIndex) else TimelineIndex.from_events(source)
+def _as_timeline(
+        source: Iterable[Any] | TimelineIndex | IndexedTimeline
+) -> TimelineIndex | IndexedTimeline:
+    if isinstance(source, (TimelineIndex, IndexedTimeline)):
+        return source
+    return TimelineIndex.from_events(source)
 
 
 def resolve_turn_targets(events: Iterable[Any] | TimelineIndex, n: int) -> list[dict]:
@@ -715,6 +1236,9 @@ def finalize(checkpoint: dict) -> bool:
 
 __all__ = [
     "REVERT_SCOPES", "RevertStep", "TimelineNode", "TimelineIndex",
+    "TimelineVisibility", "timeline_control_action",
+    "timeline_event_view", "timeline_node_for_event",
+    "timeline_node_from_fields",
     "record_turn_snapshot", "snapshot_recorder",
     "nearest_snapshot", "restorable_snapshot", "segment_files",
     "read_seq_range", "seq_map",

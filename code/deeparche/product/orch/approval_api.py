@@ -105,6 +105,19 @@ LEGACY_DECISION_ALIASES = {"allow": APPROVE}
 #: 总线默认位置（相对工作目录；与既有 `.deeparche` 数据目录同层——路径单一）
 APPROVALS_DIR = (".deeparche", "approvals")
 
+APPROVAL_LIST_DEFAULT_LIMIT = 50
+APPROVAL_LIST_MAX_LIMIT = 500
+
+
+def validate_approval_list_limit(limit: Any) -> int:
+    """审批待决列表 limit 校验（正整数 + 硬上限；limit<=0/非法类型拒绝）。"""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError(f"limit 必须是正整数：{limit!r}")
+    if limit > APPROVAL_LIST_MAX_LIMIT:
+        raise ValueError(
+            f"limit 不能超过 {APPROVAL_LIST_MAX_LIMIT}：{limit}")
+    return int(limit)
+
 
 def normalize_decision(word: str) -> str:
     """把历史/携带词表归一到契约枚举（未知名**原样返回**——不编造）。"""
@@ -622,6 +635,8 @@ def resolve(req: ApprovalRequest) -> ApprovalDecision:
 
 
 __all__ = [
+    "APPROVAL_LIST_DEFAULT_LIMIT", "APPROVAL_LIST_MAX_LIMIT",
+    "validate_approval_list_limit",
     "APPROVE", "DENY", "REMEMBER", "TIMEOUT", "CANCELLED", "DECISIONS",
     # 请求类别（必填判别位——两类原语共用一个契约与一条总线）
     "KIND_TOOL", "KIND_COMMAND", "KINDS",

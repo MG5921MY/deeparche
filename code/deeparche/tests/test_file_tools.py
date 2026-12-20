@@ -1,4 +1,4 @@
-"""文件工具集测试——read 目录 / file_grep / file_glob（内置实现 + 安全性）。"""
+"""文件工具集测试——read 目录 / grep / glob（内置实现 + 安全性）。"""
 
 import os
 import shutil
@@ -29,14 +29,14 @@ def get_tools(work):
 
     reg = ToolRegistry()
     register_file_tools(reg, work)
-    return {name: reg._tools[name].fn for name in ("file_read", "file_grep", "file_glob")}
+    return {name: reg._tools[name].fn for name in ("read", "grep", "glob")}
 
 
 def test_read_directory():
-    """file_read 目录 → 条目列表（子目录 / 后缀）。"""
+    """read 目录 → 条目列表（子目录 / 后缀）。"""
     work = setup_workdir()
     fns = get_tools(work)
-    out = fns["file_read"](".")
+    out = fns["read"](".")
     assert "sub/" in out, "子目录应带 / 后缀"
     assert "a.py" in out
     assert "b.txt" not in out, "不递归（b.txt 在 sub 内）"
@@ -45,87 +45,87 @@ def test_read_directory():
 
 
 def test_read_file_paging():
-    """file_read 文件分页（2026-09-13：页脚给总行数与续读 offset）。"""
+    """read 文件分页（2026-09-13：页脚给总行数与续读 offset）。"""
     work = setup_workdir()
     fns = get_tools(work)
-    full = fns["file_read"]("a.py")
+    full = fns["read"]("a.py")
     assert "keyword here" in full
     assert "[共 3 行——已显示 1-3 行（文件末尾）" in full, full
-    out = fns["file_read"]("a.py", offset=2, limit=1)
+    out = fns["read"]("a.py", offset=2, limit=1)
     assert "keyword here" in out, out      # 行号前缀（2026-10-03 默认开）
     assert "[共 3 行——已显示 2-2 行；继续读取：offset=3" in out, out
     # limit<=0 = 全部行（0=不限 平台语义）
-    out_all = fns["file_read"]("a.py", limit=0)
+    out_all = fns["read"]("a.py", limit=0)
     assert "line1" in out_all and "line3" in out_all
     # 越界 offset 可见提示（不静默）
-    assert "超出文件末尾" in fns["file_read"]("a.py", offset=99)
+    assert "超出文件末尾" in fns["read"]("a.py", offset=99)
 
 
 def test_grep_limits_and_visible_skip():
-    """file_grep：超限文件跳过可见计数 / 单行省略标记 / max_results=0 不限。"""
+    """grep：超限文件跳过可见计数 / 单行省略标记 / max_results=0 不限。"""
     work = setup_workdir()
     fns = get_tools(work)
     # 极端小的 max_file_bytes → 全部文件跳过（可见计数——不再静默）
-    out = fns["file_grep"](".", "keyword", max_file_bytes=10)
+    out = fns["grep"](".", "keyword", max_file_bytes=10)
     assert "跳过" in out and "max_file_bytes" in out, out
     # 长行可见省略标记（行上限 2026-10-19 已放宽至 1000 ⇒ 造一条更长的行）
     (Path(work) / "long.txt").write_text("keyword " + "z" * 1500 + "\n",
                                          encoding="utf-8")
-    out2 = fns["file_grep"](".", "keyword", include="*.txt",
+    out2 = fns["grep"](".", "keyword", include="*.txt",
                             max_file_bytes=0)
     assert " …" in out2, f"单行超长应有可见省略标记: {out2[-120:]}"
     # max_results=0（不限）→ 全部命中可见
     (Path(work) / "m1.py").write_text("keyword\n", encoding="utf-8")
     (Path(work) / "m2.py").write_text("keyword\n", encoding="utf-8")
-    out3 = fns["file_grep"](".", "keyword", include="*.py", max_results=0)
+    out3 = fns["grep"](".", "keyword", include="*.py", max_results=0)
     assert "m1.py" in out3 and "m2.py" in out3 and "a.py" in out3, out3
     # 最大 1 条 → 分页页脚（继续 offset）；不伪造 total
-    out4 = fns["file_grep"](".", "keyword", include="*.py", max_results=1)
+    out4 = fns["grep"](".", "keyword", include="*.py", max_results=1)
     assert "本页已满" in out4 and "offset=1" in out4, out4
     # offset 生效：第二页换一条命中（页脚可继续）
-    out5 = fns["file_grep"](".", "keyword", include="*.py",
+    out5 = fns["grep"](".", "keyword", include="*.py",
                             max_results=1, offset=1)
     assert "本页已满" in out5 and "offset=2" in out5, out5
     assert out4.splitlines()[0] != out5.splitlines()[0], (out4, out5)
 
 
 def test_grep_basic_and_skip():
-    """file_grep：匹配 + 跳过 .git 目录与 .env 敏感文件。"""
+    """grep：匹配 + 跳过 .git 目录与 .env 敏感文件。"""
     work = setup_workdir()
     fns = get_tools(work)
-    out = fns["file_grep"](".", "keyword")
+    out = fns["grep"](".", "keyword")
     assert "a.py:2:1:keyword here" in out, out   # 命中行含列号（2026-10-03）
     assert ".git" not in out, "应跳过 .git"
     assert ".env" not in out, "应跳过 .env 敏感文件（密钥不进上下文）"
     # include 过滤
-    out2 = fns["file_grep"](".", "keyword", include="*.txt")
+    out2 = fns["grep"](".", "keyword", include="*.txt")
     assert "No matches" in out2 or "b.txt" not in out2, "include=*.txt 不应匹配 py"
     # 花括号真展开（2026-08-19 C16 修复：{ts,tsx} 此前被 split(",") 拆坏——
     # 组内逗号永不匹配——现为真展开）
     (Path(work) / "c.txt").write_text("keyword here\n", encoding="utf-8")
-    out_b = fns["file_grep"](".", "keyword", include="*.{py,txt}")
+    out_b = fns["grep"](".", "keyword", include="*.{py,txt}")
     assert "a.py" in out_b and "c.txt" in out_b, f"花括号展开应命中 py+txt: {out_b}"
     # 逗号 + 花括号组合（顶层逗号分隔——花括号组内逗号不拆）
-    out_c = fns["file_grep"](".", "keyword", include="*.py, *.{txt,md}")
+    out_c = fns["grep"](".", "keyword", include="*.py, *.{txt,md}")
     assert "a.py" in out_c and "c.txt" in out_c, f"组合过滤应命中: {out_c}"
     # 非法正则
-    out3 = fns["file_grep"](".", "[")
+    out3 = fns["grep"](".", "[")
     assert "非法正则" in out3
 
 
 def test_glob_basic():
-    """file_glob：模式匹配 + 跳过 .git/.env。"""
+    """glob：模式匹配 + 跳过 .git/.env。"""
     work = setup_workdir()
     fns = get_tools(work)
-    out = fns["file_glob"]("**/*.py")
+    out = fns["glob"]("**/*.py")
     assert "a.py" in out
     assert ".git" not in out, "应跳过 .git"
-    out2 = fns["file_glob"]("**/*.txt")
+    out2 = fns["glob"]("**/*.txt")
     assert "b.txt" in out2
-    out3 = fns["file_glob"]("**/*.rs")
+    out3 = fns["glob"]("**/*.rs")
     assert "未找到文件" in out3
     # .env 敏感文件不出现在搜索结果
-    out4 = fns["file_glob"]("*")
+    out4 = fns["glob"]("*")
     assert ".env" not in out4, "应跳过 .env"
 
 
@@ -139,7 +139,7 @@ def test_workspace_boundary():
     work = setup_workdir()
     fns = get_tools(work)
     # 工具不再硬拒工作区外路径（规范化后尝试读取——不存在/无匹配时按结果处理）
-    out = fns["file_grep"]("../../outside", "x")
+    out = fns["grep"]("../../outside", "x")
     assert "Error" in out or "No files" in out or "No matches" in out, \
         f"工作区外路径规范化后按结果处理: {out}"
 
@@ -164,10 +164,10 @@ def test_tools_config_extension():
 
     reg = ToolRegistry()
     register_file_tools(reg, work, file_config=cfg)
-    fns = {n: reg._tools[n].fn for n in ("file_grep", "file_glob", "file_write")}
+    fns = {n: reg._tools[n].fn for n in ("grep", "glob", "write")}
 
     # skip_files 扩展：secret.json 被跳过
-    out = fns["file_grep"](".", "keyword")
+    out = fns["grep"](".", "keyword")
     assert "secret.json" not in out, "toml skip_files 应生效"
     assert "keep.py" in out
     # skip_dirs 扩展：generated 被跳过
@@ -185,7 +185,7 @@ def test_tools_config_extension():
         else:
             assert isinstance(got, str) and "readonly" in got, \
                 f"{tag} 应为保护文本: {got!r}"
-    _expect_protected(lambda: fns["file_write"]("config/private.toml", "y=2"),
+    _expect_protected(lambda: fns["write"]("config/private.toml", "y=2"),
                       "toml readonly_paths")
 
 
@@ -203,8 +203,8 @@ def test_tools_config_replace_mode():
     register_file_tools(reg, work, file_config={
         "skip_files": [], "skip_files_mode": "replace",
     })
-    fns = {n: reg._tools[n].fn for n in ("file_grep", "file_write")}
-    out = fns["file_grep"](".", "keyword")
+    fns = {n: reg._tools[n].fn for n in ("grep", "write")}
+    out = fns["grep"](".", "keyword")
     assert ".env" in out, "replace 清空后 .env 应可搜索"
 
     # replace：readonly_paths 覆盖 → .env 可写（教学演示）
@@ -212,7 +212,7 @@ def test_tools_config_replace_mode():
     register_file_tools(reg2, work, file_config={
         "readonly_paths": [], "readonly_paths_mode": "replace",
     })
-    out2 = reg2._tools["file_write"].fn(".env", "x=1")
+    out2 = reg2._tools["write"].fn(".env", "x=1")
     assert "readonly" not in out2, "replace 清空后 .env 应可写"
 
     # extend 默认仍保护 .env（回归——哨兵形态适配）
@@ -220,14 +220,14 @@ def test_tools_config_replace_mode():
     reg3 = ToolRegistry()
     register_file_tools(reg3, work)
     try:
-        out3 = reg3._tools["file_write"].fn(".env", "x=1")
+        out3 = reg3._tools["write"].fn(".env", "x=1")
         assert "readonly" in out3, f"extend 默认应保护 .env: {out3!r}"
     except _TE2 as exc:
         assert "readonly" in str(exc), f"extend 默认应保护 .env: {exc}"
 
 
 def test_glob_filter_status_lines():
-    """DEC-000135：file_glob 所有结果末尾一行过滤状态（默认/空态/no_ignore/offset）。"""
+    """DEC-000135：glob 所有结果末尾一行过滤状态（默认/空态/no_ignore/offset）。"""
     default = ("[过滤=默认｜ignore/hidden/skip_dirs/skip_files 生效｜"
                "结果可能不完整｜关闭过滤可能显著增加结果｜可 retry no_ignore=true]")
     default_empty = ("[过滤=默认｜ignore/hidden/skip_dirs/skip_files 生效｜"
@@ -240,25 +240,25 @@ def test_glob_filter_status_lines():
         (Path(work) / ".hidden.py").write_text("x\n", encoding="utf-8")
         fns = get_tools(work)
 
-        nonempty = fns["file_glob"]("only.py", max_results=0)
+        nonempty = fns["glob"]("only.py", max_results=0)
         assert nonempty == f"only.py\n{default}", nonempty
         assert nonempty.splitlines()[-1] == default, "状态行应独占末尾一行"
         assert nonempty.count("[过滤=") == 1, "只允许一个状态行"
 
-        empty = fns["file_glob"]("**/*.rs")
+        empty = fns["glob"]("**/*.rs")
         assert empty == f"未找到文件 {default_empty}", empty
-        assert fns["file_glob"]("**/*.rs", no_ignore=True) == (
+        assert fns["glob"]("**/*.rs", no_ignore=True) == (
             f"未找到文件 {no_ignore}")
 
-        hidden = fns["file_glob"](".hidden.py")
+        hidden = fns["glob"](".hidden.py")
         assert hidden == f"未找到文件 {default_empty}", hidden
-        forced = fns["file_glob"](".hidden.py", no_ignore=True)
+        forced = fns["glob"](".hidden.py", no_ignore=True)
         assert forced == f".hidden.py\n{no_ignore}", forced
         assert "可能显著增加" not in forced, "no_ignore 不再重复资源增长提醒"
 
-        over = fns["file_glob"]("*.py", offset=99)
+        over = fns["glob"]("*.py", offset=99)
         assert over == f"未找到文件（offset=99 超出结果） {default}", over
-        over_no = fns["file_glob"]("*.py", offset=99, no_ignore=True)
+        over_no = fns["glob"]("*.py", offset=99, no_ignore=True)
         assert over_no == (
             f"未找到文件（offset=99 超出结果） {no_ignore}"), over_no
 
@@ -285,17 +285,17 @@ def test_filter_status_survives_preview_truncation():
         register_file_tools(
             reg, work, dump_dir=os.path.join(work, ".deeparche", "tmp"),
             limits=ToolLimits(result_budget=400))
-        glob_out = reg._tools["file_glob"].fn("*.py", max_results=0)
+        glob_out = reg._tools["glob"].fn("*.py", max_results=0)
         assert len(glob_out) <= 400, "preview 应受预算约束（测试前提）"
         assert default_frag in glob_out, glob_out
         assert "完整内容已保存" in glob_out, glob_out
 
-        grep_out = reg._tools["file_grep"].fn(".", "needle")
+        grep_out = reg._tools["grep"].fn(".", "needle")
         assert len(grep_out) <= 400, "preview 应受预算约束（测试前提）"
         assert default_frag in grep_out, grep_out
         assert "完整内容已保存" in grep_out, grep_out
 
-        grep_no = reg._tools["file_grep"].fn(".", "needle", no_ignore=True)
+        grep_no = reg._tools["grep"].fn(".", "needle", no_ignore=True)
         assert no_ignore_frag in grep_no, grep_no
         assert "可能显著增加" not in grep_no, "no_ignore 不再重复资源增长提醒"
     finally:
@@ -316,16 +316,16 @@ def test_filter_status_no_ignore_keeps_skip_boundaries():
         (Path(work) / "keep.py").write_text("needle\n", encoding="utf-8")
         fns = get_tools(work)
 
-        globbed = fns["file_glob"]("**/*.py", no_ignore=True)
+        globbed = fns["glob"]("**/*.py", no_ignore=True)
         assert "ignored/i.py" in globbed.replace("\\", "/"), globbed
         assert "node_modules" not in globbed, "skip_dirs 不因 no_ignore 关闭"
         assert globbed.splitlines()[-1] == no_ignore, globbed
 
-        env = fns["file_glob"](".env", no_ignore=True)
+        env = fns["glob"](".env", no_ignore=True)
         assert env.startswith("未找到文件"), "skip_files 不因 no_ignore 关闭"
         assert "skip_dirs/skip_files 仍生效" in env, env
 
-        grep = fns["file_grep"](".", "needle", no_ignore=True)
+        grep = fns["grep"](".", "needle", no_ignore=True)
         assert "ignored/i.py" in grep.replace("\\", "/"), grep
         assert "node_modules" not in grep, "skip_dirs 不因 no_ignore 关闭"
         assert ".env" not in grep, "skip_files 不因 no_ignore 关闭"
@@ -377,7 +377,7 @@ def test_glob_absolute_wildcard_split():
 
     reg = ToolRegistry()
     register_file_tools(reg, work)
-    fn = reg._tools["file_glob"].fn
+    fn = reg._tools["glob"].fn
     abs_work = os.path.abspath(work)
 
     # 绝对 ** 组合（第二轮复审修复项——回归守护）
@@ -405,35 +405,35 @@ def test_glob_absolute_wildcard_split():
 
 
 def test_glob_offset_paging():
-    """file_glob：稳定排序 + offset 分页；满页给续页；不超页无 footer。"""
+    """glob：稳定排序 + offset 分页；满页给续页；不超页无 footer。"""
     work = setup_workdir()
     fns = get_tools(work)
     for name in ("g1.py", "g2.py", "g3.py"):
         (Path(work) / name).write_text("x\n", encoding="utf-8")
-    first = fns["file_glob"]("*.py", max_results=2)
+    first = fns["glob"]("*.py", max_results=2)
     assert "a.py" in first and "g1.py" in first and "g2.py" not in first, first
     assert "本页已满" in first and "offset=2" in first, first
-    second = fns["file_glob"]("*.py", max_results=2, offset=2)
+    second = fns["glob"]("*.py", max_results=2, offset=2)
     assert "g2.py" in second and "g3.py" in second and "a.py" not in second, second
-    allp = fns["file_glob"]("*.py", max_results=0)
+    allp = fns["glob"]("*.py", max_results=0)
     assert "本页已满" not in allp, allp
 
 
 def test_read_directory_paging():
-    """file_read 目录：offset 1-based / limit 页大小 / total 与继续 offset。"""
+    """read 目录：offset 1-based / limit 页大小 / total 与继续 offset。"""
     work = tempfile.mkdtemp(prefix="read_dir_")
     for name in ("d1.txt", "d2.txt", "d3.txt"):
         (Path(work) / name).write_text("x\n", encoding="utf-8")
     fns = get_tools(work)
-    page = fns["file_read"](".", offset=1, limit=2)
+    page = fns["read"](".", offset=1, limit=2)
     assert "共 3 项——已显示 1-2 项；继续读取：offset=3" in page, page
-    page2 = fns["file_read"](".", offset=3, limit=2)
+    page2 = fns["read"](".", offset=3, limit=2)
     assert "已显示 3-3 项（目录末尾）" in page2, page2
     assert "d3.txt" in page2 and "d1.txt" not in page2, page2
 
 
 def test_glob_pages_are_stable_and_disjoint():
-    """file_glob：乱序创建 → 全量排序后分页；页并集 == 全量且无重。"""
+    """glob：乱序创建 → 全量排序后分页；页并集 == 全量且无重。"""
     def _paths(text: str) -> list[str]:
         """去掉过滤状态行与续页/footer（分页断言只看路径序列）。"""
         return [ln for ln in text.splitlines()
@@ -443,12 +443,12 @@ def test_glob_pages_are_stable_and_disjoint():
     fns = get_tools(work)
     for name in ("z9.py", "a2.py", "m5.py", "b1.py", "y8.py", "c3.py"):
         (Path(work) / name).write_text("", encoding="utf-8")
-    full = _paths(fns["file_glob"]("*.py", max_results=0))
+    full = _paths(fns["glob"]("*.py", max_results=0))
     assert len(full) == len(set(full)) == 7, full  # a.py + 6
     seen: list[str] = []
     offset = 0
     for _ in range(10):
-        page = fns["file_glob"]("*.py", max_results=2, offset=offset)
+        page = fns["glob"]("*.py", max_results=2, offset=offset)
         body = _paths(page)
         seen.extend(body)
         if "本页已满" not in page:
@@ -457,24 +457,24 @@ def test_glob_pages_are_stable_and_disjoint():
     assert seen == full, (seen, full)
     assert len(seen) == len(set(seen)), "页并集不得重复"
     # 全量收集 → footer 如实给 total（不伪造）
-    first = fns["file_glob"]("*.py", max_results=2, offset=0)
+    first = fns["glob"]("*.py", max_results=2, offset=0)
     assert "共 7 项" in first, first
 
 
 def test_grep_pages_are_stable_and_disjoint():
-    """file_grep：稳定候选顺序 + 行序；offset 页无重无漏。"""
+    """grep：稳定候选顺序 + 行序；offset 页无重无漏。"""
     work = tempfile.mkdtemp(prefix="grep_pages_")
     for name in ("f3.txt", "f1.txt", "f2.txt"):
         (Path(work) / name).write_text("hit\nhit\nhit\n", encoding="utf-8")
     fns = get_tools(work)
-    full = fns["file_grep"](".", "hit", include="*.txt", max_results=0)
+    full = fns["grep"](".", "hit", include="*.txt", max_results=0)
     full_lines = [ln for ln in full.splitlines()
                   if "hit" in ln and not ln.startswith("[")]
     assert len(full_lines) == 9, full
     seen: list[str] = []
     offset = 0
     for _ in range(20):
-        page = fns["file_grep"](".", "hit", include="*.txt",
+        page = fns["grep"](".", "hit", include="*.txt",
                                 max_results=2, offset=offset)
         body = [ln for ln in page.splitlines()
                 if "hit" in ln and not ln.startswith("[")]
@@ -502,7 +502,7 @@ def test_ignore_files_presence_roundtrip():
     def grep(cfg):
         reg = ToolRegistry()
         register_file_tools(reg, work, file_config=cfg)
-        return reg._tools["file_grep"].fn(".", "needle")
+        return reg._tools["grep"].fn(".", "needle")
 
     default_cfg = resolve_file_tools_config({})
     assert default_cfg["ignore_files"] == [
@@ -543,7 +543,7 @@ def test_ignore_files_presence_roundtrip():
 
 
 def test_glob_brace_expansion():
-    """PLAN-000427 T2：file_glob.pattern 支持 {a,b}（嵌套/绝对/相对 path）。"""
+    """PLAN-000427 T2：glob.pattern 支持 {a,b}（嵌套/绝对/相对 path）。"""
     work = tempfile.mkdtemp(prefix="glob_brace_")
     try:
         for name in ("one.ts", "two.tsx", "three.js",
@@ -562,34 +562,34 @@ def test_glob_brace_expansion():
             return [ln for ln in text.splitlines()
                     if not ln.startswith(("[过滤=", "..."))]
 
-        simple = paths(fns["file_glob"]("*.{ts,tsx}", max_results=0))
+        simple = paths(fns["glob"]("*.{ts,tsx}", max_results=0))
         assert simple == ["one.ts", "two.tsx"], simple
 
-        two_dirs = paths(fns["file_glob"]("{src,test}/**/*.py", max_results=0))
+        two_dirs = paths(fns["glob"]("{src,test}/**/*.py", max_results=0))
         assert two_dirs == ["src/app.py", "test/test_app.py"], two_dirs
 
-        nested = paths(fns["file_glob"]("n.{py,{txt,md}}", max_results=0))
+        nested = paths(fns["glob"]("n.{py,{txt,md}}", max_results=0))
         assert nested == ["n.md", "n.py", "n.txt"], nested
 
         # 既有 glob 语义（`?` / `[]`）与 brace 组合仍生效
-        char_class = paths(fns["file_glob"]("t[12].{txt,md}", max_results=0))
+        char_class = paths(fns["glob"]("t[12].{txt,md}", max_results=0))
         assert char_class == ["t1.txt", "t2.txt"], char_class
-        question = paths(fns["file_glob"]("t?.txt", max_results=0))
+        question = paths(fns["glob"]("t?.txt", max_results=0))
         assert question == ["t1.txt", "t2.txt"], question
 
-        abs_brace = paths(fns["file_glob"](
+        abs_brace = paths(fns["glob"](
             os.path.join(os.path.abspath(work), "*.{ts,tsx}"), max_results=0))
         assert abs_brace == ["one.ts", "two.tsx"], abs_brace
 
-        rel_path = paths(fns["file_glob"]("*.{ts,tsx}", path="web",
+        rel_path = paths(fns["glob"]("*.{ts,tsx}", path="web",
                                           max_results=0))
         assert rel_path == ["web/a.tsx"], rel_path
 
         # 不引入逗号分隔 pattern：逗号是合法文件名字符
-        comma = paths(fns["file_glob"]("comma,name.txt", max_results=0))
+        comma = paths(fns["glob"]("comma,name.txt", max_results=0))
         assert comma == ["comma,name.txt"], comma
 
-        empty = fns["file_glob"]("*.{rs,rsx}")
+        empty = fns["glob"]("*.{rs,rsx}")
         assert empty.startswith("未找到文件 ["), empty
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -609,19 +609,42 @@ def test_glob_brace_overlap_dedup_and_paging():
             return [ln for ln in text.splitlines()
                     if not ln.startswith(("[过滤=", "..."))]
 
-        dup_root = paths(fns["file_glob"]("*.{py,py}", max_results=0))
+        dup_root = paths(fns["glob"]("*.{py,py}", max_results=0))
         assert dup_root == ["a.py", "b.py", "c.py"], dup_root
 
-        dup_dir = paths(fns["file_glob"]("{src,src}/**/*.py", max_results=0))
+        dup_dir = paths(fns["glob"]("{src,src}/**/*.py", max_results=0))
         assert dup_dir == ["src/m.py"], dup_dir
 
-        first = fns["file_glob"]("*.{py,py}", max_results=1)
+        first = fns["glob"]("*.{py,py}", max_results=1)
         assert "a.py" in first and "本页已满" in first, first
         assert "共 3 项" in first, "去重后 total 不得虚高"
-        second = fns["file_glob"]("*.{py,py}", max_results=1, offset=1)
+        second = fns["glob"]("*.{py,py}", max_results=1, offset=1)
         assert "b.py" in second and "a.py" not in second, second
-        third = fns["file_glob"]("*.{py,py}", max_results=1, offset=2)
+        third = fns["glob"]("*.{py,py}", max_results=1, offset=2)
         assert "c.py" in third and "本页已满" not in third, third
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_canonical_names_and_legacy_fail_visible():
+    """R1：schema 只暴露五个 canonical 名；旧名 get/execute 均 fail-visible。"""
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.builtin.file_tools import register_file_tools
+
+    work = setup_workdir()
+    try:
+        reg = ToolRegistry()
+        register_file_tools(reg, work)
+        names = set(reg.names)
+        assert {"read", "write", "edit", "grep", "glob"} <= names, names
+        for legacy in ("file_read", "file_write", "file_edit",
+                       "file_grep", "file_glob"):
+            assert reg.get(legacy) is None, legacy
+            try:
+                reg.execute(legacy, {"path": "a.py"})
+                assert False, f"旧名 {legacy} 必须 fail-visible"
+            except KeyError as exc:
+                assert legacy in str(exc), exc
     finally:
         shutil.rmtree(work, ignore_errors=True)
 

@@ -6,8 +6,9 @@
    `HarnessService.turn.stream` 完整回合**不得实际压缩**；
 2. 启动台 `capabilities.compaction` / `startup.context_window` 与配置/运行时
    真源一致（max_tokens=1M、soft/hard/force、tail 同源）；
-3. CLI `consume_turn` 只在 typed `summary` 存在时声明“上下文已压缩”——
-   首轮压缩**检查**事件（start/end 成对、summary=None）不得误报。
+3. CLI `consume_turn` 只按 T5 actual lifecycle（DisplayEvent extra.phase）
+   播报自动压缩：check 脉冲（即使带 summary extra）不是 actual start，
+   不得显示“压缩开始/已压缩”；actual end 才显示真实成功/失败文案。
 
 运行：python tests/test_migration_cli_first_turn.py
 """
@@ -188,24 +189,15 @@ def test_first_turn_real_runtime_no_compaction() -> None:
     print("✅ 真实首轮 24K/1M 不压缩；caps/startup 与配置同源；CLI 不误报")
 
 
-def test_consume_compaction_notice_requires_summary() -> None:
-    """旧契约：compaction end 只有在 typed summary 存在时才声明“已压缩”。"""
-    history = OutputHistory()
-    no_summary = [
-        _event("compaction", delta="start"),
-        _event("compaction", delta="end", extra={
-            "summary": None, "source": "unknown", "index": 0,
-            "tail_count": 0, "pinned_msgs": [], "max_tokens": 1000000,
-            "api_input": 24000, "input_source": "live"}),
-        _event("done", content="ok", extra={}),
-    ]
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        consume_turn(iter(no_summary), "ping", verbose=False,
-                     history=history, display_mode="normal")
-    assert "上下文已压缩" not in buf.getvalue(), buf.getvalue()
+def test_consume_compaction_notice_actual_lifecycle() -> None:
+    """T5 新契约：check 脉冲不播报；actual start/end 才播报真实结果。
 
-    with_summary = [
+    旧契约（“仅 typed summary 存在时声明已压缩”）已被 OUT-000738 取代：
+    check 脉冲发生在 apply_compaction 之前，不得显示任何“压缩开始/完成”
+    （否则 apply/persist 失败会被提前显示为成功）。
+    """
+    history = OutputHistory()
+    check_only = [
         _event("compaction", delta="start"),
         _event("compaction", delta="end", extra={
             "summary": "已折叠摘要", "source": "model", "index": 1,
@@ -215,17 +207,60 @@ def test_consume_compaction_notice_requires_summary() -> None:
     ]
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        consume_turn(iter(with_summary), "ping", verbose=False,
+        consume_turn(iter(check_only), "ping", verbose=False,
                      history=history, display_mode="normal")
-    assert "上下文已压缩" in buf.getvalue(), buf.getvalue()
-    print("✅ consume 仅在 typed summary 存在时声明已压缩（检查事件不误报）")
+    out = buf.getvalue()
+    assert "上下文已压缩" not in out, out
+    assert "自动压缩" not in out, out
+
+    actual_success = [
+        _event("compaction", delta="start", extra={
+            "phase": "start", "operation_id": "cmp-1",
+            "status": "running", "source": "auto",
+            "text": "自动压缩开始（#1，输入 900000/1000000）"}),
+        _event("compaction", delta="end", extra={
+            "phase": "end", "operation_id": "cmp-1",
+            "status": "succeeded", "source": "auto",
+            "context_changed": True,
+            "text": "自动压缩完成（#1，保留 2 条尾部）"}),
+        _event("done", content="ok", extra={}),
+    ]
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        consume_turn(iter(actual_success), "ping", verbose=False,
+                     history=history, display_mode="normal")
+    out = buf.getvalue()
+    assert "自动压缩开始" in out, out
+    assert "自动压缩完成" in out, out
+    assert "上下文已压缩" not in out, out
+
+    actual_failed = [
+        _event("compaction", delta="start", extra={
+            "phase": "start", "operation_id": "cmp-2",
+            "status": "running", "source": "auto",
+            "text": "自动压缩开始（#2）"}),
+        _event("compaction", delta="end", extra={
+            "phase": "end", "operation_id": "cmp-2",
+            "status": "failed", "source": "auto",
+            "context_changed": False,
+            "text": "自动压缩失败（#2；应用压缩结果失败；上下文未改动）"}),
+        _event("done", content="ok", extra={}),
+    ]
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        consume_turn(iter(actual_failed), "ping", verbose=False,
+                     history=history, display_mode="normal")
+    out = buf.getvalue()
+    assert "自动压缩失败" in out, out
+    assert "自动压缩完成" not in out, out
+    print("✅ consume：check 不播报；actual start/end 显示真实成功/失败")
 
 
 def main() -> None:
     setup_stdout()
     tests = [
         test_first_turn_real_runtime_no_compaction,
-        test_consume_compaction_notice_requires_summary,
+        test_consume_compaction_notice_actual_lifecycle,
     ]
     failed = 0
     for fn in tests:

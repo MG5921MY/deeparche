@@ -848,12 +848,43 @@ def test_runtime_config_read_write_backups():
         assert "approval" in (Path(work) / ".deeparche" /
                               "permissions.toml").read_text(encoding="utf-8")
 
-        backups = rt.config_backups()
+        page = rt.config_backups()
+        assert set(page) == {"items", "next_cursor", "has_more"}, page
+        backups = page["items"]
         assert backups and all(
             set(item) == {"name", "mtime", "size"} for item in backups), backups
         assert all(not Path(item["name"]).is_absolute() for item in backups)
         assert backups == sorted(
             backups, key=lambda x: (x["mtime"], x["name"]), reverse=True)
+        assert page["has_more"] is False and page["next_cursor"] is None
+
+        paged: list[dict] = []
+        cursor = None
+        while True:
+            chunk = rt.config_backups(limit=1, cursor=cursor)
+            assert len(chunk["items"]) <= 1, chunk
+            paged.extend(chunk["items"])
+            if not chunk["has_more"]:
+                assert chunk["next_cursor"] is None
+                break
+            assert chunk["next_cursor"]
+            cursor = chunk["next_cursor"]
+        assert paged == backups, "游标分页必须无重复/漏项且顺序一致"
+
+        exact = rt.config_backups(limit=len(backups))
+        assert exact["has_more"] is False and exact["next_cursor"] is None
+        for bad_limit in (0, -1, 501, True, "1", 1.5):
+            try:
+                rt.config_backups(limit=bad_limit)
+                raise AssertionError(f"非法 limit 应拒绝: {bad_limit!r}")
+            except ValueError:
+                pass
+        for bad_cursor in ("", "bogus", 123):
+            try:
+                rt.config_backups(cursor=bad_cursor)
+                raise AssertionError(f"非法 cursor 应拒绝: {bad_cursor!r}")
+            except ValueError:
+                pass
 
         restored = rt.config_restore(Path(first["backup"]).name)
         assert set(restored) == {"target", "name", "verified", "pre_backup"}, \
@@ -1016,10 +1047,24 @@ def test_event_targets_full_journal_source():
                         CommandRuntime(rt), CostRuntime(rt),
                         SessionLifecycle(rt))
 
-        full = rt.event_targets(limit=0)
+        full = rt.event_targets(limit=100)
         assert [row[0] for row in full["rows"]] == [
             u1.event_id, u2.event_id, u3.event_id], full
         assert full["has_more"] is False and full["next_before_seq"] is None
+        for bad_limit in (0, -1, 501, True, "x"):
+            try:
+                rt.event_targets(limit=bad_limit)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"非法 limit 未拒绝: {bad_limit!r}")
+        for bad_cursor in (-1, True, "x"):
+            try:
+                rt.event_targets(limit=2, before_seq=bad_cursor)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"非法 before_seq 未拒绝: {bad_cursor!r}")
 
         page = rt.event_targets(limit=2)
         assert [row[0] for row in page["rows"]] == [
@@ -1141,8 +1186,8 @@ def test_event_candidates_full_rows_cache():
         assert len(got) == 160, (text, len(got))
         assert got == expected, (text, got[:3], got[-3:])
 
-    # 公共分页语义不变：显式 limit 截断；limit=0 全量；before_seq 翻页。
-    full = rt.event_targets(limit=0)
+    # 公共分页语义：显式 limit 截断；before_seq 翻页（无 limit=0 全量）。
+    full = rt.event_targets(limit=500)
     assert [row[0] for row in full["rows"]] == expected
     assert full["has_more"] is False and full["next_before_seq"] is None
     page = rt.event_targets(limit=100)
@@ -1153,27 +1198,23 @@ def test_event_candidates_full_rows_cache():
     assert [row[0] for row in older["rows"]] == expected[:60]
     assert older["has_more"] is False and older["next_before_seq"] is None
 
-    # 同 event_version 复用缓存：屏蔽完整事件源后仍返回同一候选。
-    original_full = rt._full_events
+    # 同 event_version 复用缓存：屏蔽完整事件源与分页调用后仍返回同一候选。
+    original_targets = CommandRuntime.event_targets
+    calls = {"n": 0}
 
-    def _boom():
+    def _counted(self, limit=100, before_seq=None):
+        calls["n"] += 1
+        return original_targets(self, limit=limit, before_seq=before_seq)
+
+    def _boom(*_args, **_kwargs):
         raise RuntimeError("cache miss: full events reloaded")
 
+    CommandRuntime.event_targets = _counted
     rt._full_events = _boom
     try:
         assert values("/sessions fork event ") == expected
-    finally:
-        del rt._full_events
-
-    calls = {"n": 0}
-
-    def _counted():
-        calls["n"] += 1
-        return original_full()
-
-    rt._full_events = _counted
-    try:
-        # 新事件 → event_version 变化 → 重建并包含新 user turn。
+        assert calls["n"] == 0, calls
+        # 新事件 → event_version 变化 → 重建并包含新 user turn（不调用全量源）。
         added = ctx.add_user("new-turn")
         got = values("/sessions fork event ")
         assert calls["n"] == 1, calls
@@ -1193,6 +1234,7 @@ def test_event_candidates_full_rows_cache():
         assert calls["n"] == 3, calls
         assert got2 == [ev.event_id for ev in u2], got2
     finally:
+        CommandRuntime.event_targets = original_targets
         del rt._full_events
     print("✅ 事件候选完整 rows（160+）+ 缓存命中/版本/会话/context 失效")
 
@@ -1718,6 +1760,125 @@ def test_command_candidates_business_commands_real_data():
           "persistent/cleanup）")
 
 
+def test_command_candidates_full_token_spans():
+    """U4：command.candidates 使用完整 raw + cursor；span 覆盖完整 raw token。"""
+    from deeparche.core.command_grammar import quote_token
+    from deeparche.product.api import ProductRuntime
+    from deeparche.tests._test_bootstrap import scoped_user_config
+
+    with scoped_user_config(prefix="contract_candidates_span_home_"):
+        work = Path(tempfile.mkdtemp(prefix="contract_candidates_span_ws_"))
+        ws = work / "中文 工作区" / "dir with space"
+        ws.mkdir(parents=True)
+        ws_norm = os.path.realpath(str(ws))
+        write_config(
+            work, "deeparche.toml",
+            _TOML + f"\n[workspace.'{ws_norm}']\nalias = \"旧 别名 项目\"\n",
+            encoding="utf-8")
+        rt = None
+        try:
+            with _fake_provider():
+                rt = ProductRuntime(
+                    provider="fake", api_key="k", work_dir=str(work),
+                    sandbox_mode="passthrough", load_env=False)
+                att = rt.attach("observer")
+                expected = quote_token(ws_norm)
+                assert expected.startswith('"'), expected
+
+                base = "/workspace use "
+                start = len(base)
+                text = base + expected
+                end = len(text)
+
+                def values(payload):
+                    return [row["value"] for row in payload["candidates"]]
+
+                # cursor 在末尾（默认）：完整 token span。
+                p_end = rt.command_candidates(att.attachment_id, text)
+                assert p_end["mode"] == "args"
+                assert p_end["command"] == "/workspace"
+                assert (p_end["token_start"], p_end["token_end"]) == (
+                    start, end), p_end
+                assert p_end["raw_prefix"] == expected, p_end
+                assert p_end["prefix"] == ws_norm, p_end
+                assert expected in values(p_end), values(p_end)
+
+                # cursor 在 token 中间（含中文/路径空格）：span 仍到完整 token 末尾。
+                zh_at = expected.index("中文")
+                offset = zh_at + len("中文")
+                cursor = start + offset
+                prefix_mid = expected[1:offset]
+                p_mid = rt.command_candidates(
+                    att.attachment_id, text, cursor=cursor)
+                assert (p_mid["token_start"], p_mid["token_end"]) == (
+                    start, end), p_mid
+                assert p_mid["raw_prefix"] == text[start:cursor], p_mid
+                assert p_mid["prefix"] == prefix_mid, p_mid
+                assert "中" in p_mid["prefix"]
+                if "\\" in ws_norm:
+                    assert "\\" in p_mid["raw_prefix"]
+                    assert "\\" in p_mid["prefix"]
+                assert expected in values(p_mid), values(p_mid)
+
+                # cursor 在 token 起点：prefix 空，span 仍完整。
+                p_start = rt.command_candidates(
+                    att.attachment_id, text, cursor=start)
+                assert (p_start["token_start"], p_start["token_end"]) == (
+                    start, end), p_start
+                assert p_start["prefix"] == "" and p_start["raw_prefix"] == ""
+                assert expected in values(p_start), values(p_start)
+
+                # 单引号完整 token。
+                single = base + f"'{ws_norm}'"
+                p_single = rt.command_candidates(att.attachment_id, single)
+                assert (p_single["token_start"], p_single["token_end"]) == (
+                    start, len(single)), p_single
+                assert p_single["raw_prefix"] == f"'{ws_norm}'", p_single
+                assert p_single["prefix"] == ws_norm, p_single
+                assert expected in values(p_single), values(p_single)
+
+                # 未闭合引号：仍返回完整 token span 与 cursor 前 prefix。
+                unclosed = base + expected[:-1]
+                p_un = rt.command_candidates(att.attachment_id, unclosed)
+                assert (p_un["token_start"], p_un["token_end"]) == (
+                    start, len(unclosed)), p_un
+                assert p_un["raw_prefix"] == expected[:-1], p_un
+                assert p_un["prefix"] == ws_norm, p_un
+                assert expected in values(p_un), values(p_un)
+                p_un_mid = rt.command_candidates(
+                    att.attachment_id, unclosed, cursor=cursor)
+                assert (p_un_mid["token_start"],
+                        p_un_mid["token_end"]) == (
+                    start, len(unclosed)), p_un_mid
+                assert p_un_mid["prefix"] == prefix_mid, p_un_mid
+
+                # 多 token：cursor 在第一个参数词中间/末尾，span 不吞后续 token。
+                rename_base = "/workspace rename "
+                rename_text = f'{rename_base}{expected} "新 别名"'
+                r_start = len(rename_base)
+                r_end = r_start + len(expected)
+                p_multi = rt.command_candidates(
+                    att.attachment_id, rename_text,
+                    cursor=r_start + offset)
+                assert (p_multi["token_start"], p_multi["token_end"]) == (
+                    r_start, r_end), p_multi
+                assert p_multi["prefix"] == prefix_mid, p_multi
+                assert expected in values(p_multi), values(p_multi)
+                p_multi_end = rt.command_candidates(
+                    att.attachment_id, rename_text, cursor=r_end)
+                assert (p_multi_end["token_start"],
+                        p_multi_end["token_end"]) == (
+                    r_start, r_end), p_multi_end
+                assert p_multi_end["prefix"] == ws_norm, p_multi_end
+                assert expected in values(p_multi_end), values(p_multi_end)
+        finally:
+            if rt is not None:
+                rt.close()
+            shutil.rmtree(work, ignore_errors=True)
+    print("✅ command.candidates 完整 raw token span（引号/反斜杠/中文/空格/"
+          "多token/未闭合/光标中间与末尾）")
+
+
 def test_approval_presenter_compat():
     """CLI/API 共享 presenter=auto|local|bus；auto 只由宿主策略解析。"""
     from deeparche.product.orch import approval_presenters as p
@@ -1737,7 +1898,7 @@ def test_approval_presenter_compat():
 
 
 def test_display_snapshot_optional_transport_fields():
-    """Snapshot 单一契约：可选 before_cursor/has_more，无版本字段。"""
+    """Snapshot 单一契约：尾页 transport 字段 + view_epoch/latest_seq，无 version。"""
     from dataclasses import fields
 
     from deeparche.product.api import EventBatch, SessionRef, Snapshot
@@ -1745,14 +1906,58 @@ def test_display_snapshot_optional_transport_fields():
     ref = SessionRef("/w", "s", 1)
     snap = Snapshot(ref, 0, {}, "t")
     assert snap.before_cursor is None and snap.has_more is False
+    assert snap.view_epoch == 0 and snap.latest_seq == 0
     names = [f.name for f in fields(Snapshot)]
     assert names[:4] == ["session_ref", "cursor", "state", "ts"]
-    assert names[-2:] == ["before_cursor", "has_more"]
+    assert names[4:6] == ["before_cursor", "has_more"]
+    assert names[-2:] == ["view_epoch", "latest_seq"]
     assert "version" not in names
     batch = EventBatch()
     assert batch.events == [] and batch.next_cursor == 0
     assert batch.truncated is False and batch.snapshot_required is False
-    print("✅ Snapshot 单一契约（before_cursor/has_more；无 version）")
+    print("✅ Snapshot 单一契约（before_cursor/has_more/view_epoch/latest_seq；无 version）")
+
+
+def test_readonly_docs_capability_matrix_surface():
+    """OUT-000730：CONTRACT/README/feature_tree 文档化只读能力矩阵/限制/示例。"""
+    package = code_dir / "deeparche"
+    root = code_dir.parent
+    package_readme = package / "README.md"
+    arch = package / "ARCHITECTURE.md"
+    root_readme = root / "README.md"
+    feature_trees = [
+        package / "docs" / "feature_tree.html",
+        root / "docs" / "feature_tree.html",
+    ]
+    contracts = {
+        "CONTRACT": CONTRACT.read_text(encoding="utf-8"),
+        "integration": INTEGRATION.read_text(encoding="utf-8"),
+        "package README": package_readme.read_text(encoding="utf-8"),
+        "root README": root_readme.read_text(encoding="utf-8"),
+        "ARCHITECTURE": arch.read_text(encoding="utf-8"),
+    }
+    for name, text in contracts.items():
+        for token in (
+            "session.read", "SessionReadHandle", "read_only_live_unavailable",
+            "live=False", "read_only", "跨进程", "子代理",
+        ):
+            assert token in text, f"{name} 缺少只读契约术语: {token}"
+    for name in ("CONTRACT", "integration", "ARCHITECTURE"):
+        for token in (
+            "能力矩阵", "runtime_attached", "read_only_unsupported",
+            "writer lease",
+        ):
+            assert token in contracts[name], (
+                f"{name} 缺少只读能力矩阵/限制术语: {token}")
+    for path in feature_trees:
+        assert path.is_file(), path
+        text = path.read_text(encoding="utf-8")
+        for token in (
+            "session.read", "SessionReadHandle", "read_only_live_unavailable",
+            "live=False", "能力矩阵", "跨进程", "子代理",
+        ):
+            assert token in text, f"{path.name} 缺少只读契约术语: {token}"
+    print("✅ 只读会话视图文档矩阵（CONTRACT/README/ARCH/feature_tree）一致")
 
 
 if __name__ == "__main__":
@@ -1778,12 +1983,14 @@ if __name__ == "__main__":
         test_command_candidates_agents_api_settings_snapshot,
         test_agent_candidates_api_cli_live_parity,
         test_command_candidates_business_commands_real_data,
+        test_command_candidates_full_token_spans,
         test_approval_presenter_compat,
         test_runtime_min_smoke_mock_llm,
         test_cli_import_guard,
         test_cli_channel_no_private_command_bypass,
         test_cli_exception_categories,
         test_cli_import_guard_synthetic,
+        test_readonly_docs_capability_matrix_surface,
     ]
     failed = 0
     for fn in tests:

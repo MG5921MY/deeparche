@@ -11,7 +11,7 @@
 4. **`progressed` 三态**：True 清零 / False +1 / **None 不计**（无法判定时不猜测）。
 5. 落盘两态：**默认内存 ⇒ 不落盘**；注入会话级策略 ⇒ 有落点、**原子写**（目录里不留
    临时文件）、文件损坏 ⇒ **可见错误**（不装作没目标）、缺失 ⇒ None。
-   （落点属**会话级** `<sessions_dir>/<sid>.state/goal.json`——由
+   （落点属**会话级** `<sessions_dir>/<sid>/.state/goal.json`——由
    `product/orch/session_store.py` 的旁路产物名册整体携带；工作区级 `goal.json`
    落点已于 R4 废弃，见 `tests/test_session_sidecars.py` 的携带验证。）
 

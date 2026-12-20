@@ -95,6 +95,111 @@ for event in loop.run_stream("Hello!"):
         print(event.delta, end="")
 ```
 
+### 只读会话视图（跨进程 durable / 同进程 live observer）
+
+`deeparche.product.harness.HarnessService.session.read(SessionRef)` 返回
+`SessionReadHandle`（`mode="read_only"`，无 writer lease/owner/attachment）：
+
+```python
+from deeparche.product.harness import (
+    HarnessService, SessionReadHandle, SessionRef,
+)
+
+service = HarnessService(work_dir)
+child = service.session.read(SessionRef(work_dir, child_session_id, 0))
+assert isinstance(child, SessionReadHandle)
+state = service.session.state(child)
+assert state.info.agent_kind == "subagent"
+cursor = service.event.since(child, 0, limit=500).next_cursor
+delta = service.event.since(child, cursor, limit=500)
+```
+
+- **Layer A durable（`live=False`）**：Host 未打开该会话时不自动构造 runtime、
+  不加载工具/模型、不 acquire writer lease、不写盘；`session.state(child).runtime`
+  为 `None`。支持 `session.state/show` 与 `event.snapshot/history/since/detail`；
+  runtime-only 读返回 `read_only_live_unavailable`（details 含 `method` /
+  `live` / `runtime_attached`，不伪造 queue/in_flight/approvals），mutation
+  统一 `read_only`，`session.get(read_handle)` 为 `read_only_unsupported`。
+- **Layer B live observer（`live=True`）**：Host 已打开该会话时复用现有
+  `observer` attachment（不新增 runtime/工具/模型装配），支持同一组只读
+  Harness API；mutation/controller-only 统一 `read_only`，
+  `session.close(read_handle)` 只释放自身 observer。
+- **跨进程限制**：SQLite 经 WAL 只读连接读取已提交事务（writer 活跃/未提交
+  不阻塞不可见；提交后增量轮询可见；不持/不抢 lease；writer 崩溃未提交 WAL
+  帧不可见）；File 后端只读不写盘且不自动重建缺失索引；reader 每次按需
+  打开/关闭只读 journal，无跨调用状态；保留返回的 cursor 即可在中断
+  （`session_corrupt`）/重连（新 `HarnessService`/新句柄）后无重无漏续读。
+  不新增 activity persistence/schema，不引入 Host daemon/IPC/第二 runtime/
+  第二真源；不承诺跨进程 live 运行态或实时快照一致。
+- **子代理**：子会话与普通 session 同一入口（按 child id 读取），
+  `state.info` 给出 `agent_kind="subagent"` / `parent_session_id` /
+  `root_session_id` / `depth`；读取 parent/child 不影响各自 writer/lease。
+  完整能力矩阵与契约见 `CONTRACT.md` §产品·harness 与
+  `docs/integration.md`。
+
+### 工具状态只读访问（`service.state`）
+
+`service.session.state` 是会话运行态/索引投影；工具自持的 `.state/` 数据
+走 `service.state`（只读，无 write/delete）：
+
+```python
+from deeparche.product.harness import HarnessService, SessionRef
+
+service = HarnessService(work_dir)
+reader = service.session.read(SessionRef(work_dir, session_id, 0))
+page = service.state.list(reader)           # StateNamespacePage（元数据）
+todo = service.state.read(reader, "todo")   # StateRecord（完整 data）
+
+with service.state.watch(reader) as watch:  # snapshot → updated/deleted
+    for change in watch:
+        ...
+```
+
+- `list`/`watch` 只给元数据（`data=None`），`read` 返回完整 data；
+  `revision` 是文件字节 sha256。
+- 不打开 runtime/lease、不写盘、不写 EventLog/模型上下文、不自动推送 UI；
+  watch 由**进程级共享 `StateWatchHub`** 提供：每进程一个轮询线程（不是每
+  订阅一个），每 tick 每个会话只 scan 一次；订阅 key 是会话 `.state/` 目录
+  （`work_dir` 不是 key），同进程多个 service 共享，同 `work_dir` 多进程
+  各自 Hub、只经文件系统感知变化。每订阅独立 baseline；无订阅者停止轮询，
+  `close()` 只退订。默认 `poll_interval_s=0.5`，保护线
+  `max_subscriptions=8192` / `max_sessions=1024`；`[state_watch]` 只读
+  用户级 `~/.deeparche/deeparche.toml`（`work_dir` 本地同名节不生效）。
+- `.state` 的写入仍归工具自己；Harness 不解释 todo/goal 业务字段。
+  缺会话/缺状态/损坏分别 fail-visible `session_not_found` /
+  `state_not_found` / `state_corrupt`，错误不回传文件路径。
+- `read` 是调用时刻最新记录（`revision` 仅 sha256 变更坐标），不是
+  `snapshot@revision` 历史读取；watch 按 namespace 合并中间写、无
+  replay/cursor，断线/重启须重新 `list`/`read` 建快照后重新订阅。
+- live handle 的 `list/read/watch` 复用 observer/attachment/generation
+  校验（closed/伪造/失效 fail-visible）；watch 绑定创建时 handle/ref
+  生命周期，handle close/generation 变化/session 删除移动 ⇒ 该订阅可见
+  失败并停止，不自动 rebind，兄弟订阅继续。
+- `next(timeout)` 同步阻塞；单 Hub 线程每 tick 逐会话串行 scan（慢会话会
+  推迟后续会话，不是并行隔离）。SSE/多标签/异步适配归 WebUI，上游不
+  提供渠道协议、不自动推送。
+
+### 会话关闭与删除（Windows）
+
+`ProductRuntime.close()` / `session.close(handle)` 依次收口：会话可写
+writer journal（SessionScope owner）→ 只读 display journal → SessionStore。
+writer journal 关闭后，Windows 上 `session.db` 不再被 SQLite 连接占用，
+可以安全删除会话目录。
+
+```python
+rt.close()                          # 或 service.session.close(handle)
+service.session.delete(session_ref) # 仍被 Host 打开的会话 → session_busy
+```
+
+- 删除前必须先关闭 runtime/handle；`session.delete` 对仍打开的会话返回
+  `session_busy`，不会强删。
+- 删除失败可见：`busy`（WinError 32/5，目录保留）/ `missing`（目标不存在，
+  含重复 delete）/ `io-error`（其他 OSError 或旁路产物残留），对应
+  `SqliteSessionStore.delete` 返回 `False` + `RuntimeWarning`；
+  `session.delete` 进一步映射为 `session_delete_failed`，不谎报成功。
+- WebUI/宿主的 `_close_state` 与 UI 重试是下游加固，不是根因修复；根因
+  （打开态 writer journal 未释放）已在会话生命周期中修复。
+
 ## 教学示例（`examples/`——单一示例根：config 配置示例 + dev 开发示例）
 
 | 示例 | 组 | 内容 |
@@ -176,8 +281,36 @@ python -m deeparche.product.cli.main --session <id> --task "继续"  # 先恢复
 python -m deeparche.product.cli.main --help
 ```
 
+### 从 0.50.10 旧 File 会话迁移到 SQLite
+
+新版运行时只读取 `session.meta.json` + `session.db`，不会自动读取/迁移 0.50.10
+的旧 File 会话目录；迁移是显式的一次性工具（不在启动路径自动执行）：
+
+```bash
+# 先 dry-run 查看将迁移/跳过/冲突/失败与字段推导（不写盘）
+deeparche-migrate-sessions --workspace <workspace> --dry-run --json
+
+# 确认后原地迁移（旧文件默认移入 .migration-backup/；--delete-old 显式删除）
+# --workspace 自动处理 <workspace>/.deeparche/uploads/<sid> ->
+# <sessions>/<sid>/attachments/uploads；旧 sibling <sid>.state ->
+# <sessions>/<sid>/.state
+deeparche-migrate-sessions --workspace <workspace> --json --report migration.json
+
+# 高级入口（显式 sessions 目录；稳定模块面 `deeparche.product.migrations.session_storage`）：
+# --sessions-dir 不猜工作区布局；旧 uploads 需显式 --uploads-dir（缺省报告未处理）
+python -m deeparche.product.migrations.session_storage \
+  --sessions-dir <workspace>/.deeparche/sessions \
+  --uploads-dir <workspace>/.deeparche/uploads --dry-run --json
+```
+
+隔离目标/只读源基线：`--sessions-dir <src>` + `--output-dir <dst>`
+（源目录保持只读，适合基准/预演；允许同父兄弟目录等源外任意路径，
+与源相同或互相嵌套会被拒绝并列出 resolved 路径）。输出模式同样把旧
+`<sid>.state` / workspace uploads 复制到目标会话目录内；`sessions/.locks`
+永远不迁移/不复制。
+
 ## Development
 
 本文件面向安装用户，不包含仓库级开发流程。源码检出、测试矩阵、静态检查、
 架构说明与发行流程见仓库根 `README.md` 与 `ARCHITECTURE.md`；仓库级全量回归为
-209 个测试套件 + 21 个检查脚本 = 230 项。
+228 个测试套件 + 21 个检查脚本 = 249 项。

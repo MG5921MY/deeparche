@@ -198,17 +198,24 @@ def consume_turn(stream: Any, user_input: str, *, verbose: bool,
                 if renderer.reasoning_active:
                     renderer.flush_reasoning()
             elif etype == _TYPE_COMPACTION:
-                if getattr(ev, "delta", "") == "start":
-                    spinner.start("压缩上下文…")
-                else:
+                _info = getattr(ev, "extra", None) or {}
+                _phase = str(_info.get("phase") or "")
+                if _phase == "start":
+                    # 只有 actual attempt（sys_internal start 的即时投影）
+                    # 才显示“压缩开始”；check 脉冲（无 phase）不冒充。
                     spinner.stop()
-                    # loop 每次 LLM 调用前都成对发 compaction start/end
-                    # （压缩**检查**；未触发时 summary=None）。只有 typed
-                    # summary 表示**实际压缩**——旧 CLI 同判据（本文件
-                    # e6a2b5ee 版本 `if _summary:`），检查事件不得误报。
-                    _info = getattr(ev, "extra", None) or {}
-                    if _info.get("summary"):
-                        print(f"{DIM}  上下文已压缩{RESET}")
+                    _text = str(_info.get("text") or "")
+                    if _text:
+                        print(f"{DIM}  {_text}{RESET}")
+                    spinner.start("压缩上下文…")
+                elif _phase == "end":
+                    spinner.stop()
+                    _text = str(_info.get("text") or "")
+                    if _text:
+                        print(f"{DIM}  {_text}{RESET}")
+                # 无 phase = loop 的压缩检查脉冲（检查/未触发/结构性跳过）：
+                # 不是 actual start，不播报“压缩开始/已压缩”——actual
+                # start/end 已由 sys_internal 即时投影覆盖（去重）。
             elif etype == _TYPE_ERROR:
                 spinner.stop()
                 error_text = str(getattr(ev, "delta", "") or "unknown error")

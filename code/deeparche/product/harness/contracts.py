@@ -1,4 +1,4 @@
-"""Harness 公共契约：DTO、稳定错误码与显式范围外能力。
+"""Harness 契约：read_only/live=False/能力矩阵/跨进程只读句柄。
 
 2026-12-07 T4（PLAN-000406 §15.6 / §18）：`deeparche.product.harness` 是唯一渠道
 公共 PyAPI。本模块只定义**数据与错误**，不含任何业务：
@@ -18,7 +18,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from deeparche.product.api.display import ApprovalInfo, Attachment, SessionRef
+from deeparche.product.api.display import (
+    ApprovalInfo, Attachment, CostComponentInfo, CostReportInfo,
+    CostStepsPage, CostTurnsPage, HistoryPage, MoneyInfo, PricingInfo,
+    SessionRef, TurnCostInfo, UsageInfo)
 from deeparche.product.orch.input_attachment import (
     CleanupInfo,
     InputAttachmentRef,
@@ -30,6 +33,7 @@ __all__ = [
     "AgentInfo",
     "ApprovalDecisionInfo",
     "ApprovalInfo",
+    "ApprovalPage",
     "ApprovalRequestSpec",
     "ApprovalTicketInfo",
     "Attachment",
@@ -37,6 +41,14 @@ __all__ = [
     "CleanupInfo",
     "CommandInfo",
     "CommandOutcome",
+    "CostComponentInfo",
+    "CostReportInfo",
+    "CostStepsPage",
+    "CostTurnsPage",
+    "MoneyInfo",
+    "PricingInfo",
+    "TurnCostInfo",
+    "UsageInfo",
     "CommandOutput",
     "CommandResultInfo",
     "CompactionInfo",
@@ -54,13 +66,19 @@ __all__ = [
     "QueueAccepted",
     "QueueItemInfo",
     "QueueItemResult",
+    "QueuePage",
     "SessionCopyInfo",
     "SessionDeleteInfo",
     "SessionDetail",
     "SessionHandle",
+    "SessionReadHandle",
+    "SessionHistoryPage",
     "SessionInfo",
     "SessionPage",
     "SessionRef",
+    "SessionRuntimeState",
+    "SessionSkipInfo",
+    "SessionState",
     "SkillCapability",
     "StartupInfo",
     "TurnAccepted",
@@ -71,7 +89,7 @@ __all__ = [
     "WorkspaceBinding",
     "WorkspaceCreateInfo",
     "WorkspaceInfo",
-    "WorkspaceTreeInfo",
+    "WorkspacePage",
     "WorkspaceTrustInfo",
 ]
 
@@ -113,8 +131,10 @@ class WorkspaceInfo:
     """工作区元数据（身份 = canonical absolute path——与 T1 同源）。
 
     `last_used_at` 当前恒为 None：产品工作区设计为**零机写状态**（不记录
-    last_seen）；保留字段是契约形状，不是伪造值。`session_count=None`
-    表示会话目录不可读（不猜测 0）。
+    last_seen）；保留字段是契约形状，不是伪造值。
+    `session_count=None` 保留“未给出数字”语义，由 `session_count_state`
+    明确区分：`known`（可读且已统计，值为 int）、`unreadable`（会话目录
+    不可读，不猜测 0）、`not_requested`（未请求统计，默认不扫描）。
     """
 
     workspace_id: str
@@ -126,6 +146,7 @@ class WorkspaceInfo:
     trusted: bool = False
     active: bool = False
     session_count: int | None = None
+    session_count_state: str = "not_requested"
     readable: bool = True
     last_used_at: str | None = None
 
@@ -140,12 +161,12 @@ class WorkspaceCreateInfo:
 
 
 @dataclass(frozen=True)
-class WorkspaceTreeInfo:
-    """`workspace.tree` 行（会话元数据现算；不持久化任何树状态）。"""
+class WorkspacePage:
+    """`workspace.list` 游标页（置顶优先 + workspace_id tie-break）。"""
 
-    workspace: WorkspaceInfo
-    sessions: tuple[SessionInfo, ...] = ()
-    readable: bool = True
+    items: tuple[WorkspaceInfo, ...]
+    next_cursor: str | None = None
+    has_more: bool = False
 
 
 @dataclass(frozen=True)
@@ -203,24 +224,93 @@ class SessionInfo:
 
 
 @dataclass(frozen=True)
+class SessionSkipInfo:
+    """会话扫描跳过的目录诊断（legacy / unrecognized / unreadable）。"""
+
+    session_id: str
+    reason: str
+    detail: str = ""
+
+
+@dataclass(frozen=True)
 class SessionPage:
-    """会话列表页（视图过滤 + limit 后的稳定投影）。"""
+    """会话列表页（视图过滤 + keyset 游标页的稳定投影 + 扫描诊断）。
+
+    稳定排序键：命名优先 + last_active 倒序 + session_id 升序 tie-break；
+    `limit` 默认 50、上限 500；`next_cursor` 不透明且绑定工作区/视图。
+    """
 
     view: str
     sessions: tuple[SessionInfo, ...]
     total_known: int
+    skipped: tuple[SessionSkipInfo, ...] = ()
+    legacy_ids: tuple[str, ...] = ()
+    errors: tuple[str, ...] = ()
+    next_cursor: str | None = None
+    has_more: bool = False
 
 
 @dataclass(frozen=True)
 class SessionDetail:
-    """会话只读详情（索引 + checkpoint + 历史 turn；不暴露 store 对象）。"""
+    """会话只读详情（仅 metadata + checkpoint；不加载历史、不打开 runtime）。"""
 
     session_ref: SessionRef
     info: SessionInfo | None = None
     checkpoint: dict = field(default_factory=dict)
-    messages: tuple[dict, ...] = ()
-    page: tuple[dict, ...] = ()
-    limit: int = 0
+
+
+@dataclass(frozen=True)
+class SessionHistoryPage(HistoryPage):
+    """关闭会话只读历史页（与 `HistoryPage` 同形同源）。
+
+    `records` 只含当前页完整 unit（语义字段不裁切；大 media 以
+    `media_ref` 表示）；页预算 `DISPLAY_PAGE_MAX_BYTES`=8 MiB：至少 1 个；
+    预算内最多；候选超预算整对留在下一页；cursor 只落完整 unit 边界。
+    `limit` 只控制内部事件扫描页大小，不是返回 unit 数。
+    """
+
+
+@dataclass(frozen=True)
+class SessionRuntimeState:
+    """已打开会话的 live 运行时只读投影（未打开时外层 runtime=None）。"""
+
+    available: bool = False
+    driver: dict | None = None
+    in_flight: dict | None = None
+    queue_depth: int | None = None
+    pending_approvals: int | None = None
+
+
+@dataclass(frozen=True)
+class SessionState:
+    """会话轻量最新状态（durable + 可选 live runtime 投影）。
+
+    `latest_seq` 与 `event.since` 同 seq 坐标（`snapshot.cursor` 是选中完整
+    unit 的 end_seq，二者可不同）；空会话为 0。
+    `latest_compaction_seq` 是最新 `sys_compaction` 事件 seq（无则 None）。
+    `view_epoch` 复用展示 page_base 控制事件投影（与 HistoryPage 一致）。
+
+    `count_state` 由现有计数元数据显式映射：
+    `known`（message_count>=0 且非 estimate/stale）、
+    `estimate`（estimate 且计数可用）、
+    `unknown`（message_count<0 或 stale 不可信）。旧字段保留不改义。
+
+    `last_event_at` 是最新事件的 `ts`（ISO 字符串；无事件/不可得 None）；
+    `updated_at` 是会话元数据 `last_active`（epoch 秒；不可得 None）。
+    `runtime` 仅在 Host 已打开该会话时提供；调用 state 不创建 runtime/lease。
+    """
+
+    session_ref: SessionRef
+    info: SessionInfo
+    latest_seq: int = 0
+    latest_compaction_seq: int | None = None
+    view_epoch: int = 0
+    count_state: str = "unknown"
+    count_is_estimate: bool = False
+    count_stale: bool = False
+    last_event_at: str | None = None
+    updated_at: float | None = None
+    runtime: SessionRuntimeState | None = None
 
 
 @dataclass(frozen=True)
@@ -282,6 +372,41 @@ class SessionHandle:
 
 
 @dataclass(frozen=True)
+class SessionReadHandle:
+    """只读会话视图句柄（连接能力，不是持久 session mode 字段）。
+
+    - `session.read(session_ref)` 返回；只引用 `SessionRef` 与视图能力位，
+      无 writer lease、无 controller 写权限、不是 writer `SessionHandle`；
+    - Layer A durable（`live=False` / `runtime_attached=False`）仅支持
+      `session.state/show` 与 `event.snapshot/history/since/detail`；
+    - Layer B attached observer（`live=True` / `runtime_attached=True`，仅当
+      Host 已打开该 session runtime 时由 `session.read` 返回）复用现有
+      `Attachment.role="observer"`（无 lease/无 controller/不加载工具/模型），
+      支持上述 durable 方法与现有只读 Harness API（event.*/session.state live/
+      turn.status/queue 读/approval 读/cost/config 读/附件 storage 等）；
+      `session.close(read_handle)` 只释放该 observer attachment；
+    - runtime-only 读取在 durable 下返回 `read_only_live_unavailable`，
+      mutation 统一 `read_only` 拒绝，矩阵外 fail-visible；不构造/暗开
+      runtime、不加载工具、不持 lease。
+    """
+
+    session_ref: SessionRef
+    mode: str = "read_only"
+    live: bool = False
+    runtime_attached: bool = False
+
+    def __post_init__(self) -> None:
+        if self.mode != "read_only":
+            raise ValueError(
+                f"SessionReadHandle.mode 必须为 'read_only'：{self.mode!r}")
+        if not isinstance(self.live, bool):
+            raise ValueError("SessionReadHandle.live 必须是 bool")
+        if not isinstance(self.runtime_attached, bool):
+            raise ValueError(
+                "SessionReadHandle.runtime_attached 必须是 bool")
+
+
+@dataclass(frozen=True)
 class SessionCopyInfo:
     """`session.copy/move` 成功结果（失败走 HarnessError）。"""
 
@@ -321,10 +446,15 @@ class TurnStatus:
 
     `driver` 是当前进程内 driver lease 的只读投影（`kind` = `stream` /
     `drive` / `run`，`item_id` 可为空）；None = 无 driver。
+    `pending` 是有界首页（typed `QueueItemInfo`），`pending_next_cursor` /
+    `pending_has_more` 支持继续翻页（也可用 `queue.list` 同一游标）；
+    `depth` 是精确 pending 总数（不靠截断页猜测）。
     """
 
     in_flight: dict | None = None
-    pending: tuple[dict, ...] = ()
+    pending: tuple[QueueItemInfo, ...] = ()
+    pending_next_cursor: str | None = None
+    pending_has_more: bool = False
     depth: int = 0
     driver: dict | None = None
 
@@ -343,7 +473,8 @@ class QueueAccepted:
 
 @dataclass(frozen=True)
 class QueueItemInfo:
-    """队列条目只读投影（`queue.get` / `queue.list_items` 同一形状）。
+    """队列条目只读投影（`queue.get` / `queue.list` / `queue.list_items`
+    与 `turn.status.pending` 同一形状）。
 
     `in_flight=True` 表示该条目正被消费——只读，不可编辑/删除/清空。
     `ts` 是条目受理时刻（user_text = 入队 payload 单源；command = 入队
@@ -361,6 +492,21 @@ class QueueItemInfo:
     in_flight: bool = False
     attachments: tuple[dict, ...] = ()
     media_parts: tuple[dict, ...] = ()
+
+
+@dataclass(frozen=True)
+class QueuePage:
+    """pending 队列的 typed 游标页（与 `queue.get` 同一 `QueueItemInfo`）。
+
+    稳定 keyset：入队顺序 `(seq, item_id)` 升序；`limit` 默认 50、上限 500，
+    `limit<=0`/非法 cursor fail-visible；`depth` 是精确 pending 总数（不靠
+    截断页猜测）；`in_flight` 不在 pending 页（用 `queue.get` 读在途条目）。
+    """
+
+    items: tuple[QueueItemInfo, ...] = ()
+    next_cursor: str | None = None
+    has_more: bool = False
+    depth: int = 0
 
 
 @dataclass(frozen=True)
@@ -622,6 +768,33 @@ class ApprovalDecisionInfo:
     note: str = ""
     decided_at: float = 0.0
     session_id: str = ""
+
+
+@dataclass(frozen=True)
+class ApprovalPage:
+    """待决审批的游标页（local+bus 合并后的同一 DTO 行形状）。
+
+    稳定 keyset：`(created_at, request_id)` 升序；`limit` 默认 50、上限 500，
+    `limit<=0`/非法 cursor fail-visible；`items` 为既有 `ApprovalView` 字典行。
+    """
+
+    items: tuple[dict, ...] = ()
+    next_cursor: str | None = None
+    has_more: bool = False
+
+
+@dataclass(frozen=True)
+class BackupsPage:
+    """配置备份的游标页（备份记录 `{name, mtime, size}`；不含绝对路径）。
+
+    稳定 keyset：`(mtime, name)` 倒序（备份名唯一 tie-break）；`limit` 默认 50、
+    上限 500，`limit<=0`/非法 cursor fail-visible；cursor 绑定工作区/备份目录。
+    仅限制读取，不改变备份文件格式/保留策略或 restore 语义。
+    """
+
+    items: tuple[dict, ...] = ()
+    next_cursor: str | None = None
+    has_more: bool = False
 
 
 @dataclass(frozen=True)

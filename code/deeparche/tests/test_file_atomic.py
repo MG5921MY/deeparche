@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""文件工具原子写测试（F13 2026-09-16——file_write/file_edit 半截文件防护）。
+"""文件工具原子写测试（F13 2026-09-16——write/edit 半截文件防护）。
 
 覆盖：
 - 写入/编辑往返（内容正确 + 无临时文件残留）；
@@ -34,9 +34,9 @@ def test_write_edit_roundtrip_no_leftovers():
     """写入 + 编辑往返；目录无 .tmp- 残留。"""
     tmp = tempfile.mkdtemp(prefix="f13_")
     reg = _register(tmp)
-    out = reg.execute("file_write", {"path": "a.txt", "content": "line1\nline2\n"})
+    out = reg.execute("write", {"path": "a.txt", "content": "line1\nline2\n"})
     assert "Wrote" in out, out
-    out2 = reg.execute("file_edit", {"path": "a.txt",
+    out2 = reg.execute("edit", {"path": "a.txt",
                                      "old_string": "line2", "new_string": "L2"})
     assert "Replaced" in out2, out2
     text = (Path(tmp) / "a.txt").read_text(encoding="utf-8")
@@ -62,7 +62,7 @@ def test_replace_failure_keeps_original():
     ft.os.replace = _boom
     try:
         try:
-            reg.execute("file_edit", {"path": "b.txt",
+            reg.execute("edit", {"path": "b.txt",
                                       "old_string": "原始内容", "new_string": "新内容"})
             assert False, "替换失败应上抛"
         except Exception as exc:

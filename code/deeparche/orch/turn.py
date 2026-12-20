@@ -30,6 +30,7 @@ from typing import Any, Callable
 import time
 import warnings
 
+from deeparche.core.tool_timing import project_tool_timings
 from deeparche.core.types import CANCELLED_MARKER, Usage
 from deeparche.orch.messages import utc_now_iso
 from deeparche.orch.session_journal import ensure_session_journal
@@ -277,6 +278,230 @@ class TurnResult:
     cost: Any = None
 
 
+# ============================================================
+# TurnTiming——sys_turn_meta.timing 的 typed 读写投影（T3/PLAN-000454）
+# ============================================================
+
+def _non_negative_int(value: Any) -> int | None:
+    """合法毫秒/下标：非 bool 的非负 int；其余 = unknown（None）。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value >= 0 else None
+
+
+@dataclass(frozen=True)
+class TurnStepTiming:
+    """`timing.steps[]` 的单个 step 计时（CONTRACT §2 / DEC-000142 D3）。
+
+    只承载 timing：`step_index` 与 step_usages 下标 /
+    `step_ready.extra.step_index` 同值；step 身份/usage 继续复用
+    step_usages/step_ready，本对象不复制（不建第二套 step 记录）。
+    generation_ms/tool_ms 未知为 None——序列化省略，不伪造 0。
+    """
+
+    step_index: int
+    generation_ms: int | None = None
+    tool_ms: int | None = None
+
+    def to_dict(self) -> dict:
+        out: dict[str, int] = {"step_index": int(self.step_index)}
+        if self.generation_ms is not None:
+            out["generation_ms"] = int(self.generation_ms)
+        if self.tool_ms is not None:
+            out["tool_ms"] = int(self.tool_ms)
+        return out
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> "TurnStepTiming | None":
+        """读取一条 step timing；形状非法 = None（不猜测）。"""
+        if not isinstance(raw, Mapping):
+            return None
+        index = _non_negative_int(raw.get("step_index"))
+        if index is None:
+            return None
+        return cls(step_index=index,
+                   generation_ms=_non_negative_int(raw.get("generation_ms")),
+                   tool_ms=_non_negative_int(raw.get("tool_ms")))
+
+
+@dataclass(frozen=True)
+class TurnTiming:
+    """回合 timing（`sys_turn_meta.timing` 的 typed 只读投影；T3）。
+
+    顶层 `sys_turn_meta.duration_ms`（run_turn wall）与 `generation_ms`
+    （assistant usage.elapsed）继续 canonical；本对象只承载新增阶段，
+    不含 total_ms/generation_ms 副本（CONTRACT §1 / DEC-000142 D2）。
+    每字段缺失 = unknown（None；序列化省略），0 只表示真实测得 0。
+    """
+
+    queue_wait_ms: int | None = None
+    tool_total_ms: int | None = None
+    approval_wait_ms: int | None = None
+    compaction_ms: int | None = None
+    steps: tuple[TurnStepTiming, ...] = ()
+
+    def to_dict(self) -> dict:
+        out: dict[str, Any] = {}
+        for key in ("queue_wait_ms", "tool_total_ms",
+                    "approval_wait_ms", "compaction_ms"):
+            value = getattr(self, key)
+            if value is not None:
+                out[key] = int(value)
+        if self.steps:
+            out["steps"] = [step.to_dict() for step in self.steps]
+        return out
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> "TurnTiming | None":
+        """读取 timing；缺失/旧会话/非法形状 = None（不推断成功或 0）。"""
+        if not isinstance(raw, Mapping):
+            return None
+        steps_raw = raw.get("steps")
+        steps: list[TurnStepTiming] = []
+        if isinstance(steps_raw, (list, tuple)):
+            for item in steps_raw:
+                step = TurnStepTiming.from_dict(item)
+                if step is not None:
+                    steps.append(step)
+        timing = cls(
+            queue_wait_ms=_non_negative_int(raw.get("queue_wait_ms")),
+            tool_total_ms=_non_negative_int(raw.get("tool_total_ms")),
+            approval_wait_ms=_non_negative_int(raw.get("approval_wait_ms")),
+            compaction_ms=_non_negative_int(raw.get("compaction_ms")),
+            steps=tuple(steps),
+        )
+        return timing if timing.to_dict() else None
+
+
+def turn_timing_from_meta(payload: Any) -> TurnTiming | None:
+    """从 `sys_turn_meta` payload 读取 timing（T6 公共只读投影单源）。
+
+    旧会话/未记录 timing = None（unknown，不推断、不迁移、不补 0）。
+    """
+    if not isinstance(payload, Mapping):
+        return None
+    return TurnTiming.from_dict(payload.get("timing"))
+
+
+def _aggregate_turn_timing(*, loop_timing: Any, context: Any,
+                           start_seq: int,
+                           queue_wait_ms: Any) -> TurnTiming | None:
+    """聚合本回合 timing 事实（T3——只读已有事实，不新增事件）。
+
+    来源：
+    - steps/generation_ms：T1 `AgentLoop.last_timing`（in-memory 实测）；
+    - tool：本回合既有 `sys_tool_timing`（唯一 canonical；call_id →
+      所属 step 的 tool_call）；tool_total 是 turn 级聚合，不替代工具事件；
+    - compaction：本回合 `sys_internal` actual end 的 duration_ms
+      （T5 映射的 T2 实测；按 operation_id 去重）；
+    - queue_wait：产品经 run_turn 参数传入（T4 计算；缺失 = unknown）。
+    缺失一律 unknown（None），不补 0；不读模型消息、不写事件。
+    """
+    events = (tuple(getattr(context, "events", ()) or ())
+              if context is not None else ())
+    turn_events = [ev for ev in events
+                   if int(getattr(ev, "seq", 0) or 0) > int(start_seq)]
+    tool_durations = {item.call_id: item.duration_ms
+                      for item in project_tool_timings(turn_events)}
+
+    assistant_calls: dict[int, list[str]] = {}
+    assistant_seq: dict[int, int] = {}
+    compaction_boundary = 0
+    compaction_total: int | None = None
+    seen_operations: set[str] = set()
+    for ev in turn_events:
+        kind = getattr(ev, "kind", "")
+        payload = getattr(ev, "payload", None)
+        if not isinstance(payload, Mapping):
+            continue
+        seq = int(getattr(ev, "seq", 0) or 0)
+        if kind == "turn":
+            turn = payload.get("turn")
+            if not isinstance(turn, Mapping) or turn.get("role") != "assistant":
+                continue
+            step_usages = payload.get("step_usages")
+            if (not isinstance(step_usages, (list, tuple))
+                    or not step_usages):
+                continue
+            index = len(step_usages) - 1
+            calls = assistant_calls.setdefault(index, [])
+            # 取消 partial 可能复用上一 step 下标（step_usages 未新增）——
+            # 合并其 tool_call 身份，保留首次出现的事件 seq（evict 边界判定）。
+            assistant_seq.setdefault(index, seq)
+            for part in turn.get("parts") or ():
+                if (not isinstance(part, Mapping)
+                        or part.get("type") != "tool_call"):
+                    continue
+                call_id = str(part.get("tool_call_id") or "")
+                if call_id and call_id not in calls:
+                    calls.append(call_id)
+        elif kind == "sys_compaction":
+            compaction_boundary = max(compaction_boundary, seq)
+        elif kind == "sys_internal":
+            if (str(payload.get("kind") or "") != "compaction"
+                    or str(payload.get("phase") or "") != "end"):
+                continue
+            operation_id = str(payload.get("operation_id") or "")
+            duration = _non_negative_int(payload.get("duration_ms"))
+            if (not operation_id or duration is None
+                    or operation_id in seen_operations):
+                continue
+            seen_operations.add(operation_id)
+            compaction_total = (compaction_total or 0) + duration
+
+    # 回合内 compaction 会 evict 热窗口：边界前的 sys_tool_timing 可能已不在
+    # 热事件中（durable 仍在）——对应 step 的 tool_ms 保持 unknown，不低报。
+    try:
+        evicts = getattr(context, "event_journal", None) is not None
+    except Exception:  # noqa: BLE001 —— 无 journal 探测 = 无 evict 假设
+        evicts = False
+
+    steps: list[TurnStepTiming] = []
+    attributed: set[str] = set()
+    tool_known = True
+    for step in list(getattr(loop_timing, "steps", ()) or ()):
+        index = _non_negative_int(getattr(step, "step_index", None))
+        if index is None:
+            continue
+        generation = _non_negative_int(getattr(step, "generation_ms", None))
+        calls = assistant_calls.get(index)
+        tool_ms: int | None = None
+        if calls is not None:
+            attributed.update(cid for cid in calls if cid in tool_durations)
+            if not calls:
+                tool_ms = 0
+            elif (evicts and compaction_boundary
+                  and assistant_seq.get(index, 0) <= compaction_boundary):
+                tool_ms = None
+            else:
+                tool_ms = sum(tool_durations.get(cid, 0) for cid in calls)
+        if calls is None or tool_ms is None:
+            tool_known = False
+        if generation is None and tool_ms is None:
+            continue
+        steps.append(TurnStepTiming(step_index=index,
+                                    generation_ms=generation,
+                                    tool_ms=tool_ms))
+
+    tool_total: int | None = None
+    if steps and tool_known and not (set(tool_durations) - attributed):
+        tool_total = sum(int(step.tool_ms or 0) for step in steps)
+
+    approval = None
+    if not bool(getattr(loop_timing, "approval_wait_incomplete", False)):
+        approval = _non_negative_int(
+            getattr(loop_timing, "approval_wait_ms", None))
+
+    timing = TurnTiming(
+        queue_wait_ms=_non_negative_int(queue_wait_ms),
+        tool_total_ms=tool_total,
+        approval_wait_ms=approval,
+        compaction_ms=compaction_total,
+        steps=tuple(steps),
+    )
+    return timing if timing.to_dict() else None
+
+
 # consume 回调签名（展示层实现——渲染/审批交互/执行窗口）：
 #   (loop, user_input, media_parts, subagent_mgr, cost_tracker,
 #   （唯一喂入点）；None = 不记（默认——平台零约定，产品装配方注入）
@@ -298,7 +523,8 @@ def _run_turn_impl(*, loop: Any, user_input: str,
              snapshot: Callable[[dict, int], None] | None = None,
              revert_finalize: Callable[[list[dict], dict], list[dict]] | None = None,
              user_ts: str | None = None,
-             user_extra: dict | None = None
+             user_extra: dict | None = None,
+             queue_wait_ms: int | None = None
              ) -> TurnResult:
     """完整回合编排（prepare → 流式消费 → finalize）——展示层唯一入口。
 
@@ -332,6 +558,8 @@ def _run_turn_impl(*, loop: Any, user_input: str,
         user_ts: user 消息 ts（0.26.1——**发送/入队时刻**：队列路径由
             payload 透传；None = 以本函数收到时刻为缺省——不得等到
             finalize 才生成）
+        queue_wait_ms: 入队等待毫秒（T4 产品用单调时钟计算后传入；None =
+            unknown——本函数不自行读取 InputQueue、不从 wall 推算）
 
     Returns:
         TurnResult（final_content/reasoning_text/tool_msgs/cancelled/dropped）
@@ -447,6 +675,8 @@ def _run_turn_impl(*, loop: Any, user_input: str,
     # B4/C6：assistant UI 元数据（stopped/duration）走 sys_turn_meta。
     # TG1（PLAN-000423）：generation_ms = assistant usage.elapsed（生成耗时，
     # 仅模型生成阶段）；duration_ms 保持 wall 语义（回合总耗时）——不混用。
+    # T3（PLAN-000454）：timing 只新增阶段（queue/tool/approval/compaction/
+    # steps[]）；顶层 duration_ms/generation_ms 继续 canonical，不写副本。
     if context is not None:
         if _assistant_eid:
             try:
@@ -458,6 +688,13 @@ def _run_turn_impl(*, loop: Any, user_input: str,
                 }
                 if _assistant_generation_ms is not None:
                     _meta["generation_ms"] = _assistant_generation_ms
+                _turn_timing = _aggregate_turn_timing(
+                    loop_timing=getattr(loop, "last_timing", None),
+                    context=context,
+                    start_seq=_turn_start_seq,
+                    queue_wait_ms=queue_wait_ms)
+                if _turn_timing is not None:
+                    _meta["timing"] = _turn_timing.to_dict()
                 context.append_control("sys_turn_meta", _meta, critical=True)
             except Exception as exc:                         # noqa: BLE001
                 warnings.warn(f"[turn-meta] assistant 元数据落盘失败: {exc}",

@@ -1063,24 +1063,146 @@ class SnapshotRepo:
 
     # ---- 回滚 ----
 
+    #: 批量 git 路径参数的保守预算（Windows 命令行上限 32,767 字符）
+    PATH_BATCH_BUDGET = 20000
+    #: 单批路径条数上限（路径极短时也不无限放大 argv）
+    PATH_BATCH_MAX_ITEMS = 512
+
+    @classmethod
+    def _path_batches(cls, paths: list[str]) -> list[list[str]]:
+        """按条数与命令行长度预算切分路径批次（空输入 → 空批次）。"""
+        batches: list[list[str]] = []
+        batch: list[str] = []
+        used = 0
+        for rel in paths:
+            cost = len(rel) + 1
+            if batch and (len(batch) >= cls.PATH_BATCH_MAX_ITEMS
+                          or used + cost > cls.PATH_BATCH_BUDGET):
+                batches.append(batch)
+                batch, used = [], 0
+            batch.append(rel)
+            used += cost
+        if batch:
+            batches.append(batch)
+        return batches
+
+    def _snapshot_tree(self, snapshot_hash: str
+                       ) -> tuple[bool, set[str], set[str]]:
+        """一次 `ls-tree -r -z --name-only` 批量读取目标快照树。
+
+        返回 `(ok, files, dirs)`：命令失败 ok=False——调用方按旧逐文件
+        ls-tree 失败语义全部标 failed（绝不当作“不存在”进入删除分支）；
+        成功时 files = 快照全部文件、dirs = 其隐含目录前缀（含目录路径）。
+        """
+        code, out, _ = self._git(
+            "ls-tree", "-r", "-z", "--name-only", snapshot_hash)
+        if code != 0:
+            return False, set(), set()
+        files: set[str] = set()
+        dirs: set[str] = set()
+        for name in (out or "").split("\0"):
+            if not name:
+                continue
+            files.add(name)
+            clean = name
+            while True:
+                idx = clean.rfind("/")
+                if idx <= 0:
+                    break
+                clean = clean[:idx]
+                if clean in dirs:
+                    break
+                dirs.add(clean)
+        return True, files, dirs
+
+    @staticmethod
+    def _tree_contains(rel: str, files: set[str], dirs: set[str]) -> bool:
+        """该路径在目标树中是否存在（文件/目录/`.` 与 ls-tree 同义）。"""
+        clean = rel.rstrip("/")
+        if clean in ("", "."):
+            return bool(files)
+        return clean in files or clean in dirs
+
+    def _checkout_many(self, snapshot_hash: str,
+                       rels: list[str]) -> set[str]:
+        """批量 checkout 目标快照路径（按路径数/命令行长度安全分批）。
+
+        批次失败 ⇒ 对该批逐路径重试以保持旧逐文件语义：每条路径的
+        restored/failed 精确归属、失败可见（不把整批当作全失败/全成功）。
+        返回 checkout 成功的路径集合。
+        """
+        ok: set[str] = set()
+        unique = list(dict.fromkeys(rels))
+        for batch in self._path_batches(unique):
+            code, _, _ = self._git("checkout", snapshot_hash, "--", *batch)
+            if code == 0:
+                ok.update(batch)
+                continue
+            for rel in batch:
+                code, _, _ = self._git("checkout", snapshot_hash, "--", rel)
+                if code == 0:
+                    ok.add(rel)
+        return ok
+
     def _never_snapshotted(self, rel: str) -> bool:
-        """该相对路径是否**从未出现在任何快照**中。
+        """该相对路径是否**从未出现在任何快照**中（单路径入口→批量单源）。"""
+        return rel in self._never_snapshotted_many([rel])
+
+    def _never_snapshotted_many(self, rels: list[str]) -> set[str]:
+        """批量判定“从未出现在任何快照”的路径集合（防误删护栏）。
 
         用途：把"目标快照里没有这个文件"拆成两种**语义完全不同**的情况——
         ① 曾在快照中、目标快照里没有 ⇒ 真的"当时不存在" ⇒ 删除是对的；
         ② **从未**进过任何快照 ⇒ 被快照策略排除（大小上限 / 忽略规则 / 目录
            排除）⇒ 删除即数据丢失。
 
-        判据：`git rev-list --all -- <path>` 无输出 = 没有任何提交包含它。
-        **判不了就不删**（命令失败 ⇒ 返回 True）——宁可不回退，也不误删。
+        判据：一次/批 `git log --all --pretty=format: --name-only -z
+        --no-renames -- <paths>` 输出中出现该路径（或目录前缀）= 曾在任意
+        提交。命令失败 ⇒ 对该批逐路径回退旧 `rev-list --all -- rel`；
+        仍失败或无输出按“从未入过快照”（返回集合含该路径）保守处理——
+        判不了就不删。
 
-        代价：一次 git 进程，且**只在"目标快照中没有该路径"这条分支上**跑
-        （通常 0~几条），不在回合热路径。
+        返回：`rels` 中判定为从未入过快照的路径集合。
         """
-        code, out, _ = self._git("rev-list", "--all", "--", rel)
-        if code != 0:
-            return True               # 判不了 ⇒ 按"未入过快照"处理（不删）
-        return not (out or "").strip()
+        never: set[str] = set()
+        unique = list(dict.fromkeys(rels))
+        for batch in self._path_batches(unique):
+            code, out, _ = self._git(
+                "log", "--all", "--pretty=format:", "--name-only", "-z",
+                "--no-renames", "--", *batch)
+            if code != 0:
+                # 批量命令失败：逐路径回退旧判据（判不了同样保守跳过）
+                for rel in batch:
+                    rc, sout, _ = self._git(
+                        "rev-list", "--all", "--", rel)
+                    if rc != 0 or not (sout or "").strip():
+                        never.add(rel)
+                continue
+            seen: set[str] = set()
+            seen_dirs: set[str] = set()
+            for name in (out or "").split("\0"):
+                if not name:
+                    continue
+                seen.add(name)
+                clean = name
+                while True:
+                    idx = clean.rfind("/")
+                    if idx <= 0:
+                        break
+                    clean = clean[:idx]
+                    if clean in seen_dirs:
+                        break
+                    seen_dirs.add(clean)
+            any_seen = bool(seen)
+            for rel in batch:
+                clean = rel.rstrip("/")
+                if clean in ("", "."):
+                    touched = any_seen
+                else:
+                    touched = clean in seen or clean in seen_dirs
+                if not touched:
+                    never.add(rel)
+        return never
 
     def revert(self, snapshot_hash: str, files: list[str]) -> RevertResult:
         """回滚指定文件到快照状态（对齐 Kilo revert 语义）。
@@ -1088,15 +1210,26 @@ class SnapshotRepo:
         只恢复传入的文件清单（通常来自 extract_changed_files——agent 改过的文件），
         用户自己的修改不被触碰。
 
+        批量实现（结果/顺序/错误语义与逐文件 git 版本一致）：
+        - 路径安全校验逐条执行（工作区外/跨盘 → failed，不进入 git）；
+        - `ls-tree -r -z --name-only` 一次取目标树/存在性（失败 ⇒ 该路径
+          failed，不误入删除分支）；
+        - 存在路径按路径数/命令行长度分批 `checkout`（批次失败逐路径回退，
+          失败归属精确可见）；
+        - 目标不存在的路径批量判定 `_never_snapshotted_many`：从未入过快照
+          ⇒ skipped（保留现状）；曾在快照 ⇒ 删除（或本不存在 ⇒ restored）。
+
         参数：
             snapshot_hash: 目标快照 commit hash（通常为会话基线）
             files: 要恢复的文件路径列表（相对工作目录或绝对路径均可）
 
         返回：
-            RevertResult（恢复/删除/失败统计）
+            RevertResult（恢复/删除/失败/跳过统计）
         """
         result = RevertResult()
-        for file in files:
+        outcomes: list[tuple[str, str]] = []
+        safe: list[tuple[int, str, str]] = []
+        for index, file in enumerate(files):
             # 安全边界（H2）：只允许工作树内路径——
             # ① 跨盘 relpath 抛 ValueError 会中断回滚
             # ② 快照仓库未跟踪的工作区外文件会被 os.remove 误删（数据丢失风险）
@@ -1113,50 +1246,69 @@ class SnapshotRepo:
                 except ValueError:
                     rel = os.path.abspath(abs_file)
             except ValueError:
-                result.failed.append(str(file))
+                outcomes.append(("failed", str(file)))
                 continue
             if rel.startswith("..") or os.path.isabs(rel):
-                # 工作区外：拒绝恢复（不中断——跳过该文件继续）
-                result.failed.append(str(file))
+                # 工作区外：拒绝恢复（不中断——标记失败继续）
+                outcomes.append(("failed", str(file)))
                 continue
             rel = rel.replace("\\", "/")
             target = os.path.join(self.work_dir, rel)
+            outcomes.append(("pending", rel))
+            safe.append((index, rel, target))
 
-            # 快照中是否存在该文件？
-            # 2026-08-13（第四轮审计 P1-4）：ls-tree 失败（坏 hash → exit 128）
-            # 与"快照中不存在"此前混同——落入删除分支误删用户文件（数据丢失）。
-            # 对齐同文件 _commit 的 M12 修复：命令失败显式化——仅 exit 0 且
-            # 无输出 = 快照中不存在（删除）；命令失败 = 跳过（不删）。
-            code, out, err = self._git("ls-tree", snapshot_hash, "--", rel)
-            if code != 0:
-                result.failed.append(rel)
-                continue
-            exists_in_snapshot = bool(out.strip())
-
-            if exists_in_snapshot:
-                code, _, err = self._git("checkout", snapshot_hash, "--", rel)
-                if code == 0:
-                    result.restored.append(rel)
-                else:
-                    result.failed.append(rel)
-            elif self._never_snapshotted(rel):
-                # 「快照中不存在」有两种语义完全不同的情况（2026-10-15 护栏）：
-                #   ① 曾在快照中、目标快照里没有 ⇒ 真的"当时不存在" ⇒ 删除是对的；
-                #   ② **从未进过任何快照** ⇒ 被快照策略排除（大小上限 / 忽略规则 /
-                #      目录排除）⇒ **删除即数据丢失**。
-                # 只对 ① 删除；② 保留现状并**可见报告**（`RevertResult.skipped`
-                # ——不静默）。这正是"没有快照包含导致数据丢失"的防线。
-                result.skipped.append(rel)
+        if safe:
+            tree_ok, tree_files, tree_dirs = self._snapshot_tree(snapshot_hash)
+            if not tree_ok:
+                # ls-tree 失败（如坏 hash）与“目标不存在”语义不同：
+                # 旧实现逐文件标 failed——这里同样全部 failed、不删不恢复。
+                for idx, rel, _target in safe:
+                    outcomes[idx] = ("failed", rel)
             else:
-                # 快照中不存在 → 删除工作区文件（恢复"当时不存在"状态）
-                try:
-                    if os.path.exists(target):
-                        os.remove(target)
-                        result.deleted.append(rel)
+                exists_entries: list[tuple[int, str]] = []
+                missing_entries: list[tuple[int, str, str]] = []
+                for idx, rel, target in safe:
+                    if self._tree_contains(rel, tree_files, tree_dirs):
+                        exists_entries.append((idx, rel))
                     else:
-                        result.restored.append(rel)  # 本就不存在，视为已恢复
-                except OSError:
-                    result.failed.append(rel)
+                        missing_entries.append((idx, rel, target))
+                if exists_entries:
+                    ok = self._checkout_many(
+                        snapshot_hash, [rel for _, rel in exists_entries])
+                    for idx, rel in exists_entries:
+                        outcomes[idx] = (
+                            ("restored" if rel in ok else "failed"), rel)
+                if missing_entries:
+                    never = self._never_snapshotted_many(
+                        [rel for _, rel, _ in missing_entries])
+                    for idx, rel, target in missing_entries:
+                        if rel in never:
+                            # 「快照中不存在」有两种语义完全不同的情况：
+                            # ① 曾在快照中、目标快照里没有 ⇒ 真的"当时不存在"
+                            #    ⇒ 删除是对的；
+                            # ② 从未进过任何快照 ⇒ 被策略排除 ⇒ 删除即数据
+                            #    丢失；保留现状并可见报告（RevertResult.skipped）
+                            outcomes[idx] = ("skipped", rel)
+                            continue
+                        # 快照中不存在 → 删除工作区文件（恢复"当时不存在"状态）
+                        try:
+                            if os.path.exists(target):
+                                os.remove(target)
+                                outcomes[idx] = ("deleted", rel)
+                            else:
+                                outcomes[idx] = ("restored", rel)
+                        except OSError:
+                            outcomes[idx] = ("failed", rel)
+
+        for outcome, name in outcomes:
+            if outcome == "restored":
+                result.restored.append(name)
+            elif outcome == "deleted":
+                result.deleted.append(name)
+            elif outcome == "skipped":
+                result.skipped.append(name)
+            else:
+                result.failed.append(name)
         return result
 
     def diff_files(self, from_hash: str, to_hash: str | None = None) -> list[str]:
@@ -1395,7 +1547,7 @@ def build_snapshot_repo(work_dir: str, toml_config: dict | None = None,
 def extract_changed_files(messages: list[dict]) -> list[str]:
     """从会话消息提取 agent 变更的文件（对齐 Kilo files() 从 patch part 提取）。
 
-    只统计 file_write / file_edit 工具的 path 参数——精确到 agent 改过的文件，
+    只统计 write / edit 工具的 path 参数——精确到 agent 改过的文件，
     用户自己的文件修改不会被回滚覆盖。
 
     参数：
@@ -1409,7 +1561,7 @@ def extract_changed_files(messages: list[dict]) -> list[str]:
         for call in message.get("tool_calls") or []:
             fn = call.get("function", {})
             name = fn.get("name", "")
-            if name not in ("file_write", "file_edit"):
+            if name not in ("write", "edit"):
                 continue
             try:
                 arguments = parse_tool_arguments(fn.get("arguments") or "{}")

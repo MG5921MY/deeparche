@@ -766,15 +766,19 @@ def test_title_generation_event_r10():
     drain()
     ctx = ContextManager("SYS")
     ctx.ensure_epoch("SYS", [])
-    _generate_title_bg(_MC(), _Mgr(), "s1", "u", "a", ctx)
+    token = ctx.acquire_background_token("model_calls.title")
+    _generate_title_bg(_MC(), _Mgr(), "s1", "u", "a", ctx,
+                       background_token=token)
     records = DisplayProjector.project(ctx.events)
     title = [r for r in records if r.kind == "sys_internal"
              and r.payload.get("kind") == "title"]
     assert title and title[0].payload.get("title") == "主题标题", records
+    assert title[0].payload.get("background_sidecall") is True, records
+    assert title[0].payload.get("background_owner") == "model_calls.title", records
     assert title[0].visible and title[0].role == "control"
     assert ctx.build_messages(mark_sent=False)[0]["role"] == "system"
     drain()
-    print("✅ R10：title 生成点落事件 + 模型不可见")
+    print("✅ R10：title 生成点落事件（background 标记）+ 模型不可见")
 
 
 # ----------------------------------------------------------------------

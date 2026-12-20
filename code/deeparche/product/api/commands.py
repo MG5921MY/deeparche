@@ -119,6 +119,8 @@ def _grammars() -> dict[str, object]:
                     flags=(F("--ids"),
                            F("--limit", takes_value=True,
                              value_free_text=True),
+                           F("--cursor", takes_value=True,
+                             value_free_text=True),
                            F("--tree"), F("--flat"))),
                 "resume": G(
                     positionals=(A("session_views", name="view",
@@ -219,8 +221,11 @@ def _grammars() -> dict[str, object]:
                                        A("none", name="value", free_text=True,
                                          required=True))),
                 "unset": G(positionals=(A("config_keys", required=True),)),
-                "backups": G(flags=(F("--ids",
-                                      exclusive_with_positionals=True),)),
+                "backups": G(flags=(
+                    F("--ids", exclusive_with_positionals=True),
+                    F("--limit", takes_value=True, value_free_text=True),
+                    F("--cursor", takes_value=True, value_free_text=True),
+                )),
                 "restore": G(positionals=(A("config_backups", required=True),)),
             },
             flags=(F("--file", takes_value=True,
@@ -248,9 +253,18 @@ def _grammars() -> dict[str, object]:
                               value_free_text=True),)),
         "/workspace": G(
             subs={
-                "tree": G(positionals=(A("none", name="n", free_text=True),)),
+                "tree": G(
+                    positionals=(A("none", name="n", free_text=True),),
+                    flags=(F("--limit", takes_value=True,
+                             value_free_text=True),
+                           F("--cursor", takes_value=True,
+                             value_free_text=True))),
                 "list": G(flags=(F("--ids",
-                                   exclusive_with_positionals=True),)),
+                                   exclusive_with_positionals=True),
+                                 F("--limit", takes_value=True,
+                                   value_free_text=True),
+                                 F("--cursor", takes_value=True,
+                                   value_free_text=True))),
                 "add": G(positionals=(A("paths", name="path", free_text=True,
                                          required=False),)),
                 "remove": G(positionals=(A("workspaces", required=True),)),
@@ -428,7 +442,8 @@ def register_commands(registry: ToolRegistry) -> None:
     # id 只在视图后；`show` 位 0 = 会话 id。
     registry.add_command(CommandDef(
         "/sessions",
-        "会话：list [main|subagent|all] [--limit N] [--tree|--flat] [--ids] | "
+        "会话：list [main|subagent|all] [--limit N] [--cursor C] "
+        "[--tree|--flat] [--ids] | "
         "resume <main|subagent|all> [<完整id>] [--detach|--promote] | "
         "show <完整id> [--limit N] | rename <完整id> <名称> | "
         "copy [<完整id>] --to <工作区> [--move] | delete <完整id> | "
@@ -486,7 +501,8 @@ def register_commands(registry: ToolRegistry) -> None:
         grammar=grammars["/auth"]))
     registry.add_command(CommandDef(
         "/config",
-        "显示当前配置（list/show/set/unset/backups [--ids]/restore；"
+        "显示当前配置（list/show/set/unset/backups [--ids] [--limit N] "
+        "[--cursor C]/restore；"
         "flag：--file deeparche|permissions；"
         "list packages = 包目录/来源/状态；restore 备份不存在 = 用户错误）",
         cmd_config,
@@ -529,7 +545,7 @@ def register_commands(registry: ToolRegistry) -> None:
     # 与服务面共享同一注册表（product/orch/workspaces.py）
     # 位次声明：第 1 位 = 已登记工作区（动态源 `workspaces`——数据由补全器用 work_dir
     # 经 `workspaces.entries_for()` 读取；`add` 的路径自由输入时也能从此选已有条目）。
-    registry.add_command(CommandDef("/workspace", "工作区登记（tree/list [--ids]/add [路径]/remove/use/rename；add 缺省 = 当前工作目录）", cmd_workspace, grammar=grammars["/workspace"]))
+    registry.add_command(CommandDef("/workspace", "工作区登记（tree/list [--ids] [--limit N] [--cursor C]/add [路径]/remove/use/rename；add 缺省 = 当前工作目录）", cmd_workspace, grammar=grammars["/workspace"]))
     # 2026-10-01（命令面补全·第 2 步）：目录域——`/pwd` 显示**生效**目录 + 命中工作区；
     # `/cd` 严格切换（未登记目录拒绝；生效走运行时 reload_workspace 单源——重装配 + 新会话）
     registry.add_command(CommandDef("/pwd", "显示生效工作目录 + 命中的工作区", cmd_pwd, grammar=grammars["/pwd"]))

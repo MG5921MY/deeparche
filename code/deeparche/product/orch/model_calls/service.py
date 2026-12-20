@@ -41,6 +41,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from deeparche.core.context import (
+    BackgroundOperationToken,
+    SessionMutationBusy,
+    SessionWriteFenced,
+)
 from deeparche.orch.providers import (
     api_key_env_name,
     api_key_hint,
@@ -272,14 +277,20 @@ class SystemModelCallService:
     # 调用
     # ------------------------------------------------------------------
 
-    def invoke(self, name: str, **fields: Any) -> Any:
+    def invoke(self, name: str, *,
+               background_token: BackgroundOperationToken | None = None,
+               **fields: Any) -> Any:
         """通道 C 调用（json 模式返回解析后的 JSON；text 模式返回文本）。
 
         失败 → Spec.fallback 保守返回。
+        `background_token`（PLAN-000455 T2）：仅生命周期可能超出回合的
+        后台派生 sidecall（auto-title）传入；主回合/同步 sidecall 不传。
         """
-        return self.invoke_detailed(name, **fields).value
+        return self.invoke_detailed(name, background_token=background_token,
+                                    **fields).value
 
     def invoke_detailed(self, name: str, *, session: dict | None = None,
+                        background_token: BackgroundOperationToken | None = None,
                         **fields: Any) -> InvokeResult:
         """同 `invoke`——附带诊断（ok/fallback/provider/usage/error）。
 
@@ -287,6 +298,10 @@ class SystemModelCallService:
         的 Spec 使用。提供时请求 = `session["messages"]`（逐字节不变）
         + 本 Spec 的 prompt（追加为最后一条 user）+ `session["tools"]`
         ⇒ 折叠内容落在**已缓存前缀**里（修 B1 的隔离请求零命中）。
+
+        `background_token`（PLAN-000455 T2）：sidecall 的 sys_request /
+        sys_model_result 携带同一 token；fence 使其失效时 title 按 D2
+        丢弃（不发送/不写结果事件/不重试），其它 Spec fail-visible。
         """
         spec = self.spec(name)
         cfg = self.call_config(name)
@@ -356,7 +371,8 @@ class SystemModelCallService:
                             "provider": str(target.get("id") or ""),
                             "spec": spec.name,
                             "max_tokens": getattr(spec, "max_tokens", None),
-                        })
+                        },
+                        background_token=background_token)
                 except SessionLeaseLost as exc:
                     # title 是 best-effort 派生：旧会话 lease 已释放时连请求事实
                     # 都无法落盘 ⇒ 静默跳过（保留旧 title/名，不跨会话写）。
@@ -365,6 +381,16 @@ class SystemModelCallService:
                             name=spec.name, value=fallback, ok=False,
                             fallback_used=True,
                             error=f"旧写者跳过: {exc}")
+                    return _fail(f"请求意图落盘失败，已中止发送: {exc}")
+                except (SessionWriteFenced, SessionMutationBusy) as exc:
+                    # PLAN-000455 T2 D2：后台 token 已失效（fence 推进了
+                    # generation / Context 已替换）⇒ title 丢弃：不发送、
+                    # 不记成本、不重试；主回合不受影响。
+                    if spec.name == "title":
+                        return InvokeResult(
+                            name=spec.name, value=fallback, ok=False,
+                            fallback_used=True,
+                            error=f"会话已变更，丢弃后台 sidecall: {exc}")
                     return _fail(f"请求意图落盘失败，已中止发送: {exc}")
                 except Exception as exc:  # noqa: BLE001
                     return _fail(f"请求意图落盘失败，已中止发送: {exc}")
@@ -401,7 +427,8 @@ class SystemModelCallService:
                         request_id=str(req.get("call_id") or ""),
                         name=spec.name, model=str(target.get("model") or ""),
                         provider=str(target.get("id") or ""), usage=usage,
-                        cost_line=_cost_line)
+                        cost_line=_cost_line,
+                        background_token=background_token)
                 except SessionLeaseLost as exc:
                     # F3（PLAN-000422 T3）：title / 辅助模型结果是 best-effort
                     # 派生——旧会话收口/切换后 lease 已释放 ⇒ 不写旧 journal、
@@ -414,6 +441,21 @@ class SystemModelCallService:
                             fallback_used=True, provider=target["id"],
                             model=target["model"], usage=usage,
                             error=f"旧写者跳过: {exc}")
+                except (SessionWriteFenced, SessionMutationBusy) as exc:
+                    # PLAN-000455 T2 D2：sidecall 期间会话结构操作已推进
+                    # generation ⇒ title 结果事实不写旧 timeline，按 Spec
+                    # fallback 丢弃（不重试、不 queue）；其它 Spec 仅跳过
+                    # 结果事件并可见告警（不写第二路径）。
+                    if spec.name == "title":
+                        return InvokeResult(
+                            name=spec.name, value=fallback, ok=False,
+                            fallback_used=True, provider=target["id"],
+                            model=target["model"], usage=usage,
+                            error=f"会话已变更，丢弃后台 sidecall: {exc}")
+                    warnings.warn(
+                        f"[model_calls.{spec.name}] 结果事件被会话栅栏拒绝"
+                        f"（已跳过结果事实）: {exc}",
+                        RuntimeWarning, stacklevel=3)
                 except Exception as exc:  # noqa: BLE001
                     warnings.warn(
                         f"[model_calls.{spec.name}] 结果事件落盘失败: {exc}",

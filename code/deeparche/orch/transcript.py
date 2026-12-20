@@ -58,6 +58,21 @@ TRANSCRIPT_ROLES = frozenset({ROLE_USER, ROLE_ASSISTANT, ROLE_TOOL, ROLE_CONTROL
 CONTROL_KINDS = frozenset({"sys_command", "sys_internal", "sys_approval",
                            KIND_CLEANUP, KIND_CLEANUP_RESTORE})
 
+#: 页基线/展示状态控制事件（`extend_page_base` 与增量缓存共用单源）。
+PAGE_BASE_KINDS = frozenset({
+    KIND_RESET, KIND_REVERT, KIND_BRANCH, KIND_RECLAIM, KIND_TURN_META,
+    "text_revision",
+})
+
+#: 自动压缩 actual attempt 的只读投影状态（CONTRACT §4 / DEC-000142 D1/D4）。
+#: 这是**重放投影**：孤立 start 收敛为 interrupted，缺字段/非法状态收敛为
+#: unknown；不重写 durable 事件、不推断成功。
+COMPACTION_OP_INTERRUPTED = "interrupted"
+COMPACTION_OP_UNKNOWN = "unknown"
+COMPACTION_OP_END_STATUSES = frozenset({
+    "succeeded", "failed", "cancelled", "interrupted",
+})
+
 
 def _plain_copy(value: Any) -> Any:
     """冻结 payload → 可写深拷贝（MappingProxyType 不能被 deepcopy）。"""
@@ -179,6 +194,190 @@ def _event_dict(ev: Any) -> dict:
 def _event_seq(ev: Mapping, fallback: int) -> int:
     seq = ev.get("seq")
     return int(seq) if isinstance(seq, int) else int(fallback)
+
+
+# ----------------------------------------------------------------------
+# 自动压缩 actual attempt：只读生命周期投影（T6；sys_internal 单源）
+# ----------------------------------------------------------------------
+
+
+def _non_negative_int(value: Any) -> int | None:
+    """合法非负 int（排除 bool）；其余 = unknown（None）。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value >= 0 else None
+
+
+def _bool_or_none(value: Any) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
+@dataclass(frozen=True)
+class CompactionOperation:
+    """一条自动压缩 actual attempt 的只读重放投影（T6）。
+
+    数据只来自 durable `sys_internal`（kind=compaction，T5 映射）：
+    - start/end 按 `operation_id` 配对；重复 phase 只保留首个事件，
+      其余 event_id 记入 `duplicate_event_ids`（展示层去重，不重写 durable）；
+    - start 无 end => `interrupted`（不伪造成功）；end 状态合法则原样
+      透传；缺字段/非法状态 => `unknown`（不推断、不补 0）；
+    - `context_changed`/`duration_ms` 只来自真实 end 字段，缺失 = None；
+    - `text` 是 durable 文案透传（end 优先），不是事实来源；
+      产品展示可按状态替换为恢复文案（T6 display/transcript 单源）。
+    """
+
+    operation_id: str
+    status: str
+    source: str = ""
+    index: int | None = None
+    start_event_id: str = ""
+    end_event_id: str = ""
+    started_at: str = ""
+    finished_at: str = ""
+    duration_ms: int | None = None
+    context_changed: bool | None = None
+    stage: str = ""
+    error_code: str = ""
+    summary_event_id: str = ""
+    start_text: str = ""
+    end_text: str = ""
+    duplicate_event_ids: tuple[str, ...] = ()
+    event_ids: tuple[str, ...] = ()
+
+    @property
+    def text(self) -> str:
+        """durable 文案（end 优先）；不是生命周期事实本身。"""
+        return self.end_text or self.start_text
+
+    @property
+    def orphan(self) -> bool:
+        """是否有 start 而缺 end（重放这只是未完成，不代表成功）。"""
+        return bool(self.start_event_id) and not self.end_event_id
+
+    def to_dict(self) -> dict:
+        return {
+            "operation_id": self.operation_id,
+            "status": self.status,
+            "source": self.source,
+            "index": self.index,
+            "start_event_id": self.start_event_id,
+            "end_event_id": self.end_event_id,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "duration_ms": self.duration_ms,
+            "context_changed": self.context_changed,
+            "stage": self.stage,
+            "error_code": self.error_code,
+            "summary_event_id": self.summary_event_id,
+            "text": self.text,
+            "start_text": self.start_text,
+            "end_text": self.end_text,
+            "duplicate_event_ids": list(self.duplicate_event_ids),
+            "event_ids": list(self.event_ids),
+        }
+
+
+def project_compaction_operations(events: Iterable[Any]) -> list[CompactionOperation]:
+    """把 `sys_internal` compaction 生命周期投影成只读操作列表（T6）。
+
+    - 只读：不写事件、不迁移、不改 payload；
+    - 按 operation_id 配对 start/end；同一 phase 的重复事件只保留首个，
+      其余记入 `duplicate_event_ids`（展示层去重）；
+    - start 无 end => interrupted；end 缺状态/非法 => unknown；
+      缺少 operation_id/phase 的事件 => 独立 unknown 操作（不推断成功）；
+    - 结果按首个事件 seq 升序（同 seq 保持输入顺序）。
+    """
+    entries: list[tuple[int, int, dict]] = []
+    for position, raw in enumerate(events):
+        ev = _event_dict(raw)
+        if str(ev.get("kind") or "") != "sys_internal":
+            continue
+        payload = ev.get("payload") or {}
+        if not isinstance(payload, Mapping):
+            continue
+        if str(payload.get("kind") or "") != "compaction":
+            continue
+        seq = ev.get("seq")
+        order = int(seq) if isinstance(seq, int) else int(position)
+        entries.append((order, position, {
+            "event_id": str(ev.get("event_id") or ""),
+            "operation_id": str(payload.get("operation_id") or ""),
+            "phase": str(payload.get("phase") or ""),
+            "source": str(payload.get("source") or ""),
+            "status": str(payload.get("status") or ""),
+            "index": _non_negative_int(payload.get("index")),
+            "started_at": str(payload.get("started_at") or ""),
+            "finished_at": str(payload.get("finished_at") or ""),
+            "duration_ms": _non_negative_int(payload.get("duration_ms")),
+            "context_changed": _bool_or_none(payload.get("context_changed")),
+            "stage": str(payload.get("stage") or ""),
+            "error_code": str(payload.get("error_code") or ""),
+            "summary_event_id": str(payload.get("summary_event_id") or ""),
+            "text": str(payload.get("text") or ""),
+        }))
+    entries.sort(key=lambda row: (row[0], row[1]))
+
+    groups: dict[str, dict] = {}
+    order_keys: list[str] = []
+    for _order, _position, info in entries:
+        operation_id = info["operation_id"]
+        key = operation_id or f"::event::{info['event_id']}"
+        group = groups.get(key)
+        if group is None:
+            group = {"operation_id": operation_id, "start": None,
+                     "end": None, "duplicates": [], "event_ids": [],
+                     "first": info}
+            groups[key] = group
+            order_keys.append(key)
+        group["event_ids"].append(info["event_id"])
+        phase = info["phase"]
+        if phase == "start" and group["start"] is None:
+            group["start"] = info
+        elif phase == "end" and group["end"] is None:
+            group["end"] = info
+        elif phase in ("start", "end"):
+            group["duplicates"].append(info["event_id"])
+        # phase 缺失/非法：不进 start/end，但事件仍归入本组（unknown 投影）。
+
+    operations: list[CompactionOperation] = []
+    for key in order_keys:
+        group = groups[key]
+        start = group["start"]
+        end = group["end"]
+        if end is not None:
+            status = str(end["status"] or "")
+            if status not in COMPACTION_OP_END_STATUSES:
+                status = COMPACTION_OP_UNKNOWN
+        elif start is not None:
+            # 有 operation_id 的孤立 start = 生命周期中断；缺身份字段
+            # （legacy）无法配对/判定 => unknown，不推断。
+            status = (COMPACTION_OP_INTERRUPTED if group["operation_id"]
+                      else COMPACTION_OP_UNKNOWN)
+        else:
+            status = COMPACTION_OP_UNKNOWN
+        head = start or end or group["first"] or {}
+        tail = end or {}
+        operations.append(CompactionOperation(
+            operation_id=group["operation_id"],
+            status=status,
+            source=str(head.get("source") or tail.get("source") or ""),
+            index=head.get("index"),
+            start_event_id=str((start or {}).get("event_id") or ""),
+            end_event_id=str((end or {}).get("event_id") or ""),
+            started_at=str((start or {}).get("started_at")
+                           or tail.get("started_at") or ""),
+            finished_at=str(tail.get("finished_at") or ""),
+            duration_ms=tail.get("duration_ms"),
+            context_changed=tail.get("context_changed"),
+            stage=str(tail.get("stage") or ""),
+            error_code=str(tail.get("error_code") or ""),
+            summary_event_id=str(tail.get("summary_event_id") or ""),
+            start_text=str((start or {}).get("text") or ""),
+            end_text=str(tail.get("text") or ""),
+            duplicate_event_ids=tuple(group["duplicates"]),
+            event_ids=tuple(group["event_ids"]),
+        ))
+    return operations
 
 
 def _hidden(rec: TranscriptRecord) -> TranscriptRecord:
@@ -311,6 +510,9 @@ class DisplayPage:
     #: 本页事件范围内的统一工具执行耗时（sys_tool_timing 派生；
     #: 与 records 同页读取，不另读事件源）。
     tool_timings: list[dict] = field(default_factory=list)
+    #: 会话级自动压缩生命周期只读投影（sys_internal 派生；T6）。
+    #: 与 records 由同一个 journal 读取；不是第二状态源，跨页配对完整。
+    compaction_operations: list[CompactionOperation] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -322,6 +524,8 @@ class DisplayPage:
             "after_cursor": self.after_cursor,
             "view_epoch": int(self.view_epoch),
             "tool_timings": [dict(t) for t in self.tool_timings],
+            "compaction_operations": [
+                op.to_dict() for op in self.compaction_operations],
         }
 
 
@@ -380,8 +584,7 @@ class DisplayProjector:
             if eid:
                 state.order_by_id[eid] = order
             kind = str(ev.get("kind") or "")
-            if kind in (KIND_RESET, KIND_REVERT, KIND_BRANCH, KIND_RECLAIM,
-                        KIND_TURN_META, "text_revision"):
+            if kind in PAGE_BASE_KINDS:
                 stamp = True
             DisplayProjector._apply_one(state, ev, order)
         state.count = max(state.count, start + len(evs))
@@ -427,21 +630,26 @@ class DisplayProjector:
         events: Iterable[Any],
         *,
         resolve_seq: Callable[[str], int | None] | None = None,
+        resolve_seqs: Callable[
+            [tuple[str, ...]], Mapping[str, int]] | None = None,
         seq_by_id: Mapping[str, int] | None = None,
+        through_seq: int | None = None,
     ) -> DisplayPageBase:
         """把一段事件并入页基线（纯元数据；不保留记录内容）。
 
         `seq_by_id`：调用方单次扫描/增量维护的 event_id → 全局 seq 映射；
         提供时优先使用（不发 `get_event`）。`resolve_seq`：映射未命中时的
-        解析回调（journal `get_event`）。两者都没有且 `events` 不是 list/
-        tuple 时无法解析跨段目标。目标缺失 ⇒ `ValueError`（fail-visible，
-        不静默丢）。
+        解析回调（journal `get_event`）。`resolve_seqs`：批量解析回调（一次
+        返回全部未命中目标；索引路径用它避免逐目标查询）。`through_seq`：
+        本段只含控制事件时显式声明基线已覆盖到的日志末尾 seq。两者都没有
+        且 `events` 不是 list/tuple 时无法解析跨段目标。目标缺失 ⇒
+        `ValueError`（fail-visible，不静默丢）。
         """
         order_by_id = dict(base.order_by_id)
         overlays = {k: list(v) for k, v in base.overlays.items()}
         view_epoch = int(base.view_epoch)
         last_reset_seq = base.last_reset_seq
-        last_seq = int(base.last_seq)
+        covered_seq = int(base.last_seq)
         state_ops: list[tuple[str, int, str | None]] = []
         unresolved: list[str] = []
 
@@ -452,7 +660,7 @@ class DisplayProjector:
         offset = 0
         for raw in events:
             ev = _event_dict(raw)
-            seq = _event_seq(ev, last_seq + offset + 1)
+            seq = _event_seq(ev, covered_seq + offset + 1)
             offset += 1
             kind = str(ev.get("kind") or "")
             payload = ev.get("payload") or {}
@@ -485,7 +693,7 @@ class DisplayProjector:
                         ("text_revision",
                          {"text": str(payload.get("text") or "")}))
                     _remember_target(tid)
-            last_seq = max(last_seq, seq)
+            covered_seq = max(covered_seq, seq)
 
         def _second_pass(tid: str) -> int | None:
             if not isinstance(events, (list, tuple)):
@@ -498,10 +706,28 @@ class DisplayProjector:
                 return int(seq) if isinstance(seq, int) else None
             return None
 
+        batch_resolved: dict[str, int] = {}
+        if unresolved and resolve_seqs is not None:
+            missing = tuple(
+                tid for tid in unresolved
+                if tid not in order_by_id
+                and (seq_by_id is None or tid not in seq_by_id))
+            if missing:
+                fetched = resolve_seqs(missing)
+                if fetched is None:
+                    fetched = {}
+                if not isinstance(fetched, Mapping):
+                    raise TypeError("resolve_seqs 必须返回 Mapping[str, int]")
+                for tid, seq in fetched.items():
+                    if isinstance(seq, int) and not isinstance(seq, bool):
+                        batch_resolved[str(tid)] = int(seq)
+
         def _resolve(tid: str) -> int:
             if tid in order_by_id:
                 return int(order_by_id[tid])
             seq = seq_by_id.get(tid) if seq_by_id is not None else None
+            if seq is None:
+                seq = batch_resolved.get(tid)
             if seq is None and resolve_seq is not None:
                 seq = resolve_seq(tid)
             if seq is None:
@@ -525,6 +751,13 @@ class DisplayProjector:
             else:
                 cut_seq, cut_at_seq = _resolve(tid), seq
 
+        if through_seq is not None:
+            if (isinstance(through_seq, bool)
+                    or not isinstance(through_seq, int)
+                    or through_seq < 0):
+                raise ValueError(f"非法 through_seq={through_seq!r}")
+            covered_seq = max(covered_seq, through_seq)
+
         return DisplayPageBase(
             view_epoch=view_epoch,
             cut_seq=cut_seq,
@@ -532,7 +765,7 @@ class DisplayProjector:
             last_reset_seq=last_reset_seq,
             order_by_id=order_by_id,
             overlays=overlays,
-            last_seq=last_seq,
+            last_seq=covered_seq,
         )
 
     @staticmethod
@@ -860,7 +1093,11 @@ class TranscriptCache:
 
 __all__ = [
     "ROLE_USER", "ROLE_ASSISTANT", "ROLE_TOOL", "ROLE_CONTROL",
-    "TRANSCRIPT_ROLES", "CONTROL_KINDS", "TranscriptRecord", "TranscriptCache",
+    "TRANSCRIPT_ROLES", "CONTROL_KINDS", "PAGE_BASE_KINDS",
+    "COMPACTION_OP_INTERRUPTED", "COMPACTION_OP_UNKNOWN",
+    "COMPACTION_OP_END_STATUSES", "CompactionOperation",
+    "project_compaction_operations",
+    "TranscriptRecord", "TranscriptCache",
     "DisplayProjector", "DisplayState", "DisplayPage", "DisplayPageBase",
     "is_page_boundary",
     "turn_from_payload", "notice_payload", "record_for_turn",

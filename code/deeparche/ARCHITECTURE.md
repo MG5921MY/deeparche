@@ -39,7 +39,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 
 ### 分层模块树
 
-*由 gen_feature_tree.py 生成（253 个模块）——模块 docstring 首行 = 功能一句话；每层折叠块，点击展开*
+*由 gen_feature_tree.py 生成（262 个模块）——模块 docstring 首行 = 功能一句话；每层折叠块，点击展开*
 
 <details open><summary>🧠 <b>core/</b> —— 内核（引擎——零外部依赖）（37 模块）</summary>
 
@@ -57,7 +57,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | environment.py | Shell 环境探测与执行参数（单源）——供环境快照与工具执行共用。 |
 | errors.py | 结构化工具错误码（2026-08-14——dsh 借鉴项 ①：错误码集中单源）。 |
 | event_window.py | 有界事件窗口的纯契约（Phase 0）。 |
-| file_lock.py | 跨进程 OS 文件锁原语（**单源**——session 租约与输入历史共用）。 |
+| file_lock.py | 跨进程 OS 文件锁原语（**单源**——session 租约、输入历史与工作区能力快照共用）。 |
 | filters.py | Agent 输出的流式过滤器模块 |
 | hooks.py | 钩子系统，用于可观测性和控制 |
 | inject_texts.py | 用户通道**注入文案**单源（D2 2026-10-16——提示词可达性收编）。 |
@@ -103,7 +103,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 
 </details>
 
-<details open><summary>🎛️ <b>orch/</b> —— 平台·通用编排（装配/会话/子代理/服务契约——依赖 core+llm，零约定）（33 模块）</summary>
+<details open><summary>🎛️ <b>orch/</b> —— 平台·通用编排（装配/会话/子代理/服务契约——依赖 core+llm，零约定）（34 模块）</summary>
 
 | 模块 | 功能 |
 |------|------|
@@ -123,6 +123,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | session_assembler.py | SessionAssembler 通用协议（orch 层；零产品依赖）。 |
 | session_journal.py | 会话级 EventJournal 生命周期（orch 单一 helper）。 |
 | session_lock.py | 跨进程会话写租约（RES-089——同一 session 单 writable owner）。 |
+| sqlite_session.py | SQLite 会话存储后端（PLAN-000446 Phase 1——per-session content）。 |
 | stream.py | 流式消费业务逻辑（2026-08-26——自 api/stream.py 迁入——编排层单源）。 |
 | subagent.py | 子代理（Subagent）编排模块——多 Agent 调度的编排层归属。 |
 | subagent_approval.py | 子代理审批：树级 ApprovalBroker + manager 侧单视图适配。 |
@@ -150,7 +151,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | command_surface.py | 命令面平台 parser（tree-sitter Bash/PowerShell；best-effort，不是完整 shell）。 |
 | file_io.py | 文件读写**保真层**（2026-10-03——file_tools 根本修复的底座）。 |
 | file_tools.py | DeepArche 内置文件工具模块 |
-| ignore_rules.py | ignore 规则单源（gitignore 语义——`file_grep` / `file_glob` 共用）。 |
+| ignore_rules.py | ignore 规则单源（gitignore 语义——`grep` / `glob` 共用）。 |
 | limits.py | 内置工具默认值单源（2026-09-13——工具默认与信息可见性批次·子任务 A/B）。 |
 | mcp.py | MCP（Model Context Protocol）客户端——官方 SDK v2（mcp 2.0.0） |
 | minimal_subagent.py | 极简子代理执行器（通道一——只依赖内核，前台同步执行）。 |
@@ -172,13 +173,15 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 
 </details>
 
-<details open><summary>📦 <b>product/</b> —— 产品层（产品编排/服务契约/展示——第一个产品：harness/CLI）（111 模块）</summary>
+<details open><summary>📦 <b>product/</b> —— 产品层（产品编排/服务契约/展示——第一个产品：harness/CLI）（119 模块）</summary>
 
 | 模块 | 功能 |
 |------|------|
 | agent.py | DeepArche Agent 门面（生产级同构调用层——教学/嵌入入口）。 |
+| config_path.py | 安装期/产品公共配置目录契约（复用 orch.config 单源，不进入 harness）。 |
 | api/commands.py | 命令注册表（2026-08-05——api 层：业务命令装配；2026-08-26 薄壳化）。 |
 | api/config.py | 前端配置组合适配（API 稳定面薄包装——2026-11-17 OUT-000308）。 |
+| api/cost_dto.py | 公共成本 DTO 转换（内部 CostTracker/SessionCostReport/StepCost → 冻结 DTO）。 |
 | api/display.py | API 展示面值对象与错误（不依赖具体 Display/Channel）。 |
 | api/input_history.py | 输入历史产品 API（workspace-scoped；2026-12-06）。 |
 | api/owner.py | RuntimeOwner：展示层的唯一 ProductRuntime 创建/关闭入口。 |
@@ -209,11 +212,15 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | cli/tasks.py | CLI 任务模式（B3 2026-09-12——自 cli/main.py 拆出；T5 迁移到 Harness）。 |
 | harness/bootstrap.py | Harness 启动前只读投影（BootstrapInfo——不建 runtime/journal）。 |
 | harness/cmd_service.py | CommandService：既有命令能力的薄公共面（不复制 grammar/parser）。 |
-| harness/contracts.py | Harness 公共契约：DTO、稳定错误码与显式范围外能力。 |
-| harness/service.py | HarnessService：唯一渠道公共 PyAPI（组合产品领域服务，不复制业务）。 |
+| harness/contracts.py | Harness 契约：read_only/live=False/能力矩阵/跨进程只读句柄。 |
+| harness/service.py | HarnessService：session.read/SessionReadHandle 只读/read_only_live_unavailable。 |
+| harness/state_access.py | Harness 只读 State Access（R2：read/list/watch）。 |
+| harness/state_watch.py | Harness 只读 State Watch（进程级共享 Hub：`.state/` 变化订阅）。 |
 | host/harness_host.py | HarnessHost：进程级 Session 生命周期协调器（T3 / PLAN-000406 §15.5）。 |
 | manifest/discover.py | 清单包发现（批 C2 2026-09-22）。 |
 | manifest/loader.py | 统一清单包加载器（Manifest Pack——批 C1 2026-09-22）。 |
+| migrations/registry.py | 迁移清单与元数据（静态声明；不执行任何迁移）。 |
+| migrations/session_storage.py | 0.50.10 File 会话 → per-session SQLite 迁移（产品层核心与 CLI）。 |
 | orch/agent_config.py | 智能体配置字段注册表与合并状态机（0.50.0 PLAN-000351 Phase 2）。 |
 | orch/agents.py | 智能体预设（Agent Preset）编排模块——用户快速设计/编排/分享智能体。 |
 | orch/app.py | 产品应用装配层（B3 2026-09-12——自 cli/main.py 下沉）。 |
@@ -235,6 +242,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | orch/command_audit.py | 命令审计落盘（**单源**——CLI 与服务面共用，2026-10-17）。 |
 | orch/command_completion.py | slash 命令补全 resolver（CLI/API **同一入口**）。 |
 | orch/command_visibility.py | 命令展示可见性策略（产品展示投影——2026-12-01 OUT-000566）。 |
+| orch/compaction_notice.py | 自动压缩 actual attempt → sys_internal start/end（PLAN-000454 T5）。 |
 | orch/completion_view.py | 只读补全数据视图（**不读盘/不改状态**）。 |
 | orch/config.py | 产品配置管理——两级来源（2026-10-03 配置来源统一；S3 2026-09-12 自 orch/config.py 迁入产品层）。 |
 | orch/config_compose.py | 配置字段组合语义（产品层单点——2026-11-17 OUT-000308）。 |
@@ -242,6 +250,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | orch/config_write.py | 配置写回（2026-09-30 新建）——**唯一的 TOML 写入口**（路径单一）。 |
 | orch/console.py | 终端控制台卫生（产品级共享——终端入口单源：CLI 主入口 / 桌面/服务型入口）。 |
 | orch/continuation.py | 会话内「回合间续跑」的**统一入口**（2026-10-11 用户裁定）。 |
+| orch/cost_presenter.py | 公共成本 presenter（逐轮/逐 step 文本单源；只格式化，不做计费计算）。 |
 | orch/cost_view.py | 产品成本只读派生视图（M1.1b 2026-10-23；StepCostView 2026-12-13）。 |
 | orch/env.py | 产品环境变量加载（A′5 2026-09-12——自 cli/main.py 抽出，CLI 与 Agent 门面共用）。 |
 | orch/goal.py | goal —— **会话级目标状态机**（P3，产品层）。 |
@@ -351,7 +360,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | `/checkpoints` | 列出全部检查点 |
 | `/cleanup` | 上下文清理：status [--ids] \| preview &lt;media\|tool_results\|all&gt; &lt;before_current\|older_than:N（示例 older_than:12）&gt; \| apply ... \| restore &lt;op-id&gt;（只改模型请求投影，不改 EventLog 原文；能力含 reasoning，可用类别以 [context.cleanup].manual_categories 为准，all = 当前手动类别） |
 | `/compact` | 立即压缩上下文 |
-| `/config` | 显示当前配置（list/show/set/unset/backups [--ids]/restore；flag：--file deeparche\|permissions；list packages = 包目录/来源/状态；restore 备份不存在 = 用户错误） |
+| `/config` | 显示当前配置（list/show/set/unset/backups [--ids] [--limit N] [--cursor C]/restore；flag：--file deeparche\|permissions；list packages = 包目录/来源/状态；restore 备份不存在 = 用户错误） |
 | `/cost` | 显示成本统计 |
 | `/cost-display` | 成本显示开关：/cost-display [on\|off\|status]（无参 = 切换） |
 | `/decide` | 审批作答：/decide &lt;id&gt; allow\|deny\|remember [--as &lt;agent-id&gt;] |
@@ -367,10 +376,10 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | `/reload` | 触发一次工具面热重载（/reload [tools\|mcp]；全局 always-on，不随 product:hot_reload 策略消失） |
 | `/sandbox` | 沙箱：status（状态）\| mode &lt;auto\|docker\|subprocess\|passthrough\|capability_guard&gt;（切换并写回 [sandbox].mode） |
 | `/save` | 保存会话 |
-| `/sessions` | 会话：list [main\|subagent\|all] [--limit N] [--tree\|--flat] [--ids] \| resume &lt;main\|subagent\|all&gt; [&lt;完整id&gt;] [--detach\|--promote] \| show &lt;完整id&gt; [--limit N] \| rename &lt;完整id&gt; &lt;名称&gt; \| copy [&lt;完整id&gt;] --to &lt;工作区&gt; [--move] \| delete &lt;完整id&gt; \| fork [event &lt;user_event_id&gt;] \| revert status \| undo [n\|all] \| revert &lt;context\|both\|files&gt; event &lt;user_event_id&gt; \| revert &lt;context\|both\|files&gt; turn &lt;n&gt; \| revert &lt;context\|both\|files&gt; checkpoint &lt;label&gt;（event=user turn start；checkpoint=保存点；n 常用 1/2/3/4/5；all=全部；scope 必填且在最前） |
+| `/sessions` | 会话：list [main\|subagent\|all] [--limit N] [--cursor C] [--tree\|--flat] [--ids] \| resume &lt;main\|subagent\|all&gt; [&lt;完整id&gt;] [--detach\|--promote] \| show &lt;完整id&gt; [--limit N] \| rename &lt;完整id&gt; &lt;名称&gt; \| copy [&lt;完整id&gt;] --to &lt;工作区&gt; [--move] \| delete &lt;完整id&gt; \| fork [event &lt;user_event_id&gt;] \| revert status \| undo [n\|all] \| revert &lt;context\|both\|files&gt; event &lt;user_event_id&gt; \| revert &lt;context\|both\|files&gt; turn &lt;n&gt; \| revert &lt;context\|both\|files&gt; checkpoint &lt;label&gt;（event=user turn start；checkpoint=保存点；n 常用 1/2/3/4/5；all=全部；scope 必填且在最前） |
 | `/thinking` | 切换思考深度（无参循环/带参指定） |
 | `/verbose` | 明细显示开关：/verbose [on\|off\|status]（无参 = 切换） |
-| `/workspace` | 工作区登记（tree/list [--ids]/add [路径]/remove/use/rename；add 缺省 = 当前工作目录） |
+| `/workspace` | 工作区登记（tree/list [--ids] [--limit N] [--cursor C]/add [路径]/remove/use/rename；add 缺省 = 当前工作目录） |
 
 #### 模型可见工具（builtin 注册面——30 个）
 
@@ -380,34 +389,34 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 |------|------|
 | `code_index` | 语义检索工作区代码：index 建立/更新向量索引，query 按语义相似度返回相关代码位置（path:行区间 + score），status 查看索引状态，reset 删除本工具索引。需在 deeparche.toml 配置 [tools.code_index]（embedding 接口与模型）。 |
 | `config_info` | DeepArche 配置说明书。只读参考：不读取用户当前配置，不写文件。何时使用：用户问某功能“怎么配置”、某节/键是什么意思、需要唯一示例源中的可粘贴 TOML 片段、查看包目录（topic=packages）或 /tools 包状态（topic=tools），或需要扩展契约（topic=extend）。何时不要使用：查询当前生效值用 /config show\|list；修改配置用 /conf… |
+| `edit` | 编辑文件。用 new_string 替换 old_string（精确匹配，且必须唯一）；匹配按 LF 语义（CRLF 文件同样可用），写回**保持原文件的编码与换行风格**。未命中时返回最相近的行与相似度（**仅提示**，不会自动改动文件）；多匹配时回出现行号；成功后附带变更行摘要（无需再读一遍确认）。 |
 | `feishu_send` | 经飞书应用机器人或自定义机器人发送出站通知：文本/Markdown/post/卡片、命名 target、reply/thread/mentions。 |
 | `feishu_send_media` | 经飞书发送本地图片/文件/音频/视频（视频原生 media 消息；可选 cover_path 作为视频封面）；路径只能是 work_dir 内本地文件，不接受 URL。若提供 text，会先单独发送一条文本，再发送媒体；每个媒体条目各发一条消息（消息数 = (text?1:0) + 媒体条目数）。 |
 | `feishu_targets` | 列出飞书 enabled 命名目标（name/kind/label/tags/default）。 |
-| `file_edit` | 编辑文件。用 new_string 替换 old_string（精确匹配，且必须唯一）；匹配按 LF 语义（CRLF 文件同样可用），写回**保持原文件的编码与换行风格**。未命中时返回最相近的行与相似度（**仅提示**，不会自动改动文件）；多匹配时回出现行号；成功后附带变更行摘要（无需再读一遍确认）。 |
-| `file_glob` | 文件名模式匹配（内置 glob）。支持 **/*.py、src/**/*.ts、*.{ts,tsx} 等模式（{a,b} 花括号展开；不支持逗号分隔多模式——逗号是合法文件名字符）；返回匹配文件路径（**稳定排序**），默认上限 2000 条（max_results；0=不限）。默认遵守工作区 ignore 文件并跳过 .git/node_modules 等目录；需要连同被忽略的文件一起找时传… |
-| `file_grep` | 内容搜索（内置正则，任何环境可用）。递归搜索目录内文件，支持 include/exclude 过滤（如 *.py、*.{ts,tsx}）。命中行格式 文件:行号:内容，上下文行格式 文件-行号-内容，块间以 -- 分隔；结果按路径与行号**稳定排序**。multiline=true 跨行匹配（如整块标签/结构）；literal=true 按字面量搜索（免手工转义）。需要看命中附近代码时直接用 b… |
-| `file_read` | 读取文件或目录。文件：支持 offset/limit 分页（默认 500 行；limit&lt;=0 = 全部行），每行带**行号前缀**（line_numbers 默认 true；行号仅供定位，**不要**写进 file_edit 的 old_string）；页脚给出总行数、续读 offset 与编码/换行/大小事实。文本按**原文件编码**解码（UTF-8 家族；其它编码需在 [tools.fil… |
-| `file_write` | 写入文件（覆盖已有内容）。覆盖时**保持原文件的编码与换行风格**（原文件编码无法识别 ⇒ 拒绝覆盖，不损坏原文）；新建文件为 UTF-8 + LF。 |
+| `glob` | 文件名模式匹配（内置 glob）。支持 **/*.py、src/**/*.ts、*.{ts,tsx} 等模式（{a,b} 花括号展开；不支持逗号分隔多模式——逗号是合法文件名字符）；返回匹配文件路径（**稳定排序**），默认上限 2000 条（max_results；0=不限）。默认遵守工作区 ignore 文件并跳过 .git/node_modules 等目录；需要连同被忽略的文件一起找时传… |
 | `goal_done` | **结项**本会话目标（此后不再有「待唤醒」语义；可再建新目标）。**目标被用户锁定时**：不结项，而是**降级为暂停**（把决定权交回用户）。 |
 | `goal_pause` | **暂停**本会话目标（此后不记回合；继续需唤醒）。 |
 | `goal_resume` | **唤醒**本会话目标（仅对暂停态有效）。因轮次/成本越界自动暂停的目标**需用户加预算**（`/goal resume --rounds +N/--cost +M`）——本工具不接受预算，避免模型自行放宽上限。 |
 | `goal_set` | 建立**本会话的目标**（状态机；同一时刻仅 1 个活跃目标）。预算可选：**只能传收紧值**（≤ 配置 `[tools.goal]` 上限；超过即拒绝；配置为 0 时该键**无上限**，可传任意值）——放宽预算请由用户 `/goal set --rounds/--cost`。状态属**本会话**（随会话保存：`/sessions resume` 恢复、`/sessions fork` 复制；`… |
 | `goal_status` | 查看**本会话目标**当前状态（状态/预算/已用轮次与成本/连续无进展/最近唤醒记录；越界时给出续跑指引）。 |
 | `goal_update` | **修改**本会话目标正文（实现过程微调）。**锁定态 ⇒ 拒绝**（用户 `/goal lock` 之后，模型不得修改/变更/关闭目标；**暂停与继续推进不受限**）。只能改正文——**预算属用户**（本工具不接受预算参数）。 |
+| `grep` | 内容搜索（内置正则，任何环境可用）。递归搜索目录内文件，支持 include/exclude 过滤（如 *.py、*.{ts,tsx}）。命中行格式 文件:行号:内容，上下文行格式 文件-行号-内容，块间以 -- 分隔；结果按路径与行号**稳定排序**。multiline=true 跨行匹配（如整块标签/结构）；literal=true 按字面量搜索（免手工转义）。需要看命中附近代码时直接用 b… |
 | `hot_reload` | 触发一次**工具面热重载**（源：tools = 用户工具 / 当前智能体工具 / 渠道工具根；mcp = 全局 + 当前智能体 MCP）——重新读取磁盘并应用，**无需重启进程**。无源时明确返回 no sources。源集合由 `[tools] hot_reload_sources_mode`（extend\|replace）与 `hot_reload_sources`（tools\|mcp）决… |
 | `process_output` | 读取常驻进程日志尾部（默认 200 行，最多 2000 行；只返回尾部以避免输出撑爆上下文）。 |
 | `process_start` | 启动常驻进程（开发服务器、监听端口、watch、长任务）。返回 id/pid/log 路径；用 process_status / process_output / process_stop 管理。**不要**用 shell_execute 的 Start-Process / nohup / &amp; 启动常驻进程——前台命令结束会清理后代。 |
 | `process_status` | 查询常驻进程状态；省略 id 列出当前工作区全部进程。active&gt;0 表示直接进程已退出但仍有后代存活，可用 process_stop 清理。 |
 | `process_stop` | 停止常驻进程及其后代（Job Object / 进程组；有界回收）。已退出的进程也可调用，用于清理残留后代。 |
+| `read` | 读取文件或目录。文件：支持 offset/limit 分页（默认 500 行；limit&lt;=0 = 全部行），每行带**行号前缀**（line_numbers 默认 true；行号仅供定位，**不要**写进 edit 的 old_string）；页脚给出总行数、续读 offset 与编码/换行/大小事实。文本按**原文件编码**解码（UTF-8 家族；其它编码需在 [tools.file] te… |
 | `recall` | 检索长期记忆目录中的历史记录——关键词匹配返回命中片段（默认上限 50 条；max_hits=0 不限；含总数页脚）；用于跨会话回顾决策/约定/教训 |
 | `repo_map` | Scan the project and return a multi-language code symbol map (Python/JavaScript/TypeScript/Go/Rust/Java/C/C++/C#/Ruby/PHP; classes, functions, methods, types ranked by importance) to understand proje… |
-| `shell_execute` | 执行 shell 命令（平台 shell），返回 stdout + stderr。文件读写/搜索优先用专用工具（file_read/file_write/file_edit、repo_map），内容搜索用 rg（三端互通）勿用 grep；目录树用 Get-ChildItem -Recurse 勿用 tree；不确定命令用法或推荐命令时先调用 shell_manual 阅读手册。 |
+| `shell_execute` | 执行 shell 命令（平台 shell），返回 stdout + stderr。文件读写/搜索优先用专用工具（read/write/edit、repo_map），内容搜索用 rg（三端互通）勿用 grep；目录树用 Get-ChildItem -Recurse 勿用 tree；不确定命令用法或推荐命令时先调用 shell_manual 阅读手册。 |
 | `shell_manual` | Shell 操作手册（按需阅读）：三端互通命令优先（rg/fd/jq），PowerShell/cmd/Unix 语法要点与命令对照表。不确定命令用法或想确认推荐命令时调用。 |
 | `todo` | 任务清单跟踪：add 添加 / update 更新状态 / edit 改描述 / delete 删除 / list 列出（可过滤）——状态 pending/in_progress/completed/cancelled；用于多步骤任务分解与进度跟踪 |
 | `tools_audit` | **harness 工具审计**：列出当前 工具面/命令面 与各工具声明的能力（只读/写本地/网络/执行、作用域、风险等级），供用户核对「引入了什么、能做什么、风险多高」。只读；top/offset 分页。 |
 | `webfetch` | 只读抓取 URL（http/https；仅 GET/HEAD）。支持 headers/API-key header；format=text\|markdown\|raw；返回状态码/最终 URL/content-type/charset/title。超预算自动落盘（返回预览+路径）。 |
 | `webfetch_mutate` | 对 URL 执行有副作用的 HTTP 方法（POST/PUT/PATCH/DELETE）。高风险、需审批；支持 headers/body/API-key header；不跟随重定向、不自动重试；不托管 cookie/session/OAuth。 |
 | `workspace_scaffold` | 创建新的 DeepArche 项目/Agent 工作区骨架。仅在用户明确要求新建工作区，或已批准创建计划后调用。模式：library（可运行的最小项目）、vendor（复制运行时代码，深度定制）、docs_only（只生成说明）。不要用于：配置问答、修改已有项目、添加单个工具/Skill、只是讨论架构或方案。副作用：写入 path/name 目录（path 缺省=装配期 work_dir；相对… |
+| `write` | 写入文件（覆盖已有内容）。覆盖时**保持原文件的编码与换行风格**（原文件编码无法识别 ⇒ 拒绝覆盖，不损坏原文）；新建文件为 UTF-8 + LF。 |
 
 #### CLI 参数（--xxx——16 个）
 
@@ -539,6 +548,8 @@ DeepArche is organized into a layered modular architecture with strict dependenc
             xiaomi/mimo-v2.6-flash = mimo-flash
         models = [...]（4 项）
         default_model = deepseek/deepseek-v4.1-flash
+        [providers.commandcode-gota.headers]
+            CommandCode-Session-Id = {affinity_key}
     [providers.opendesign-go]
         name = OpenDesign-Go
         base_url = https://amr-link.open-design.ai/v1
@@ -635,6 +646,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
     event_page_cache_pages = 3
     [display.commands]
 [cache]
+[state_watch]
 [tools]
     paths = [...]（0 项）
     [tools.policy]
@@ -672,7 +684,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | `DACH_LOCAL_DIR` | 本地级配置目录名覆盖（默认 .deeparche；须为系统环境变量） | product/orch/config.py |
 | `DACH_STRICT_INVARIANTS` | 不变量双态开关（=1 时 fail-fast 抛错；默认 warn） | core/invariants.py |
 
-#### 公开 API（deeparche/__init__.py 显式导出——88 个符号）
+#### 公开 API（deeparche/__init__.py 显式导出——93 个符号）
 
 | 符号 | 来源模块 |
 |--------|----------|
@@ -681,6 +693,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | `AgentHook` | core.hooks |
 | `AgentLoop` | core.loop |
 | `AssemblyConfig` | product.orch.assembly |
+| `BackgroundOperationToken` | core.context |
 | `BuildConfig` | orch.bootstrap |
 | `CapabilitySandboxRunner` | core.sandbox |
 | `CommandContext` | product.api.commands |
@@ -714,9 +727,13 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | `Session` | orch.session |
 | `SessionConfig` | product.orch.config |
 | `SessionLog` | orch.log |
+| `SessionMutationBusy` | core.context |
+| `SessionMutationError` | core.context |
 | `SessionOverrides` | product.orch.config |
 | `SessionRuntime` | orch.runtime |
 | `SessionStore` | orch.session |
+| `SessionWriteFence` | core.context |
+| `SessionWriteFenced` | core.context |
 | `SkillInfo` | builtin.skills |
 | `SkillManager` | builtin.skills |
 | `StreamEvent` | core.types |
@@ -765,7 +782,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | `truncate` | orch.service |
 | `truncate_result` | core.tools |
 
-#### 测试套件（209 个——run_all_tests.ps1 一键全量）
+#### 测试套件（228 个——run_all_tests.ps1 一键全量）
 
 - test_adapter_protocol.py
 - test_agent_config_merge.py
@@ -791,6 +808,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 - test_auto_title.py
 - test_background.py
 - test_background_cancel.py
+- test_branch_write_fence.py
 - test_call_lease.py
 - test_capabilities.py
 - test_capability_surface_manifest.py
@@ -810,7 +828,10 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 - test_command_visibility.py
 - test_commands_side_effects.py
 - test_compaction.py
+- test_compaction_attempt_observer.py
+- test_compaction_internal_notice.py
 - test_compaction_long_session.py
+- test_compaction_recovery_display.py
 - test_completer.py
 - test_config_authority.py
 - test_config_command_dispatch.py
@@ -824,11 +845,16 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 - test_context_cache_p0.py
 - test_context_cleanup.py
 - test_context_window_contract.py
+- test_context_write_fence.py
 - test_cost_ledger_resume.py
 - test_custom_tool_registration.py
 - test_cwd_command.py
 - test_discriminator.py
+- test_display_page_budget.py
 - test_display_page_contract.py
+- test_display_public_contract.py
+- test_display_turn_pair_budget_contract.py
+- test_display_unit_integrity.py
 - test_dist_manifest_guard.py
 - test_doc_drift_guard.py
 - test_event_journal_recovery.py
@@ -856,6 +882,8 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 - test_harness_host.py
 - test_harness_service.py
 - test_harness_session_handles.py
+- test_harness_state.py
+- test_harness_state_watch.py
 - test_history_page_api.py
 - test_hooks_loader.py
 - test_hot_reload.py
@@ -872,6 +900,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 - test_limits_single_source.py
 - test_llm_errors.py
 - test_llm_sampling.py
+- test_loop_timing.py
 - test_loop_unit.py
 - test_manifest.py
 - test_manifest_discover.py
@@ -929,13 +958,16 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 - test_session_config.py
 - test_session_events_store.py
 - test_session_lease.py
+- test_session_migration.py
 - test_session_service.py
 - test_session_sidecars.py
 - test_session_state.py
+- test_session_store_contract.py
 - test_sessions_copy.py
 - test_shell_dump.py
 - test_shell_manual.py
 - test_skills_resume.py
+- test_sqlite_session_store.py
 - test_startup_report.py
 - test_subagent.py
 - test_subagent_assembly.py
@@ -956,6 +988,8 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 - test_template.py
 - test_terminology_guard.py
 - test_thinking_effort.py
+- test_timing_notification_contract.py
+- test_title_write_fence.py
 - test_tool_cancel.py
 - test_tool_error_codes.py
 - test_tool_host.py
@@ -964,6 +998,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 - test_tools_registry.py
 - test_transcript_contract.py
 - test_trust_gate.py
+- test_turn_timing.py
 - test_usage_parsing.py
 - test_w02_agent_fields.py
 - test_w03_child_workspace.py
@@ -976,6 +1011,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 - test_workspace_scaffold.py
 - test_workspace_service.py
 - test_workspace_use_rename.py
+- test_write_fence_contract.py
 
 ### Mermaid（脚本渲染——手工勿改）
 
@@ -1070,6 +1106,7 @@ mindmap
       session_assembler.py
       session_journal.py
       session_lock.py
+      sqlite_session.py
       stream.py
       subagent.py
       subagent_approval.py
@@ -1112,8 +1149,10 @@ mindmap
       websearch_tool.py
     product 产品层（产品编排/服务契约/展示——第一个产品：harness/CLI）
       agent.py
+      config_path.py
       api/commands.py
       api/config.py
+      api/cost_dto.py
       api/display.py
       api/input_history.py
       api/owner.py
@@ -1146,9 +1185,13 @@ mindmap
       harness/cmd_service.py
       harness/contracts.py
       harness/service.py
+      harness/state_access.py
+      harness/state_watch.py
       host/harness_host.py
       manifest/discover.py
       manifest/loader.py
+      migrations/registry.py
+      migrations/session_storage.py
       orch/agent_config.py
       orch/agents.py
       orch/app.py
@@ -1170,6 +1213,7 @@ mindmap
       orch/command_audit.py
       orch/command_completion.py
       orch/command_visibility.py
+      orch/compaction_notice.py
       orch/completion_view.py
       orch/config.py
       orch/config_compose.py
@@ -1177,6 +1221,7 @@ mindmap
       orch/config_write.py
       orch/console.py
       orch/continuation.py
+      orch/cost_presenter.py
       orch/cost_view.py
       orch/env.py
       orch/goal.py
@@ -1265,6 +1310,117 @@ mindmap
 ```
 
 <!-- FEATURE-TREE:END -->
+
+## 只读会话视图（PLAN-000451）
+
+`deeparche.product.harness.HarnessService.session.read(SessionRef)` 返回
+`SessionReadHandle`（`mode="read_only"`、字段仅 `session_ref` / `mode` /
+`live` / `runtime_attached`；无 lease/owner/attachment，不是 writer
+`SessionHandle`）。`live` 是能力分层字段，不是权限升级开关：
+
+| 调用 | durable（`live=False`/`runtime_attached=False`） | live observer（`live=True`/`runtime_attached=True`） |
+|---|---|---|
+| `session.state/show`、`event.snapshot/history/since/detail` | 支持（只读 durable） | 支持（live runtime 单源） |
+| runtime-only 读：`startup/capabilities`、`turn.status`、`queue.get/list/list_items`、`approval.list/get`、`config.source/get/list/sections/keys/backups`、`cost.summary/full/report/turns/steps`、`input.storage`、`input_history.list`、`attachment.get`、`event.targets/stream`、`command.candidates`、`session.restore_info/branch_info` | `read_only_live_unavailable`（不伪造 queue/in_flight/approvals，`state.runtime is None`） | 支持（observer 权限） |
+| controller-only（`turn.user_activity/boundary`） | `read_only_live_unavailable` | `read_only` |
+| mutations（`turn.*` 写/取消、`queue.create/update/remove/clear`、`approval.decide`、`config.set/unset/restore`、`input.attach/drop/cleanup`、`input_history.record/clear`、`attachment.attach/detach/transfer_controller`、`command.execute`、`session.open/resume/save/rename/copy/move/delete/revert_*/fork`、`workspace.use(handle=...)` 等） | `read_only` | `read_only` |
+| `session.close(read_handle)` | `read_only` | 只 detach 自身 observer（不影响 writer/runtime） |
+| `session.get(read_handle)` | `read_only_unsupported` | `read_only_unsupported` |
+
+- **durable 边界**：不自动 open/runtime、不加载工具/模型、不 acquire writer
+  lease、不写盘（不刷新/重建 meta 缓存或事件日志/索引）；SQLite 经 WAL 只读
+  连接（`mode=ro`）读已提交事务，writer 活跃/未提交不阻塞不可见、提交后增量
+  轮询可见、writer 崩溃遗留未提交 WAL 帧不可见；不持/不抢 lease。File 后端
+  只读不写盘、依赖已有索引（缺失/损坏 `session_corrupt`，不自动重建），
+  不承诺跨进程实时快照一致。
+- **cursor/轮询/错误**：`event.since/stream` limit 严格 1..2000；
+  `event.history`/`session.show` cursor/limit 拒绝 bool/float/字符串/负数
+  （`invalid_argument`）；`event.detail` 缺失 `event_not_found`；每次读取
+  按需打开/关闭只读 journal，reader 无跨调用状态；保留返回 cursor 可在读取
+  中断（`session_corrupt` fail-visible）或重连（新 `HarnessService`/新 read
+  handle）后无重无漏续读。展示投影返回完整字段（大 media 以 `media_ref`
+  引用，`retrieval="event.detail"`；records 只含当前页完整 unit，页预算
+  8 MiB，cursor 只落 unit 边界），`event.since/detail` 保持完整 payload。
+  不新增 activity persistence/schema，不引入 Host
+  daemon/IPC/第二 runtime/第二真源。
+- **live observer**：复用 `Attachment.role="observer"`（无 writer lease/
+  controller、不新增 runtime/工具/模型装配）；底层 attachment 不再为 observer
+  时读取 fail-closed `permission_denied`；`session.close(read_handle)` 只释放
+  自身 observer。
+- **子代理示例**：parent/child 为普通 session，按 child id 读取；`state.info`
+  给出 `agent_kind="subagent"` / `parent_session_id` / `root_session_id` /
+  `depth`；读取 parent/child 均不 acquire/release 任一 writer lease，不影响
+  其 writer runtime/lease。
+
+```python
+from deeparche.product.harness import (
+    HarnessService, SessionReadHandle, SessionRef,
+)
+
+service = HarnessService(work_dir)
+child = service.session.read(SessionRef(work_dir, child_session_id, 0))
+assert isinstance(child, SessionReadHandle)
+state = service.session.state(child)
+assert state.info.agent_kind == "subagent"
+cursor = service.event.since(child, 0, limit=500).next_cursor
+```
+
+详见 `CONTRACT.md` §产品·harness 与 `docs/integration.md`。
+
+## 工具状态只读访问（Harness State Access——PLAN-000469）
+
+`HarnessService.state` 读取的是**工具自持的会话 `.state/`**
+（`<sessions>/<sid>/.state/<namespace>.json`；落点/信封/key 校验单源
+`product/tools/_state.py`），与 `HarnessService.session.state` 不是同一概念：
+
+| 面 | 数据源 | 语义 |
+|---|---|---|
+| `session.state(ref)`（`SessionState`） | EventLog/meta 投影 | 会话运行态/索引：info/latest_seq/compaction/view_epoch/计数/runtime 投影 |
+| `state.list/read/watch(ref)` | 工具持久化 `.state/` | 工具自定义 JSON：list 只给元数据、read 返回完整 data、watch 只读变更 |
+
+只读边界：`StateAccessService` 只有 `list/read/watch`，**没有 write/delete**；
+不打开 runtime/writer lease，不写盘，不写 EventLog/模型上下文，也不自动
+推送 WebUI。`.state` 的写入仍由工具自己经 `ToolStateStore` 完成；Harness
+不解释 todo/goal 业务字段，也不建立第二套状态实现。
+
+watch 不产生第二事件源：变更检测由**进程级共享 `StateWatchHub`** 提供——
+每进程一个轮询线程（不是每订阅一个），每 tick 每个有订阅的会话只 scan
+一次；订阅 key = canonical 会话 `.state/` 目录 + namespace filter
+（`work_dir` 不是 key）；同进程多个 `HarnessService` 共享同一 Hub，同
+`work_dir` 的多进程各自独立 Hub、只经文件系统感知变化。每订阅独立
+baseline；首项是 metadata-only `snapshot`，随后按 revision（文件字节
+sha256）去重发 `updated`/`deleted`；无订阅者停止轮询，`close()` 只退订。
+默认 `poll_interval_s=0.5`，进程级保护线
+`max_subscriptions=8192` / `max_sessions=1024`；`[state_watch]` 只读用户级
+`~/.deeparche/deeparche.toml`（`work_dir` 本地同名节不生效）。watch 不写
+EventLog、不产生模型事件、不自动推送 UI。
+
+读取与订阅边界：`read` 返回调用时刻**最新**记录（`revision` 仅文件字节
+sha256 变更坐标），不是 `snapshot@revision` 历史读取；watch 按 namespace
+合并中间写（每 namespace 只保留最新待发 revision，不保证逐条迁移可见），
+无 replay/cursor，断线/重连/重启须重新 `list`/`read` 建快照后再订阅；
+`next(timeout)` 同步阻塞，异步 WebUI 需自建线程/队列适配。live handle 的
+`list/read/watch` 复用 observer/attachment/runtime generation 校验
+（closed/伪造/失效 fail-visible）；watch 订阅绑定该生命周期：handle
+close、generation 变化、session 删除/移动 ⇒ 该订阅可见失败并停止，不自动
+rebind，兄弟订阅/其他会话继续。单 Hub 线程每 tick 逐会话串行 scan（一个
+慢会话会推迟后续会话，不是跨会话并行隔离）。SSE/多标签广播/面板生命周期
+与异步适配归 WebUI；上游不提供渠道/传输协议、不自动推送。
+
+```python
+from deeparche.product.harness import HarnessService, SessionRef
+
+service = HarnessService(work_dir)
+handle = service.session.read(SessionRef(work_dir, session_id, 0))
+page = service.state.list(handle)                 # metadata-only
+record = service.state.read(handle, "todo")       # 完整 data
+with service.state.watch(handle) as watch:        # snapshot → updated/deleted
+    for change in watch:
+        ...
+```
+
+详见 `CONTRACT.md` §产品·harness「工具状态只读访问」与
+`docs/integration.md` §7。
 
 ## Dependency Rules
 
@@ -1548,7 +1704,11 @@ name = "app"
 [permissions]
 rules_mode = "extend"            # extend（默认 pack + rules）| replace（仅 rules）
 rules = [
-  { action = "file_*", resource = "fs:**", effect = "allow" },
+  { action = "read",  resource = "fs:**", effect = "allow" },
+  { action = "write", resource = "fs:**", effect = "allow" },
+  { action = "edit",  resource = "fs:**", effect = "allow" },
+  { action = "grep",  resource = "fs:**", effect = "allow" },
+  { action = "glob",  resource = "fs:**", effect = "allow" },
   { action = "*", resource = "cmd:mkfs*", effect = "deny" },
 ]
 ```
@@ -1576,7 +1736,7 @@ rules = [
 
 ```python
 # core/tools.py——ToolDef（模型通道）与 CommandDef（用户通道）并列独立类
-registry.add(ToolDef(name="file_read", ...))            # → 模型视图（list_schemas）
+registry.add(ToolDef(name="read", ...))                 # → 模型视图（list_schemas）
 registry.add_command(CommandDef("/tools", "列表", h))    # → 用户视图（REPL /xxx——免审批）
 ```
 
@@ -1602,7 +1762,7 @@ registry.add_command(CommandDef("/tools", "列表", h))    # → 用户视图（
 - 模型视图 = `_tools`（list_schemas 纯三字段 name/description/parameters——
   **零命令零 meta**——缓存红线）
 - 用户视图 = `_commands`——命令独立存在（可无对应工具——如 /tools——
-  纯用户入口；工具可无对应命令——如 file_read——纯模型能力）
+  纯用户入口；工具可无对应命令——如 read——纯模型能力）
 - `clone` **零命令**（视图构建原语）；智能体/子代理消费端由
   `CapabilitySetBuilder` 在该工具视图上注入命令层（always-on + 包命令），
   不依赖 clone 复制命令
@@ -1652,8 +1812,8 @@ name = "plan"
 tools = ["tools/plan_writer/tool.toml"]   # 智能体级专用工具（仅此智能体可见）
 
 [tools.policy]                              # 工具面策略（六字段——工具级过滤）
-only_tools = ["file_read", "file_grep"]      # 缺省=全部；[]=空集
-exclude_tools = ["file_write", "shell_execute"]
+only_tools = ["read", "grep"]                # 缺省=全部；[]=空集
+exclude_tools = ["write", "shell_execute"]
 ```
 
 - **工具面策略**：global / agent / 子代理同构 `[tools.policy]` 六字段；先合并为
@@ -1699,7 +1859,7 @@ exclude_tools = ["file_write", "shell_execute"]
 - **检查点**：`/checkpoint` 命令记录（`SnapshotRepo.checkpoint()`）
 - **回滚**：`/sessions revert <context|both|files> event <user_event_id>|turn <n>|checkpoint <label>` 恢复代码/上下文
   （`status` 只读、`undo` 按栈条目 scope 撤销）——**优先用逐轮快照 git diff 恢复
-  该轮改过的文件**（`record_turn_snapshot` 记录每轮变更，含 file_write/file_edit/
+  该轮改过的文件**（`record_turn_snapshot` 记录每轮变更，含 write/edit/
   shell 删除等——`orch/revert.py`）；消息中提取 path 仅是 fallback
   （2026-08-05 审计：文档修正——代码比文档更先进），用户自己的修改不受影响
 - **非 git 环境**：检查点/回滚不可用（提示），会话持久化不受影响
@@ -1739,7 +1899,7 @@ python code/deeparche/scripts/check_terminology.py    # 术语一致性（reason
 python code/deeparche/scripts/check_feature_tree.py   # 功能实现树漂移检测（生成区与代码一致）
 ```
 
-Test suites（tests/ 目录——**209 个测试套件 + 21 个检查脚本 = 230 项**全量回归，`run_all_tests.py` / `run_all_tests.ps1` 一键；数字以 `run_all_tests.py` 实测为准——2026-12-10 校准）：
+Test suites（tests/ 目录——**228 个测试套件 + 21 个检查脚本 = 249 项**全量回归，`run_all_tests.py` / `run_all_tests.ps1` 一键；数字以 `run_all_tests.py` 实测为准——2026-12-20 校准）：
 ```bash
 python code/deeparche/tests/test_api.py               # api 层（展示服务）
 python code/deeparche/tests/test_subagent.py          # 子代理
@@ -1755,4 +1915,85 @@ import deeparche.llm.adapter
 import deeparche.orch.session
 import deeparche.product.api
 import deeparche.product.cli.main
+```
+
+## 底座内部分层（追加：2026-12-16，DEC-000141）
+
+> 本节为追加说明，不改上文任何表/段/生成区（`FEATURE-TREE:START/END` 之间由
+> `gen_feature_tree.py` 维护，保持不动）。
+
+```text
+Platform Kernel = core / llm：
+  纯机制/协议/通用成本基础；零具体产品约定。
+Platform Orchestration = orch / builtin：
+  面向各种产品的通用会话/编排/通用工具层；可承载通用产品属性
+  （session/fork/transcript/cost/checkpoint/subagent 等），
+  不属于具体产品；不得含产品路径/配置/策略/动作/UI。
+Product = product/*：
+  产品化封装与约定（配置/路径/agents/actions/CLI/API/host/channels/UI/migration）；
+  可二次封装平台公开接口（DTO/门面/factory 等产品化封装合法），
+  不得绕契约直接操作平台物理存储或私有符号。
+依赖方向不变：core → llm → orch/builtin → product；平台不得 import product；
+协议入口 protocols 只依赖 core，不是内核链路。
+```
+
+边界补充：
+
+```text
+fork 语义/旧 0.50.10 File 解析/迁移报告/备份/CLI 留 product；
+会话存储 schema/事务/FK/WAL/路径/索引/租约/事件投影与 typed fork mutation/
+finalize 属平台通用存储能力；SQLite migration import 仅 SQLite（File 不强制）；
+产品对平台公开接口的二次封装是正常产品化，不是第二实现。
+守卫分层：hard 规则防真实风险；253/151 历史导入符号先 inventory/分类、分批
+登记公开契约（soft/ratchet），不一次性硬白名单化。
+```
+
+## 会话 writer journal 生命周期（追加：2026-12-20，R1–R3）
+
+> 本节为追加说明，不改生成区（`FEATURE-TREE:START/END` 之间由
+> `gen_feature_tree.py` 维护）。
+
+```text
+所有权（单一 owner）：
+  SessionScope 拥有主会话可写 EventJournal（owner 名 "event_journal"）：
+    product/orch/assembly.py: bind_new_session_journal 装配分支登记 closer；
+    product/orch/actions/base.py: _rebind_resume_approval 把 resume 新
+      Context 的 journal 登记到同一 session scope；
+    orch/session_journal.py: ensure_session_journal 负责同 session 幂等、
+      不同 session detach/close 旧 journal、失败回滚。
+  只读 display journal 由 ProductRuntime 自己持有（_display_journal_obj），
+  不是 SessionScope owner，也不与 writer journal 混用。
+```
+
+```text
+关闭顺序（ProductRuntime.close / SessionLifecycle）：
+  subagents/MCP/process/hot-reload
+  -> scope.close（含 writer journal closer；逆序执行，审批终态先收）
+  -> _close_writer_journal（detach + close 当前 context.event_journal；
+     pending 首轮 journal 可能在装配 scope 之外挂载）
+  -> display journal close
+  -> session_mgr.close
+  writer journal 必须先于 display journal / session store 关闭：写租约仍
+  有效时 flush，避免 SessionLeaseLost；EventJournal.close 幂等。
+```
+
+```text
+会话切换 / 工作区重载：
+  orch/runtime.py: SessionRuntime._restore 在 rebuild_core 成功后关闭旧
+    context journal；ProductRuntime.resume 随后释放旧 writable 租约；
+  product/api/runtime.py: 工作区 reload（/cd、/workspace use、
+    reload_workspace）在装配提交点关闭旧 components 的 writer journal；
+  失败回滚不关闭旧 journal（与旧装配保持事务一致）。
+```
+
+```text
+删除失败语义（SqliteSessionStore.delete / HarnessService.session.delete）：
+  bool 契约不变；目录被占用（Windows WinError 32/5）⇒ busy 告警 + False
+  + 目录保留；目标不存在（含重复 delete）⇒ missing 告警 + False；
+  其他 OSError / 旁路产物残留 ⇒ io-error 告警 + False。
+  HarnessService 对仍被 host 打开的会话返回 session_busy；存储 False ⇒
+  session_delete_failed，不谎报成功。
+Windows：session.db 在打开态由 writer journal 的 SQLite 连接持有；先
+  close 再 delete。删除失败可重试，但根因修复是 writer journal 生命周期；
+  WebUI _close_state / UI 重试属于下游加固，不是本层根因修复。
 ```

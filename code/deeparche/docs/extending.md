@@ -86,7 +86,8 @@ paths = ["tools/now_local/tool.toml"]
 参与权限展示与审批风险行。
 
 **文件文本编码策略（`[tools.file] text_encodings`——单源）**：`text_encodings`
-是**文件文本读取策略的唯一配置源**（不是 `file_*` 工具私有）：`file_tools`
+是**文件文本读取策略的唯一配置源**（不是 `read`/`write`/`edit`/`grep`/`glob`
+工具私有）：`file_tools`
 （read/grep/edit 等）、`repo_map`、`skills`、`code_index`、`instructions`、
 `checkpoint` 共享同一策略。`builtin/file_io.py` 是唯一编码真源
 （BOM → binary → UTF-8 → 显式声明的 fallbacks；`binary` / `unknown_encoding`
@@ -294,7 +295,10 @@ DSH 桌面端取代其定位 ⇒ 与 webui 同批封存归档（`code/archived/d
 
 - **布局**：`sessions/<id>/events.jsonl`（**唯一内容真源**，按段轮转）
   + `sessions/<id>/session.json`（UI 索引：meta/checkpoint/cost_data）；
-- **写**：`core.ContextManager` 经 `EventJournal.append`（critical 事件 fsync；
+- **端口**：事件日志经 `SessionStore.open_journal()` → `EventJournalPort`
+  获取（product/runtime/第三方不得直接 import/构造 concrete `EventJournal`）；
+  File 后端与未来 SQLite 后端共享同一端口合同；
+- **写**：`core.ContextManager` 经 `EventJournalPort.append`（critical 事件 fsync；
   turn/epoch/recovery/command/turn_meta 等），`sys_request`/`sys_model_result`
   覆盖主循环与 side call；`StreamSession` 不再写第二份生成级日志；
 - **读**：`FileSessionStore.load_window()` 纯读：有 durable window ⇒ 窗口 +
@@ -440,7 +444,7 @@ register_product_tools(registry, work_dir,
 
 约定（`product/tools/_state.py` —— **工具自持的完整策略**）：
 
-- 落点 `<sessions_dir>/<session_id>.state/<工具名>.json`；**key = 工具名**
+- 落点 `<sessions_dir>/<session_id>/.state/<工具名>.json`；**key = 工具名**
   （唯一、可读、可预测 ⇒ 多工具不会撞同一文件）；多份状态用子键 `<key>.<sub>.json`
 - **统一信封** `{"schema", "updated_at", "data"}`——外层由策略写，`data` 你自己定
 - **默认不落盘**：未注入 / 会话未就绪 ⇒ 内存（`InMemoryStateStore`）；
@@ -498,7 +502,7 @@ register_sidecar(MySidecar())                # 装配期登记一次（同名覆
 | 你 | 只回答两个问题：**"该会话下我有哪些条目"** 与 **"换会话后我叫什么"** |
 
 **注意**：`.state/` 目录（§1.2 的工具状态）已经是一个**按目录枚举**的内置家族 ⇒
-**新增工具不需要任何登记**（写 `<sid>.state/<工具>.json` 即被携带）。上面这套只用于
+**新增工具不需要任何登记**（写 `<sid>/.state/<工具>.json` 即被携带）。上面这套只用于
 **`.state/` 之外**的产物。
 
 ## 2. Hooks（稳定——`[hooks] paths`）
@@ -586,7 +590,11 @@ enabled = true                         # 审批开关（缺省 false = 未命中
 [permissions]
 rules_mode = "extend"                  # extend（默认包 + rules）| replace（仅 rules）
 rules = [
-  { action = "file_*", resource = "fs:**", effect = "allow" },
+  { action = "read",  resource = "fs:**", effect = "allow" },
+  { action = "write", resource = "fs:**", effect = "allow" },
+  { action = "edit",  resource = "fs:**", effect = "allow" },
+  { action = "grep",  resource = "fs:**", effect = "allow" },
+  { action = "glob",  resource = "fs:**", effect = "allow" },
   # 命令 allow 是用户显式信任决策，不默认授予
 ]
 ```
@@ -751,7 +759,7 @@ persistent = true                             # 有状态子代理（可续接�
 max_turns = 30                                # 可选
 
 [tools.policy]                                # 与 global 同构六字段
-only_tools = ["file_grep", "file_read"]       # 工具级视图过滤（缺省=继承全局）
+only_tools = ["grep", "read"]                 # 工具级视图过滤（缺省=继承全局）
 ```
 
 内联 `[agents.<name>]` 已删除（`[agents]` 只接受 `directories` /
@@ -907,8 +915,8 @@ def my_tool(..., dump_dir: str | None = None, budget: int = 20000) -> str:
   全部单源——不要发明第二套落盘；
 - **目录归属**：目录是产品/装配方约定（如 CLI 默认 `<work_dir>/.deeparche/tmp`，
   `[tools] output_dump_dir` 可配）；工具只接收、不发明；
-- **检索闭环**：模型拿到引用路径后用 `file_read`（offset/limit 分页）或
-  `file_grep` 定位——`.deeparche` 已在 skip_dirs，不会二次检索。
+- **检索闭环**：模型拿到引用路径后用 `read`（offset/limit 分页）或
+  `grep` 定位——`.deeparche` 已在 skip_dirs，不会二次检索。
 
 ## 12. 稳定承诺速览
 
@@ -942,7 +950,7 @@ Tier2 支持策略（OUT-000168）：`ProductSessionAssembler` 是受支持 Tier
   或用 `[sandbox] mode = "docker"` 获得执行隔离（文件写入仍受进程权限约束）。
 - **shell 同理**：危险命令黑名单是弱启发（子串匹配，易绕过），安全依赖
   审批链；强隔离用沙箱。
-- **文件写并发假设（B3 2026-09-16）**：`file_write`/`file_edit` 为
+- **文件写并发假设（B3 2026-09-16）**：`write`/`edit` 为
   **单写者假设**——同进程内原子写（同目录临时文件 + `os.replace`，
   F13 2026-09-16）防止**读到半写文件**；但不提供**跨进程/跨代理文件锁**
   ——并发两个写者对同一路径"读-改-写"仍可能丢更新（last-write-wins）。
@@ -961,12 +969,23 @@ Tier2 支持策略（OUT-000168）：`ProductSessionAssembler` 是受支持 Tier
 
 ```text
 [display].event_page_size / event_page_cache_pages
-  = ProductRuntime 展示面（Snapshot / history_page / TranscriptWindow）
+  = ProductRuntime 展示面的内部事件扫描页大小/缓存页数
+  ≠ 响应预算（响应按 DISPLAY_PAGE_MAX_BYTES=8 MiB 完整问答对 unit 选择）
   ≠ orch load_window 模型窗口，也 ≠ subagent tail
 ```
 
-- `Snapshot.transcript` 是**尾页**（`before_cursor`/`has_more`）；要完整可见
-  历史必须用 `history_page(cursor=before_cursor)` 迭代或 export，不能把
+- `Snapshot.transcript` 是**尾页**（`before_cursor`/`has_more`；records 只含
+  当前页完整 unit，cursor 只落 unit 边界）；`before_cursor` 是当前页最旧
+  选中完整 unit 的 start_seq，下一次 `before(before_cursor)` 会进入候选
+  unit（候选更旧）；`has_more` 的候选 unit 整对留在下一页，不裁切/不跳过。
+  `HistoryPage` 的 before/after 同语义：`before_cursor` 同上，
+  `after_cursor` 是当前页最新选中完整 unit 的 end_seq，下一次
+  `after(after_cursor)` 会进入候选 unit（候选更新）；after 页 `has_more`
+  仍表示仍有更旧历史，不是有更新候选。`Snapshot.view_epoch` 与
+  `HistoryPage.view_epoch` 同源，`Snapshot.latest_seq` 是当前日志最新 seq
+  （`event.since` 坐标）；`snapshot.cursor` 是选中完整 unit 的 end_seq，
+  二者可不同、不得互相替代。要完整可见历史必须用
+  `history_page(cursor=before_cursor)` 迭代或 export，不能把
   Snapshot/messages_log 当全量。
 - `FileSessionStore.load_window().transcript` 是 orch 的**内部中性窗口**
   （窗口/tail/分支可见投影），不是公共完整 transcript；它不读取
@@ -974,6 +993,23 @@ Tier2 支持策略（OUT-000168）：`ProductSessionAssembler` 是受支持 Tier
 - durable branch 的 `transcript` 只含目标分支可见事件，不包含
   `(target, branch]` 的 hidden 旧事件。
 - 子代理只消费自己的模型窗口/tail，不读取 ProductRuntime 的 display 配置。
+- **完整展示记录**：`Snapshot.state["transcript"]`、`HistoryPage.records`
+  与 `session.show` 的 `SessionHistoryPage.records` 共用 `display_record`。
+  正常语义字段（turn part 的 text/tool_result/tool_arguments、
+  compaction.summary、控制文本 payload.text）完整返回，不做字段裁切，
+  也不附加 `truncated`/`truncated_fields`。展示页以完整问答对 unit 为
+  不可拆单位：`DISPLAY_PAGE_MAX_BYTES = 8 * 1024 * 1024`（JSON UTF-8
+  字节）预算内最多，至少 1 个；已选 >=1 后候选超预算整对留到下一页；
+  `limit` 只控制内部事件扫描页大小，不是返回 unit 数。
+  大 `media_base64` 与 data URL
+  不内联，part 上返回 `media_ref`
+  （`event_id`/`part_index`/`media_type`/`mime_type`/
+  `retrieval="event.detail"`）；http(s) `media_url` 原样保留。
+  常量 `DISPLAY_FIELD_MAX_BYTES = 4 * 1024 * 1024` 只是安全/告警阈值，
+  不是页预算或裁切策略。原始 EventLog/session.db 不删不改；
+  `event.since/stream` 保留完整原始 payload；单事件完整内容用
+  `event.detail(handle, *, event_id)`（端口单源 `journal.get_event`，
+  不重放全历史，不存在/非法 event_id → `event_not_found`）。
 
 ### 命令展示可见性（`[display.commands]`）
 
