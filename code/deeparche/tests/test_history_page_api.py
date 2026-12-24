@@ -30,11 +30,11 @@ from deeparche.orch.event_journal import EventJournal, load_events  # noqa: E402
 from deeparche.orch.session import FileSessionStore  # noqa: E402
 from deeparche.orch.transcript import DisplayProjector  # noqa: E402
 from deeparche.product.api import (  # noqa: E402
-    Attachment, HistoryPage, SessionRef)
+    Attachment, SessionRef)
 from deeparche.product.api.runtime import (  # noqa: E402
     EVENTS_SINCE_DEFAULT_LIMIT, EVENTS_SINCE_MAX_LIMIT, WorkspaceAssembler)
 from deeparche.product.orch.transcript_view import (  # noqa: E402
-    TranscriptWindow, to_messages)
+    InteractionWindowPage, TranscriptWindow, display_record, to_messages)
 
 
 def _sig(records) -> list[str]:
@@ -50,7 +50,8 @@ def _pair(ctx: ContextManager, user: str, assistant: str) -> None:
 
 
 def _make_session(root: Path, sid: str = "s1", *,
-                  complex_state: bool = False) -> None:
+                  complex_state: bool = False,
+                  extra_pairs: int = 0) -> None:
     ctx = ContextManager("SYS")
     journal = EventJournal(root, sid)
     ctx.attach_event_journal(journal)
@@ -75,6 +76,8 @@ def _make_session(root: Path, sid: str = "s1", *,
         ctx.append_control("sys_turn_meta", {
             "target_event_id": uid, "duration_ms": 7,
         }, critical=True)
+    for i in range(extra_pairs):
+        _pair(ctx, f"x{i}", f"y{i}")
     ctx.flush_event_journal()
     journal.close()
 
@@ -110,13 +113,11 @@ class _ServiceHost:
 
     def __init__(self, sessions_dir: Path, sid: str,
                  attachment: Attachment,
-                 page_events: int | None = None,
-                 page_max_bytes: int | None = None) -> None:
+                 page_events: int | None = None) -> None:
         self.session_mgr = FileSessionStore(sessions_dir)
         self.session_id = sid
         self._attachment = attachment
         self._page_events = page_events
-        self._page_max_bytes = page_max_bytes
 
     def _require_attachment(self, attachment_id: str, *,
                             write: bool = False) -> Attachment:
@@ -128,18 +129,11 @@ class _ServiceHost:
         return WorkspaceAssembler._display_journal(self)
 
     def _display_window(self):
-        from deeparche.core.event_window import DEFAULT_PAGE_LIMIT
-        if self._page_events is None and self._page_max_bytes is None:
+        if self._page_events is None:
             return WorkspaceAssembler._display_window(self)
-        kwargs = {}
-        if self._page_events is not None:
-            kwargs["page_events"] = self._page_events
-        else:
-            kwargs["page_events"] = DEFAULT_PAGE_LIMIT
-        if self._page_max_bytes is not None:
-            kwargs["page_max_bytes"] = self._page_max_bytes
         return TranscriptWindow(self._display_journal(),
-                                max_cached_pages=2, **kwargs)
+                                page_events=self._page_events,
+                                max_cached_pages=2)
 
     def history_page(self, attachment_id: str, **kwargs):
         return WorkspaceAssembler.history_page(self, attachment_id, **kwargs)
@@ -158,13 +152,11 @@ class _ServiceHost:
 
 
 def _service(root: Path, sid: str, *,
-             page_events: int | None = None,
-             page_max_bytes: int | None = None) -> tuple[_ServiceHost, str]:
+             page_events: int | None = None) -> tuple[_ServiceHost, str]:
     ref = SessionRef(str(root.parent), sid, 1)
     att = Attachment(attachment_id="att-1", session_ref=ref,
                      role="controller")
-    return _ServiceHost(root, sid, att, page_events,
-                        page_max_bytes), att.attachment_id
+    return _ServiceHost(root, sid, att, page_events), att.attachment_id
 
 
 def test_window_tail_and_older_pages_no_load_events():
@@ -210,7 +202,7 @@ def test_history_page_dto_and_after():
     import deeparche.orch.event_journal as journal_mod
     root = _root()
     _make_session(root, complex_state=True)
-    svc, aid = _service(root, "s1", page_max_bytes=1)
+    svc, aid = _service(root, "s1")
 
     original = journal_mod.load_events
     def _boom(*args, **kwargs):
@@ -218,25 +210,24 @@ def test_history_page_dto_and_after():
     journal_mod.load_events = _boom
     try:
         tail = svc.history_page(aid, limit=4)
-        assert isinstance(tail, HistoryPage)
-        assert tail.session_ref.session_id == "s1"
+        assert isinstance(tail, InteractionWindowPage)
         assert tail.records
-        assert int(tail.cursor) > 0
+        assert int(tail.end_seq) > 0
         assert tail.before_cursor is not None
         assert tail.after_cursor is None
         assert isinstance(tail.view_epoch, int)
 
         older = svc.history_page(aid, cursor=tail.before_cursor, limit=4)
         assert older is not None and older.after_cursor is not None
-        newer = svc.history_page(aid, cursor=older.cursor,
-                                 direction="after", limit=4)
+        newer = svc.history_page(aid, cursor=older.end_seq,
+                                 direction="forward", limit=4)
         assert newer is not None
-        assert newer.records, "after 页为空"
+        assert newer.records, "forward 页为空"
 
         for call in (
             lambda: svc.history_page(aid, direction="sideways"),
             lambda: svc.history_page(aid, limit=0),
-            lambda: svc.history_page(aid, limit=5000),
+            lambda: svc.history_page(aid, limit=101),
         ):
             try:
                 call()
@@ -252,7 +243,7 @@ def test_snapshot_tail_then_history_equals_full():
     """Phase 5a：snapshot.state.transcript 是尾页；拼接旧页 == 全量。"""
     import deeparche.orch.event_journal as journal_mod
     root = _root()
-    _make_session(root, complex_state=True)
+    _make_session(root, complex_state=True, extra_pairs=25)
     events, _half = load_events(root, "s1")
     projected = DisplayProjector.project(events)
     full = _sig(projected)
@@ -260,7 +251,7 @@ def test_snapshot_tail_then_history_equals_full():
     last_visible_id = visible[-1].event_id
     last_visible_seq = next(
         int(e["seq"]) for e in events if e["event_id"] == last_visible_id)
-    svc, aid = _service(root, "s1", page_events=6, page_max_bytes=1)
+    svc, aid = _service(root, "s1", page_events=6)
 
     original = journal_mod.load_events
 
@@ -275,16 +266,16 @@ def test_snapshot_tail_then_history_equals_full():
         assert snap.latest_seq == int(events[-1]["seq"]), snap.latest_seq
         assert snap.has_more is True
         assert snap.before_cursor is not None
-        hist_tail = svc.history_page(aid, limit=6)
+        hist_tail = svc.history_page(aid, limit=20)
         assert snap.view_epoch == hist_tail.view_epoch
         assert (hist_tail.before_cursor, hist_tail.has_more) == (
             snap.before_cursor, snap.has_more)
-        tail = list(snap.state["transcript"])
+        tail = list(snap.state["transcript"].records)
         assert tail, "尾页不应为空"
         collected = list(tail)
         cursor = snap.before_cursor
         while cursor is not None:
-            page = svc.history_page(aid, cursor=cursor, limit=6)
+            page = svc.history_page(aid, cursor=cursor, limit=20)
             collected = page.records + collected
             cursor = page.before_cursor
         assert _sig(collected) == full, "snapshot 尾页+history 拼接 != 全量"
@@ -346,9 +337,8 @@ def test_page_size_one_two_complete_boundaries_and_equivalence():
     full = _sig(DisplayProjector.project(info["events"]))
     for size in (1, 2):
         window = TranscriptWindow(EventJournal(root, "s8"),
-                                  page_events=size, max_cached_pages=2,
-                                  page_max_bytes=1)
-        tail = window.tail()
+                                  page_events=size, max_cached_pages=2)
+        tail = window.tail(1)
         assert tail.records, f"page={size} 尾页为空"
         tail_ids = {r.event_id for r in tail.records}
         assert info["u2"] in tail_ids, f"page={size} 尾页未吸收到完整回合"
@@ -425,29 +415,32 @@ def test_events_since_cursor_truncated_window():
     journal_mod.load_events = _boom
     try:
         first = svc.events_since(aid, 0, limit=3)
-        assert [e.seq for e in first.events] == [5, 6, 7], first.events
-        assert first.next_cursor == 7
-        assert first.has_more is True
-        assert first.truncated is True and first.snapshot_required is True
-        assert all(e.session_ref.session_id == "s3" for e in first.events)
-        assert all(e.payload.get("turn") for e in first.events)
+        assert [e.seq for e in first.items] == [5, 6, 7], first.items
+        assert first.page.next_cursor.value == 7
+        assert first.page.has_more is True
+        assert first.page.truncated is True
+        assert first.page.snapshot_required is True
+        assert all(e.session_ref.session_id == "s3" for e in first.items)
+        assert all(e.payload.get("turn") for e in first.items)
 
         no_trunc = svc.events_since(aid, 4, limit=3)
-        assert no_trunc.truncated is False, "after_seq == earliest-1 不截断"
-        assert [e.seq for e in no_trunc.events] == [5, 6, 7]
+        assert no_trunc.page.truncated is False, "after_seq == earliest-1 不截断"
+        assert [e.seq for e in no_trunc.items] == [5, 6, 7]
 
-        middle = svc.events_since(aid, first.next_cursor, limit=3)
-        assert [e.seq for e in middle.events] == [8, 9, 10]
-        assert middle.has_more is True and middle.truncated is False
+        middle = svc.events_since(aid, first.page.next_cursor.value, limit=3)
+        assert [e.seq for e in middle.items] == [8, 9, 10]
+        assert middle.page.has_more is True
+        assert middle.page.truncated is False
 
         last = svc.events_since(aid, 10, limit=5)
-        assert [e.seq for e in last.events] == [11, 12]
-        assert last.has_more is False
-        assert last.next_cursor == 12 and last.truncated is False
+        assert [e.seq for e in last.items] == [11, 12]
+        assert last.page.has_more is False
+        assert last.page.next_cursor is None
+        assert last.page.truncated is False
 
         empty = svc.events_since(aid, 12, limit=5)
-        assert empty.events == []
-        assert empty.next_cursor == 12 and empty.has_more is False
+        assert empty.items == ()
+        assert empty.page.next_cursor is None and empty.page.has_more is False
 
         for call in (
             lambda: svc.events_since(aid, -1, limit=1),
@@ -465,17 +458,17 @@ def test_events_since_cursor_truncated_window():
     _write_events(root, "s4", range(1, 1206))
     svc4, aid4 = _service(root, "s4")
     big = svc4.events_since(aid4, 0, limit=2000)
-    assert len(big.events) == 1205 and big.has_more is False
-    assert big.truncated is False
+    assert len(big.items) == 1205 and big.page.has_more is False
+    assert big.page.truncated is False
 
     _write_events(root, "s6", range(1, 4), name="events.jsonl.1")
     _write_events(root, "s6", range(4, 7))
     svc6, aid6 = _service(root, "s6")
     seg = svc6.events_since(aid6, 0, limit=2)
-    assert [e.seq for e in seg.events] == [1, 2] and seg.has_more is True
-    rest = svc6.events_since(aid6, seg.next_cursor, limit=10)
-    assert [e.seq for e in rest.events] == [3, 4, 5, 6]
-    assert rest.has_more is False and rest.truncated is False
+    assert [e.seq for e in seg.items] == [1, 2] and seg.page.has_more is True
+    rest = svc6.events_since(aid6, seg.page.next_cursor.value, limit=10)
+    assert [e.seq for e in rest.items] == [3, 4, 5, 6]
+    assert rest.page.has_more is False and rest.page.truncated is False
     print("✅ events_since 游标/has_more/truncated/limit=2000/跨段；"
           "未用 load_events")
 
@@ -487,10 +480,10 @@ def test_snapshot_empty_session():
     svc, aid = _service(root, "s5")
     snap = svc.session_snapshot(aid)
     assert snap.cursor == 0 and snap.before_cursor is None
-    assert snap.has_more is False and snap.state["transcript"] == []
+    assert snap.has_more is False and snap.state["transcript"].records == []
     batch = svc.events_since(aid, 0)
-    assert batch.events == [] and batch.next_cursor == 0
-    assert batch.has_more is False and batch.truncated is False
+    assert batch.items == () and batch.page.next_cursor is None
+    assert batch.page.has_more is False and batch.page.truncated is False
     print("✅ 空会话 snapshot/events_since 空页且 cursor=0")
 
 
@@ -521,8 +514,8 @@ def test_cli_page_render_matches_flat():
 def test_display_paths_do_not_use_full_projection():
     """产品展示路径（snapshot/history_page）不得调用全量 DisplayProjector.project。"""
     root = _root()
-    _make_session(root, complex_state=True)
-    svc, aid = _service(root, "s1", page_events=6, page_max_bytes=1)
+    _make_session(root, complex_state=True, extra_pairs=25)
+    svc, aid = _service(root, "s1", page_events=6)
     original = DisplayProjector.project
 
     def _no_full(*_args, **_kwargs):
@@ -604,7 +597,7 @@ def test_display_reads_are_read_only_and_index_fail_visible():
     # 缺失会话目录：展示读也不得 mkdir/写盘；空快照不是错误，但目录不能出现。
     svc3, aid3 = _service(root, "missing")
     empty = svc3.session_snapshot(aid3)
-    assert empty.state["transcript"] == []
+    assert empty.state["transcript"].records == []
     assert not (root / "missing").exists(), "展示读不得创建空会话目录"
     print("✅ 展示读只读；缺失 index fail-visible；缺失会话不写盘")
 
@@ -665,9 +658,9 @@ def test_events_since_defaults_are_api_constants_not_display():
     _write_events(root, "s7", range(1, 506))
     svc, aid = _service(root, "s7", page_events=7)
     batch = svc.events_since(aid, 0)
-    assert len(batch.events) == EVENTS_SINCE_DEFAULT_LIMIT, len(batch.events)
-    assert batch.has_more is True
-    assert batch.next_cursor == EVENTS_SINCE_DEFAULT_LIMIT
+    assert len(batch.items) == EVENTS_SINCE_DEFAULT_LIMIT, len(batch.items)
+    assert batch.page.has_more is True
+    assert batch.page.next_cursor.value == EVENTS_SINCE_DEFAULT_LIMIT
     try:
         svc.events_since(aid, 0, limit=EVENTS_SINCE_MAX_LIMIT + 1)
     except ValueError:
@@ -678,9 +671,9 @@ def test_events_since_defaults_are_api_constants_not_display():
 
 
 def test_snapshot_read_identity_and_history_consistency():
-    """Snapshot view_epoch/latest_seq 与 HistoryPage/空会话语义一致。"""
+    """Snapshot view_epoch/latest_seq 与 event.history/空会话语义一致。"""
     root = _root()
-    _make_session(root, "s1", complex_state=True)
+    _make_session(root, "s1", complex_state=True, extra_pairs=25)
     events, _half = load_events(root, "s1")
     latest = int(events[-1]["seq"])
     projected = DisplayProjector.project(events)
@@ -688,20 +681,20 @@ def test_snapshot_read_identity_and_history_consistency():
     last_visible_seq = next(
         int(e["seq"]) for e in events
         if e["event_id"] == last_visible.event_id)
-    svc, aid = _service(root, "s1", page_events=5, page_max_bytes=1)
+    svc, aid = _service(root, "s1", page_events=5)
     snap = svc.session_snapshot(aid)
-    tail = svc.history_page(aid, limit=5)
+    tail = svc.history_page(aid, limit=20)
     assert isinstance(snap.view_epoch, int) and snap.view_epoch >= 1
     assert snap.view_epoch == tail.view_epoch
     assert snap.latest_seq == latest
     assert snap.cursor == last_visible_seq, snap.cursor
     assert (snap.before_cursor, snap.has_more) == (
         tail.before_cursor, tail.has_more)
-    older = svc.history_page(aid, cursor=snap.before_cursor, limit=5)
+    older = svc.history_page(aid, cursor=snap.before_cursor, limit=20)
     assert older is not None and older.view_epoch == snap.view_epoch
     assert older.after_cursor is not None
-    newer = svc.history_page(aid, cursor=older.cursor, direction="after",
-                             limit=5)
+    newer = svc.history_page(aid, cursor=older.end_seq, direction="forward",
+                             limit=20)
     assert newer is not None and newer.records
     assert newer.view_epoch == snap.view_epoch
 
@@ -709,11 +702,11 @@ def test_snapshot_read_identity_and_history_consistency():
     svc0, aid0 = _service(root, "empty")
     snap0 = svc0.session_snapshot(aid0)
     hist0 = svc0.history_page(aid0, limit=5)
-    assert snap0.cursor == hist0.cursor == 0
+    assert snap0.cursor == hist0.end_seq == 0
     assert snap0.latest_seq == 0
     assert snap0.view_epoch == hist0.view_epoch == 0
     assert snap0.before_cursor is None and snap0.has_more is False
-    print("✅ Snapshot view_epoch/latest_seq 与 HistoryPage/空会话语义一致")
+    print("✅ Snapshot view_epoch/latest_seq 与 event.history/空会话语义一致")
 
 
 class _GuardedDisplayJournal:
@@ -901,14 +894,16 @@ def test_snapshot_history_expose_tool_timings():
 
     svc, aid = _service(root, "s1", page_events=20)
     snap = svc.session_snapshot(aid)
-    assert snap.state["tool_timings"] == expected, snap.state
+    assert [dict(row) for row in snap.state["tool_timings"]] == expected, snap.state
     page = svc.history_page(aid, limit=20)
-    assert page.tool_timings == expected, page.tool_timings
+    assert [dict(row) for row in page.tool_timings] == expected, page.tool_timings
 
     # 重启回放：同一 EventLog 重新打开（只读）仍暴露同一投影。
     svc2, aid2 = _service(root, "s1", page_events=20)
-    assert svc2.session_snapshot(aid2).state["tool_timings"] == expected
-    assert svc2.history_page(aid2, limit=20).tool_timings == expected
+    assert [dict(row) for row in svc2.session_snapshot(aid2).state[
+        "tool_timings"]] == expected
+    assert [dict(row) for row in svc2.history_page(
+        aid2, limit=20).tool_timings] == expected
     print("✅ snapshot.state.tool_timings / history_page.tool_timings 同源")
 
 
@@ -916,8 +911,7 @@ def test_display_projection_complete_fields_and_media_refs():
     """完整展示投影：语义字段不裁切；media 以引用代替内联 base64。"""
     from deeparche.orch.transcript import TranscriptRecord
     from deeparche.product.orch.transcript_view import (
-        DISPLAY_FIELD_MAX_BYTES, MEDIA_REF_RETRIEVAL, display_record)
-    assert DISPLAY_FIELD_MAX_BYTES == 4 * 1024 * 1024
+        MEDIA_REF_RETRIEVAL, display_record)
     over = "O" * (32 * 1024)
     multi = "中" * (32 * 1024)
     small = "keep-me"
@@ -1039,8 +1033,9 @@ def test_snapshot_history_show_complete_and_event_detail():
         shown = SessionService(store, work_dir=str(root.parent)).show(
             "sbig", limit=50)
     assert not shown.error, shown
-    records = snap.state["transcript"]
-    assert records == hist.records == [dict(r) for r in shown.records]
+    records = [display_record(r) for r in snap.state["transcript"].records]
+    assert records == [display_record(r) for r in hist.records]
+    assert records == [display_record(r) for r in shown.page.records]
     assert len(records) == 7
     by_id = {r["event_id"]: r for r in records}
     for rec in records:
@@ -1082,8 +1077,8 @@ def test_snapshot_history_show_complete_and_event_detail():
     assert raw["big_media"] not in encoded
     # event.since 保持完整原始 payload。
     batch = host.events_since(aid, 0, limit=100)
-    assert len(batch.events) == len(raw_events)
-    since_by_id = {e.event_id: e for e in batch.events}
+    assert len(batch.items) == len(raw_events)
+    since_by_id = {e.event_id: e for e in batch.items}
     since_tool = since_by_id[event_ids["tool_result"]]
     assert since_tool.payload["turn"]["parts"][0]["tool_result"] == (
         raw["big_result"])

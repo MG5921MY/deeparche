@@ -39,6 +39,11 @@ class InputHistoryAPI:
                     f"limit 必须是 >= 0 的整数或 None，实际 {limit!r}")
         return self._service.load(limit=limit)
 
+    @property
+    def max_entries(self) -> int:
+        """输入历史条数硬上限（`BoundedView.bound` 单源）。"""
+        return int(self._service.max_entries)
+
     def record_input_history(self, text: str) -> None:
         """记录一条输入历史（空字符串忽略；不写 session/EventLog）。"""
         if not isinstance(text, str):

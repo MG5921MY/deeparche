@@ -31,9 +31,11 @@ from deeparche.core.compaction import (  # noqa: E402
     COMPACTION_STAGE_PERSIST,
     COMPACTION_STAGE_PROJECTION,
     COMPACTION_STAGE_SUMMARY,
+    SCHEMA_STATUS_EXACT,
     CompactionPolicy,
     NoResponseTimeout,
     Summarizer,
+    SummaryResult,
 )
 from deeparche.core.context import ContextManager  # noqa: E402
 from deeparche.core.event_window import ContextWindowError  # noqa: E402
@@ -74,7 +76,7 @@ def _make_ctx(rounds: int = 6) -> ContextManager:
 
 class _FixedSummarizer(Summarizer):
     def summarize(self, messages, instructions="", **kwargs):
-        return _SUMMARY
+        return SummaryResult(_SUMMARY, SCHEMA_STATUS_EXACT)
 
 
 class _NoneSummarizer(Summarizer):
@@ -95,7 +97,9 @@ class _FlakySummarizer(Summarizer):
 
     def summarize(self, messages, instructions="", **kwargs):
         self.calls += 1
-        return None if self.calls == 1 else _SUMMARY
+        if self.calls == 1:
+            return None
+        return SummaryResult(_SUMMARY, SCHEMA_STATUS_EXACT)
 
 
 class _CancelOnSummarize(Summarizer):
@@ -107,7 +111,7 @@ class _CancelOnSummarize(Summarizer):
     def summarize(self, messages, instructions="", **kwargs):
         if self.loop is not None:
             self.loop.cancel("test-cancel")
-        return _SUMMARY
+        return SummaryResult(_SUMMARY, SCHEMA_STATUS_EXACT)
 
 
 class _TextLLM:

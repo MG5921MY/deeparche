@@ -67,16 +67,21 @@ SAMPLING_KEYS: tuple[str, ...] = (
     "extra_kwargs",
 )
 
-#: `[model_calls.<name>]` 支持键（handler 字段单源——通用 12 键 + reviewer
+#: `[model_calls.<name>]` 支持键（handler 字段单源——通用 14 键 + reviewer
 #: 判别型 backend/uncertain_band/instructions；service / reviewer /
 #: discriminator / auto_title / summarizer 实际读取键的并集）。
+#: 旧 `prompt` / `prompt_file` 已删除（DEC-000153，0 兼容）：不在键集内 ⇒
+#: agent/preset 校验即未知键 fail-visible；磁盘全局节由 service.call_config
+#: 显式拒绝（带新键迁移提示）。
 MODEL_CALL_KEYS: tuple[str, ...] = (
     "enabled",
     "provider",
     "model",
     "api_key",
-    "prompt",
-    "prompt_file",
+    "prompt_system",
+    "prompt_user",
+    "prompt_system_file",
+    "prompt_user_file",
     "fallback",
     "no_response_timeout_s",
     "max_tokens",
@@ -531,7 +536,9 @@ def validate_model_calls_table(model_calls: Any) -> dict:
         for key in ("enabled", "thinking"):
             if key in section:
                 _require_bool(section[key], f"{where}.{key}")
-        for key in ("provider", "model", "api_key", "prompt", "prompt_file",
+        for key in ("provider", "model", "api_key",
+                    "prompt_system", "prompt_user",
+                    "prompt_system_file", "prompt_user_file",
                     "thinking_effort", "instructions"):
             if key in section:
                 _require_str(section[key], f"{where}.{key}")

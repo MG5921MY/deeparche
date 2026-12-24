@@ -12,6 +12,49 @@
 > 2. **每版必打 tag**（`v<版本号>`，annotated）并随推送一起推到远端——tag 自
 >    `v0.38.2` 起恢复（此前 `v0.32.3` 之后停过一段时间）。
 
+## 0.54.0（2026-12-24 公开发布）
+
+> 状态：**公开发布**。本版为 0.53.0 之后的累积功能版本：分页标准 v2、
+> 工作区启动信任、压缩 hard/soft 与 checkpoint 守卫、Model Call prompt 分层、
+> 项目 recall 与会话记忆、write/edit 回执、resume 模型锚、命令补全 active marker。
+
+### 能力变更
+
+- 分页标准 v2：新增统一 `PageResult` / `PageMeta` / `PageCursor` /
+  `InteractionUnit` 分页契约；entity / event / interaction 视图采用 keyset、
+  sequence、unit、turn、step 游标；非分页视图归位为 BoundedView /
+  MetadataView / CompletionView。
+- 工作区启动信任：新增 canonical `startup_trust` 入口，CLI 启动门禁统一使用；
+  `--allow-workdir` 一次性放行并记录审计。
+- 压缩：摘要分类为 hard invalid / exact / soft_fallback；`schema_status`
+  贯穿摘要结果、事件、上下文与展示；checkpoint 守卫覆盖 exact/soft/hard。
+- Model Call：prompt 输入统一为 `prompt_system` / `prompt_user` 四键；
+  未配置层使用内置默认；拒绝旧 `prompt` / `summary_system_prompt` 键。
+- 项目 recall 与会话记忆：新增 `memory` 工具（search/read/save/forget）；
+  会话记忆落盘 `.state/memory.json`；工具层 BM25 与相对分数下限；不自动注入。
+- 文件工具：write/edit 回执按实际 encoded bytes 报告原/新大小；
+  `write_text` 返回实际写入字节数。
+- resume 模型锚：`sync_model_anchors` 单点同步 `model_ref` 与子代理 active_spec；
+  恢复不再继承启动模型。
+- 命令补全：`CommandDef.extensions` 由命令自身提供 completion active；
+  当前候选以 ASCII `*` 标记，active 不进入补全值或输入内容。
+- 文档、测试、feature tree、契约同步；不新增第三方依赖。
+
+### 验证
+
+- L1 254/254；L2 `DACH_SLOW_CACHE=1` 200 轮 + `projection_bench_10k`；
+  L3 `stress_300 --turns 3000` `prefix_breaks=0` + `recovery_bench_3000`。
+- 两档 wheel + sdist；`check_dist_manifest`；干净 venv wheel smoke。
+- 公开面导出检查 P0/P1=0。
+
+### 缓存纪元
+
+| 项 | 0.53.0 | **0.54.0** |
+|---|---|---|
+| 工具数 | 39 | **40** |
+| `system_norm_sha256` | `c4e932604d074776…` | **`c4e932604d074776…`** |
+| `tools_sha256` | `3c2720145cb25272…` | **`6c0a8ad8136bc842…`** |
+
 ## 0.53.0（2026-12-20 公开发布）
 
 > 状态：**公开发布**。本版为 0.50.10 之后的累积版本：会话存储与生命周期、

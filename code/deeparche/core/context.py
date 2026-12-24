@@ -35,6 +35,8 @@ from typing import Any, Callable, Mapping, Sequence
 from deeparche.core.compaction import (COMPACTION_KIND,
                                        COMPACTION_STAGE_PERSIST,
                                        COMPACTION_STAGE_PROJECTION,
+                                       SCHEMA_STATUS_EXACT,
+                                       SCHEMA_STATUS_SOFT_FALLBACK,
                                        inflight_start,
                                        normalize_compaction_source)
 from deeparche.core.errors import TOOL_CANCELLED
@@ -2517,6 +2519,13 @@ class ContextManager:
         if not summary.strip():
             raise ContextWindowError(
                 "压缩摘要为空：无 durable summary 不得建立/evict 模型窗口")
+        schema_status = str(info.get("schema_status") or "")
+        if schema_status and schema_status not in (
+                SCHEMA_STATUS_EXACT, SCHEMA_STATUS_SOFT_FALLBACK):
+            raise ContextWindowError(
+                f"压缩 schema_status 非法：{schema_status!r}"
+                f"（只允许 {SCHEMA_STATUS_EXACT}/"
+                f"{SCHEMA_STATUS_SOFT_FALLBACK}）")
 
         prefix_ids = tuple(dict.fromkeys(
             str(x) for x in (info.get("prefix_ids") or []) if str(x)))
@@ -2618,6 +2627,8 @@ class ContextManager:
                 "pinned_ids": list(pinned_ids),
                 "prefix_ids": list(prefix_ids),
             })
+            if schema_status:
+                payload["schema_status"] = schema_status
             return payload
 
         try:
@@ -3341,7 +3352,10 @@ def _proj_compaction(state: _ProjectionState, ev: ConversationEvent, i: int) -> 
         tail = state.out[ids.index(str(tail_id)):]
     summary_turn = Turn(role="user", kind=COMPACTION_KIND,
                         parts=[Part(type="text", text=summary)],
-                        event_id=ev.event_id)
+                        event_id=ev.event_id,
+                        schema_status=(
+                            str(ev.payload.get("schema_status") or "")
+                            or None))
     state.out = prefix + [summary_turn] + pinned + tail
     state.pending.clear()
 

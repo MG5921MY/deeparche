@@ -489,7 +489,10 @@ def cmd_resume(ctx: CommandContext, arg: str) -> CommandResult:
     _st = apply_llm_settings(
         plan, components=ctx.components, providers=ctx.providers,
         toml_config=ctx.toml_config, cost_presets=ctx.cost_presets,
-        provider=ctx.provider, model=ctx.model, media_exts=ctx.media_exts)
+        provider=ctx.provider, model=ctx.model, media_exts=ctx.media_exts,
+        # H8（OUT-000826）：显式传 CLI 自己的子代理管理器——恢复后其
+        # active_spec 跟随 checkpoint 模型（与 API/WebUI resume 同单点）。
+        subagent_mgr=ctx.subagent_mgr)
     if _st.restored and (_st.provider != ctx.provider or _st.model != ctx.model):
         ctx.emit(f"  model: {_st.provider}/{_st.model}（会话恢复）", L_DIM)
     if _st.effort and _st.effort != ctx.thinking_effort:

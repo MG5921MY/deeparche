@@ -38,7 +38,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]
                        / "support" / "cache_p0"))
 
-from deeparche.core.compaction import CompactionPolicy, Summarizer  # noqa: E402
+from deeparche.core.compaction import (  # noqa: E402
+    SCHEMA_STATUS_SOFT_FALLBACK,
+    CompactionPolicy,
+    Summarizer,
+    SummaryResult,
+)
 from deeparche.core.context import ContextManager  # noqa: E402
 from deeparche.core.event_window import ContextWindowCheckpoint  # noqa: E402
 from deeparche.orch.event_journal import EventJournal  # noqa: E402
@@ -97,12 +102,14 @@ class DeterministicSummarizer(Summarizer):
 
     def summarize(self, messages: list[dict], instructions: str = "",
                   *, session: dict | None = None,
-                  event_context=None) -> str | None:
+                  event_context=None) -> SummaryResult | None:
         self.calls += 1
         # 压缩后下一请求必然换上下文：按已知缓存纪元跳过前缀比较。
         self._auditor.accept_next_epoch("compaction")
-        return (f"[SUMMARY {self.calls}] deterministic compaction "
-                f"({len(messages)} folded turns)")
+        return SummaryResult(
+            f"[SUMMARY {self.calls}] deterministic compaction "
+            f"({len(messages)} folded turns)",
+            SCHEMA_STATUS_SOFT_FALLBACK)
 
 
 def _load_window(session_store: FileSessionStore,

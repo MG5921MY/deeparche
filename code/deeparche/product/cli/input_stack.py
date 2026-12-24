@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import time
+from dataclasses import replace
 from typing import Any
 
 from prompt_toolkit.completion import Completer, Completion
@@ -18,12 +19,13 @@ from prompt_toolkit.keys import Keys
 
 from deeparche.core.command_grammar import quote_token, tokenize
 from deeparche.llm.adapter import THINKING_EFFORTS
+from deeparche.product.cli import display_state
 from deeparche.product.cli.colors import DIM, RESET
 from deeparche.product.cli.commands import LOCAL_COMMANDS, LOCAL_SPECS
 from deeparche.product.cli.display_state import DISPLAY_MODES
 from deeparche.product.cli.media import _detect_clipboard_image
 from deeparche.product.orch.command_completion import (
-    config_completion_kind, resolve_completion,
+    COMPLETION_EXTENSION_KEY, config_completion_kind, resolve_completion,
 )
 from deeparche.product.orch.completion_view import (
     CompletionView,
@@ -108,6 +110,35 @@ def _feishu_subcommand(text: str) -> str:
     if len(tokens) >= 2 and tokens[0].lower() == "/feishu":
         return tokens[1].lower()
     return ""
+
+
+def _display_mode_active(context: Any, command: str, source: str,
+                         text: str = "") -> tuple[str, ...]:
+    """CLI 本地 `/display` 的 active provider（命令自有；只读展示层状态）。
+
+    当前值必须按 `display_state` 模块属性读取——`set_display_mode` 改的是
+    模块全局，导入期副本会过期。只认 `display_modes` 源：其他命令没有本
+    扩展 ⇒ 不会误标（`display_modes` 源可能被别的命令复用）。
+    """
+    if str(source or "") != "display_modes":
+        return ()
+    value = str(getattr(display_state, "DISPLAY_MODE", "") or "")
+    return (value,) if value else ()
+
+
+def _local_specs_with_active() -> tuple:
+    """LOCAL_SPECS + 本地命令自有 extensions（`/display` 当前模式）。
+
+    extensions 与业务命令同一契约（固定产品命名空间）；本地命令是 CLI
+    展示层持有，故在展示层装配（core 不解释）。
+    """
+    specs = []
+    for spec in LOCAL_SPECS.values():
+        if spec.name == "/display" and spec.extensions is None:
+            spec = replace(spec, extensions={
+                COMPLETION_EXTENSION_KEY: {"active": _display_mode_active}})
+        specs.append(spec)
+    return tuple(specs)
 
 
 class DeepArcheCompleter(Completer):
@@ -405,7 +436,7 @@ class DeepArcheCompleter(Completer):
             resolve_completion(
                 text, cursor, self._registry(),
                 CompletionView(data_for=_record),
-                extra_commands=LOCAL_SPECS.values())
+                extra_commands=_local_specs_with_active())
         except Exception:  # noqa: BLE001
             return False
         return bool(seen & self._LOCAL_ONLY_SOURCES)
@@ -466,11 +497,14 @@ class DeepArcheCompleter(Completer):
                 continue
             label = str(row.get("label") or "")
             detail = str(row.get("detail") or "")
+            meta = detail
+            if row.get("active") is True:
+                meta = f"* {detail}" if detail else "*"
             yield Completion(
                 value,
                 start_position=start_position,
                 display=label or value,
-                display_meta=detail,
+                display_meta=meta,
             )
 
     def get_completions(self, document: Document, complete_event):
@@ -491,7 +525,8 @@ class DeepArcheCompleter(Completer):
         view = CompletionView(data_for=self._arg_data)
         result = resolve_completion(
             document.text, document.cursor_position, self._registry(), view,
-            extra_commands=LOCAL_SPECS.values())
+            extra_commands=_local_specs_with_active())
+        active_values = set(result.active)
         for value, label, footer in result.rows:
             # 替换**整个 raw token**（含已输入的 opening quote）——否则
             # `/workspace use "C:` 会插成 `""C:\A B"`。空 token 时为 0。
@@ -502,8 +537,12 @@ class DeepArcheCompleter(Completer):
                     start_position = -len(result.raw_prefix)
             else:
                 start_position = -len(result.prefix)
+            # active 只进 display_meta："* detail"/"*"；值/标签/插入文本不变。
+            meta = footer
+            if value in active_values:
+                meta = f"* {footer}" if footer else "*"
             yield Completion(quote_token(value), start_position=start_position,
-                             display=label or value, display_meta=footer)
+                             display=label or value, display_meta=meta)
         _ = complete_event
 
 

@@ -30,9 +30,7 @@ from deeparche.tests.support.context_fixture import write_event_session  # noqa:
 from deeparche.product.api.display import (  # noqa: E402
     AttachConflict,
     Attachment,
-    EventBatch,
     EventEnvelope,
-    HistoryPage,
     SessionRef,
     Snapshot,
 )
@@ -40,8 +38,11 @@ from deeparche.product.cli.control import CliControl  # noqa: E402
 from deeparche.product.harness import (  # noqa: E402
     ApprovalRequestSpec,
     ApprovalTicketInfo,
+    CostPageMeta,
+    EventPageMeta,
     HarnessError,
     HarnessService,
+    PageResult,
     SessionHandle,
 )
 from deeparche.product.orch.paths import sessions_dir  # noqa: E402
@@ -192,9 +193,13 @@ class _FakeRuntime:
     # ---- event ----
 
     def events_since(self, attachment_id: str, after_seq: int,
-                     limit: int | None = None) -> EventBatch:
+                     limit: int | None = None
+                     ) -> PageResult[EventEnvelope, EventPageMeta]:
         if int(after_seq) >= 1:
-            return EventBatch(events=[], next_cursor=int(after_seq))
+            return PageResult(
+                items=(),
+                page=EventPageMeta(
+                    kind="event", has_more=False, next_cursor=None))
         env = EventEnvelope(
             session_ref=self.session_ref,
             seq=1,
@@ -203,15 +208,27 @@ class _FakeRuntime:
             payload={"tag": self.tag},
             ts="",
         )
-        return EventBatch(events=[env], next_cursor=1)
+        return PageResult(
+            items=(env,),
+            page=EventPageMeta(
+                kind="event", has_more=False, next_cursor=None))
 
     def session_snapshot(self, attachment_id: str) -> Snapshot:
         return Snapshot(self.session_ref, 1, {"tag": self.tag}, "")
 
     def history_page(self, attachment_id: str, *, cursor=None,
-                     direction="before", limit=None) -> HistoryPage:
-        return HistoryPage(self.session_ref, 1, None, None, False,
-                           records=[{"tag": self.tag}])
+                     direction="backward", limit=None):
+        from deeparche.orch.transcript import TranscriptRecord
+        from deeparche.product.orch.transcript_view import (
+            InteractionWindowPage, WindowInteractionUnit)
+        record = TranscriptRecord(
+            event_id=f"tag-{self.tag}", ts="", kind="turn", role="user",
+            payload={"tag": self.tag}, visible=True)
+        unit = WindowInteractionUnit(
+            records=(record,), start_seq=1, end_seq=1)
+        return InteractionWindowPage(
+            units=(unit,), start_seq=1, end_seq=1, has_more=False,
+            before_cursor=None, after_cursor=None, view_epoch=0)
 
     # ---- config ----
 
@@ -261,17 +278,21 @@ class _FakeRuntime:
         return CostReportInfo(session_id=self.session_id)
 
     def cost_turns(self, limit=50, before_turn_id=None, owner="main"):
-        from deeparche.product.harness import CostTurnsPage
-        return CostTurnsPage(
-            session_id=self.session_id, owner=owner,
-            turns=(), has_more=False)
+        return PageResult(
+            items=(),
+            page=CostPageMeta(
+                kind="entity", has_more=False, next_cursor=None,
+                session_id=self.session_id, owner=owner, source="derived"))
 
     def cost_steps(self, limit=50, turn_id=None, before_step_id=None,
                    owner="main", event_id=None, step_id=None):
-        from deeparche.product.harness import CostStepsPage
-        return CostStepsPage(
-            session_id=self.session_id, owner=owner,
-            source=("hot_context" if event_id is not None else "history"))
+        return PageResult(
+            items=(),
+            page=CostPageMeta(
+                kind="entity", has_more=False, next_cursor=None,
+                schema=1, session_id=self.session_id, owner=owner,
+                source=("hot_context" if event_id is not None
+                        else "history")))
 
     # ---- turn 辅助 ----
 
@@ -288,6 +309,10 @@ class _FakeRuntime:
 
     def input_history(self, *, limit=None) -> list[str]:
         return [f"hist-{self.tag}"][:limit] if limit else [f"hist-{self.tag}"]
+
+    @property
+    def input_history_bound(self) -> int:
+        return 200
 
     def record_input_history(self, text: str) -> None:
         self.recorded = str(text)
@@ -454,8 +479,8 @@ def test_two_sessions_route_by_handle():
         assert service.config.source(a)["tag"] == ta
         assert service.config.get(a, "k")["tag"] == ta
         assert service.config.list(a, "s")["tag"] == ta
-        assert service.config.sections(a) == (f"sec-{ta}",)
-        assert service.config.keys(a) == (f"key-{ta}",)
+        assert service.config.sections(a).items == (f"sec-{ta}",)
+        assert service.config.keys(a).items == (f"key-{ta}",)
         assert service.config.set(a, "k", "v")["tag"] == ta
         assert service.config.unset(a, "k")["tag"] == ta
         assert service.config.backups(a).items[0]["name"] == f"bk-{ta}"
@@ -465,23 +490,28 @@ def test_two_sessions_route_by_handle():
         assert service.cost.summary(a) == f"cost-{ta}"
         assert service.cost.full(a) == f"full-{ta}"
         assert service.cost.report(a).session_id == ta
-        assert service.cost.turns(a).session_id == ta
-        assert service.cost.steps(a).session_id == ta
+        assert service.cost.turns(a).page.session_id == ta
+        assert service.cost.steps(a).page.session_id == ta
 
         batch = service.event.since(a, 0)
-        assert batch.events[0].kind == f"tag-{ta}"
+        assert isinstance(batch, PageResult)
+        assert isinstance(batch.page, EventPageMeta)
+        assert batch.items[0].kind == f"tag-{ta}"
         assert service.event.snapshot(a).state["tag"] == ta
-        assert service.event.history(a).records[0]["tag"] == ta
+        assert service.event.history(
+            a).items[0].records[0]["payload"]["tag"] == ta
         streamed = list(service.event.stream(a, 0))
-        assert [row.events[0].kind for row in streamed] == [f"tag-{ta}"]
+        assert all(isinstance(row, PageResult) for row in streamed)
+        assert all(isinstance(row.page, EventPageMeta) for row in streamed)
+        assert [row.items[0].kind for row in streamed] == [f"tag-{ta}"]
 
-        assert service.turn.status(a).depth == 1
+        assert service.turn.status(a).pending.page.depth == 1
         assert service.turn.user_activity(a) == (f"activity-{ta}",)
         assert service.turn.boundary(a) == (("background", f"boundary-{ta}"),)
         service.turn.cancel(a)
         assert factory.runtimes[0].cancelled is True
 
-        assert service.input_history.list(a) == (f"hist-{ta}",)
+        assert service.input_history.list(a).items == (f"hist-{ta}",)
         service.input_history.record(a, "x")
         service.input_history.clear(a)
         assert factory.runtimes[0].recorded == "x"
@@ -499,8 +529,8 @@ def test_two_sessions_route_by_handle():
         assert service.approval.list(b).items[0]["tag"] == tb
         assert service.config.get(b, "k")["tag"] == tb
         assert service.cost.summary(b) == f"cost-{tb}"
-        assert service.event.since(b, 0).events[0].kind == f"tag-{tb}"
-        assert service.input_history.list(b) == (f"hist-{tb}",)
+        assert service.event.since(b, 0).items[0].kind == f"tag-{tb}"
+        assert service.input_history.list(b).items == (f"hist-{tb}",)
         assert service.command.candidates(b, "/x")["tag"] == tb
         assert factory.runtimes[0].tag != factory.runtimes[1].tag
 

@@ -133,35 +133,23 @@ class EventEnvelope:
 
 
 @dataclass(frozen=True)
-class EventBatch:
-    """events_since 的增量批次。"""
-
-    events: list[EventEnvelope] = field(default_factory=list)
-    next_cursor: int = 0
-    truncated: bool = False
-    snapshot_required: bool = False
-    has_more: bool = False
-
-
-@dataclass(frozen=True)
 class Snapshot:
     """展示快照（EventLog 派生，不是第二内容真源）。
 
-        `state["transcript"]` 是**尾页**记录（与 `HistoryPage.records` 同形，
-    经完整展示投影；语义字段不裁切；大 `media_base64` 以 `media_ref`
-    表示（`retrieval="event.detail"`），原始完整 payload 用
-    `event.detail(handle, event_id=...)` 读取）；尾页按
-    `DISPLAY_PAGE_MAX_BYTES`（8 MiB）完整问答对 unit 预算选择：至少 1 个
-    完整 unit；预算内最多；已选 >=1 后候选超预算则整对留在下一页
-    （不裁切、不跳过）。
+    `state["transcript"]` 是**尾页**交互页：items 为完整
+    `InteractionUnit`，meta 为 `InteractionPageMeta`（默认最多 20 个
+    unit；单 unit 无论多大都完整返回，不按字节裁切；没有 max_bytes/
+    PageBudget/8 MiB 页预算）。语义字段不裁切；大 `media_base64` 以
+    `media_ref` 表示（`retrieval="event.detail"`），原始完整 payload 用
+    `event.detail(handle, event_id=...)` 读取。
     `state["compaction_operations"]` 是会话级自动压缩生命周期只读投影
-    （sys_internal 派生；与 `HistoryPage.compaction_operations` 同源）。
+    （sys_internal 派生；与交互页 meta 同源）。
     旧页通过 `history_page(cursor=before_cursor)` 读取。`cursor` 是尾页
     **最新选中完整 unit 的 end_seq**（unit 边界；PLAN-000458 T0 契约），
     `before_cursor` 是当前页最旧选中完整 unit 的 start_seq（仍有更旧
     unit 时；否则 None）；下一次 `before(before_cursor)` 会进入候选 unit
     （候选更旧，不裁切/不跳过）。`has_more` 表示仍有更旧的历史页。
-    `view_epoch` 与 `HistoryPage.view_epoch` 同源；`latest_seq` 是当前事件
+    `view_epoch` 与交互页 `view_epoch` 同源；`latest_seq` 是当前事件
     日志最新 seq（`event.since` 坐标）——尾部存在非展示事件时可与
     `cursor` 不同，两者不得互相替代。只有一个当前契约；
     不携带格式 version 字段，也不提供全量 transcript 回退。
@@ -175,43 +163,6 @@ class Snapshot:
     has_more: bool = False
     view_epoch: int = 0
     latest_seq: int = 0
-
-
-@dataclass(frozen=True)
-class HistoryPage:
-    """历史展示页（EventLog 派生；有界页，不是第二内容真源）。
-
-    `before_cursor`/`after_cursor` 可直接回传 `history_page(cursor=...)`；
-    两者只落完整 unit 边界（不裁切/不跳过 unit）；`cursor` 是本页最新
-    选中完整 unit 的 end_seq。tail/before 页：`before_cursor` 是本页最旧
-    选中完整 unit 的 start_seq（仍有更旧 unit 时；否则 None），下一次
-    `before(before_cursor)` 会进入候选 unit（候选更旧）。after 页：
-    `after_cursor` 是本页最新选中完整 unit 的 end_seq（仍有更新 unit 时；
-    否则 None），下一次 `after(after_cursor)` 会进入候选 unit（候选更新）。
-    after 页 `has_more` 仍表示“仍有更旧历史”，不是“有更新候选”。
-    `records` 形状 = `TranscriptRecord.to_dict()`
-    （与 snapshot.transcript 同形）的完整展示投影：语义字段不裁切；
-    大 `media_base64` 以 `media_ref`（`retrieval="event.detail"`）表示，
-    part 上不内联大二进制。
-    页预算 = `DISPLAY_PAGE_MAX_BYTES`（8 MiB，unit 展示记录 JSON UTF-8
-    字节）：至少 1 个完整 unit；预算内最多；已选 >=1 后候选超预算整对
-    留在下一页（候选不裁切/不跳过）。`limit` 只控制内部事件扫描页大小，
-    不是返回 unit 数。
-    原始事件不变；完整 payload 走 `event.detail`。
-    `compaction_operations` 是会话级只读生命周期投影（sys_internal 派生；
-    与 snapshot.state["compaction_operations"] 同源，不是第二状态源）。
-    """
-
-    session_ref: SessionRef
-    cursor: int
-    before_cursor: int | None
-    after_cursor: int | None
-    has_more: bool
-    records: list[dict] = field(default_factory=list)
-    tool_timings: list[ToolTimingView] = field(default_factory=list)
-    view_epoch: int = 0
-    compaction_operations: list[CompactionOperationView] = field(
-        default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -397,64 +348,8 @@ class CostReportInfo:
         }
 
 
-@dataclass(frozen=True)
-class CostTurnsPage:
-    session_id: str = ""
-    owner: str = "main"
-    turns: tuple[TurnCostInfo, ...] = ()
-    next_before_turn_id: str | None = None
-    has_more: bool = False
-    diagnostics: tuple[dict, ...] = ()
-    source: str = "derived"
-
-    def to_dict(self) -> dict:
-        return {
-            "session_id": self.session_id,
-            "owner": self.owner,
-            "turns": [row.to_dict() for row in self.turns],
-            "next_before_turn_id": self.next_before_turn_id,
-            "has_more": bool(self.has_more),
-            "diagnostics": [dict(d) for d in self.diagnostics],
-            "source": self.source,
-        }
-
-
-@dataclass(frozen=True)
-class CostStepsPage:
-    schema: int = 1
-    session_id: str = ""
-    owner: str = "main"
-    steps: tuple[TurnCostInfo, ...] = ()
-    partial: dict | None = None
-    diagnostics: tuple[dict, ...] = ()
-    next_before_step_id: str | None = None
-    has_more: bool = False
-    source: str = "history"
-
-    def to_dict(self) -> dict:
-        return {
-            "schema": int(self.schema),
-            "session_id": self.session_id,
-            "owner": self.owner,
-            "steps": [row.to_dict() for row in self.steps],
-            "partial": dict(self.partial) if self.partial is not None else None,
-            "diagnostics": [dict(d) for d in self.diagnostics],
-            "next_before_step_id": self.next_before_step_id,
-            "has_more": bool(self.has_more),
-            "source": self.source,
-        }
-
-
 EVENTS_SINCE_DEFAULT_LIMIT = 500
 EVENTS_SINCE_MAX_LIMIT = 2000
-
-
-def validate_history_limit(limit: Any) -> int:
-    """展示/历史页 limit 校验（正整数，排除 bool；复用 core 单源）。"""
-    from deeparche.core.event_window import validate_page_limit
-    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
-        raise ValueError(f"limit 必须是正整数：{limit!r}")
-    return validate_page_limit(limit)
 
 
 def validate_history_cursor(cursor: Any) -> int | None:
@@ -531,19 +426,40 @@ def _page_operation_views(page: Any) -> list[CompactionOperationView]:
             for op in getattr(page, "compaction_operations", ()) or ()]
 
 
-def snapshot_from_window(window: Any, session_ref: Any,
-                         command_visibility: Any = None) -> Snapshot:
-    """从展示窗口尾页构造 Snapshot（完整 unit/8 MiB 页预算与 history_page 同源）。"""
-    page = window.tail()
-    from deeparche.product.orch.transcript_view import (
-        display_record,
-        filter_display_records,
-    )
+def _filter_window_page(page: Any, policy: Any) -> Any:
+    """按命令可见性过滤交互页 unit（空 unit 不返回；不改边界 seq）。"""
+    if policy is None or not getattr(page, "units", ()):
+        return page
+    from dataclasses import replace
 
-    records = filter_display_records(
-        page.records, command_visibility)
+    from deeparche.product.orch.transcript_view import (
+        WindowInteractionUnit, filter_display_records)
+
+    units = []
+    for unit in page.units:
+        records = tuple(filter_display_records(unit.records, policy))
+        if not records:
+            continue
+        units.append(WindowInteractionUnit(
+            records=records, start_seq=unit.start_seq,
+            end_seq=unit.end_seq))
+    return replace(page, units=tuple(units))
+
+
+def snapshot_from_window(
+        window: Any, session_ref: Any, command_visibility: Any = None,
+        *, unit_limit: int | None = None) -> Snapshot:
+    """从展示窗口尾页构造 Snapshot（unit 数预算；transcript 是交互页）。
+
+    `state["transcript"]` 保留为交互页读取结果（由 Harness 公共面转换为
+    `PageResult[InteractionUnit, InteractionPageMeta]`）；尾页最多
+    `unit_limit` 个完整 unit（默认 20，范围 1..100），单 unit 多大都完整
+    返回。没有 max_bytes/8 MiB 页预算。
+    """
+    page = window.tail(unit_limit)
+    page = _filter_window_page(page, command_visibility)
     state = {
-        "transcript": [display_record(r) for r in records],
+        "transcript": page,
         "tool_timings": [dict(t) for t in page.tool_timings],
         "compaction_operations": _page_operation_views(page),
     }
@@ -562,71 +478,66 @@ def snapshot_from_window(window: Any, session_ref: Any,
     )
 
 
-def history_page_from_window(
-        window: Any, session_ref: Any, *,
-        cursor: int | None = None, direction: str = "before",
-        limit: int | None = None,
-        default_page_size: int = 100,
-        command_visibility: Any = None) -> HistoryPage:
-    """从展示窗口读取一页 HistoryPage（与 Snapshot/session.show 同一投影）。
+def interaction_window_page_from_window(
+        window: Any, *,
+        cursor: int | None = None, direction: str = "backward",
+        unit_limit: int | None = None,
+        command_visibility: Any = None) -> Any:
+    """从展示窗口读取一页交互结果（完整 unit；`limit` = unit 数）。
 
-    `limit` 只覆盖内部事件扫描页大小（1..MAX_PAGE_LIMIT），不是返回 unit
-    数；响应按 `DISPLAY_PAGE_MAX_BYTES` 完整 unit 预算选择。tail/before 页
-    `before_cursor` 是本页最旧选中完整 unit 的 start_seq，下一次
-    `before(before_cursor)` 会进入候选 unit（候选更旧）；after 页
-    `after_cursor` 是本页最新选中完整 unit 的 end_seq，下一次
-    `after(after_cursor)` 会进入候选 unit（候选更新），after 页 `has_more`
-    仍表示仍有更旧历史，不是有更新候选。
+    `direction="backward"`：cursor=None 读尾页，否则读更旧一页；
+    `direction="forward"`：必须给 cursor，读更新一页。cursor 只落完整
+    unit 边界；`limit` 默认 20、范围 1..100；没有字节页预算。返回
+    `InteractionWindowPage`；Harness 公共面转换为
+    `PageResult[InteractionUnit, InteractionPageMeta]`。
+    backward 页 `before_cursor` = 本页最旧选中 unit 的 start_seq；下一次
+    `before(before_cursor)` 会进入候选 unit（候选更旧）；`has_more`
+    表示仍有更旧完整 unit。forward 页 `after_cursor` = 本页最新选中
+    unit 的 end_seq；下一次 `after(after_cursor)` 会进入候选 unit
+    （候选更新）；`has_more` 表示仍有更新完整 unit。
     """
-    if direction not in ("before", "after"):
-        raise ValueError(f"非法 history direction={direction!r}")
-    if limit is None:
-        size = validate_history_limit(int(default_page_size))
-    else:
-        size = validate_history_limit(limit)
+    from deeparche.product.orch.transcript_view import (
+        InteractionWindowPage, validate_interaction_unit_limit)
+
+    if direction not in ("backward", "forward"):
+        raise ValueError(
+            f"非法 interaction direction={direction!r}（只允许 "
+            "backward/forward）")
+    size = (None if unit_limit is None
+            else validate_interaction_unit_limit(unit_limit))
     cursor_seq = validate_history_cursor(cursor)
+    if direction == "forward" and cursor_seq is None:
+        raise ValueError("direction='forward' 需要 cursor")
     page = None
-    if cursor_seq is None:
-        page = window.tail(size)
-    elif direction == "before":
-        page = window.before(cursor_seq, size)
+    if direction == "backward":
+        page = (window.tail(size) if cursor_seq is None
+                else window.before(cursor_seq, size))
     else:
         page = window.after(cursor_seq, size)
     if page is None:
-        return HistoryPage(
-            session_ref=session_ref,
-            cursor=int(cursor_seq or 0),
-            before_cursor=None,
-            after_cursor=None,
-            has_more=False,
-            records=[],
-            tool_timings=[],
-            view_epoch=window.base.view_epoch,
-        )
-    from deeparche.product.orch.transcript_view import (
-        display_record,
-        filter_display_records,
-    )
-
-    return HistoryPage(
-        session_ref=session_ref,
-        cursor=int(page.end_seq),
-        before_cursor=page.before_cursor,
-        after_cursor=page.after_cursor,
-        has_more=bool(page.has_more),
-        records=[display_record(r) for r in filter_display_records(
-            page.records, command_visibility)],
-        tool_timings=[dict(t) for t in page.tool_timings],
-        view_epoch=int(page.view_epoch),
-        compaction_operations=_page_operation_views(page),
-    )
+        page = InteractionWindowPage(
+            units=(), start_seq=int(cursor_seq or 0),
+            end_seq=int(cursor_seq or 0), has_more=False,
+            before_cursor=None, after_cursor=None,
+            view_epoch=int(window.base.view_epoch))
+    return _filter_window_page(page, command_visibility)
 
 
 def events_since_from_journal(
         journal: Any, session_ref: Any, after_seq: int,
-        limit: int = EVENTS_SINCE_DEFAULT_LIMIT) -> EventBatch:
-    """从事件端口读取 `(after_seq, after_seq+limit]`（原始完整 payload）。"""
+        limit: int = EVENTS_SINCE_DEFAULT_LIMIT) -> Any:
+    """从事件端口读取 `(after_seq, after_seq+limit]`（原始完整 payload）。
+
+    返回分页 v2 `PageResult[EventEnvelope, EventPageMeta]`（type 注解经
+    函数内导入，避免 `product.api` ↔ `product.harness` 的模块导入环）：
+    `items` 是完整原始事件；`limit` 是原始事件数；`next_cursor` 只在
+    `has_more=True` 时给出最后一条事件 seq。`truncated` 是游标越界信号
+    （旧游标早于日志最早 seq），与展示字段裁切/字节预算无关。
+    """
     from deeparche.core.event_window import MAX_PAGE_LIMIT
+    from deeparche.product.harness.page import (
+        EventPageMeta, PageCursor, PageResult)
+
     if isinstance(after_seq, bool) or not isinstance(after_seq, int) \
             or after_seq < 0:
         raise ValueError("after_seq 必须是非负整数")
@@ -648,20 +559,23 @@ def events_since_from_journal(
             break
     earliest = journal.earliest_seq()
     truncated = bool(earliest is not None and after_seq < earliest - 1)
-    envelopes = [EventEnvelope(
+    envelopes = tuple(EventEnvelope(
         session_ref=session_ref,
         seq=int(e["seq"]),
         event_id=str(e["event_id"]),
         kind=str(e["kind"]),
         payload=dict(e.get("payload") or {}),
         ts=str(e.get("ts") or ""),
-    ) for e in selected]
-    next_cursor = envelopes[-1].seq if envelopes else after_seq
-    return EventBatch(
-        events=envelopes, next_cursor=next_cursor,
-        truncated=truncated,
-        snapshot_required=truncated,
-        has_more=has_more)
+    ) for e in selected)
+    next_cursor = (
+        PageCursor(kind="seq", value=int(envelopes[-1].seq),
+                   direction="forward")
+        if has_more and envelopes else None)
+    return PageResult(
+        items=envelopes,
+        page=EventPageMeta(
+            kind="event", has_more=has_more, next_cursor=next_cursor,
+            truncated=truncated, snapshot_required=truncated))
 
 
 def event_detail_from_journal(
@@ -686,8 +600,8 @@ __all__ = [
     "ApprovalInfo", "Attachment", "AttachmentError", "AttachConflict",
     "CompactionOperationView", "compaction_operation_view",
     "compaction_operations_from_events",
-    "CostComponentInfo", "CostReportInfo", "CostStepsPage",
-    "CostTurnsPage", "EventBatch", "EventEnvelope", "HistoryPage",
+    "CostComponentInfo", "CostReportInfo", "EventEnvelope",
+    "interaction_window_page_from_window",
     "MoneyInfo", "PermissionDenied", "PricingInfo", "SessionNotOpen",
     "SessionRef", "Snapshot", "StaleGeneration", "ToolTimingView",
     "TurnCostInfo", "TurnTimingView", "record_turn_timing",

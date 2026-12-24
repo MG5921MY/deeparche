@@ -213,7 +213,7 @@ DEFAULTS = {
     #   reminder_templates / subagent_system_template / title_prompt
     #   （global_rules 0.46 起经 workspace context user 通道注入；不再是 system section）
     #   （0.45.9：全局 summary_prompt 已删除——摘要模板唯一真源
-    #     [model_calls.summarize].prompt；智能体级用 [model_calls] section 覆盖）
+    #     [model_calls.summarize].prompt_user；智能体级用 [model_calls] section 覆盖）
     #   （D2 2026-10-16：`inject_messages` = 用户通道注入文案表——键集单源
     #     `core.inject_texts.INJECT_MESSAGE_KEYS`；示例见 deeparche.example.toml）
     # ────────────────────────────────────────────────────────────────

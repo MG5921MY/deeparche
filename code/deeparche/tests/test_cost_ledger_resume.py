@@ -409,10 +409,10 @@ def test_cost_steps_projection_same_source_json_readonly():
         events_before = list(host.context.events)
 
         data = view.cost_steps(limit=100)
-        assert data.schema == 1 and data.session_id == "s1", data
-        assert len(data.steps) == len(built["assistant_ids"]) == 6, data
-        assert all(s.state == "completed" for s in data.steps), data
-        assert [s.turn_id for s in data.steps] == \
+        assert data.page.schema == 1 and data.page.session_id == "s1", data
+        assert len(data.items) == len(built["assistant_ids"]) == 6, data
+        assert all(s.state == "completed" for s in data.items), data
+        assert [s.turn_id for s in data.items] == \
             list(built["assistant_ids"]), data
 
         report = view.cost_report()
@@ -420,7 +420,7 @@ def test_cost_steps_projection_same_source_json_readonly():
         assert "cost_data_mismatch" not in [
             d.get("kind") for d in report.diagnostics], report.diagnostics
         totals: dict[str, Decimal] = {}
-        for step in data.steps:
+        for step in data.items:
             if step.total:
                 unit = step.total.unit
                 totals[unit] = (totals.get(unit, Decimal(0))
@@ -429,7 +429,7 @@ def test_cost_steps_projection_same_source_json_readonly():
             report.totals_by_unit, totals
         from deeparche.llm.pricing import TurnCost
         raw_by_id = {str(e["event_id"]): e for e in built["events"]}
-        for step in data.steps:
+        for step in data.items:
             raw = raw_by_id[step.turn_id]
             entry = TurnCost.from_event(raw, owner="main").entries[
                 step.step_index]
@@ -439,8 +439,8 @@ def test_cost_steps_projection_same_source_json_readonly():
                 (entry.total.to_dict() if entry.total else None), step
 
         # JSON 可序列化（Usage/Money/Decimal 全部 DTO 化）。
-        payload = json.dumps(data.to_dict())
-        assert '"schema": 1' in payload and '"steps"' in payload
+        payload = json.dumps([row.to_dict() for row in data.items])
+        assert '"usage"' in payload and '"total"' in payload
 
         # 只读：tracker/cost_data 视图与事件源不被改写。
         assert host.cost_tracker.to_dict() == tracker_before
@@ -449,7 +449,7 @@ def test_cost_steps_projection_same_source_json_readonly():
         # keepalive 不属于 step（不读 tracker 账本，不混入）。
         host.cost_tracker.add_keepalive(
             Usage(input_tokens=1, output_tokens=1, calls=1), cost=0.1)
-        assert len(view.cost_steps(limit=100).steps) == 6
+        assert len(view.cost_steps(limit=100).items) == 6
 
         # 压缩窗口外历史仍完整（journal 全量），重复查询稳定。
         assert view.cost_steps(limit=100) == view.cost_steps(limit=100)
@@ -470,24 +470,24 @@ def test_cost_steps_projection_same_source_json_readonly():
                      "step_pricing": [_snapshot(u, 3000.0)]}, ts=""),
             critical=True)
         part = view.cost_steps(limit=1)
-        assert len(part.steps) == 2, part
-        assert part.steps[-1].state == "partial", part
-        assert part.steps[0].state == "completed", part
-        assert part.partial["assistant_event_id"] == "a-part", part
+        assert len(part.items) == 2, part
+        assert part.items[-1].state == "partial", part
+        assert part.items[0].state == "completed", part
+        assert part.page.partial["assistant_event_id"] == "a-part", part
 
         filtered = view.cost_steps(
             limit=100, turn_id=built["assistant_ids"][1])
-        assert {s.turn_id for s in filtered.steps} == {
+        assert {s.turn_id for s in filtered.items} == {
             built["assistant_ids"][1], None}, filtered
         older = view.cost_steps(
-            limit=100, before_step_id=part.steps[0].step_id)
-        assert older.steps and all(
-            s.state == "completed" for s in older.steps), older
+            limit=100, before_step_id=part.items[0].step_id)
+        assert older.items and all(
+            s.state == "completed" for s in older.items), older
         older_partial = view.cost_steps(
             limit=100, before_step_id="a-part:0")
-        assert len(older_partial.steps) == 6
-        assert all(s.state == "completed" for s in older_partial.steps)
-        assert older_partial.partial["assistant_event_id"] == "a-part"
+        assert len(older_partial.items) == 6
+        assert all(s.state == "completed" for s in older_partial.items)
+        assert older_partial.page.partial["assistant_event_id"] == "a-part"
         print("✅ P1：cost_steps/cost_report 同源 + JSON + 只读 + "
               "resume/压缩 + partial 分页")
     finally:
@@ -539,61 +539,61 @@ def test_cost_steps_hot_context_event_query():
 
     # 命中：不调用全量；只投影该 assistant 事件。
     hot = _NoFull(host).cost_steps(event_id=a0.event_id)
-    assert hot.source == STEP_COST_SOURCE_HOT_CONTEXT, hot
-    assert [s.step_id for s in hot.steps] == [
+    assert hot.page.source == STEP_COST_SOURCE_HOT_CONTEXT, hot
+    assert [s.step_id for s in hot.items] == [
         f"{a0.event_id}:0", f"{a0.event_id}:1"], hot
-    assert all(s.state == "completed" for s in hot.steps), hot
+    assert all(s.state == "completed" for s in hot.items), hot
 
     # step_id 精确过滤单 step。
     one = _NoFull(host).cost_steps(step_id=f"{a0.event_id}:1")
-    assert [s.step_id for s in one.steps] == [
+    assert [s.step_id for s in one.items] == [
         f"{a0.event_id}:1"], one
-    assert one.steps[0].step_index == 1
+    assert one.items[0].step_index == 1
 
     # 历史页与 hot 结果一致（同一事件行；历史页含 partial 行不参与比较）。
     full = CostRuntime(host).cost_steps(limit=100)
-    assert full.source == STEP_COST_SOURCE_HISTORY, full
-    hist_rows = [s for s in full.steps
+    assert full.page.source == STEP_COST_SOURCE_HISTORY, full
+    hist_rows = [s for s in full.items
                  if s.assistant_event_id == a0.event_id]
-    assert hist_rows == list(hot.steps), (hist_rows, hot.steps)
+    assert hist_rows == list(hot.items), (hist_rows, hot.items)
     by_turn = CostRuntime(host).cost_steps(limit=100, turn_id=a0.event_id)
-    turn_rows = [s for s in by_turn.steps
+    turn_rows = [s for s in by_turn.items
                  if s.assistant_event_id == a0.event_id]
-    assert turn_rows == list(hot.steps), (turn_rows, hot.steps)
+    assert turn_rows == list(hot.items), (turn_rows, hot.items)
 
     # done.cost.entries 契约：当前轮 entries 与 hot step 一一对应。
     raw = next(ev.to_dict() for ev in ctx.events
                if ev.event_id == a0.event_id)
     turn_cost = TurnCost.from_event(raw, owner="main")
     assert [e.entry_id for e in turn_cost.entries] == [
-        s.step_id for s in hot.steps]
+        s.step_id for s in hot.items]
     assert [e.usage.to_dict() for e in turn_cost.entries] == [
-        s.usage.to_dict() for s in hot.steps]
+        s.usage.to_dict() for s in hot.items]
     assert [(e.total.to_dict() if e.total else None)
             for e in turn_cost.entries] == [
-        (s.total.to_dict() if s.total else None) for s in hot.steps]
+        (s.total.to_dict() if s.total else None) for s in hot.items]
 
     # 无 meta 的中间/当前 assistant ⇒ partial（turn_id=None）。
     part = _NoFull(host).cost_steps(event_id=a1.event_id)
-    assert [s.state for s in part.steps] == ["partial"], part
-    assert part.steps[0].turn_id is None, part
-    assert part.partial["assistant_event_id"] == a1.event_id, part
-    assert part.partial["user_event_id"] == u1_ev.event_id, part
+    assert [s.state for s in part.items] == ["partial"], part
+    assert part.items[0].turn_id is None, part
+    assert part.page.partial["assistant_event_id"] == a1.event_id, part
+    assert part.page.partial["user_event_id"] == u1_ev.event_id, part
 
     # 缺 pricing ⇒ UNVERIFIED（step 可见，金额不伪造）。
     unpriced = _NoFull(host).cost_steps(event_id=a2.event_id)
-    step = unpriced.steps[0]
+    step = unpriced.items[0]
     assert step.pricing_snapshot is None and step.total is None, step
     assert step.unpriced is True and step.state == "partial", step
-    assert unpriced.partial["user_event_id"] == u2_ev.event_id, unpriced
-    assert [d["kind"] for d in unpriced.diagnostics] == [
+    assert unpriced.page.partial["user_event_id"] == u2_ev.event_id, unpriced
+    assert [d["kind"] for d in unpriced.page.diagnostics] == [
         "pricing_missing"], unpriced
 
     # 未命中：显式 not_in_hot_context；不自动全量扫描（_NoFull 不抛）。
     miss = _NoFull(host).cost_steps(event_id="evt-not-in-window")
-    assert miss.steps == (), miss
-    assert miss.source == STEP_COST_SOURCE_HOT_CONTEXT, miss
-    assert [d["kind"] for d in miss.diagnostics] == [
+    assert miss.items == (), miss
+    assert miss.page.source == STEP_COST_SOURCE_HOT_CONTEXT, miss
+    assert [d["kind"] for d in miss.page.diagnostics] == [
         "not_in_hot_context"], miss
 
     # 无效 ID：格式/歧义/不存在的 step_index 全部 fail-visible。
@@ -611,14 +611,14 @@ def test_cost_steps_hot_context_event_query():
         else:
             raise AssertionError(f"必须 ValueError: {kwargs}")
     missing = CostRuntime(host).cost_steps(step_id=f"{a0.event_id}:9")
-    assert missing.steps == (), missing
-    assert [d["kind"] for d in missing.diagnostics] == [
+    assert missing.items == (), missing
+    assert [d["kind"] for d in missing.page.diagnostics] == [
         "step_index_not_found"], missing
 
     # 只读：热查询不改写事件源；结果可 JSON 序列化。
     assert tuple(ctx.events) == events
-    json.dumps(hot.to_dict())
-    json.dumps(miss.to_dict())
+    json.dumps([row.to_dict() for row in hot.items])
+    json.dumps([row.to_dict() for row in miss.items])
     print("✅ P1：hot event/step 查询不扫全量 + 历史一致 + done entries + "
           "无效 ID 显式")
 
@@ -638,9 +638,9 @@ def test_cost_report_dto_default_no_full_events_and_turns():
         TurnCost as InternalTurnCost,
     )
     from deeparche.product.harness import (
+        CostPageMeta,
         CostReportInfo,
-        CostStepsPage,
-        CostTurnsPage,
+        PageResult,
         TurnCostInfo,
         UsageInfo,
     )
@@ -723,30 +723,33 @@ def test_cost_report_dto_default_no_full_events_and_turns():
                     row.event_id, row.text, cli_rows[row.event_id])
 
         turns = view.cost_turns(limit=2)
-        assert isinstance(turns, CostTurnsPage)
-        assert len(turns.turns) == 2 and turns.has_more is True
-        assert [r.turn_id for r in turns.turns] == \
+        assert isinstance(turns, PageResult)
+        assert isinstance(turns.page, CostPageMeta)
+        assert len(turns.items) == 2 and turns.page.has_more is True
+        assert [r.turn_id for r in turns.items] == \
             list(built["assistant_ids"])[-2:]
-        for row in turns.turns:
+        for row in turns.items:
             if row.event_id in cli_rows:
                 assert row.text == cli_rows[row.event_id], (
                     row.event_id, row.text, cli_rows[row.event_id])
         pages = [turns]
-        cursor = turns.next_before_turn_id
+        cursor = (turns.page.next_cursor.value
+                  if turns.page.next_cursor is not None else None)
         while cursor is not None:
             page = view.cost_turns(limit=2, before_turn_id=cursor)
             pages.append(page)
-            cursor = page.next_before_turn_id
+            cursor = (page.page.next_cursor.value
+                      if page.page.next_cursor is not None else None)
             assert len(pages) < 10
         collected_ids: list[str] = []
         for page in reversed(pages):
-            collected_ids.extend(r.turn_id for r in page.turns)
+            collected_ids.extend(r.turn_id for r in page.items)
         assert collected_ids == list(built["assistant_ids"]), collected_ids
         assert len(collected_ids) == len(set(collected_ids))
         unknown_turn = view.cost_turns(
             limit=2, before_turn_id="evt-does-not-exist")
-        assert unknown_turn.turns == () and unknown_turn.has_more is False
-        assert [d["kind"] for d in unknown_turn.diagnostics] == [
+        assert unknown_turn.items == () and unknown_turn.page.has_more is False
+        assert [d["kind"] for d in unknown_turn.page.diagnostics] == [
             "before_turn_id_unknown"]
         for bad_limit in (0, -1, True, "2"):
             try:
@@ -768,26 +771,29 @@ def test_cost_report_dto_default_no_full_events_and_turns():
                 bool(row.priced), bool(row.unpriced))
 
         steps = view.cost_steps(limit=3)
-        assert isinstance(steps, CostStepsPage)
+        assert isinstance(steps, PageResult)
+        assert isinstance(steps.page, CostPageMeta)
         assert all(s.text == present_turn_cost_info(s)
-                   for s in steps.steps)
-        assert [_sig(s) for s in steps.steps] == \
+                   for s in steps.items)
+        assert [_sig(s) for s in steps.items] == \
             [_sig(s) for s in full_steps.steps]
-        assert steps.next_before_step_id == full_steps.next_before_step_id
-        assert steps.has_more == full_steps.has_more
-        assert steps.partial == full_steps.partial
+        assert ((steps.page.next_cursor.value
+                 if steps.page.next_cursor is not None else None)
+                == full_steps.next_before_step_id)
+        assert steps.page.has_more == full_steps.has_more
+        assert steps.page.partial == full_steps.partial
         step_pages = [steps]
-        step_cursor = steps.steps[0].step_id if steps.steps else None
+        step_cursor = steps.items[0].step_id if steps.items else None
         while step_cursor is not None:
             page = view.cost_steps(limit=2, before_step_id=step_cursor)
-            if not page.steps:
+            if not page.items:
                 break
             step_pages.append(page)
-            step_cursor = page.steps[0].step_id
+            step_cursor = page.items[0].step_id
             assert len(step_pages) < 20
         step_ids: list[str] = []
         for page in reversed(step_pages):
-            step_ids.extend(s.step_id for s in page.steps)
+            step_ids.extend(s.step_id for s in page.items)
         assert len(step_ids) == len(set(step_ids))
         assert set(step_ids) == {f"{eid}:0"
                                  for eid in built["assistant_ids"]}
@@ -796,7 +802,7 @@ def test_cost_report_dto_default_no_full_events_and_turns():
         full_filtered = build_step_cost_view(
             list(journal.iter_events()), session_id="s1", owner="main",
             limit=100, turn_id=built["assistant_ids"][1])
-        assert [_sig(s) for s in filtered.steps] == \
+        assert [_sig(s) for s in filtered.items] == \
             [_sig(s) for s in full_filtered.steps]
 
         verified = CostRuntime(hit).cost_report(verify=True)
@@ -1018,8 +1024,8 @@ def test_cost_verify_parity_fork_revert_reset_child_compaction_cache():
         assert extra_default.unpriced_usage == {"entries": 1}
         assert extra_default.by_owner["main"] == derived.by_owner["main"]
         child_turns = view.cost_turns(limit=10, owner="subagent:sa-1")
-        assert len(child_turns.turns) == 1
-        child_row = child_turns.turns[0]
+        assert len(child_turns.items) == 1
+        child_row = child_turns.items[0]
         assert child_row.owner == "subagent:sa-1"
         assert child_row.turn_id == "child-turn"
         assert child_row.event_id == "child-evt"

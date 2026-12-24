@@ -398,7 +398,7 @@ def test_preset_runtime_setters():
         name="custom", description="自定义",
         prompts={"loop_messages": {
             "max_turns_warning": "自定义警告 {max_turns}"}},
-        model_calls={"summarize": {"prompt": "自定义摘要提示词"}},
+        model_calls={"summarize": {"prompt_user": "自定义摘要提示词"}},
     )
     apply_preset(loop, context, session, comps, comps.tools,
                  preset, "倾向文本",
@@ -406,7 +406,7 @@ def test_preset_runtime_setters():
     # ① loop 反馈消息更新（事件流文本——不进 system/context）
     assert loop._messages["max_turns_warning"] == "自定义警告 {max_turns}"
     # ② 摘要模板经通道 C 服务 override（单一真源）
-    assert comps.model_calls.call_config("summarize")["prompt"] \
+    assert comps.model_calls.call_config("summarize")["prompt_user"] \
         == "自定义摘要提示词"
     # ③ 0.46：身份固定写入 system（不再有 user 锚点路径）
     assert "倾向文本" in session.system_message, "agent 身份必须进 system"
@@ -620,17 +620,23 @@ def test_channel_c_summarizer_wiring():
             result.model_calls.effective_provider("summarize")
         # 0.43：产品默认 summarize Spec **有意复用** core 标签契约；
         # PLAN-000428 C1：隔离式 + text 输出（无主会话前缀/无 JSON 契约）。
+        # PLAN-000479 WP3：协议在固定 system；prompt 只是 user 数据模板。
         from deeparche.core.compaction import SUMMARY_SYSTEM_PROMPT
         spec = result.model_calls.spec("summarize")
         assert spec.output_mode == "text", spec.output_mode
         assert spec.session_prefixed is False, spec.session_prefixed
-        assert SUMMARY_SYSTEM_PROMPT.strip() in spec.prompt, \
-            "产品 summarize prompt 必须复用 core 标签契约"
-        assert "[GOAL]" in spec.prompt and "[TODO]" in spec.prompt
-        assert '{"summary"' not in spec.prompt, "C1：摘要不再强制 JSON"
-        assert "只输出 JSON" not in spec.prompt
-        assert "{guidance}" in spec.prompt
-        assert "{turns}" in spec.prompt
+        assert SUMMARY_SYSTEM_PROMPT.strip() in spec.prompt_system, \
+            "产品 summarize system 必须复用 core 标签契约"
+        assert spec.prompt_system.strip(), "摘要内置 system 不得为空"
+        assert "[GOAL]" in spec.prompt_system and \
+            "[TODO]" in spec.prompt_system
+        assert '{"summary"' not in spec.prompt_system, \
+            "C1：摘要不再强制 JSON"
+        assert "只输出 JSON" not in spec.prompt_system
+        assert "{guidance}" in spec.prompt_user
+        assert "{turns}" in spec.prompt_user
+        assert SUMMARY_SYSTEM_PROMPT.strip() not in spec.prompt_user, \
+            "摘要协议不得进入 user 模板"
         # 全局 [prompts] 未知键 → 装配期 fail-visible（不静默忽略）
         cfg2 = make_config(work)
         cfg2.prompts_cfg = {"summary_prompt": "未知全局键"}

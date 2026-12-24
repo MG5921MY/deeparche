@@ -116,6 +116,7 @@ def test_fork_head_prefix_metadata_and_no_workspace_ops():
         ctx = _ctx(work)
         out = _emit(ctx)
         before = _seed(ctx, 3)
+        msg_count = len(ctx.messages_log)
         old_sid = ctx.current_session_id
         old_loop = ctx.loop
         keep = Path(work) / "keep.txt"
@@ -129,6 +130,11 @@ def test_fork_head_prefix_metadata_and_no_workspace_ops():
         assert any("已分叉新会话" in x for x in out), out
         assert any("完整复制" in x for x in out), out
         assert not any("事件前缀裁切" in x for x in out), out
+        # 新会话 ID 与中文括号之间有一个空格；ID 本身不变
+        fork_line = next(x for x in out if "已分叉新会话" in x)
+        assert fork_line.startswith(
+            f"  已分叉新会话: {new_sid} （完整复制 "
+            f"{msg_count} 条消息，原会话保留）"), fork_line
 
         new_events = [dict(ev) if isinstance(ev, dict) else ev
                       for ev in ctx.context.event_journal.iter_events()]

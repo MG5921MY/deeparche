@@ -147,7 +147,7 @@ from deeparche.product.harness import HarnessService, SessionRef
 
 service = HarnessService(work_dir)
 reader = service.session.read(SessionRef(work_dir, session_id, 0))
-page = service.state.list(reader)           # StateNamespacePage（元数据）
+page = service.state.list(reader)           # MetadataView（元数据）
 todo = service.state.read(reader, "todo")   # StateRecord（完整 data）
 
 with service.state.watch(reader) as watch:  # snapshot → updated/deleted
@@ -313,4 +313,4 @@ python -m deeparche.product.migrations.session_storage \
 
 本文件面向安装用户，不包含仓库级开发流程。源码检出、测试矩阵、静态检查、
 架构说明与发行流程见仓库根 `README.md` 与 `ARCHITECTURE.md`；仓库级全量回归为
-228 个测试套件 + 21 个检查脚本 = 249 项。
+233 个测试套件 + 21 个检查脚本 = 254 项。

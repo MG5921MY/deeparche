@@ -762,6 +762,7 @@ def test_examples_event_only_smoke():
         "file", "media", "webfetch", "websearch", "repo_map", "shell",
         "recall", "persistent", "skill", "subagent", "mcp",
         "code_index", "goal", "feishu_notify", "model_info", "todo",
+        "memory",
     }
     for p in sorted((root / "config").glob("*.toml")):
         data = load_toml(p)

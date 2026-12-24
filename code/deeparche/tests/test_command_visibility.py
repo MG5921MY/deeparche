@@ -329,18 +329,20 @@ def test_product_view_filtered_while_audit_complete():
         svc, aid = _service_host(
             root, "s1", _policy(**{"/diff": "none"}))
         snap = svc.session_snapshot(aid)
-        commands = [r for r in snap.state["transcript"]
-                    if r.get("kind") == "sys_command"]
+        from deeparche.product.orch.transcript_view import display_record
+        commands = [display_record(r) for r in snap.state["transcript"].records
+                    if r.kind == "sys_command"]
         assert [r["payload"]["command"] for r in commands] == [
             "/cost", "/cost"], commands
 
         page = svc.history_page(aid)
-        commands = [r for r in page.records if r.get("kind") == "sys_command"]
+        commands = [display_record(r) for r in page.records
+                    if r.kind == "sys_command"]
         assert [r["payload"]["command"] for r in commands] == [
             "/cost", "/cost"], commands
 
         batch = svc.events_since(aid, 0, 100)
-        audit = [e for e in batch.events if e.kind == "sys_command"]
+        audit = [e for e in batch.items if e.kind == "sys_command"]
         assert [e.payload["command"] for e in audit] == [
             "/diff", "/diff", "/cost", "/cost"], audit
         assert [e.payload["text"] for e in audit] == [

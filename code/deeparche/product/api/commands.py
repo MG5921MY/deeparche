@@ -95,7 +95,10 @@ from deeparche.product.orch.actions import (
 )
 from deeparche.product.orch.actions.cleanup import cmd_cleanup
 from deeparche.product.orch.command_args import AUTH_COMMAND_HELP, SESSION_VIEWS
-from deeparche.core.command_grammar import A, F, G
+from deeparche.product.orch.command_completion import (
+    COMPLETION_EXTENSION_KEY,
+)
+from deeparche.core.command_grammar import A, F, G, tokenize
 from deeparche.product.tools.hot_reload_tool import register_reload_command
 
 
@@ -285,6 +288,131 @@ def _grammars() -> dict[str, object]:
     }
 
 # ============================================================
+# 命令自有补全 active provider（OUT-000833）
+# ============================================================
+# active（当前生效候选）语义属于**命令持有者**：每个命令把自己的 provider
+# 放进 `CommandDef.extensions`（固定产品命名空间）；resolver 只读当前 spec
+# 的 extensions 并调用——runtime 不维护 command/source 名单，core 不解释本段。
+
+def _completion_extensions(active: Callable[..., Any]) -> dict[str, Any]:
+    """构造命令自有 completion 扩展（opaque 数据；core 不读取）。"""
+    return {COMPLETION_EXTENSION_KEY: {"active": active}}
+
+
+def _completion_state(context: Any) -> Any:
+    """provider 的只读状态访问器；无上下文 = 无 active 数据。"""
+    return getattr(context, "state", None) if context is not None else None
+
+
+def _first_arg(text: str, command: str) -> str:
+    """命令后第一个参数词（子命令判定；词法单源 = core tokenizer）。"""
+    try:
+        tokens = tokenize(str(text or ""))
+    except Exception:                                      # noqa: BLE001
+        return ""
+    if (len(tokens) >= 2
+            and str(tokens[0].value or "").lower()
+            == str(command or "").lower()):
+        return str(tokens[1].value or "").lower()
+    return ""
+
+
+def _active_approval(context: Any, command: str, source: str,
+                     text: str = "") -> tuple[str, ...]:
+    """`/approval` 两轴各自的当前值（mode / presenter 两个 source）。"""
+    state = _completion_state(context)
+    if state is None:
+        return ()
+    src = str(source or "")
+    if src == "approval_mode_args":
+        value = str(getattr(state, "approval_mode", "") or "")
+    elif src == "approval_presenter_args":
+        value = str(getattr(state, "approval_presenter", "") or "")
+    else:
+        return ()
+    return (value,) if value else ()
+
+
+def _active_provider_id(context: Any, command: str, source: str,
+                        text: str = "") -> tuple[str, ...]:
+    state = _completion_state(context)
+    if state is None or str(source or "") != "providers":
+        return ()
+    value = str(getattr(state, "provider", "") or "")
+    return (value,) if value else ()
+
+
+def _active_model(context: Any, command: str, source: str,
+                  text: str = "") -> tuple[str, ...]:
+    state = _completion_state(context)
+    if state is None or str(source or "") != "models":
+        return ()
+    value = str(getattr(state, "model", "") or "")
+    return (value,) if value else ()
+
+
+def _active_agent(context: Any, command: str, source: str,
+                  text: str = "") -> tuple[str, ...]:
+    state = _completion_state(context)
+    if state is None or str(source or "") != "agents":
+        return ()
+    value = str(getattr(state, "agent", "") or "")
+    return (value,) if value else ()
+
+
+def _active_thinking(context: Any, command: str, source: str,
+                     text: str = "") -> tuple[str, ...]:
+    state = _completion_state(context)
+    if state is None or str(source or "") != "thinking_args":
+        return ()
+    current = getattr(state, "thinking", None)
+    if not current:
+        return ()
+    enabled, effort = current
+    effort = str(effort or "")
+    return (effort,) if enabled and effort else ()
+
+
+def _active_sandbox_mode(context: Any, command: str, source: str,
+                         text: str = "") -> tuple[str, ...]:
+    state = _completion_state(context)
+    if state is None or str(source or "") != "sandbox_modes":
+        return ()
+    value = str(getattr(state, "sandbox_mode", "") or "")
+    return (value,) if value else ()
+
+
+def _active_workspace(context: Any, command: str, source: str,
+                      text: str = "") -> tuple[str, ...]:
+    """`/workspace use` 才标当前工作环境；remove/rename 是操作目标。"""
+    state = _completion_state(context)
+    if state is None or str(source or "") != "workspaces":
+        return ()
+    if _first_arg(text, command) != "use":
+        return ()
+    from deeparche.product.orch.workspaces import normalize_path
+    value = normalize_path(str(getattr(state, "work_dir", "") or ""))
+    return (value,) if value else ()
+
+
+def _active_verbose(context: Any, command: str, source: str,
+                    text: str = "") -> tuple[str, ...]:
+    state = _completion_state(context)
+    if state is None or str(source or "") != "onoff_status":
+        return ()
+    return ("on" if bool(getattr(state, "verbose", False)) else "off",)
+
+
+def _active_cost_display(context: Any, command: str, source: str,
+                         text: str = "") -> tuple[str, ...]:
+    state = _completion_state(context)
+    if state is None or str(source or "") != "onoff_status":
+        return ()
+    enabled = bool(getattr(state, "cost_display", True))
+    return ("on" if enabled else "off",)
+
+
+# ============================================================
 # 注册入口（装配——业务命令注册到 ToolRegistry）
 # ============================================================
 
@@ -461,10 +589,12 @@ def register_commands(registry: ToolRegistry) -> None:
     # ⇒ 走命令单源（`run_command`）⇒ **自动进审计**（此前本地分支零记录）。
     registry.add_command(CommandDef(
         "/verbose", "明细显示开关：/verbose [on|off|status]（无参 = 切换）",
-        cmd_verbose, grammar=grammars["/verbose"]))
+        cmd_verbose, grammar=grammars["/verbose"],
+        extensions=_completion_extensions(_active_verbose)))
     registry.add_command(CommandDef(
         "/cost-display", "成本显示开关：/cost-display [on|off|status]（无参 = 切换）",
-        cmd_cost_display, grammar=grammars["/cost-display"]))
+        cmd_cost_display, grammar=grammars["/cost-display"],
+        extensions=_completion_extensions(_active_cost_display)))
     # 子菜单补全（2026-10-17）：位 0 = `max_turns_args`（**固定词表**）。
     # 守卫硬要求（`scripts/check_command_completion.py` 第 3 类）：固定词表的
     # 每个候选值必须**逐字**出现在命令 help 里 ⇒ help 必须含 `0` `10` `20` `50`
@@ -518,7 +648,8 @@ def register_commands(registry: ToolRegistry) -> None:
         "审批两轴：status | mode <full|reviewer|manual|status|reset>（谁判）| "
         "presenter <auto|local|bus|status|reset>（怎么问）",
         cmd_approval,
-        grammar=grammars["/approval"]))
+        grammar=grammars["/approval"],
+        extensions=_completion_extensions(_active_approval)))
     # T3-P1（2026-10-10）：审批的**命令式展示面**——非 TTY 场景下由
     # 用户 / 主代理 / 其他 agent 经命令作答（与飞书卡片同一决策总线）。
     # 局部 import：与 cmd_approval 内 `from … import approval_modes` 同一习惯。
@@ -545,15 +676,25 @@ def register_commands(registry: ToolRegistry) -> None:
     # 与服务面共享同一注册表（product/orch/workspaces.py）
     # 位次声明：第 1 位 = 已登记工作区（动态源 `workspaces`——数据由补全器用 work_dir
     # 经 `workspaces.entries_for()` 读取；`add` 的路径自由输入时也能从此选已有条目）。
-    registry.add_command(CommandDef("/workspace", "工作区登记（tree/list [--ids] [--limit N] [--cursor C]/add [路径]/remove/use/rename；add 缺省 = 当前工作目录）", cmd_workspace, grammar=grammars["/workspace"]))
+    registry.add_command(CommandDef("/workspace", "工作区登记（tree/list [--ids] [--limit N] [--cursor C]/add [路径]/remove/use/rename；add 缺省 = 当前工作目录）", cmd_workspace, grammar=grammars["/workspace"],
+                                     extensions=_completion_extensions(
+                                         _active_workspace)))
     # 2026-10-01（命令面补全·第 2 步）：目录域——`/pwd` 显示**生效**目录 + 命中工作区；
     # `/cd` 严格切换（未登记目录拒绝；生效走运行时 reload_workspace 单源——重装配 + 新会话）
     registry.add_command(CommandDef("/pwd", "显示生效工作目录 + 命中的工作区", cmd_pwd, grammar=grammars["/pwd"]))
     registry.add_command(CommandDef("/cd", "/cd <路径>：切换工作目录（未登记目录需先 /workspace add）", cmd_cd, grammar=grammars["/cd"]))
-    registry.add_command(CommandDef("/agent", "切换智能体预设", cmd_agent, grammar=grammars["/agent"]))
-    registry.add_command(CommandDef("/thinking", "切换思考深度（无参循环/带参指定）", cmd_thinking, grammar=grammars["/thinking"]))
-    registry.add_command(CommandDef("/provider", "切换供应商", cmd_provider, grammar=grammars["/provider"]))
-    registry.add_command(CommandDef("/model", "切换模型", cmd_model, grammar=grammars["/model"]))
+    registry.add_command(CommandDef("/agent", "切换智能体预设", cmd_agent, grammar=grammars["/agent"],
+                                     extensions=_completion_extensions(
+                                         _active_agent)))
+    registry.add_command(CommandDef("/thinking", "切换思考深度（无参循环/带参指定）", cmd_thinking, grammar=grammars["/thinking"],
+                                     extensions=_completion_extensions(
+                                         _active_thinking)))
+    registry.add_command(CommandDef("/provider", "切换供应商", cmd_provider, grammar=grammars["/provider"],
+                                     extensions=_completion_extensions(
+                                         _active_provider_id)))
+    registry.add_command(CommandDef("/model", "切换模型", cmd_model, grammar=grammars["/model"],
+                                     extensions=_completion_extensions(
+                                         _active_model)))
     # help 的模式清单从取值集**派生**（单源 = core.sandbox.SANDBOX_MODES——
     # OUT-000240 收口；此前补全词表手写 3 项、实际 5 项，漂移过）。
     from deeparche.core.sandbox import SANDBOX_MODES
@@ -562,7 +703,8 @@ def register_commands(registry: ToolRegistry) -> None:
         f"沙箱：status（状态）| mode <{'|'.join(SANDBOX_MODES)}>"
         "（切换并写回 [sandbox].mode）",
         cmd_sandbox,
-        grammar=grammars["/sandbox"]))
+        grammar=grammars["/sandbox"],
+        extensions=_completion_extensions(_active_sandbox_mode)))
     registry.add_command(CommandDef("/cancel", "中断当前回合（与 Ctrl+C 同源）", cmd_cancel, grammar=grammars["/cancel"]))
     # `/reload`：全局 always-on（P4 2026-12-02——D7）。
     # 不放进 `product:hot_reload` pack commands：`product_packs=false` 或

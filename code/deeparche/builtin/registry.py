@@ -46,6 +46,7 @@ BUILTIN_PACKAGES: tuple[BuiltinPackageSpec, ...] = (
         config_requires=("webfetch", "websearch")),
     BuiltinPackageSpec("repo_map", ("repo_map",)),
     BuiltinPackageSpec("todo", ("todo",), commands=("/todo",)),
+    BuiltinPackageSpec("memory", ("memory",)),
     BuiltinPackageSpec("recall", ("recall",)),
     BuiltinPackageSpec(
         "persistent",
@@ -98,6 +99,7 @@ def register_builtin_package(
     dump_dir: str | None = None,
     limits: ToolLimits | None = None,
     state_getter: Any = None,
+    memory_state_getter: Any = None,
     process_owner: str | Callable[[], str] | None = None,
     permission_rules: Any = (),
     memory_dir: str | None = None,
@@ -170,6 +172,11 @@ def register_builtin_package(
         from deeparche.builtin.todo_tool import register_todo_tool
         register_todo_tool(registry, state_getter=state_getter, limits=lim)
         return
+    if name == "memory":
+        from deeparche.builtin.memory_tool import register_memory_tool
+        register_memory_tool(registry, state_getter=memory_state_getter,
+                             limits=lim)
+        return
     if name == "recall":
         from deeparche.builtin.recall_tool import register_recall_tool
         if memory_dir is None:
@@ -237,11 +244,12 @@ def register_generic_tools(
     dump_dir: str | None = None,
     limits: ToolLimits | None = None,
     state_getter: Any = None,
+    memory_state_getter: Any = None,
     process_owner: str | Callable[[], str] | None = None,
     permission_rules: Any = (),
     text_encodings: tuple[str, ...] = (),
 ) -> None:
-    """注册通用内置工具（file/shell/process/web/repo_map/todo）。
+    """注册通用内置工具（file/shell/process/web/repo_map/todo/memory）。
 
     参数形式（2026-09-10 放宽）：work_dir 为位置或关键字参数
     （register_generic_tools(registry, work_dir) 与 work_dir=... 等价）；
@@ -265,11 +273,13 @@ def register_generic_tools(
         dump_dir=dump_dir,
         limits=limits,
         state_getter=state_getter,
+        memory_state_getter=memory_state_getter,
         process_owner=process_owner,
         permission_rules=permission_rules,
         text_encodings=text_encodings,
     )
-    for package in ("file", "shell", "process", "web", "repo_map", "todo"):
+    for package in ("file", "shell", "process", "web", "repo_map",
+                    "todo", "memory"):
         register_builtin_package(package, registry, work_dir, **common)
     register_global_commands(registry)
 

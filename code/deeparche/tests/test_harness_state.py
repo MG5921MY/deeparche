@@ -17,7 +17,7 @@
 - 两个会话的命名空间互相隔离；
 - `list_records(include_data=False)` metadata-only（不返回/保留 data）；
 - `read_record` 不跟随符号链接（视同不存在），list 同样跳过；
-- 公共导出（StateAccessService/StateRecord/StateNamespacePage/StateChange/
+- 公共导出（StateAccessService/StateRecord/MetadataView/StateChange/
   StateWatch）；StateAccessService 公共面只有 list/read/watch（无 write/delete）。
 
 运行：python code/deeparche/tests/test_harness_state.py
@@ -53,7 +53,7 @@ from deeparche.product.harness import (  # noqa: E402
     SessionReadHandle,
     StateAccessService,
     StateChange,
-    StateNamespacePage,
+    MetadataView,
     StateRecord,
     StateWatch,
     StateWatchConfig,
@@ -127,9 +127,9 @@ def test_durable_read_handle_read_list():
         assert handle.runtime_attached is False
 
         page = service.state.list(handle)
-        assert isinstance(page, StateNamespacePage)
-        assert [item.namespace for item in page.namespaces] == ["todo"]
-        listed = page.namespaces[0]
+        assert isinstance(page, MetadataView)
+        assert [item.namespace for item in page.items] == ["todo"]
+        listed = page.items[0]
         assert isinstance(listed, StateRecord)
         assert listed.schema == "todo/v1"
         assert listed.updated_at > 0
@@ -174,7 +174,7 @@ def test_session_ref_is_validated_and_bare_id_rejected():
         ref = SessionRef(work, sid, 0)
 
         assert service.state.read(ref, "todo").data == {"ok": True}
-        assert [r.namespace for r in service.state.list(ref).namespaces] == [
+        assert [r.namespace for r in service.state.list(ref).items] == [
             "todo"]
 
         _assert_error(
@@ -222,7 +222,7 @@ def test_list_only_top_level_visible_json():
             encoding="utf-8")
 
         page = service.state.list(SessionRef(work, sid, 0))
-        assert [r.namespace for r in page.namespaces] == ["todo"]
+        assert [r.namespace for r in page.items] == ["todo"]
         assert service.state.read(
             SessionRef(work, sid, 0), "todo").data == {"ok": True}
 
@@ -268,7 +268,7 @@ def test_read_record_rejects_symlink_and_list_skips_it():
                             SessionRef(work, sid, 0), "linked"),
                         "state_not_found")
                     assert [r.namespace for r in service.state.list(
-                        SessionRef(work, sid, 0)).namespaces] == ["todo"]
+                        SessionRef(work, sid, 0)).items] == ["todo"]
             finally:
                 link.unlink(missing_ok=True)
                 outside.unlink(missing_ok=True)
@@ -283,7 +283,7 @@ def test_read_record_rejects_symlink_and_list_skips_it():
                     SessionRef(work, sid, 0), "linked"),
                 "state_not_found")
             assert [r.namespace for r in service.state.list(
-                SessionRef(work, sid, 0)).namespaces] == ["todo"]
+                SessionRef(work, sid, 0)).items] == ["todo"]
         finally:
             link.unlink(missing_ok=True)
             outside.unlink(missing_ok=True)
@@ -304,14 +304,14 @@ def test_empty_state_and_illegal_namespace():
         state_dir = state_dir_for(work, sid)
 
         # 目录尚不存在：list 空页；read 缺 state（且读路径不建目录）。
-        assert service.state.list(ref).namespaces == ()
+        assert service.state.list(ref).items == ()
         _assert_error(
             lambda: service.state.read(ref, "todo"), "state_not_found")
         assert not state_dir.exists()
 
         # 空目录同样返回空页。
         state_dir.mkdir(parents=True)
-        assert service.state.list(ref).namespaces == ()
+        assert service.state.list(ref).items == ()
 
         for bad in ("../todo", "..\\todo", "a/b", "", ".todo", "con"):
             _assert_error(
@@ -369,7 +369,7 @@ def test_corrupt_state_fail_visible_without_paths():
             path.unlink()
 
         # 损坏清除后恢复可读。
-        assert [r.namespace for r in service.state.list(ref).namespaces] == [
+        assert [r.namespace for r in service.state.list(ref).items] == [
             "todo"]
 
     print("✅ 损坏/缺信封 ⇒ state_corrupt；错误消息/details 不含路径")
@@ -390,9 +390,9 @@ def test_namespace_isolation_between_sessions():
         ref_a = SessionRef(work, sid_a, 0)
         ref_b = SessionRef(work, sid_b, 0)
 
-        assert [r.namespace for r in service.state.list(ref_a).namespaces] == [
+        assert [r.namespace for r in service.state.list(ref_a).items] == [
             "todo"]
-        assert [r.namespace for r in service.state.list(ref_b).namespaces] == [
+        assert [r.namespace for r in service.state.list(ref_b).items] == [
             "goal"]
         assert service.state.read(ref_a, "todo").data == {"owner": "a"}
         assert service.state.read(ref_b, "goal").data == {"owner": "b"}
@@ -477,7 +477,7 @@ def test_live_observer_handle_does_not_add_runtime():
         assert reader.runtime_attached is True
         assert len(runtime._attachments) == 2          # + observer
 
-        assert [r.namespace for r in service.state.list(reader).namespaces] == [
+        assert [r.namespace for r in service.state.list(reader).items] == [
             "todo"]
         assert service.state.read(reader, "todo").data == {"ok": True}
 
@@ -528,7 +528,7 @@ def test_live_handle_closed_or_forged_fail_visible():
             runtime = factory.runtimes[0]
 
             # 有效 live handle：三入口可用；不新增 runtime/attachment。
-            assert [r.namespace for r in access.list(reader).namespaces] == [
+            assert [r.namespace for r in access.list(reader).items] == [
                 "todo"]
             assert access.read(reader, "todo").data == {"ok": True}
             watch = access.watch(reader)
@@ -705,7 +705,7 @@ def test_session_ref_nonzero_generation_checked_against_runtime():
             service.session.close(writer)
             # runtime 已关闭：generation 无已知 runtime 可比，仅查 catalog。
             assert [r.namespace for r in access.list(
-                SessionRef(work, sid, 99)).namespaces] == ["todo"]
+                SessionRef(work, sid, 99)).items] == ["todo"]
         finally:
             hub.close()
 
@@ -724,7 +724,7 @@ def test_durable_handle_and_session_ref_not_regressed():
             assert durable.live is False
             assert durable.runtime_attached is False
 
-            assert [r.namespace for r in access.list(durable).namespaces] == [
+            assert [r.namespace for r in access.list(durable).items] == [
                 "todo"]
             assert access.read(durable, "todo").data == {"ok": True}
             watch = access.watch(durable)
@@ -742,7 +742,7 @@ def test_durable_handle_and_session_ref_not_regressed():
 
             # 未打开 runtime：SessionRef 非零 generation 仅经 catalog。
             assert [r.namespace for r in access.list(
-                SessionRef(work, sid, 7)).namespaces] == ["todo"]
+                SessionRef(work, sid, 7)).items] == ["todo"]
             assert service._host.list_sessions() == []    # noqa: SLF001
         finally:
             hub.close()
@@ -755,7 +755,7 @@ def test_public_exports_and_read_only_surface():
 
     for name, obj in (
         ("StateAccessService", StateAccessService),
-        ("StateNamespacePage", StateNamespacePage),
+        ("MetadataView", MetadataView),
         ("StateRecord", StateRecord),
         ("StateChange", StateChange),
         ("StateWatch", StateWatch),

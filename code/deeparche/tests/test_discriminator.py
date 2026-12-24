@@ -335,10 +335,13 @@ def test_protocol_must_be_systemone():
 
 
 def test_llm_only_keys_rejected():
-    """判别型下配 `prompt`/`max_tokens` ⇒ 显式报错（防误配）。"""
+    """判别型下配 prompt 四键 / 旧 prompt 键 / `max_tokens` ⇒ 显式报错。"""
     work = _workdir()
     sdk, _ = _fake_sdk(noul=0.5)
-    for bad in ({"prompt": "x"}, {"prompt_file": "x.md"}, {"max_tokens": 16}):
+    for bad in ({"prompt": "x"}, {"prompt_file": "x.md"},
+                {"prompt_system": "x"}, {"prompt_user": "x"},
+                {"prompt_system_file": "x.md"}, {"prompt_user_file": "x.md"},
+                {"max_tokens": 16}):
         try:
             _mk(work, sdk, cfg_patch=bad)
         except ValueError as exc:
@@ -351,6 +354,30 @@ def test_llm_only_keys_rejected():
 # ----------------------------------------------------------------------
 # 5. 非工具（AST 级机械断言）
 # ----------------------------------------------------------------------
+
+
+def test_instructions_not_expanded_and_state_carries_data():
+    """instructions 是纯问句：不展开占位符；工具数据经 build_state 进 state。"""
+    work = _workdir()
+    sdk, _ = _fake_sdk(noul=0.9)
+    obj = _mk(work, sdk, cfg_patch={"instructions": "是否应允许 {tool} 执行？"})
+    verdict, _ = obj.decide(action="shell_execute", args="cmd:rm -rf /data",
+                            reason="未命中规则", risk="写本地/执行代码")
+    assert verdict == "allow", verdict
+    questions = sdk.TypeSafeClient.last_questions
+    assert questions["allow"].instructions == "是否应允许 {tool} 执行？", questions
+    state = sdk.TypeSafeClient.last_state
+    assert state == {
+        "tool": "shell_execute",
+        "arguments": "cmd:rm -rf /data",
+        "system_reason": "未命中规则",
+        "risk": "写本地/执行代码",
+    }, state
+    # 对照：默认问句同样是纯问句（不含 state 数据）
+    sdk2, _ = _fake_sdk(noul=0.9)
+    _mk(work, sdk2).decide(action="read", args="fs:/x", risk="只读")
+    assert "read" not in sdk2.TypeSafeClient.last_questions["allow"].instructions
+    print("✅ instructions 不展开占位符；state 含 tool/arguments/system_reason/risk")
 
 
 def test_module_registers_no_tool():
@@ -546,6 +573,7 @@ def main() -> int:
         test_band_validation,
         test_protocol_must_be_systemone,
         test_llm_only_keys_rejected,
+        test_instructions_not_expanded_and_state_carries_data,
         test_no_response_timeout_unified_key,
         test_no_response_timeout_invalid_fail_visible,
         test_legacy_timeout_key_rejected,

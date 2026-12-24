@@ -458,7 +458,7 @@ def register_subagent_tool(registry: ToolRegistry, manager: Any, *,
                 # （标成工具失败会把一次成功的取消判为 error）。
                 # 契约锚点：tests/test_subagent_cancel_flush.py::test_flush_returns_residual
                 return _txt
-            return f"已取消后台子代理任务: {task_id}（软取消——结果丢弃）"
+            return f"已取消后台子代理任务: {task_id} （软取消——结果丢弃）"
         except ToolError:
             raise        # 哨兵原样传播（D06——不重复包装；error_code 保留）
         except Exception as exc:

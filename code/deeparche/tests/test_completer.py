@@ -591,6 +591,257 @@ def test_f2_completion_contract_edges():
     print("✅ F2 completion：中间光标/flag 复用/后置 --file/完整 id/只读 approvals")
 
 
+def test_completion_active_marker_contract():
+    """active 由命令自有 extensions 提供；无/异常/未命中 ⇒ 空且候选不变。"""
+    from types import SimpleNamespace
+
+    from deeparche.core.command_grammar import A, G
+    from deeparche.core.tools import CommandDef, ToolRegistry
+    from deeparche.product.orch.command_completion import (
+        COMPLETION_EXTENSION_KEY, resolve_completion)
+    from deeparche.product.orch.completion_view import (
+        CompletionContext, CompletionView)
+
+    grammar = G(subs={
+        "mode": G(positionals=(A("approval_mode_args"),)),
+        "presenter": G(positionals=(A("approval_presenter_args"),)),
+    })
+
+    def registry(provider=None):
+        reg = ToolRegistry()
+        extensions = ({COMPLETION_EXTENSION_KEY: {"active": provider}}
+                      if provider is not None else None)
+        reg.add_command(CommandDef(
+            "/approval", "active 契约演示", lambda ctx, arg: None,
+            grammar=grammar, extensions=extensions))
+        return reg
+
+    context = CompletionContext(state=SimpleNamespace())
+    plain = resolve_completion("/approval mode ", None, registry(),
+                               CompletionView(context=context))
+    assert plain.active == ()
+    assert [value for value, _label, _detail in plain.rows] == [
+        "full", "reviewer", "manual", "status", "reset"]
+
+    seen = []
+    seen_context = []
+
+    def active_registry(values=("manual",), boom=False):
+        def provider(provider_context, command, source, text=""):
+            seen.append((command, source))
+            seen_context.append(provider_context)
+            if command != "/approval" or source != "approval_mode_args":
+                return ()
+            if boom:
+                raise RuntimeError("active provider boom")
+            return values
+        return registry(provider)
+
+    marked = resolve_completion("/approval mode ", None, active_registry(),
+                                CompletionView(context=context))
+    assert marked.active == ("manual",)
+    assert marked.rows == plain.rows
+    assert ("/approval", "approval_mode_args") in seen, seen
+    assert seen_context and seen_context[0] is context, seen_context
+
+    prefixed = resolve_completion(
+        "/approval mode ma", None, active_registry(),
+        CompletionView(context=context))
+    assert [value for value, _label, _detail in prefixed.rows] == ["manual"]
+    assert prefixed.active == ("manual",)
+
+    missed = resolve_completion(
+        "/approval mode ", None, active_registry(("not-a-candidate",)),
+        CompletionView(context=context))
+    assert missed.active == ()
+    assert missed.rows == plain.rows
+
+    broken = resolve_completion(
+        "/approval mode ", None, active_registry(boom=True),
+        CompletionView(context=context))
+    assert broken.active == ()
+    assert broken.rows == plain.rows
+
+    other = resolve_completion(
+        "/approval presenter ", None, active_registry(),
+        CompletionView(context=context))
+    assert other.active == ()
+    assert [value for value, _label, _detail in other.rows] == [
+        "auto", "local", "bus", "status", "reset"]
+    print("✅ completion active 契约（命令自有 extensions；默认空/命中/过滤/"
+          "未命中/异常）")
+
+
+def test_command_owned_extensions_new_tool():
+    """扩展契约：新工具只靠自己的 CommandDef.extensions 生效（不改 runtime）。"""
+    from types import SimpleNamespace
+
+    from deeparche.core.command_grammar import A, G
+    from deeparche.core.tools import CommandDef, ToolRegistry
+    from deeparche.product.orch.command_completion import (
+        COMPLETION_EXTENSION_KEY, resolve_completion)
+    from deeparche.product.orch.completion_view import (
+        CompletionContext, CompletionView)
+
+    calls = []
+
+    class _State:
+        # 新工具自己的只读状态面（runtime 不认识这个命令）。
+        flavor = "off"
+
+    def provider(context, command, source, text=""):
+        calls.append((command, source, context.state.flavor))
+        if source != "onoff_status":
+            return ()
+        return (context.state.flavor,)
+
+    reg = ToolRegistry()
+    reg.add_command(CommandDef(
+        "/ext-flavor", "扩展演示（新工具自带 active provider）",
+        lambda ctx, arg: None,
+        grammar=G(positionals=(A("onoff_status",),)),
+        extensions={COMPLETION_EXTENSION_KEY: {"active": provider}}))
+    view = CompletionView(context=CompletionContext(state=_State()))
+    result = resolve_completion("/ext-flavor ", None, reg, view)
+    assert [value for value, _label, _detail in result.rows] == [
+        "on", "off", "status"]
+    assert result.active == ("off",)
+    assert calls and calls[0][0] == "/ext-flavor", calls
+
+    # 同一 source 的另一命令无 extensions ⇒ 不标（命令归属，不是源归属）。
+    reg.add_command(CommandDef(
+        "/plain-flavor", "无 provider", lambda ctx, arg: None,
+        grammar=G(positionals=(A("onoff_status",),))))
+    plain = resolve_completion("/plain-flavor ", None, reg, view)
+    assert plain.active == ()
+
+    # 别名解析到同一 CommandDef ⇒ 自己的 extensions provider 同样生效。
+    alias_reg = ToolRegistry()
+    alias_reg.add_command(CommandDef(
+        "/ext-flavor", "别名演示", lambda ctx, arg: None,
+        aliases=("/xf",),
+        grammar=G(positionals=(A("onoff_status",),)),
+        extensions={COMPLETION_EXTENSION_KEY: {"active": provider}}))
+    alias = resolve_completion("/xf ", None, alias_reg, view)
+    assert alias.active == ("off",)
+
+    # provider 非法/异常/无上下文 ⇒ 空 active，候选不变（不阻断输入）。
+    for bad in (None, "not-callable", lambda *a, **k: 1 / 0):
+        bad_reg = ToolRegistry()
+        bad_reg.add_command(CommandDef(
+            "/bad-flavor", "非法 provider", lambda ctx, arg: None,
+            grammar=G(positionals=(A("onoff_status",),)),
+            extensions={COMPLETION_EXTENSION_KEY: {"active": bad}}))
+        broken = resolve_completion(
+            "/bad-flavor ", None, bad_reg,
+            CompletionView(context=CompletionContext()))
+        assert broken.active == ()
+        assert [value for value, _label, _detail in broken.rows] == [
+            "on", "off", "status"]
+    no_state = resolve_completion("/ext-flavor ", None, reg, CompletionView())
+    assert no_state.active == ()
+    assert [value for value, _label, _detail in no_state.rows] == [
+        "on", "off", "status"]
+    print("✅ 命令自有 extensions（新工具零 runtime 修改；非法/异常/无上下文不标）")
+
+
+def test_harness_completions_active_display_meta():
+    """CLI active 只进 display_meta（"* detail"/"*"）；值/标签/插入不变。"""
+    from deeparche.product.cli.main import DeepArcheCompleter
+
+    payload = {
+        "mode": "args", "prefix": "ma",
+        "token_start": 15, "token_end": 17, "raw_prefix": "ma",
+        "candidates": [
+            {"value": "full", "label": "full", "detail": "完全权限"},
+            {"value": "manual", "label": "manual", "detail": "人工审批",
+             "active": True},
+            {"value": "status", "label": "status", "detail": "",
+             "active": True},
+        ],
+    }
+    text = "/approval mode ma"
+    def plain(fragments):
+        return "".join(text for _style, text in fragments)
+
+    items = list(DeepArcheCompleter._harness_completions(
+        payload, text, len(text)))
+    assert [item.text for item in items] == ["full", "manual", "status"]
+    by_text = {item.text: item for item in items}
+    assert plain(by_text["full"].display_meta) == "完全权限"
+    assert plain(by_text["manual"].display_meta) == "* 人工审批"
+    assert plain(by_text["status"].display_meta) == "*"
+    for item in items:
+        assert plain(item.display) == item.text
+        assert "*" not in item.text
+        assert "*" not in plain(item.display)
+        assert item.start_position == -2
+    print("✅ CLI active display_meta（仅展示前缀；值/标签/插入不变）")
+
+
+def test_local_display_completion_active_marker():
+    """P2：CLI 本地 `/display` 当前模式经 display_meta 标 "*"；值/标签不变。"""
+    from prompt_toolkit.document import Document
+
+    from deeparche.product.cli import display_state
+    from deeparche.product.cli.main import DeepArcheCompleter
+
+    def plain(fragments):
+        return "".join(text for _style, text in fragments)
+
+    c = DeepArcheCompleter(None, {}, lambda: "")
+    old = display_state.DISPLAY_MODE
+    try:
+        def items(text):
+            return list(c.get_completions(Document(text), None))
+
+        for mode in display_state.DISPLAY_MODES:
+            display_state.set_display_mode(mode)
+            rows = items("/display ")
+            assert [it.text for it in rows] == list(display_state.DISPLAY_MODES)
+            metas = {it.text: plain(it.display_meta) for it in rows}
+            assert metas[mode] == "* 显示模式", (mode, metas)
+            for other in display_state.DISPLAY_MODES:
+                if other != mode:
+                    assert metas[other] == "显示模式", (mode, other, metas)
+            for it in rows:
+                assert "*" not in it.text
+                assert "*" not in plain(it.display)
+                assert it.start_position == 0
+
+        # 过滤位：value/插入文本不变，active 仍只标当前模式。
+        display_state.set_display_mode("verbose")
+        filtered = items("/display co")
+        assert [(it.text, plain(it.display_meta))
+                for it in filtered] == [("compact", "显示模式")]
+        assert filtered[0].start_position == -2
+        current = items("/display ve")
+        assert [(it.text, plain(it.display_meta))
+                for it in current] == [("verbose", "* 显示模式")]
+
+        # 补全只读：不执行 /display，模式不被改写。
+        assert display_state.DISPLAY_MODE == "verbose"
+        items("/display compact")
+        assert display_state.DISPLAY_MODE == "verbose"
+    finally:
+        display_state.set_display_mode(old)
+
+    # active 只对 command="/display" 生效：其他命令复用 display_modes 源不标。
+    from deeparche.core.command_grammar import A, G
+    from deeparche.core.tools import CommandDef, ToolRegistry
+    reg = ToolRegistry()
+    reg.add_command(CommandDef(
+        "/t9", "display_modes 复用演示", lambda ctx, arg: None,
+        grammar=G(positionals=(A("display_modes"),))))
+    c2 = DeepArcheCompleter(None, {}, lambda: "",
+                            registry_getter=lambda: reg)
+    rows = list(c2.get_completions(Document("/t9 "), None))
+    assert rows, "自定义命令仍应有 display_modes 候选"
+    assert all(plain(it.display_meta) == "显示模式" for it in rows), \
+        [plain(it.display_meta) for it in rows]
+    print("✅ P2 /display 本地补全 active（当前模式 display_meta；值/标签不变）")
+
+
 def test_resolve_completion_full_token_span_contract():
     """U4：完整 raw + cursor 解析；span 覆盖完整 token，prefix/过滤只看 cursor 前。"""
     from deeparche.core.command_grammar import quote_token
@@ -938,6 +1189,8 @@ def test_event_ids_getter_harness_wiring():
     from deeparche.product.api.commands import register_commands
     from deeparche.product.cli.main import DeepArcheCompleter
     from deeparche.product.cli.repl import _event_ids_getter
+    from deeparche.product.harness import (
+        EntityPageMeta, PageCursor, PageResult, TargetRow)
 
     rows = [
         ("evt-aaaa1111", "evt-aaaa user: hello", "seq 1 · user"),
@@ -945,11 +1198,19 @@ def test_event_ids_getter_harness_wiring():
     ]
     calls: list[tuple[int, object]] = []
 
+    def _targets(rows, *, has_more=False, next_seq=None):
+        cursor = (PageCursor(kind="seq", value=next_seq, direction="backward")
+                  if next_seq is not None else None)
+        return PageResult(
+            items=tuple(TargetRow(event_id=e, label=label, footer=footer)
+                        for e, label, footer in rows),
+            page=EntityPageMeta(
+                kind="entity", has_more=has_more, next_cursor=cursor))
+
     class _Control:
         def event_targets(self, *, limit=100, before_seq=None):
             calls.append((limit, before_seq))
-            return {"rows": list(rows), "has_more": False,
-                    "next_before_seq": None}
+            return _targets(rows)
 
     env = SimpleNamespace(control=_Control())
     assert _event_ids_getter(env) == rows
@@ -987,10 +1248,8 @@ def test_event_ids_getter_harness_wiring():
         def event_targets(self, *, limit=100, before_seq=None):
             paged_calls.append((limit, before_seq))
             if before_seq is None:
-                return {"rows": list(newer), "has_more": True,
-                        "next_before_seq": 5}
-            return {"rows": list(older), "has_more": False,
-                    "next_before_seq": None}
+                return _targets(newer, has_more=True, next_seq=5)
+            return _targets(older)
 
     assert _event_ids_getter(SimpleNamespace(control=_Paged())) == [
         *older, *newer]
@@ -1536,6 +1795,23 @@ def test_real_cli_assembly_candidates_complete_and_cached():
                     assert complete("/sessions fork event ") == seeded
                 finally:
                     del runtime._full_events
+
+                # /approval mode：当前生效 mode 经 CLI display_meta 标记 "*"。
+                mode_items = list(env.completer.get_completions(
+                    Document("/approval mode "), None))
+                mode_meta = {
+                    item.text: "".join(text for _style, text
+                                       in item.display_meta)
+                    for item in mode_items}
+                assert mode_meta["full"] == (
+                    "* 完全权限（不弹审批；显式 deny 仍拒绝）"), mode_meta
+                for value, meta in mode_meta.items():
+                    assert (meta.startswith("* ")) == (value == "full"), (
+                        value, meta)
+                for item in mode_items:
+                    assert "*" not in item.text
+                    assert "*" not in "".join(
+                        text for _style, text in item.display)
 
                 # /t：OutputHistory 全部条目（25+）均可补全。
                 t_values = complete("/t ")

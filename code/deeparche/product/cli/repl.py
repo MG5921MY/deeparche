@@ -142,15 +142,17 @@ def _config_completion_data(env: "_CliEnv",
                 str(row.get("name") or "")
                 for row in page.items
                 if str(row.get("name") or ""))
-            if not page.has_more:
+            if not page.page.has_more:
                 break
-            cursor = page.next_cursor
-            if not cursor:
+            cursor = page.page.next_cursor
+            if cursor is None:
                 raise ValueError(
                     "config backups page has_more 但缺少 next_cursor")
+            cursor = cursor.value
         return {
-            "config_keys": list(api.keys(handle, target=target)),
-            "config_sections": list(api.sections(handle, target=target)),
+            "config_keys": list(api.keys(handle, target=target).items),
+            "config_sections": list(
+                api.sections(handle, target=target).items),
             "config_backups": backups,
         }
     except Exception:                                          # noqa: BLE001
@@ -190,17 +192,16 @@ def _event_ids_getter(env: "_CliEnv") -> list[tuple[str, str, str]]:
         while True:
             page = control.event_targets(
                 limit=EVENT_TARGETS_MAX_LIMIT, before_seq=before_seq)
-            if not isinstance(page, dict):
-                rows = list(page or [])
-                pages.append(rows)
+            pages.append([
+                (str(row.event_id), str(row.label), str(row.footer))
+                for row in page.items])
+            if not page.page.has_more:
                 break
-            pages.append(list(page.get("rows") or []))
-            if not page.get("has_more"):
-                break
-            before_seq = page.get("next_before_seq")
-            if before_seq is None:
+            cursor = page.page.next_cursor
+            if cursor is None:
                 raise ValueError(
-                    "event_targets has_more=True 但 next_before_seq 为空")
+                    "event_targets has_more=True 但 next_cursor 为空")
+            before_seq = int(cursor.value)
         return [row for chunk in reversed(pages) for row in chunk]
     except Exception:                                          # noqa: BLE001
         return []
@@ -289,7 +290,7 @@ def _agent_options_from_harness(control: Any, work_dir: str,
         return []
     try:
         rows = service.agents.options(
-            work_dir=str(work_dir or ""), toml_config=toml_config)
+            work_dir=str(work_dir or ""), toml_config=toml_config).items
     except Exception:                                          # noqa: BLE001
         return []
     return [(str(agent.name), str(agent.description)) for agent in rows]
@@ -856,7 +857,7 @@ class _HarnessInputHistory:
         self._control = control
 
     def input_history(self) -> list[str]:
-        return list(self._control.input_history_list())
+        return list(self._control.input_history_list().items)
 
     def record_input_history(self, text: str) -> None:
         self._control.input_history_record(text)

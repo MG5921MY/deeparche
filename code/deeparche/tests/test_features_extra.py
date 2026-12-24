@@ -58,7 +58,7 @@ def test_todo_tool():
     register_todo_tool(reg)
     fn = reg.get("todo").fn
     r1 = fn(action="add", description="调研")
-    tid = r1.split("任务: ")[1].split("（")[0]
+    tid = r1.split("任务: ")[1].split("（")[0].strip()
     assert "已添加" in r1
     fn(action="add", description="实现")
     r2 = fn(action="list")

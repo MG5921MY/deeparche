@@ -462,6 +462,8 @@ def test_full_flow_with_mock_embedding():
         # ⑤ reset
         r = fn(action="reset", work_dir=str(work))
         assert r.startswith("✅ 已删除"), r
+        # 索引路径与中文括号之间有一个空格（双击路径不连带括号）
+        assert r.startswith(f"✅ 已删除索引目录: {index_dir} （释放 "), r
         assert not (work / ".deeparche" / "code_index").exists()
         assert not old_gen_dir.exists(), "reset 应清理遗留旧 generation"
         st2 = fn(action="status", work_dir=str(work))

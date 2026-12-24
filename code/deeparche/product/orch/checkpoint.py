@@ -1610,6 +1610,7 @@ def append_compaction_summary(messages_log: list[dict],
         COMPACTION_FIELD: {
             "index": int(info.get("index") or 0),
             "source": normalize_compaction_source(info.get("source")),
+            "schema_status": str(info.get("schema_status") or ""),
             "summary": summary_text,
             "tail_count": max(0, int(info.get("tail_count") or 0)),
             "pinned": [stamp_message(dict(m))

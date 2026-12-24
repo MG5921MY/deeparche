@@ -700,7 +700,11 @@ def test_new_command():
         _files = list(_sdir.glob("*/events.jsonl"))
         assert not _files, f"/new 无输入不得落盘: {_files}"
         assert not (Path(_sdir) / ctx.current_session_id).exists()
-        assert any("已开始新对话" in f for f in feedback), feedback
+        new_line = next(
+            (f for f in feedback if f.startswith("  已开始新对话:")), "")
+        assert new_line.startswith(
+            f"  已开始新对话: {ctx.current_session_id} "
+            f"（原会话 {old_sid} 已收口——"), new_line
         del old_loop, old_context, old_policy
         gc.collect()
         if old_policy_ref is not None:
@@ -1136,6 +1140,17 @@ def test_sessions_rename_requires_exact_id():
         cmd_sessions(ctx, "rename abcd1234ef 新名字")
         assert called.get("sid") == "abcd1234ef", called
         assert called.get("name") == "新名字", called
+        # ID 与中文括号之间有一个空格（双击 id 不连带括号）
+        assert feedback == ["  会话已命名为: 新名字 （abcd1234）"], feedback
+
+        # 纯中文 + 全角括号保持原样（不机械加空格）；错误码不变
+        ctx.session_mgr.set_name = lambda sid, name: False
+        feedback.clear()
+        failed = cmd_sessions(ctx, "rename abcd1234ef 失败名")
+        assert failed.code == "write_failed", failed
+        assert feedback == ["  命名失败（会话不存在或不可写）: abcd1234ef"], feedback
+        ctx.session_mgr.set_name = (
+            lambda sid, name: called.update(sid=sid, name=name) or True)
 
         called.clear()
         feedback.clear()
@@ -1156,9 +1171,11 @@ def test_sessions_rename_requires_exact_id():
         assert not called, f"未命中不得改名：{called}"
 
         called.clear()
+        ctx.current_session_id = "zz998877"     # 当前会话 ⇒ 无缩略 id 后缀
         cmd_sessions(ctx, "rename zz998877 带 空格 的名字")
         assert called.get("sid") == "zz998877", called
         assert called.get("name") == "带 空格 的名字", called
+        assert feedback[-1] == "  会话已命名为: 带 空格 的名字", feedback
 
         ids: list[str] = []
         ctx.emit = lambda text, level="info": ids.append(str(text))
@@ -1207,7 +1224,16 @@ def test_sessions_delete_requires_exact_id():
         feedback.clear()
         result = cmd_sessions(ctx, "delete abcd1234ef")
         assert result.ok is True and deleted == ["abcd1234ef"], (result, deleted)
+        assert feedback[-1] == "  已删除会话 abcd1234ef （含全部产物）", feedback
         assert prompts and "abcd1234ef" in prompts[0], prompts
+
+        # 当前会话：拒绝删除 + 错误码不变 + ID 后有一个空格
+        deleted.clear()
+        ctx.current_session_id = "abcd9999xx"
+        result = cmd_sessions(ctx, "delete abcd9999xx")
+        assert result.code == "current_session" and not deleted, (result, deleted)
+        assert feedback[-1].startswith(
+            "  拒绝删除当前会话 abcd9999xx （仍在内存中——"), feedback
         print("✅ /sessions delete（完整id + 确认；前缀候选拒绝；recent 移除）")
     finally:
         shutil.rmtree(work, ignore_errors=True)

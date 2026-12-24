@@ -106,7 +106,7 @@ def test_no_flush_text_unchanged():
     tid = _start(reg)
     _wait_partial(mgr, tid)
     out = reg.get(_TOOL).fn(task_id=tid)
-    assert out == f"已取消后台子代理任务: {tid}（软取消——结果丢弃）", out
+    assert out == f"已取消后台子代理任务: {tid} （软取消——结果丢弃）", out
     print(f"✅ 无 flush ⇒ 文本逐字节不变：{out}")
     gate.set()
 

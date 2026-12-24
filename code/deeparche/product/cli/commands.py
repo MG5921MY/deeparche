@@ -18,7 +18,9 @@ CLI 命令处理器模块
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from deeparche.core.command_grammar import A, G, CommandGrammar
 from deeparche.product.cli.history import OutputHistory
@@ -36,6 +38,9 @@ class LocalCommandSpec:
     name: str
     help: str
     grammar: CommandGrammar
+    #: opaque 扩展槽（与 core.CommandDef.extensions 同语义）；CLI 展示层
+    #: resolver 装配 local 命令自有 provider，core 不解释。
+    extensions: Mapping[str, Any] | None = None
 
 
 LOCAL_SPECS: dict[str, LocalCommandSpec] = {

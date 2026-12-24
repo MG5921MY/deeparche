@@ -17,13 +17,16 @@ system/tools/完整 prefix 交给摘要器。手动 `/compact` 与自动压缩�
 传输层的无输出/网络失败仍由通道 C 的默认 `max_retries=3` 承担；
 `0` = 不重试（不是 unlimited），partial 输出不续写/不拼接。
 
-输出验证（PLAN-000428 C3）：经 `core.compaction.validate_summary_output`
-校验 8 段 heading 完整且顺序固定、非空、无 toolCall/未知内容；服务层另行
-拒绝 `finish_reason=length/max_tokens` 的截断输出。任一失败 = 本次压缩
-fail-closed，不重试、不 JSON fallback、不修改上下文。
+输出验证（PLAN-000478 C1/C2）：经 `core.compaction.validate_summary_output`
+做 hard/soft 分类——空/非字符串/toolCall/未知内容/非正常终止才 fail-closed；
+exact 8 段为首选，非 exact（缺段/额外段/顺序/标题偏差/空段/preamble）按
+`soft_fallback` 保留原文接受。C2 起成功结果返回 `SummaryResult`
+（正文 + `schema_status`），由 `CompactionPolicy` 写入事件与下一上下文。
+不重试、不 JSON fallback、不自动补段。
 
-协议不破：仍实现 `core.compaction.Summarizer.summarize(messages, instructions)`
-（CompactionPolicy 调用点零变化；自定义 Summarizer 仍可注入——平台可测性）。
+协议：仍实现 `core.compaction.Summarizer.summarize(messages, instructions)`
+（调用点不变；C2 起成功结果为 `SummaryResult`（正文 + `schema_status`），
+自定义 Summarizer 同协议注入——平台可测性）。
 本实现**不消费** `session` 前缀（`supports_session_prefix=False`），调用方
 不会把它误计为"实际复用前缀"。
 
@@ -42,14 +45,22 @@ fail-closed，不重试、不 JSON fallback、不修改上下文。
 - **禁止**密钥：除轮次文本外不注入任何环境/配置值（凭证只在通道 C 内部用于
   建连，不进 prompt）。
 
-提示词优先级（S0 配置可发现性）：
+提示词分层（PLAN-000479 WP3 / DEC-000153）：
+- **system** = 摘要协议/边界/不可信数据声明/no-tools——内置默认
+  （`spec.prompt_system` = `SUMMARY_SYSTEM_PROMPT_PRODUCT`）；用户显式配置
+  `prompt_system` / `prompt_system_file` 可覆盖该层（默认不覆盖）；
+- **user** = `prompt_user` 渲染的历史数据/guidance（该配置只承载 user 数据
+  模板，不承载摘要协议；必须包含 `{turns}`，缺省 `{guidance}` 可选）。
+
+提示词优先级（user 层；S0 配置可发现性）：
 1. **显式运行期**：`update_summary_prompt(...)`（预设切换——最高）；
 2. **智能体级初始值**：`initial_prompt`（装配期——预设 `[model_calls]`
    section 级 effective 由服务 override 提供）；
-3. **模板真源**：`[model_calls.summarize].prompt`（经通道 C `_render_prompt`）。
-   全局 `[prompts].summary_prompt` 已删除（0.45.9）——出现即装配期配置错误。
+3. **模板真源**：`[model_calls.summarize].prompt_user`（经通道 C
+   `_render_layers`）。全局 `[prompts].summary_prompt` 已删除（0.45.9）——
+   出现即装配期配置错误。
    显式/初始值经 `{guidance}` 占位符注入；若生效模板不含该占位符而存在附加要求
-   → **可见告警**（不静默丢弃——冲突可见）。
+   → **可见告警**（不静默丢弃——冲突可见；这不是摘要协议告警）。
 
 成本：通道 C 独立行（`cost_lines()["summarize"]`——与 title 同口径，**不并入**
 主会话成本串）。缓存：摘要请求不使用主会话前缀（隔离请求，无前缀缓存复用）。
@@ -63,6 +74,7 @@ from typing import Any
 
 from deeparche.core.compaction import (
     Summarizer,
+    SummaryResult,
     render_fold_turns,
     validate_summary_output,
 )
@@ -122,14 +134,20 @@ class SystemModelSummarizer(Summarizer):
     # ------------------------------------------------------------------
 
     def summarize(self, messages: list[dict], instructions: str = "",
-                  *, session: dict | None = None) -> str | None:
+                  *, session: dict | None = None) -> SummaryResult | None:
         """生成摘要（失败 → None → 调用方 fail-closed——不抛死）。
 
         `session`：协议保留参数（自定义调用方可能传入）——本实现**忽略**它：
         摘要请求是隔离请求（无主会话 system/tools/prefix）。手动 `/compact`
         与自动压缩因此走完全相同的请求路径。
 
-        返回：非空摘要文本；空/纯空白/非字符串 → None（语义失败不重试）。
+        请求形状：固定 `[system, user]`——system 来自内置
+        `prompt_system`（协议/边界/no-tools；用户显式配置可覆盖），user 为
+        guidance + `render_fold_turns` 历史数据；`tools=[]`。
+
+        返回：`SummaryResult`（正文 + exact/soft_fallback）；空/纯空白/
+        非字符串/0 个二级 heading（non_summary）/hard invalid → None
+        （语义失败不重试）。
         """
         del session                            # 隔离摘要：不消费会话前缀
         try:
@@ -156,7 +174,8 @@ class SystemModelSummarizer(Summarizer):
             # 隔离请求：**不传** session（`session_prefixed=False` + 本类声明
             # `supports_session_prefix=False`——手动/自动同一请求形状）。
             # `invoke_detailed`：除文本外还取 finish_reason/tool_calls——
-            # C3 输出验证必须识别截断（length/max_tokens）与 toolCall。
+            # C1 分类必须识别异常终止与 toolCall（length/max_tokens 是正常
+            # 长度终止，结构质量由 core 的 exact/soft 判定）。
             result = self._service.invoke_detailed(SUMMARIZE_SPEC, **fields)
         except Exception as exc:  # noqa: BLE001 —— 任何异常返回 None（fail-closed）
             self._warn_once("invoke",
@@ -164,20 +183,28 @@ class SystemModelSummarizer(Summarizer):
                             f"（{type(exc).__name__}: {exc}）——本次压缩失败（fail-closed）")
             return None
         if not result.ok:
-            return None                          # 服务层失败（空/截断/toolCall 等）
-        summary = validate_summary_output(
+            return None                          # 服务层失败（空/toolCall/未知内容等）
+        try:
+            limits = self._service.model_limits(SUMMARIZE_SPEC)
+        except Exception:  # noqa: BLE001 —— 预算读取失败不阻断结构分类
+            limits = {}
+        check = validate_summary_output(
             result.value, finish_reason=result.finish_reason,
-            tool_calls=result.tool_calls)
-        if summary is None:
-            # 语义失败：不重试、不做 JSON fallback；本次压缩不修改上下文。
+            tool_calls=result.tool_calls,
+            output_tokens=getattr(result.usage, "output_tokens", None),
+            max_output_tokens=limits.get("max_output_tokens"))
+        if check.text is None:
+            # hard invalid：不重试、不做 JSON fallback；本次压缩不修改上下文。
+            # 诊断带实际目标（provider/model）——恢复模型锚分叉时可直接看出
+            # 请求打到了哪个模型（OUT-000826；0-section 门禁不放宽）。
             self._warn_once(
                 "contract",
-                "[model_calls.summarize] 输出不符合 checkpoint 契约"
-                "（空/缺 8 段 heading/顺序错误/toolCall/未知内容/截断）"
-                f"——finish_reason={result.finish_reason!r}；"
-                "本次压缩失败（fail-closed）")
+                "[model_calls.summarize] 输出不符合 checkpoint 硬契约"
+                f"（{check.hard_error}；target={result.provider}/{result.model}；"
+                f"finish_reason={result.finish_reason!r}）"
+                "——本次压缩失败（fail-closed）")
             return None
-        return summary
+        return check.accepted_result()
 
     # ------------------------------------------------------------------
     # 诊断
@@ -212,8 +239,8 @@ class SystemModelSummarizer(Summarizer):
         """附加要求能否注入（配置模板不含 {guidance} → 可见告警——不静默丢弃）。"""
         try:
             cfg = self._service.call_config(SUMMARIZE_SPEC)
-            template = str(cfg.get("prompt") or "")
-            file_rel = str(cfg.get("prompt_file") or "")
+            template = str(cfg.get("prompt_user") or "")
+            file_rel = str(cfg.get("prompt_user_file") or "")
             if not template and file_rel:
                 path = Path(file_rel).expanduser()
                 if not path.is_absolute():
@@ -224,7 +251,7 @@ class SystemModelSummarizer(Summarizer):
         if template and "{guidance}" not in template:
             self._warn_once(
                 "guidance-dropped",
-                "[model_calls.summarize].prompt 未含 {guidance} 占位符——"
+                "[model_calls.summarize].prompt_user 未含 {guidance} 占位符——"
                 "initial_prompt/update_summary_prompt（附加要求）无法注入"
                 "（可见跳过）")
 

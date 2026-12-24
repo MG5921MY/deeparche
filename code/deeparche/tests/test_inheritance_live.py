@@ -15,7 +15,9 @@
 
 1. `write_command_state` 真的更新 `components.model_ref` 与子代理 `deps.active_spec`；
 2. `SubAgentManager.set_active_spec` 真实生效（frozen dataclass 经 `replace`）；
-3. **结构锁**：`assembly.py` 的两个 getter 必须读 `_model_ref`（防退回读快照）。
+3. **结构锁**：`assembly.py` 的两个 getter 必须读 `_model_ref`（防退回读快照）；
+4. **单点锁**（OUT-000826 H7/H8）：`sync_model_anchors` 同时同步 model_ref 与
+   显式 manager；`st.spec is None` 时不得污染锚。
 """
 
 import sys
@@ -25,11 +27,12 @@ from types import SimpleNamespace
 code_dir = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(code_dir))
 from deeparche.tests._test_bootstrap import setup_stdout  # noqa: E402
-from deeparche.tests.support.subagent_fixture import with_assembler
+from deeparche.tests.support.subagent_fixture import with_assembler  # noqa: E402
 
 from deeparche.orch.providers import ProviderSpec  # noqa: E402
 from deeparche.product.orch.model_state import (  # noqa: E402
     resolve_model_state,
+    sync_model_anchors,
     write_command_state,
 )
 
@@ -95,6 +98,50 @@ def test_set_active_spec_real_effect():
     print("✅ set_active_spec 生效")
 
 
+def test_sync_model_anchors_single_point():
+    """OUT-000826 H7/H8：同一单点同步 model_ref 与显式 manager；无 spec 不污染。"""
+    from deeparche.orch.subagent import SubAgentManager, SubAgentPolicy
+
+    old_spec, new_spec = _spec("old"), _spec("new")
+    model_ref = {"spec": old_spec, "model": "m1"}
+    components = SimpleNamespace(model_ref=model_ref)
+    mgr = SubAgentManager(with_assembler(active_spec=old_spec), SubAgentPolicy())
+    st = resolve_model_state("m2", TOML, spec=new_spec)
+    sync_model_anchors(components, st, subagent_mgr=mgr)
+    assert model_ref["spec"] is new_spec, "model_ref 供应商锚未同步"
+    assert model_ref["model"] == "m2", "model_ref 模型锚未同步"
+    assert mgr._deps.active_spec is new_spec, "显式 manager 的 active_spec 未同步"
+
+    # spec 缺失（未恢复/未知供应商）：不写锚——不得把 None 当真源污染下游。
+    st_none = resolve_model_state("m2", TOML)
+    sync_model_anchors(components, st_none, subagent_mgr=mgr)
+    assert model_ref["spec"] is new_spec and model_ref["model"] == "m2"
+    assert mgr._deps.active_spec is new_spec
+    print("✅ sync_model_anchors 单点（H7/H8；spec 缺失不污染）")
+
+
+def test_apply_to_components_syncs_model_ref():
+    """H7：组件层应用必须同步系统调用继承源锚（恢复路径漏写即本 bug 形态）。"""
+    components = SimpleNamespace(
+        model_ref={"spec": None, "model": "stale"},
+        compaction=SimpleNamespace(max_tokens=0),
+        loop=SimpleNamespace(capabilities={}),
+    )
+    st = resolve_model_state("m2", TOML, spec=_spec("new"))
+    import deeparche.orch.providers as providers_mod
+
+    orig = providers_mod.rebuild_llm
+    providers_mod.rebuild_llm = lambda *a, **k: None
+    try:
+        from deeparche.product.orch.model_state import apply_to_components
+        apply_to_components(components, st)
+    finally:
+        providers_mod.rebuild_llm = orig
+    assert components.model_ref["spec"] is st.spec
+    assert components.model_ref["model"] == "m2"
+    print("✅ apply_to_components 同步 model_ref（H7）")
+
+
 def test_assembly_getters_read_live_anchor():
     """结构锁：`assembly.py` 的两个继承 getter 必须读 `_model_ref`（不得读 cfg 快照）。"""
     src = (Path(code_dir) / "deeparche" / "product" / "orch"
@@ -113,5 +160,7 @@ if __name__ == "__main__":
     test_write_command_state_updates_model_ref()
     test_write_command_state_updates_subagent_spec()
     test_set_active_spec_real_effect()
+    test_sync_model_anchors_single_point()
+    test_apply_to_components_syncs_model_ref()
     test_assembly_getters_read_live_anchor()
     print("\n继承源 live 守卫全部通过 ✅")

@@ -20,6 +20,7 @@ from deeparche.product.harness import (
     SESSION_LIST_DEFAULT_LIMIT,
     SESSION_LIST_MAX_LIMIT,
     WORKSPACE_LIST_DEFAULT_LIMIT,
+    BoundedView,
     HarnessError,
     HarnessService,
     SessionHandle,
@@ -27,6 +28,12 @@ from deeparche.product.harness import (
 )
 
 __all__ = ["CliControl"]
+
+
+def _next_cursor(page: Any) -> Any:
+    """PageResult 的 typed next_cursor → 下一次请求使用的边界值。"""
+    cursor = page.page.next_cursor
+    return None if cursor is None else cursor.value
 
 
 class CliControl:
@@ -42,6 +49,17 @@ class CliControl:
 
     def trust(self, path: str | None = None) -> Any:
         return self.service.workspace.trust(path)
+
+    def startup_trust(self, path: str | None = None, *, interactive: bool,
+                      allow_flag: bool = False, confirm: Any = None) -> Any:
+        """启动信任决策（只转发 Harness `workspace.startup_trust` 单源）。
+
+        CLI 不 import `TrustDecision`/`workspaces` 私有面；`y` 的写登记
+        语义由 canonical 决策入口负责。
+        """
+        return self.service.workspace.startup_trust(
+            path, interactive=interactive,
+            allow_flag=allow_flag, confirm=confirm)
 
     def start(self) -> SessionHandle:
         self.handle = self.service.session.create(
@@ -87,7 +105,8 @@ class CliControl:
     def event_since(self, cursor: int, *, limit: int | None = None) -> Any:
         return self.service.event.since(self.require_handle(), cursor, limit)
 
-    def event_history(self, *, limit: int | None = None) -> Any:
+    def event_history(self, *, limit: int = 20) -> Any:
+        """交互页（limit = InteractionUnit 数，默认 20，范围 1..100）。"""
         return self.service.event.history(self.require_handle(), limit=limit)
 
     def event_detail(self, *, event_id: str) -> Any:
@@ -96,10 +115,11 @@ class CliControl:
             self.require_handle(), event_id=event_id)
 
     def event_targets(self, *, limit: int = 100,
-                      before_seq: int | None = None) -> dict:
+                      before_seq: int | None = None) -> Any:
         """fork/revert event 目标分页（经 harness 单源；纯只读）。
 
         `limit` 正数且 <=500（默认 100）；`limit<=0`/超大 fail-visible。
+        返回 `PageResult[TargetRow, EntityPageMeta]`。
         """
         return self.service.event.targets(
             self.require_handle(), limit=limit, before_seq=before_seq)
@@ -117,9 +137,9 @@ class CliControl:
         while True:
             page = self.queue_page(limit=limit, cursor=cursor)
             yield from page.items
-            if not page.has_more:
+            if not page.page.has_more:
                 break
-            cursor = page.next_cursor
+            cursor = _next_cursor(page)
 
     def queue_remove(self, item_id: str) -> bool:
         return self.service.queue.remove(self.require_handle(), item_id)
@@ -138,15 +158,16 @@ class CliControl:
         while True:
             page = self.approval_page(limit=limit, cursor=cursor)
             yield from page.items
-            if not page.has_more:
+            if not page.page.has_more:
                 break
-            cursor = page.next_cursor
+            cursor = _next_cursor(page)
 
     def cost_summary(self, *, context_window: int | None = None) -> str:
         return self.service.cost.summary(
             self.require_handle(), context_window=context_window)
 
-    def input_history_list(self, *, limit: int | None = None) -> tuple[str, ...]:
+    def input_history_list(
+            self, *, limit: int | None = None) -> BoundedView[str]:
         return self.service.input_history.list(
             self.require_handle(), limit=limit)
 
@@ -166,16 +187,16 @@ class CliControl:
         cursor: str | None = None
         while True:
             page = self.session_page(view=view, limit=limit, cursor=cursor)
-            yield from page.sessions
-            if not page.has_more:
+            yield from page.items
+            if not page.page.has_more:
                 break
-            cursor = page.next_cursor
+            cursor = _next_cursor(page)
 
     def sessions(self, *, view: str = "all",
                  limit: int = SESSION_LIST_DEFAULT_LIMIT,
                  cursor: str | None = None) -> tuple[Any, ...]:
         page = self.session_page(view=view, limit=limit, cursor=cursor)
-        return tuple(page.sessions)
+        return tuple(page.items)
 
     def workspace_page(self, *, limit: int = WORKSPACE_LIST_DEFAULT_LIMIT,
                        cursor: str | None = None,

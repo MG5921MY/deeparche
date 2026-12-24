@@ -1013,7 +1013,7 @@ def _action_reset(cfg: dict, work_dir: Path) -> str:
         size = sum(
             p.stat().st_size for p in index_dir.rglob("*") if p.is_file())
         shutil.rmtree(index_dir)
-    return f"✅ 已删除索引目录: {index_dir}（释放 {size / 1024:.1f} KB）"
+    return f"✅ 已删除索引目录: {index_dir} （释放 {size / 1024:.1f} KB）"
 
 
 def run_action(action: str = "status", text: str = "",

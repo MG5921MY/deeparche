@@ -23,6 +23,8 @@
   每次工具调用的运行期可撤销授权（无持久化；取消先 revoke；协作式结果栅栏）、
   `Resource`/`Rule`、`AgentHook`/`HookContext`、`CompactionPolicy`/`LLMSummarizer`/`Summarizer`
   （S3 2026-09-24：`Summarizer` 摘要协议——产品摘要适配器实现该协议；
+  0.54.0 C2：成功结果统一为 `SummaryResult`（正文 + `schema_status` =
+  `exact`/`soft_fallback`；hard invalid 仍返回 None/fail-closed）；
   0.43.1 起 `SUMMARY_SYSTEM_PROMPT` 为稳定共享摘要契约，产品 Spec 有意复用；
   0.44.4 CMP-2B 起 `collect_stream`/`NoResponseTimeout`/`LLMStreamError`/
   `DEFAULT_NO_RESPONSE_TIMEOUT_S` 同属该稳定面——产品通道 C 的流式收集与
@@ -65,7 +67,9 @@
   旧 `sys_revert`/旧 `revert_event_id`
   数据 fail-visible，不迁移/不双读、
   **`sys_compaction`（B5）**：compaction 摘要 + ContextWindowCheckpoint
-  合并为单事件，一次 critical append；旧 `sys_context_window` 双事件
+  合并为单事件，一次 critical append；C2 起 payload 同带
+  `schema_status`（`exact`/`soft_fallback`；soft 保留原文、不补段），
+  下一上下文摘要 turn 暴露同值；旧 `sys_context_window` 双事件
   fail-visible，不迁移/不双读、
   **`DEFAULT_RESULT_TRUNCATE_CHARS`/`truncate_result`/`TRUNCATE_SUFFIX`（工具结果预算
   与截断单源——2026-09-13 默认开放；0=禁用）**
@@ -619,8 +623,9 @@ from deeparche.orch.service import (
   live 即时命令输出/错误始终显示，不受本策略限制
   EventLog / audit / export 永远完整；模型上下文与 conversation_count 不受影响
 Snapshot = 当前唯一契约（无 version/旧格式回退）
-Snapshot.transcript = tail（before_cursor/has_more；完整 unit 按 8 MiB 页预算选择）
-Snapshot.view_epoch = HistoryPage.view_epoch 同源（视图读取标识）；
+Snapshot.transcript = tail（PageResult[InteractionUnit, InteractionPageMeta]；
+  limit = unit 数，默认 20，范围 1..100；没有 max_bytes/8 MiB 页选择）
+Snapshot.view_epoch = 交互页 meta.view_epoch 同源（视图读取标识）；
 Snapshot.latest_seq = 当前事件日志最新 seq（event.since 坐标）；
   snapshot.cursor 是选中完整 unit 的 end_seq，二者可不同、不得互相替代
 Snapshot.state.tool_timings = 尾页工具执行耗时（sys_tool_timing 派生；
@@ -641,20 +646,17 @@ history_page.tool_timings = 同页工具执行耗时（与 records 同页事件�
 完整可见历史 = Snapshot + history_page/export
 FileSessionStore.load_window().transcript = orch 内部中性窗口/分支可见投影，
   不是公共完整 transcript；不读取 display 配置；不新增 full/第二读取
-展示记录有界投影（OUT-000719——历史，自 T1 起由下方
-「展示问答对预算契约（DEC-000143 / PLAN-000458 T0）」supersede）：
-  当前行为（T1 起）：
-    单源常量 = product.orch.transcript_view.DISPLAY_FIELD_MAX_BYTES
-      = 4 * 1024 * 1024 UTF-8 字节（仅安全/告警阈值，不裁切）；
-    作用面 = event.snapshot.state["transcript"]、event.history.records、
-      session.show SessionHistoryPage.records（同 display_record）；
+展示记录完整投影（OUT-000719 的 16KiB 截断契约已退役）：
+  当前行为：
     语义字段（text/tool_result/tool_arguments/compaction.summary/
       control text）完整返回，不附加 truncated/truncated_fields；
+    没有 DISPLAY_FIELD_MAX_BYTES/DISPLAY_PAGE_MAX_BYTES 遗留阈值；
+    作用面 = event.snapshot.state["transcript"]、event.history.items
+      （InteractionUnit.records）、session.show items；同 display_record；
     大 media_base64 不内联，part 上返回 media_ref
       （retrieval="event.detail"）；http(s) media_url 原样保留；
     原始 EventLog/session.db 事件内容/数量/字节不变；event.since/stream
       保持完整原始 payload（不裁剪）。
-  旧 16KiB 单字段截断/truncated 标记规则只作历史，不再生效。
 event.detail(handle, *, event_id) / ProductRuntime.event_detail(
   attachment_id, event_id) -> EventEnvelope：经 journal.get_event 端口单源
   读取单个完整原始事件（不裁剪；不重放全历史；只读不写盘/不改 runtime）；
@@ -807,7 +809,24 @@ running"）。
 free_text 由 `CommandDef.grammar`（`core.command_grammar`）声明，handler 与
 completion 共用 `parse`/`ParsedArgs`（单一语法源）。返回
 `{mode, command, position, prefix, candidates, unknown_command,
-token_start, token_end, raw_prefix}`，不写盘。
+token_start, token_end, raw_prefix}`，不写盘。候选行形状为
+`{value, label, detail}`；`active` 是**可选语义字段**：只有当前生效的候选
+携带 `"active": true`（P0/P1 状态类命令：`/approval mode|presenter`、
+`/provider`、`/model`、`/agent`、`/thinking`、`/sandbox mode`、`/verbose`、
+`/cost-display` 的实际生效值；P2：`/workspace use` 的当前工作区），未命中/
+无 active 数据时省略该键（不输出 `active: false`），`value/label/detail` 与
+候选顺序不变；`active` 只用于展示标记，不是状态源。
+
+`active` 由**命令持有者**提供：`CommandDef.extensions`（core 只保存
+opaque 扩展数据——不读取/不解释/不执行，不进入模型/事件/序列化/授权）中的
+固定产品命名空间 `"deeparche.product.completion"` → `{"active": provider}`；
+resolver 只读**当前命令 spec** 的该命名空间，调用
+`provider(context, command, source, text)`（`context` 为只读
+`CompletionContext`，无上下文/无 provider/异常 ⇒ 不标记），并按候选值过滤。
+runtime 不维护 command/source 名单；新工具在自己的 `CommandDef.extensions`
+注册 provider 即可生效，无需修改 runtime。CLI 本地命令（`/display`）同契
+约，扩展随 `LOCAL_SPECS` 持有；`active` 只进展示 meta（`"* " + detail`；
+detail 空为 `"*"`），不进入 value/label/display/插入文本。
 `token_start/token_end` 在**完整 raw**（命令首行）上按 `core.command_grammar.tokenize`
 计算，覆盖完整 raw token（引号/反斜杠字面/空格/未闭合引号；cursor 在 token 内、
 中间或末尾一致）；`prefix`/`raw_prefix` 与过滤/视图只看 cursor 前文本。
@@ -977,8 +996,8 @@ InputQueue（不导出 InputQueue/ProductRuntime/process_until）：
 |------|------|
 | `queue.create(handle, kind, payload, *, source="api", attachments=None, attachment_media=None)` | 入队业务项（仅 `user_text` / `command`；`confirm`/`cancel` → `queue_kind_forbidden`）；返回 `QueueAccepted`；`user_text` 与 `turn.submit` **共用同一用户文本入队原语**（附件准备/payload/槽/enqueue/失败回滚）；`command` 不接受附件 |
 | `queue.get(handle, item_id)` | **canonical typed read**：返回 `QueueItemInfo`（pending/in_flight 同一形状，含 `enqueued_at`/`ts` 与 payload 单源的 `attachments`/`media_parts` 摘要；`in_flight=True` 只读）；不存在 → None |
-| `queue.list_items(handle, *, limit=50, cursor=None)` | **canonical typed 游标页**：返回 `QueuePage(items=tuple[QueueItemInfo], next_cursor, has_more, depth)`（与 `queue.get` 同一 DTO 形状；不含 in_flight——用 `get` 读取在途条目；`limit` 1..500 正整数，非法 cursor/limit fail-visible） |
-| `queue.list(handle, *, limit=50, cursor=None)` | 与 `queue.list_items` **同形同源**（`QueuePage`；不再有 legacy dict 行/无界返回）；稳定 keyset 入队序 `(seq, item_id)`；`depth` 精确 pending 总数 |
+| `queue.list_items(handle, *, limit=50, cursor=None)` | **canonical typed 游标页**：返回 `PageResult[QueueItemInfo, QueuePageMeta]`（`items` + typed `page.next_cursor/page.has_more/page.depth`；与 `queue.get` 同一 DTO 形状；不含 in_flight——用 `get` 读取在途条目；`limit` 1..500 正整数，非法 cursor/limit fail-visible） |
+| `queue.list(handle, *, limit=50, cursor=None)` | 与 `queue.list_items` **同形同源**（`PageResult` + `QueuePageMeta`；不再有 legacy dict 行/无界返回）；稳定 keyset 入队序 `(seq, item_id)`；`depth` 精确 pending 总数 |
 | `turn.status(handle, *, limit=50, cursor=None)` | `TurnStatus`：`pending` 为有界首页 `tuple[QueueItemInfo]`，`pending_next_cursor`/`pending_has_more` 支持继续翻页；`depth` 精确 pending 总数；`in_flight`/`driver` 保持；不隐式返回全部 pending |
 | `queue.update/remove/clear` | 现有 pending 语义不变（in_flight 拒绝；observer 写拒绝）；`remove/clear` 同步清理对应 drive 回调槽 |
 | `turn.stream(...).accepted` | `TurnAccepted` 在返回流对象前可见；迭代事件不变；条目不注册可二次 drive 槽（一次性直连回调） |
@@ -1077,7 +1096,9 @@ from deeparche.product.harness import HarnessService, SessionRef
 - `session.create(workspace_ref=None)` 只建内存 pending 会话：session_id 由
   装配内部生成（不接受客户端 ID），首次 turn 才物化；pending close 不落盘。
 - `session.resume(handle)` 应用 checkpoint 配置快照（provider/model/agent/
-  显式 thinking_effort）；`session.open(handle)` 保持**不恢复**产品配置
+  显式 thinking_effort）；恢复后，由当前会话派生的系统模型调用
+  （标题/摘要/审批）与子代理均使用恢复后的模型；不新增公共字段。
+  `session.open(handle)` 保持**不恢复**产品配置
   （调用方显式配置）。渠道 runtime 与普通 session 同语义（不再有固定
   `restore_product_state=False` 的渠道例外）。`session.restore_info(handle)
   -> SessionRestoreInfo` 是只读查询：`source` = `checkpoint|fallback|none`、
@@ -1096,11 +1117,12 @@ from deeparche.product.harness import HarnessService, SessionRef
   `runtime=None`；传入 live `SessionReadHandle(live=True/runtime_attached=True)`
   时 `runtime` 来自其 observer 所附着的同一 runtime）。
   `latest_seq` 与 `event.since` 同 seq 坐标；`snapshot.cursor` 是选中完整
-  unit 的 end_seq（二者可不同，见《展示问答对预算契约》）；`view_epoch`
-  复用展示 page_base 控制事件投影（与 `HistoryPage` 一致）；`count_state` =
+  unit 的 end_seq（二者可不同，见《分页契约 v2》）；`view_epoch`
+  复用展示 page_base 控制事件投影（与交互页 meta 一致）；`count_state` =
   `known`（可信）/`estimate`（估算且计数可用）/`unknown`（计数<0 或 stale 不可信）。
-- `state.list/read/watch(session_ref)` -> `StateNamespacePage` / `StateRecord` /
-  `StateWatch`：**只读**工具持久化的会话 `.state/`（`<sessions>/<sid>/.state/`）；
+- `state.list/read/watch(session_ref)` -> `MetadataView[StateRecord]` /
+  `StateRecord` / `StateWatch`：**只读**工具持久化的会话 `.state/`
+  （`<sessions>/<sid>/.state/`）；
   与 `session.state`（会话运行态/索引投影）不是同一概念。`session_ref` 只接受
   `SessionReadHandle` 或经现有 session catalog 校验的 `SessionRef`（裸
   session_id/任意路径 => `invalid_argument`）；不打开 runtime/lease、不写盘、
@@ -1117,18 +1139,15 @@ from deeparche.product.harness import HarnessService, SessionRef
   （`session_ref` / `info` / `checkpoint`），不加载历史、不打开 runtime；
   传 `SessionReadHandle` 按能力矩阵 fail-visible `read_only_unsupported`。
 - `session.show(session_ref | SessionReadHandle, *, limit=20,
-  before_cursor=None)` -> `SessionHistoryPage`：会话只读历史页（durable
-  视图：不打开 runtime/lease；durable/live `SessionReadHandle` 均走同一只读
-  历史投影，live 句柄先校验其 observer attachment 仍有效），
-  与 `event.history` 的
-  `HistoryPage` 同形同源（`records` / `tool_timings` / `cursor` /
-  `before_cursor` / `after_cursor` / `has_more` / `view_epoch`；records 共用
-  完整展示投影 `display_record`（语义字段不裁切；大 media_base64 以
-   `media_ref`/event.detail 表示）；`limit`
-   必须为 1..`MAX_PAGE_LIMIT` 正整数（只控制内部事件扫描页大小，不是
-   返回 unit 数；响应按完整 unit 8 MiB 页预算选择）；
-   `limit=0`/超限/非法 cursor 均 fail-visible；不保留旧 turn_dicts
-   messages/page 形状。
+  cursor=None, direction="backward")` ->
+  `PageResult[InteractionUnit, InteractionPageMeta]`：会话只读交互页
+  （durable 视图：不打开 runtime/lease；durable/live `SessionReadHandle`
+  均走同一只读历史投影，live 句柄先校验其 observer attachment 仍有效），
+  与 `event.history` 同形同源（items 为完整 unit；`records` 共用完整展示
+  投影 `display_record`（语义字段不裁切；大 media_base64 以
+  `media_ref`/event.detail 表示）；`limit` = InteractionUnit 数，
+  默认 20、范围 1..100（不是内部事件扫描页）；`limit=0`/超限/非法
+  cursor 均 fail-visible；不保留旧 turn_dicts/messages/page 形状。
 - **只读会话视图（Layer A durable / Layer B live observer）**：
   `session.read(session_ref)` -> `SessionReadHandle`（字段仅
   `session_ref` / `mode="read_only"` / `live` / `runtime_attached`；无
@@ -1166,7 +1185,8 @@ from deeparche.product.harness import HarnessService, SessionRef
     只读参数与错误语义：`event.since/stream` 的 `limit` 严格 1..2000；
     `event.history` 与 `session.show` 的 cursor/limit 拒绝 bool/float/字符串/
     负数（`invalid_argument`）；`event.history`/`session.show` 的 `limit`
-    只控制内部事件扫描页大小，响应按完整问答对 8 MiB 页预算选择；
+    是 InteractionUnit 数（默认 20，范围 1..100），不是内部事件扫描页；
+    没有 max_bytes/8 MiB 页选择；
     `event.detail` 缺失/非法 event_id ->
     `event_not_found`；缺失会话 -> `session_not_found`。展示投影
     （snapshot/history/show）返回完整展示 unit：正常语义字段不裁切，
@@ -1222,20 +1242,22 @@ from deeparche.product.harness import HarnessService, SessionRef
     Host 已注册其 runtime 时可 live observer，否则按同一 `session.read` 走
     durable。
 - `session.list(workspace_ref, *, view="main", limit=50, cursor=None)` ->
-  `SessionPage`：cursor 分页 + 诊断（`skipped`/`legacy_ids`/`errors`）保持；
+  `PageResult[SessionInfo, SessionPageMeta]`：cursor 分页 + 诊断
+  （`skipped`/`legacy_ids`/`errors` 在 typed meta）保持；
   稳定排序 `(命名优先, last_active 倒序, session_id 升序 tie-break)`；
   `limit` 必须为 1..500 正整数（无 `limit=0` 全量语义），非法/跨工作区/
   跨视图 cursor 或超限 fail-visible；`total_known` 为视图过滤前的有效会话数。
 - `workspace.list(*, limit=50, cursor=None, include_session_count=False)` ->
-  `WorkspacePage(items, next_cursor, has_more)`：置顶优先 + `workspace_id`
+  `PageResult[WorkspaceInfo, EntityPageMeta]`：置顶优先 + `workspace_id`
   tie-break；默认不扫描会话目录（`session_count=None` 且
   `session_count_state="not_requested"`）；`include_session_count=True`
   时明确 `known`（int）/`unreadable`（None，不猜测 0）；`session_count=None`
   与不可读/未请求由 `session_count_state` 区分；非法 cursor/limit fail-visible。
 - `workspace.sessions(workspace_ref, *, view="main", limit=50, cursor=None)` ->
-  `SessionPage`：与 `session.list` 同形同源（同一 SessionService 目录/排序/
-  游标/诊断单源），不再只做 `rows[:limit]`；旧无界 `workspace.tree` /
-  `WorkspaceTreeInfo` 已移除（工作区列表 + 工作区会话页组合）。
+  `PageResult[SessionInfo, SessionPageMeta]`：与 `session.list` 同形同源
+  （同一 SessionService 目录/排序/游标/诊断单源），不再只做 `rows[:limit]`；
+  旧无界 `workspace.tree` / `WorkspaceTreeInfo` 已移除
+  （工作区列表 + 工作区会话页组合）。
 - `WorkspaceService.list/tree` 与 CLI `/workspace list|tree`：`list` 真实
   cursor 分页；`tree` 删除，`/workspace tree` 改为工作区分页 + 每区
   有界会话摘要（默认每区 5 条，可用 `--limit/--cursor` 翻工作区页）；
@@ -1290,10 +1312,11 @@ from deeparche.product.harness import HarnessService, SessionRef
     display_name/media_type/size_bytes/status）/`media_parts`（type/
     mime_type）摘要——不暴露路径实现、base64 或 TurnInput）；in_flight
     只读，不可 update/remove/clear；
-  - `list`/`list_items` 收敛为同一 canonical typed 分页 `QueuePage`
-    （`items` = `tuple[QueueItemInfo]` 与 `get` 同一形状；`next_cursor`/
-    `has_more`/`depth` 精确；稳定 keyset 入队序 `(seq, item_id)`；`limit`
-    默认 50、上限 500，`limit<=0`/非法/跨会话 cursor fail-visible；
+  - `list`/`list_items` 收敛为同一 canonical typed 分页
+    `PageResult[QueueItemInfo, QueuePageMeta]`
+    （`items` = `tuple[QueueItemInfo]` 与 `get` 同一形状；`page.next_cursor`/
+    `page.has_more`/`page.depth` 精确；稳定 keyset 入队序 `(seq, item_id)`；
+    `limit` 默认 50、上限 500，`limit<=0`/非法/跨会话 cursor fail-visible；
     不保留 legacy pending dict 行/无界返回）；`update/remove/clear`
     仅作用于 pending 业务项（observer 写拒绝；空文本拒绝；remove/clear
     同步清理 drive 回调槽）。
@@ -1307,7 +1330,7 @@ from deeparche.product.harness import HarnessService, SessionRef
   `wait` 默认用 `audit_decision` + `audit_approver_for` 单源落审，
   `audit=False` 仅供已有 ApprovalPort/terminal 审计 owner 的路径
   （避免同一决策双审计）。`approval.list(handle, *, limit=50, cursor=None)`
-  -> `ApprovalPage(items, next_cursor, has_more)`：local+bus 合并去重、
+  -> `PageResult[dict, EntityPageMeta]`：local+bus 合并去重、
   同一 `ApprovalView` DTO 行形状/presenter 优先级（bus transport 事实优先）、
   稳定 keyset `(created_at, request_id)`、`limit` 1..500 正整数/非法 cursor
   fail-visible；`approval.get(handle, request_id)` 按 id 直接查 local/bus
@@ -1320,7 +1343,7 @@ from deeparche.product.harness import HarnessService, SessionRef
   参数，approver 默认 `user`）。CLI 本地路径不再直连
   `approval_pending.audit_decision`。
 - `config.backups(handle, *, limit=50, cursor=None, target="deeparche")`
-  -> `BackupsPage(items, next_cursor, has_more)`：备份记录
+  -> `PageResult[dict, EntityPageMeta]`：备份记录
   `{name, mtime, size}`（不含绝对路径）；稳定 keyset `(mtime, name)` 倒序、
   备份名唯一 tie-break；`limit` 默认 50、上限 500，`limit<=0`/超大/非法类型
   与非法/跨工作区·target cursor fail-visible；备份目录/文件格式/保留策略/
@@ -1329,17 +1352,22 @@ from deeparche.product.harness import HarnessService, SessionRef
   `/config show|set|unset|restore` 内部候选遍历为显式分页循环（不隐式全量）。
 - `capabilities(handle)` 保持**单次完整控制快照**（`CapabilitiesInfo`；
   `CommandDirectory.from_capabilities` / media / CLI 运行需要完整数据），
-  `agents.options(*, work_dir=None, toml_config=None)` 保持**live 完整候选**
-  （`/agent` 补全每次按键需要完整集合；每次调用用 `discover_agent_options`
-  settings + discovery + options 单源重扫目录并应用调用方当前会话
+  `agents.options(*, work_dir=None, toml_config=None)` ->
+  `CompletionView[AgentInfo]`（mode="complete"；`/agent` 补全每次按键需要
+  完整集合；每次调用用 `discover_agent_options` settings + discovery +
+  options 单源重扫目录并应用调用方当前会话
   `[agents].directories / directories_mode`；`work_dir` 缺省 = facade
   工作区；`toml_config` 缺省 = 空配置默认锚定——不重新 load
-  deeparche.toml）。二者本期不做分页、不改返回形状；`capabilities().agent_options`
+  deeparche.toml）。无 cursor/limit，不套 PageResult；`capabilities().agent_options`
   仍是命令边界快照，与 live `agents.options` 不构成第二预设源。
-- `input_history.list(handle, *, limit=None)` 读取工作区输入历史最近 `limit`
-  条（不进入模型上下文）；**[display].input_history_max（默认 200 条）与
-  `input_history_max_bytes`（默认 1MB）为硬上限**，非无界集合，保持 limit
-  读取，不做 cursor 分页（与 `ProductRuntime.input_history` 同源）。
+  `config.sections` / `config.keys` -> `CompletionView[str]`（mode="complete"；
+  完整键/节候选，无 cursor/limit，不套 PageResult）。
+- `input_history.list(handle, *, limit=None)` -> `BoundedView[str]`：
+  读取工作区输入历史最近 `limit` 条（不进入模型上下文）；`bound` =
+  **[display].input_history_max（默认 200 条）**；`total` = 当前存储条目数；
+  `complete=False` 仅表示按 `limit` 截取了最近 N 条；`input_history_max_bytes`
+  （默认 1MB）仍是文件硬上限；非无界集合，不做 cursor 分页
+  （与 `ProductRuntime.input_history` 同源）。
 - `media.capabilities(model, *, config=None, model_map=None)` 用
   `resolve_model_config` + `media_capabilities` 投影 modalities；
   `media.build(images=..., audio=..., video=..., capabilities=...)`
@@ -1383,7 +1411,7 @@ from deeparche.product.harness import HarnessService, SessionRef
   与旧 CLI probe 同源（`components.snapshot_unavailable_reason`）。
 - `event.snapshot/history/since/detail(handle | SessionReadHandle, ...)`：
   runtime 路径走 `ProductRuntime` 单源；`SessionReadHandle`（Layer A durable）
-  走同一完整展示投影（8 MiB 完整 unit 页预算）/事件端口只读适配
+  走同一完整展示投影（InteractionUnit 页）/事件端口只读适配
   （无 runtime/tools/lease/写盘）；Layer B
   live observer `SessionReadHandle` 解析为其 observer attachment 后走 runtime
   同一单源（`detail` 完整未裁剪；`since/stream` 原始完整 payload）。
@@ -1393,32 +1421,36 @@ from deeparche.product.harness import HarnessService, SessionRef
   `HarnessError("event_not_found")` fail-visible。`event.since`/`event.stream`
   保持原始完整 payload（`event.stream` 不在 durable 句柄支持矩阵内）；
   `event.snapshot`/`event.history`/`session.show` 展示记录共用完整展示投影
-  （records 只含完整 unit；页预算 8 MiB；cursor 只落 unit 边界；
-  见《服务面细则》展示读取与《展示问答对预算契约》）。
+  （items 只含完整 unit；limit = unit 数 1..100；没有 max_bytes/8 MiB 页
+  预算；cursor 只落 unit 边界；见《分页契约 v2》）。
 - `event.stream(handle, cursor, *, limit, max_batches, idle_timeout, poll_interval)`
-  复用 `EventLog/events_since` 单源，返回 `EventBatch` 迭代器：默认有限消费，
+  复用 `EventLog/events_since` 单源，返回
+  `Iterator[PageResult[EventEnvelope, EventPageMeta]]`：默认有限消费，
   `idle_timeout` 允许轻量轮询等待新事件，生成器支持 `close()` 提前终止；
   不建立第二事件总线/cursor 语义，不含网络传输。
 - `event.targets(handle, *, limit=100, before_seq=None)` 返回
-  `{rows, has_more, next_before_seq}`：可见 user turn start 索引分页
+  `PageResult[TargetRow, EntityPageMeta]`（items 为可见 user turn start 行，
+  page.next_cursor/page.has_more）：索引分页
   （`limit` 1..500 正整数，默认 100；`limit<=0`/超大 fail-visible）；
   与 `event.history`/fork/revert 共用 `TimelineVisibility`/`TimelineIndex`
   可见性单源；首查不构造完整事件列表。
 - 公共值对象：`SessionRef` / `Attachment` / `ApprovalInfo`（复用
   `product.api.display`）、`ApprovalRequestSpec` / `ApprovalTicketInfo` /
-  `ApprovalDecisionInfo` / `ApprovalPage`、`BootstrapInfo` / `BackupsPage` /
-  `ConfigSourceInfo` /
-  `WorkspaceInfo` / `WorkspacePage` / `WorkspaceBinding` / `SessionInfo` / `SessionDetail` /
-  `SessionHistoryPage` / `SessionState` / `SessionRuntimeState` /
-  `SessionPage` / `SessionHandle` / `SessionReadHandle` /
-  `StateAccessService` / `StateRecord` / `StateNamespacePage` / `StateChange` /
+  `ApprovalDecisionInfo`、`BootstrapInfo` / `ConfigSourceInfo` /
+  `WorkspaceInfo` / `WorkspaceBinding` / `SessionInfo` / `SessionDetail` /
+  `SessionState` / `SessionRuntimeState` / `SessionHandle` / `SessionReadHandle` /
+  `StateAccessService` / `StateRecord` / `StateChange` /
   `StateWatch` / `StateWatchHub` / `StateWatchConfig` / `TurnAccepted` /
   `TurnStatus` /
-  `TurnResultInfo` / `QueueAccepted` / `QueueItemInfo` / `QueuePage` /
+  `TurnResultInfo` / `QueueAccepted` / `QueueItemInfo` /
   `QueueItemResult` / `CommandOutcome` / `CommandResultInfo` /
   `StartupInfo` / `CapabilitiesInfo` / `AgentInfo` / `ModelEffortsInfo` /
   `ProviderInfo` / `MediaCapabilities` / `MediaBuildInfo` /
   `InputAttachmentRef` / `InputStorageInfo` / `CleanupInfo` / `TurnInput`；
+  分页值对象：`PageResult` / `PageMeta` / `PageCursor` / `EntityPageMeta` /
+  `SessionPageMeta` / `QueuePageMeta` / `CostPageMeta` / `EventPageMeta` /
+  `InteractionPageMeta` / `InteractionUnit`；
+  非分页视图：`BoundedView` / `CompletionView` / `MetadataView`；
   错误统一 `HarnessError(code, message, details)`。
 - `SessionHandle` 只含稳定 DTO 与 writer lease 标识；`open/resume/create/fork`
   不返回 `ProductRuntime` / `CommandContext`；controller attachment 只能由
@@ -1437,7 +1469,7 @@ WebUI/渠道读取 todo/goal 等工具自己落盘的状态；不把业务字段
 Harness，也不建立第二套状态实现。
 
 ```python
-service.state.list(session_ref) -> StateNamespacePage
+service.state.list(session_ref) -> MetadataView[StateRecord]
 service.state.read(session_ref, namespace) -> StateRecord
 service.state.watch(session_ref, namespaces=None, *,
                     include_initial=True) -> StateWatch
@@ -1451,8 +1483,8 @@ session catalog 校验的 `SessionRef`。
 - `StateRecord(namespace, schema, updated_at, data, size_bytes, revision)`：
   `read` 的 `data` 是工具 JSON；`list`/`watch` 恒为 `None`；`revision` =
   原始文件字节 sha256（变更检测坐标）。
-- `StateNamespacePage(session_ref, namespaces: tuple[StateRecord, ...])`：
-  `namespaces` 按 namespace 升序，metadata-only。
+- `MetadataView[StateRecord](items, total)`：`items` 按 namespace 升序、
+  metadata-only；`total == len(items)`；没有 cursor/limit，不套 PageResult。
 - `StateChange(kind, namespace, schema, updated_at, size_bytes, revision,
   records)`：`kind` 仅 `snapshot|updated|deleted`；`snapshot` 的 `records`
   为 metadata-only 的 `StateRecord` 元组，`updated`/`deleted` 的 `records`
@@ -2507,109 +2539,91 @@ T3 product branch：
 
 ---
 
-## 展示问答对预算契约（DEC-000143 / PLAN-000458 T0）
+## 分页契约 v2（DEC-000147 / PLAN-000476 / PROP-000118）
 
-> 状态：frozen（2026-12-17 冻结；T1/T2 实现，T3 公共契约/CLI/文档收口）
-> 取代：自 T1 起，上方「展示记录有界投影（OUT-000719）」的 16KiB 单字段
->       截断契约由本节 supersede；旧规则只作历史记录，不再生效。
-> 适用：event.snapshot.state["transcript"] / event.history.records /
->       session.show SessionHistoryPage.records（同一展示投影）。
-> 不适用：event.detail / event.since / EventLog/schema/seq /
->         模型上下文 compaction；WebUI 属于项目外，不修改、不兼容、不测试。
+> 状态：frozen（2026-12-21；P0-P4）
+> 取代（supersede）：DEC-000143 D4 / DEC-000146 的 8 MiB 页预算；上方
+>       「展示记录有界投影（OUT-000719）」的 16KiB 截断契约早已退役。
+> 适用：entity / event / interaction 三族页面；非分页集合用 view。
+> 不适用：event.detail / EventLog/schema/seq / 模型上下文 compaction；
+>       响应字节/流/压缩属于 transport；WebUI 属于项目外，不修改、不兼容、不测试。
 
-### 1. 完整展示单元（turn pair unit）
+### 1. 页面族与最小颗粒
 
-```text
-一个完整展示单元 = 一条可见 user 输入（kind="turn", role="user"）
-+ 其后到下一个 user 输入或 reset/revert/branch 可见性边界之前的全部可见记录。
-
-unit 内必须完整、可解析地包含：
-  assistant 文本/推理；全部 tool_call 参数；全部 tool_result；
-  control/notice/turn_meta/compaction 展示元数据；media 引用。
-禁止：
-  半截 JSON/base64/tool_call/tool_result；
-  拆开 assistant(tool_calls) 与对应 tool_result；
-  跨 reset/revert/branch 可见性边界合并。
-
-边界归属：
-  reset/revert/branch 控制记录结束前一个 unit；该控制记录是下一个 unit 的
-  首记录（若其后没有记录，则单独构成一个完整控制 unit）。
-  第一个 user 输入之前的 notice/control/turn_meta/compaction 归属第一个
-  user unit；若整个可见视图没有任何 user 输入，则全部可见记录组成一个
-  完整控制 unit，不丢弃。
-  不可见记录（visible=False / 被 reset/revert 移除）不进入任何 unit。
-```
-
-### 2. 页预算与选择
+| 页面族 | 典型端点 | items 颗粒 | 分页依据 | 页预算 |
+|---|---|---|---|---|
+| EntityPage | workspace.list / session.list / queue / approval / backup / cost.turns / cost.steps / event.targets | 实体行 | 稳定 keyset | limit = 实体行数 |
+| EventPage | event.since / event.stream | 原始事件 EventEnvelope | seq | limit = 原始事件数 |
+| InteractionPage | event.history / session.show / snapshot transcript | InteractionUnit | unit 边界 start_seq/end_seq | limit = InteractionUnit 数 |
 
 ```text
-DISPLAY_PAGE_MAX_BYTES = 8 * 1024 * 1024   # 8 MiB，单页响应预算
-
-预算单位 = unit 作为展示记录返回时的 JSON 序列化 UTF-8 字节数
-  （含 event_id/ts/kind/role/payload/visible 等封套字段；不是字符数）。
-T0 参考序列化（测试口径）：
-  json.dumps(records, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-  .encode("utf-8")
-T2 必须冻结确定的序列化函数并在实现/报告中登记；同一批记录的预算口径
-不得漂移。
-
-选择规则（tail / before）：
-  1. 从最新完整 unit 向旧选择；
-  2. 已选 >=1 且加入候选会超过预算 => 候选整对退出当前页，停止；
-  3. 预算内尽可能多选完整 unit；恰好等于预算允许；
-  4. 当前页 0 个 unit 且单个 unit 超预算 => 仍完整返回该 unit
-     （允许该页超预算）；
-  5. 选中 unit 按时间正序返回。
-
-选择规则（after）：
-  从 cursor 之后的第一个完整 unit 向新按时间正序选择；其余预算规则同上；
-  候选新 unit 留给下一次 after 的起点。
-
-至少一个的语义：
-  只在“当前页已选 0 个完整 unit”时强制返回至少 1 个完整 unit；
-  已选 >=1 后不再强制——不得为了再塞一个候选而裁切/拆 unit。
+MetadataView 不是 Page：state.list 等小集合没有 cursor/limit；
+不套 PageResult，也不伪造 has_more。
 ```
 
-### 3. 候选超预算（冻结）
+### 2. InteractionUnit（user-anchored）
 
 ```text
-当前页已选 >=1 个完整 unit，下一个候选 unit 加入会超过
-DISPLAY_PAGE_MAX_BYTES：
-  - 候选 unit 整对退出当前页；
-  - 不裁切候选；
-  - 不跳过候选去取更老/更新的 unit；
-  - 当前页停止，has_more=true；
-  - tail/before 页：before_cursor = 本页最旧选中 unit 的 start_seq；
-    下一次 before(before_cursor) 会进入候选 unit（候选更旧）；
-  - after 页：after_cursor = 本页最新选中 unit 的 end_seq；
-    下一次 after(after_cursor) 会进入候选 unit（候选更新）。
-候选只是“本页放不下”，不是被删除；历史序列不得出现 gap/重复。
+InteractionUnit =
+  一条可见 user turn
+  + 其后到下一 user turn 或 reset/revert/branch 可见性边界之前的全部可见记录。
+
+合法形态：user + assistant + tool...；user-only；user + partial assistant；
+control-only（整段无 user 的会话）。
+
+不变量：
+  - 不拆 tool_call/tool_result；
+  - 不拆 control/notice/compaction；
+  - 不跨 reset/revert/branch；
+  - “问答对”不是不变量；InteractionUnit 才是。
 ```
 
-### 4. cursor 与 has_more
+### 3. 统一返回形状
 
 ```text
-所有 cursor（snapshot.cursor / before_cursor / after_cursor）只落在完整
-unit 边界：页面第一条记录 = unit 起点，最后一条记录 = unit 终点；
-不得落在 unit 内部或 tool 批次中间。
+PageResult(items: tuple[T, ...], page: M)
+PageMeta(kind: entity|event|interaction, has_more, next_cursor, total=None)
+PageCursor(kind: keyset|seq|unit|turn|step, value,
+           direction: forward|backward)
 
-tail / before：
-  page.cursor = 本页最新选中 unit 的 end_seq；
-  before_cursor = 本页最旧选中 unit 的 start_seq（仍有更旧 unit 时；
-    否则 None）；
-  has_more = true 表示仍有更旧完整 unit（包括被预算拒绝的候选）；
-  下一次 before(before_cursor) 会进入候选 unit（候选更旧）。
-
-after：
-  after_cursor = 本页最新选中 unit 的 end_seq（仍有更新 unit 时；否则 None）；
-  下一次 after(after_cursor) 会进入候选 unit（候选更新）；
-  has_more 保持既有语义：仍有更旧历史（不是“有新候选”）。
-
-无可见 unit => records=[]、has_more=false、cursor=0、
-before_cursor/after_cursor=None（不伪造 unit）。
+typed meta：
+  EntityPageMeta / SessionPageMeta / QueuePageMeta / CostPageMeta
+  EventPageMeta(truncated, snapshot_required)
+  InteractionPageMeta(direction, view_epoch, tool_timings,
+                      compaction_operations)
 ```
 
-### 5. media_ref 与 event.detail
+```text
+没有 universal flat Page DTO；没有 max_bytes / PageBudget / 8 MiB 页选择。
+不按字节裁切；单 unit 多大都完整返回。
+响应字节/流/压缩由 transport 负责，不属于页面契约。
+```
+
+### 4. limit
+
+```text
+Entity/Event：limit = 实体行数/原始事件数（正整数）；无字节预算。
+Interaction：limit = InteractionUnit 数；默认 20，范围 1..100；
+  非法值 fail-visible；至少 1 个完整 unit，最多 limit 个；
+  单 unit 无论多大都完整返回；不裁切、不跳过。
+```
+
+### 5. cursor 与 has_more
+
+```text
+cursor 只指向边界，不允许 offset。
+has_more = 请求方向上还有下一页：
+  backward => 仍有更旧 unit/行/事件；
+  forward  => 仍有更新 unit/行/事件。
+next_cursor 只在 has_more=True 时存在；has_more=False 不得携带游标。
+
+before_cursor = 本页最旧选中完整 unit 的 start_seq（仍有更旧 unit 时）；
+下一次 before(before_cursor) 会进入候选 unit（候选更旧）。
+after_cursor = 本页最新选中完整 unit 的 end_seq（仍有更新 unit 时）；
+下一次 after(after_cursor) 会进入候选 unit（候选更新）。
+```
+
+### 6. media_ref 与 event.detail
 
 ```text
 展示记录不内联大 media_base64；media 部分返回 media_ref：
@@ -2617,76 +2631,66 @@ before_cursor/after_cursor=None（不伪造 unit）。
    retrieval="event.detail"}
 media_url / 小 data URL 可按需保留；大 media_base64 不进入展示页。
 event.detail(event_id) 始终返回完整原始事件（含原始 media_base64/
-media_url/附件），不受 DISPLAY_PAGE_MAX_BYTES / DISPLAY_FIELD_MAX_BYTES
-影响。
+media_url/附件），不受任何页选择规则影响。
 unit 内不得出现半截 base64/data URL；需要原始媒体时走 event.detail。
+只有传输硬限制才允许把整条记录/整个 unit 以 reference/stream 形式返回，
+且必须整条，不得返回半截字段。
 ```
 
-### 6. DISPLAY_FIELD_MAX_BYTES 安全阈值（不裁切）
+### 7. 非分页集合
 
 ```text
-DISPLAY_FIELD_MAX_BYTES = 4 * 1024 * 1024   # 4 MiB，宽松安全/告警阈值
-  - 不再作为正常展示字段的裁剪策略；
-  - text / tool_result / tool_arguments / compaction.summary / media 引用
-    默认完整返回；
-  - 不得为满足页预算裁切任何字段；
-  - 单字段超过 4 MiB 时仍完整返回当前 unit；只有传输硬限制才允许把
-    整条记录/整个 unit 以 reference/stream 形式返回，且必须整条，
-    不得返回半截字段；
-  - 告警/诊断不得改变返回内容。
-旧 16KiB 截断契约自 T1 起 supersede；T3 已迁移公共 DTO/CLI/文档，
-不再读取或输出 truncated/truncated_fields 标记，也不保留字段裁切路径。
-0 兼容：旧字段/旧 WebUI 消费/旧 page 形状
-不读取、不迁移、不双读、不 fallback。
+BoundedView[T](items, total, complete, bound)
+  已知硬上限的完整集合（input_history；bound = input_history_max）。
+CompletionView[T](items, mode, prefix, position)
+  补全/候选集合（config.keys/sections、agents.options、command.candidates）。
+MetadataView[T](items, total)
+  元数据小集合（state.list）。
+
+禁止：
+  limit=0 表示不分页；
+  limit=None 表示全量且无界；
+  用 PageResult 包装 BoundedView/CompletionView/MetadataView。
 ```
 
-### 7. 既有参数边界
+### 8. 参数边界
 
 ```text
-event_page_size=100：内部扫描页事件条数，不是响应预算；
-MAX_PAGE_LIMIT=1000：内部事件页上限；
-一个完整 unit 可以跨多个事件页读取，必须读完整后再决定是否入页；
-display_event_page_cache_pages=3 保持；缓存按完整 unit/预算管理；
-不重扫全量（tail/before/after 仍走 page_before/page_after 端口）。
-event.since/stream 保持原始完整 payload，不受本契约影响。
+event_page_size：内部事件扫描页条数，不是响应预算；
+MAX_PAGE_LIMIT：内部事件页上限；
+display_event_page_cache_pages：内部缓存页数；
+event.since/stream：原始完整 payload，limit 是原始事件数；
+snapshot/show/history：limit 是 InteractionUnit 数。
 ```
 
-### 8. 接线点（T1/T2/T3）
+### 9. 已删除的遗留（P4）
 
 ```text
-T1 完整 unit（L3）：
-  product/orch/transcript_view.py：unit 分组/边界；移除语义字段截断；
-  product/api/display.py：snapshot_from_window / history_page_from_window；
-  product/orch/session_service.py：SessionHistoryView records；
-  media_ref 替换大 base64；event.detail 保持完整。
-
-T2 页预算（L3）：
-  product/orch/transcript_view.py：DISPLAY_PAGE_MAX_BYTES、完整 unit 选择、
-  cursor/has_more 候选停止语义（见 §3/§4）；TranscriptWindow
-  tail/before/after 共用；
-  product/api/display.py：Snapshot/HistoryPage 预算字段；
-  bounded_display_record 已删除；display_record 仅保留 4 MiB 安全阈值。
-
-T3 公共 API/下游（L3，已完成）：
-  Snapshot/HistoryPage/SessionHistoryView 文档与字段（完整 unit/8 MiB 页
-  预算/cursor 只落 unit 边界）；
-  CLI `/sessions show` 消费同一契约（无 truncated 标记；--limit 仅内部
-  扫描页大小）；WebUI 不在范围，只输出下游说明；
-  迁移旧 truncated 契约文档与测试；L1/L2/L3。
+DISPLAY_PAGE_MAX_BYTES：已删除；不再以 8 MiB 选择页面。
+DISPLAY_FIELD_MAX_BYTES：已删除（无消费者；不再有假告警/假阈值）。
+旧 Page DTO/alias/双形：WorkspacePage / SessionPage / QueuePage /
+  ApprovalPage / BackupsPage / CostTurnsPage / CostStepsPage / HistoryPage /
+  SessionHistoryPage / EventBatch / StateNamespacePage 全部删除；
+  无 alias/双读/双写。
 ```
 
-### 9. 契约验收（T0）
+### 10. 接线与契约验收
 
 ```text
+product/harness/page.py：PageKind/PageCursor/PageMeta/PageResult/typed meta/
+  BoundedView/CompletionView/MetadataView；
+product/orch/transcript_view.py：InteractionUnit 选择（1/20/100）、
+  cursor/has_more 方向化、缓存键含 direction/cursor/unit_limit/
+  base.last_seq/view_epoch；
+product/api/display.py：events_since_from_journal -> EventPage；
+product/api/runtime.py + product/api/cost_dto.py：cost event/entity 页；
+product/harness/service.py：统一转换与视图返回；
+CLI 只读 PageResult.items / typed meta。
+
+tests/test_pagination_v2_contract.py：
+  页面族/cursor/meta/limit 不变量；旧 DTO 不可导入；非 Page 视图无 cursor/limit；
 tests/test_display_turn_pair_budget_contract.py：
-  完整 unit 分组（tool/control/notice/compaction/turn_meta 不拆）；
-  UTF-8 序列化字节预算；
-  至少 1 个；预算内最多；单 unit 超预算整对；
-  已选 >=1 候选超预算：整对退出、不裁切、不跳过；before 页
-    before_cursor=最旧选中 unit 的 start_seq、after 页
-    after_cursor=最新选中 unit 的 end_seq，下一次分页进入候选；
-  before/after 连续（无重复/无 gap）；
-  media_ref/event.detail；cursor 只落 unit 边界；
-  DISPLAY_PAGE_MAX_BYTES=8 * 1024 * 1024 /
-  DISPLAY_FIELD_MAX_BYTES=4 * 1024 * 1024 冻结文本。
+  unit 分组/limit 选择/单 unit 超大完整返回/分页连续；
+tests/test_display_page_budget.py：缓存键、user-only/partial、Snapshot；
+L1/L2 全量。
 ```

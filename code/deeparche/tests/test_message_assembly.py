@@ -208,12 +208,17 @@ def test_assert_tool_pairing_rejects_missing():
 
 def test_batch_boundary_in_compaction():
     """压缩不在工具批次中间切——无孤立 tool 开头（路线 B：trim 通道已删除）。"""
-    from deeparche.core.compaction import CompactionPolicy, Summarizer
+    from deeparche.core.compaction import (
+        SCHEMA_STATUS_SOFT_FALLBACK,
+        CompactionPolicy,
+        Summarizer,
+        SummaryResult,
+    )
     from deeparche.core.types import Part, Turn
 
     class _Summary(Summarizer):
         def summarize(self, messages, instructions="", **kwargs):
-            return "摘要"
+            return SummaryResult("摘要", SCHEMA_STATUS_SOFT_FALLBACK)
 
     def tc(cid: str) -> Part:
         return Part(type="tool_call", tool_call_id=cid, tool_name="t",

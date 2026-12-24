@@ -394,6 +394,8 @@ def test_config_summary_shows_declared_modalities_and_status() -> None:
     }}}
     cmd_config(ctx, "")
     out = "\n".join(sink)
+    # agent 名称与中文括号之间有一个空格（token 不被括号粘连）
+    assert "agent:           code （）" in out, out
     assert "modalities:" in out, out
     assert "audio（协议阻断）" in out and "video（协议阻断）" in out, out
     assert "video: fps=2.0 resolution=default" in out, out
@@ -528,26 +530,34 @@ def test_config_completion_pages_explicitly():
     from types import SimpleNamespace
     from deeparche.product.cli.repl import _config_completion_data
     from deeparche.product.harness import (
-        CONFIG_BACKUPS_MAX_LIMIT, BackupsPage)
+        CONFIG_BACKUPS_MAX_LIMIT, CompletionView, EntityPageMeta, PageCursor,
+        PageResult)
 
     calls: list[tuple] = []
 
     class _ConfigAPI:
         def keys(self, handle, *, target="deeparche"):
-            return [f"{target}.k"]
+            return CompletionView(items=(f"{target}.k",), mode="complete")
 
         def sections(self, handle, *, target="deeparche"):
-            return [target]
+            return CompletionView(items=(target,), mode="complete")
 
         def backups(self, handle, *, limit=50, cursor=None,
                     target="deeparche"):
             calls.append((target, limit, cursor))
             if cursor is None:
-                return BackupsPage(
-                    items=({"name": "b1"},), next_cursor="cur-1", has_more=True)
+                return PageResult(
+                    items=({"name": "b1"},),
+                    page=EntityPageMeta(
+                        kind="entity", has_more=True,
+                        next_cursor=PageCursor(
+                            kind="keyset", value="cur-1",
+                            direction="forward")))
             assert cursor == "cur-1"
-            return BackupsPage(
-                items=({"name": "b2"},), next_cursor=None, has_more=False)
+            return PageResult(
+                items=({"name": "b2"},),
+                page=EntityPageMeta(
+                    kind="entity", has_more=False, next_cursor=None))
 
     service = SimpleNamespace(config=_ConfigAPI())
     control = SimpleNamespace(

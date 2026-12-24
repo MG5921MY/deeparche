@@ -2775,11 +2775,11 @@ def test_display_attachment_events_and_permissions():
                 _auto_title._flush_pending_titles()
                 rt.components.context.flush_event_journal()
                 batch = rt.events_since(ctrl.attachment_id, 0, limit=1)
-                assert batch.events, "run 后应有 EventEnvelope"
-                assert batch.events[0].session_ref.session_id == rt.session_id
-                assert batch.events[0].seq >= 1
-                assert batch.next_cursor == batch.events[-1].seq
-                assert batch.truncated is False
+                assert batch.items, "run 后应有 EventEnvelope"
+                assert batch.items[0].session_ref.session_id == rt.session_id
+                assert batch.items[0].seq >= 1
+                assert batch.page.next_cursor.value == batch.items[-1].seq
+                assert batch.page.truncated is False
                 from deeparche.orch.transcript import DisplayProjector
                 # Phase 5a：snapshot.transcript 是尾页；旧页走 history_page。
                 import deeparche.orch.event_journal as journal_mod
@@ -2796,30 +2796,33 @@ def test_display_attachment_events_and_permissions():
                     # transcript 期望均来自这一份 fresh 事件流。
                     window_batch = rt.events_since(
                         ctrl.attachment_id, 0, limit=2000)
-                    assert window_batch.has_more is False
+                    assert window_batch.page.has_more is False
                     assert not hasattr(snap, "version")
                     # cursor 是页内最新选中 unit 的 end_seq；latest_seq 是
                     # journal 最新事件 seq（尾部可有非展示事件）。
-                    assert snap.latest_seq == window_batch.next_cursor, (
+                    assert snap.latest_seq == window_batch.items[-1].seq, (
                         snap.latest_seq)
                     seq_by_id = {ev.event_id: ev.seq
-                                 for ev in window_batch.events}
-                    last_record = snap.state["transcript"][-1]
-                    assert snap.cursor == seq_by_id[last_record["event_id"]], (
-                        snap.cursor, last_record["event_id"])
+                                 for ev in window_batch.items}
+                    last_record = (
+                        snap.state["transcript"].units[-1].records[-1])
+                    assert snap.cursor == seq_by_id[last_record.event_id], (
+                        snap.cursor, last_record.event_id)
                     assert isinstance(snap.state, dict)
                     assert snap.has_more is (snap.before_cursor is not None)
                     expected = [r.to_dict()
                                 for r in DisplayProjector.project(
-                                    window_batch.events)]
-                    collected = list(snap.state["transcript"])
+                                    window_batch.items)]
+                    collected = list(snap.state["transcript"].records)
                     cursor = snap.before_cursor
                     while cursor is not None:
                         page = rt.history_page(
                             ctrl.attachment_id, cursor=cursor, limit=50)
                         collected = page.records + collected
                         cursor = page.before_cursor
-                    assert collected == expected, "尾页+历史页拼接与全量不一致"
+                    assert [
+                        record.to_dict() for record in collected
+                    ] == expected, "尾页+历史页拼接与全量不一致"
                 finally:
                     journal_mod.load_events = original
                 moved = rt.transfer_controller(
@@ -3039,7 +3042,8 @@ def test_attachment_generation_lifecycle():
                 fresh = rt.attach("controller")
                 assert fresh.session_ref.generation == rt.generation
                 batch = rt.events_since(fresh.attachment_id, 0, limit=1)
-                assert all(e.session_ref == fresh.session_ref for e in batch.events)
+                assert all(e.session_ref == fresh.session_ref
+                           for e in batch.items)
 
                 old_fresh = fresh
                 old_reload_gen = rt.generation
@@ -3078,7 +3082,8 @@ def test_resume_windowed_messages_tail_and_history_page():
     def _contents(page):
         out = []
         for rec in page.records:
-            turn = (rec.get("payload") or {}).get("turn") or {}
+            payload = rec.to_dict().get("payload") or {}
+            turn = payload.get("turn") or {}
             for part in turn.get("parts") or []:
                 if part.get("type") == "text":
                     out.append(str(part.get("text") or ""))
@@ -3220,14 +3225,13 @@ def test_session_snapshot_tail_and_events_since_cursor():
                 journal_mod.load_events = _no_load_events
                 try:
                     snap = rt.session_snapshot(att.attachment_id)
-                    tail = list(snap.state["transcript"])
+                    snap_page = snap.state["transcript"]
+                    tail = list(snap_page.records)
                     assert snap.cursor == expected_seqs[-1], snap.cursor
-                    # 120 个完整 unit 均在默认 8 MiB 页预算内 => 单页尾页；
-                    # limit 仍是内部扫描页大小，不决定响应单元数。
-                    assert snap.has_more is False
-                    assert snap.before_cursor is None
-                    assert len(tail) == len(expected), (
-                        len(tail), len(expected))
+                    # 默认尾页最多 20 个完整 unit；更多旧页经 cursor 续读。
+                    assert snap.has_more is True
+                    assert snap.before_cursor is not None
+                    assert len(snap_page.units) == 20, len(snap_page.units)
                     collected = list(tail)
                     cursor = snap.before_cursor
                     while cursor is not None:
@@ -3235,7 +3239,9 @@ def test_session_snapshot_tail_and_events_since_cursor():
                             att.attachment_id, cursor=cursor, limit=25)
                         collected = page.records + collected
                         cursor = page.before_cursor
-                    assert collected == expected, "尾页+历史页拼接与全量不一致"
+                    assert [
+                        record.to_dict() for record in collected
+                    ] == expected, "尾页+历史页拼接与全量不一致"
 
                     got: list[int] = []
                     cursor = 0
@@ -3243,20 +3249,20 @@ def test_session_snapshot_tail_and_events_since_cursor():
                     while True:
                         batch = rt.events_since(
                             att.attachment_id, cursor, limit=37)
-                        assert batch.next_cursor == (
-                            batch.events[-1].seq if batch.events else cursor)
-                        got.extend(e.seq for e in batch.events)
-                        truncated_any = truncated_any or batch.truncated
-                        if not batch.has_more:
+                        got.extend(e.seq for e in batch.items)
+                        truncated_any = truncated_any or batch.page.truncated
+                        if not batch.page.has_more:
+                            assert batch.page.next_cursor is None
                             break
-                        cursor = batch.next_cursor
+                        assert batch.page.next_cursor is not None
+                        cursor = batch.page.next_cursor.value
                     assert got == expected_seqs
                     assert truncated_any is False
                     beyond = rt.events_since(
                         att.attachment_id, expected_seqs[-1], limit=10)
-                    assert beyond.events == []
-                    assert beyond.next_cursor == expected_seqs[-1]
-                    assert beyond.has_more is False
+                    assert beyond.items == ()
+                    assert beyond.page.next_cursor is None
+                    assert beyond.page.has_more is False
                 finally:
                     journal_mod.load_events = original
             finally:
@@ -3332,18 +3338,23 @@ def test_display_page_config_wiring():
                 assert window._max_cached_pages == 2
 
                 att = rt.attach("controller")
-                tail = rt.history_page(att.attachment_id)
-                # 64 个完整 unit 均在 8 MiB 页预算内 => 单页全量；
-                # event_page_size 只是内部扫描页大小，不是响应预算。
+                tail = rt.history_page(att.attachment_id, limit=100)
+                # 64 个完整 unit 全部返回（limit=100）；event_page_size
+                # 只是内部扫描页大小。
+                assert len(tail.units) == 64, len(tail.units)
                 assert len(tail.records) == 128, len(tail.records)
                 assert tail.has_more is False and tail.before_cursor is None
                 snap = rt.session_snapshot(att.attachment_id)
-                assert snap.state["transcript"] == tail.records, (
-                    len(snap.state["transcript"]), len(tail.records))
-                assert snap.has_more is False
+                snap_page = snap.state["transcript"]
+                default_page = rt.history_page(att.attachment_id)
+                assert snap_page.records == default_page.records
+                assert snap.has_more is True
+                assert len(snap_page.units) == 20
 
                 small = rt.history_page(att.attachment_id, limit=7)
-                assert small.records == tail.records, "limit 不应改变页预算选择"
+                assert len(small.units) == 7
+                assert small.records == tail.records[-14:]
+                assert small.has_more is True
 
                 # 配置写回/读取：写入后由会话解析器读回（运行期不自动重装配）。
                 res = rt.config_set("display.event_page_size", 55)

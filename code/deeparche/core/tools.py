@@ -59,6 +59,7 @@ import re
 import threading
 import time
 import typing
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from concurrent.futures import (
     FIRST_COMPLETED,
@@ -671,12 +672,16 @@ class CommandDef:
         grammar: 唯一命令语法（core.command_grammar.CommandGrammar）；
             子命令/位置参数/flag/free_text 全部显式声明。不得用第二套位次表
             并行描述同一命令。
+        extensions: **opaque** 扩展数据槽（任意产品/第三方命名空间映射）。
+            core 只保存本字段：不读取、不解释、不执行；不进入模型 schema/
+            事件/序列化/授权。语义由持有者（产品层/工具包）自行解释。
     """
     name: str
     help: str
     handler: Callable[[Any, str], None]
     aliases: tuple[str, ...] = ()
     grammar: CommandGrammar | None = None
+    extensions: Mapping[str, Any] | None = None
 
 
 #: 语义名：CommandDef 就是“用户命令规格”（CommandSpec）；同一对象，不是第二套实现。

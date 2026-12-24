@@ -45,7 +45,8 @@
 | `provider` | 缺省 = **当前会话供应商**（与 `model` **成对**——2026-10-16 裁定）；显式写则用它 |
 | `model` | 缺省 = **当前会话模型**（与 `provider` **成对**——2026-10-16 裁定；2026-10-19 补齐本通道）。二者都不写时**跟随会话**，而非落到供应商 `default_model` |
 | `api_key` | 缺省 = 该供应商 `api_key`（**凭证只从环境读**） |
-| `prompt` / `prompt_file` | 提示词覆盖（二选一；占位符 {tool}/{args}/{reason}）——**仅 `backend="llm"`** |
+| `prompt_system` / `prompt_system_file` | system 层覆盖（二选一；身份/安全基线/输出契约，**禁止数据占位符**）——**仅 `backend="llm"`** |
+| `prompt_user` / `prompt_user_file` | user 层覆盖（二选一；占位符 {tool}/{args}/{reason}/{risk}）——**仅 `backend="llm"`** |
 | `fallback` | 备用**供应商** id 列表（按序重试；全失败仍 → ask） |
 | `no_response_timeout_s` | 无响应/连接挂起 **inactivity**（秒；缺省 180 单源）——**两种后端同一语义**：LLM 型落 SDK read 超时，判别型落其传输层 read 超时（每数据块重置，不是总时长） |
 | `max_tokens` | 仅 `backend="llm"`：输出上限（缺省 = 目标模型配置）；判别型配它 → 构造期报错 |

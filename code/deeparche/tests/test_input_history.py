@@ -44,6 +44,7 @@ from deeparche.tests._test_bootstrap import (  # noqa: E402
 )
 
 from deeparche.product.api.input_history import InputHistoryAPI  # noqa: E402
+from deeparche.product.harness import BoundedView  # noqa: E402
 from deeparche.product.orch.config import resolve_session_config  # noqa: E402
 from deeparche.product.orch.input_history import (  # noqa: E402
     DEFAULT_INPUT_HISTORY_LOCK_TIMEOUT,
@@ -460,7 +461,9 @@ def test_cli_startup_and_rebind():
             self.rows = list(rows)
 
         def input_history_list(self, limit=200):
-            return list(self.rows)
+            rows = tuple(self.rows)
+            return BoundedView(
+                items=rows, total=len(rows), complete=True, bound=200)
 
         def input_history_record(self, text):
             self.rows.append(text)

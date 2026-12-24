@@ -111,6 +111,11 @@ class InputHistoryService:
             self._work_dir, paths.INPUT_HISTORY_LOCK_FILENAME)
         self._lock = _file_lock(self._path)
 
+    @property
+    def max_entries(self) -> int:
+        """条数硬上限（`BoundedView.bound` 的单源；不是分页预算）。"""
+        return int(self._max_entries)
+
     def load(self, limit: int | None = None) -> list[str]:
         """读取历史（时间顺序）。文件不存在 → []；损坏 → InputHistoryError。"""
         with self._locked():

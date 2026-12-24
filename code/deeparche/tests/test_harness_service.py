@@ -46,29 +46,34 @@ from deeparche.core.types import Usage  # noqa: E402
 from deeparche.product.harness import (  # noqa: E402
     UNSUPPORTED_CAPABILITIES,
     AgentInfo,
-    ApprovalPage,
     Attachment,
-    BackupsPage,
     CapabilitiesInfo,
     CommandOutcome,
     ConfigPathInfo,
-    EventBatch,
+    CostPageMeta,
+    EntityPageMeta,
     EventEnvelope,
+    EventPageMeta,
     HarnessError,
     HarnessService,
-    HistoryPage,
+    InteractionPageMeta,
+    InteractionUnit,
+    PageCursor,
+    PageResult,
     QueueItemInfo,
-    QueuePage,
+    QueuePageMeta,
     SessionDetail,
     SessionHandle,
-    SessionHistoryPage,
     SessionInfo,
+    SessionPageMeta,
     SessionReadHandle,
     SessionRef,
     SessionRuntimeState,
     SessionState,
     Snapshot,
     StartupInfo,
+    TargetRow,
+    TurnStatus,
 )
 from deeparche.orch.service import (  # noqa: E402
     TYPE_DONE,
@@ -306,16 +311,23 @@ class _FakeRuntime:
         cap = int(limit) if limit is not None else 500
         rows = [e for e in self._events
                 if int(e["seq"]) > int(after_seq)][:cap]
-        envelopes = [EventEnvelope(
+        envelopes = tuple(EventEnvelope(
             session_ref=self.session_ref, seq=int(e["seq"]),
             event_id=str(e.get("event_id") or f"evt-{e['seq']}"),
             kind=str(e.get("kind") or "turn"),
             payload=dict(e.get("payload") or {}),
-            ts=str(e.get("ts") or "")) for e in rows]
-        next_cursor = (envelopes[-1].seq if envelopes else int(after_seq))
-        return EventBatch(events=envelopes, next_cursor=next_cursor,
-                          truncated=False, snapshot_required=False,
-                          has_more=False)
+            ts=str(e.get("ts") or "")) for e in rows)
+        has_more = bool(getattr(self, "events_has_more", False))
+        next_cursor = (
+            PageCursor(kind="seq", value=envelopes[-1].seq,
+                       direction="forward")
+            if has_more and envelopes else None)
+        truncated = bool(getattr(self, "events_truncated", False))
+        return PageResult(
+            items=envelopes,
+            page=EventPageMeta(
+                kind="event", has_more=has_more, next_cursor=next_cursor,
+                truncated=truncated, snapshot_required=truncated))
 
     def event_targets(self, limit=100, before_seq=None):
         self.target_args = (limit, before_seq)
@@ -324,8 +336,11 @@ class _FakeRuntime:
 
     def history_page(self, attachment_id, *, cursor=None, direction="before",
                      limit=None):
-        return HistoryPage(self.session_ref, 3, None, None, False,
-                           records=[])
+        from deeparche.product.orch.transcript_view import (
+            InteractionWindowPage)
+        return InteractionWindowPage(
+            units=(), start_seq=0, end_seq=3, has_more=False,
+            before_cursor=None, after_cursor=None, view_epoch=0)
 
     def command_context(self, *, emit=None, confirm=None, select=None,
                         render_history=None, **_kwargs):
@@ -412,21 +427,31 @@ class _FakeRuntime:
         return CostReportInfo(schema=1, session_id=self.session_id)
 
     def cost_turns(self, limit=50, before_turn_id=None, owner="main"):
-        from deeparche.product.harness import CostTurnsPage
         self.cost_turns_args = (limit, before_turn_id, owner)
-        return CostTurnsPage(session_id=self.session_id, owner=owner)
+        return PageResult(
+            items=(),
+            page=CostPageMeta(
+                kind="entity", has_more=False, next_cursor=None,
+                session_id=self.session_id, owner=owner, source="derived"))
 
     def cost_steps(self, limit=50, turn_id=None, before_step_id=None,
                    owner="main", event_id=None, step_id=None):
-        from deeparche.product.harness import CostStepsPage
         self.cost_steps_args = (limit, turn_id, before_step_id, owner,
                                 event_id, step_id)
-        return CostStepsPage(
-            schema=1, session_id=self.session_id, owner=owner,
-            source=("hot_context" if event_id is not None else "history"))
+        return PageResult(
+            items=(),
+            page=CostPageMeta(
+                kind="entity", has_more=False, next_cursor=None,
+                schema=1, session_id=self.session_id, owner=owner,
+                source=("hot_context" if event_id is not None
+                        else "history")))
 
     def input_history(self, *, limit=None):
         return ["h1", "h2"][:limit] if limit else ["h1", "h2"]
+
+    @property
+    def input_history_bound(self):
+        return 200
 
     def record_input_history(self, text):
         self.recorded = str(text)
@@ -592,8 +617,8 @@ def test_workspace_namespace():
 
         _seed(root, "sess-ws", [{"role": "user", "content": "x"}])
         rows = service.workspace.sessions("alpha", view="all")
-        assert [row.session_id for row in rows.sessions] == ["sess-ws"]
-        assert rows.next_cursor is None and not rows.has_more
+        assert [row.session_id for row in rows.items] == ["sess-ws"]
+        assert rows.page.next_cursor is None and not rows.page.has_more
         counted = {
             info.root: info
             for info in service.workspace.list(
@@ -644,14 +669,17 @@ def test_session_catalog():
                           "lineage": ["ses_main1"]})
 
         page = service.session.list(work, view="all")
-        assert {row.session_id for row in page.sessions} == {
+        assert isinstance(page, PageResult)
+        assert isinstance(page.page, SessionPageMeta)
+        assert {row.session_id for row in page.items} == {
             "ses_main1", "ses_sub111"}
-        assert page.total_known == 2
+        assert page.page.total_known == 2
+        assert page.page.total == 2
         assert [row.session_id for row in
-                service.session.list(work, view="main").sessions] == [
+                service.session.list(work, view="main").items] == [
                     "ses_main1"]
         assert [row.session_id for row in
-                service.session.list(work, view="subagent").sessions] == [
+                service.session.list(work, view="subagent").items] == [
                     "ses_sub111"]
         _assert_error(
             lambda: service.session.list(work, view="bogus"),
@@ -667,22 +695,20 @@ def test_session_catalog():
             "session_ref", "info", "checkpoint"}
 
         show = service.session.show(ref, limit=2)
-        assert isinstance(show, SessionHistoryPage)
-        assert isinstance(show, HistoryPage)
-        assert set(SessionHistoryPage.__dataclass_fields__) == set(
-            HistoryPage.__dataclass_fields__)
-        assert show.session_ref.session_id == "ses_main1"
-        assert show.session_ref.generation == 0
-        assert show.records and isinstance(show.records[0], dict)
-        assert "payload" in show.records[0] and "role" in show.records[0]
-        assert isinstance(show.view_epoch, int)
+        assert isinstance(show, PageResult)
+        assert isinstance(show.page, InteractionPageMeta)
+        assert show.items and isinstance(show.items[0], InteractionUnit)
+        assert show.items[0].records
+        assert "payload" in show.items[0].records[0]
+        assert "role" in show.items[0].records[0]
+        assert isinstance(show.page.view_epoch, int)
         _assert_error(lambda: service.session.show(ref, limit=0),
                       "invalid_argument")
         _assert_error(lambda: service.session.show(ref, limit=1001),
                       "invalid_argument")
-        _assert_error(lambda: service.session.show(ref, before_cursor=-1),
+        _assert_error(lambda: service.session.show(ref, cursor=-1),
                       "invalid_argument")
-        _assert_error(lambda: service.session.show(ref, before_cursor="x"),
+        _assert_error(lambda: service.session.show(ref, cursor="x"),
                       "invalid_argument")
 
         state = service.session.state(ref)
@@ -691,7 +717,7 @@ def test_session_catalog():
         assert isinstance(state.info, SessionInfo)
         assert state.latest_seq > 0
         assert state.latest_compaction_seq is None
-        assert state.view_epoch == show.view_epoch
+        assert state.view_epoch == show.page.view_epoch
         assert state.count_state == "known"
         assert state.last_event_at
         assert state.updated_at is not None
@@ -751,37 +777,40 @@ def test_session_workspace_pagination_and_count_states():
                     store, sid, "SYS",
                     [{"role": "user", "content": "hi"}], name=name)
         page1 = service.session.list(work, view="all", limit=2)
-        assert [row.session_id for row in page1.sessions] == [
+        assert [row.session_id for row in page1.items] == [
             "z-named", "a-sess"]
-        assert page1.total_known == 4 and page1.has_more
-        assert page1.next_cursor
+        assert page1.page.total_known == 4 and page1.page.has_more
+        assert page1.page.next_cursor
         page2 = service.session.list(
-            work, view="all", limit=2, cursor=page1.next_cursor)
-        assert [row.session_id for row in page2.sessions] == [
+            work, view="all", limit=2,
+            cursor=page1.page.next_cursor.value)
+        assert [row.session_id for row in page2.items] == [
             "b-sess", "c-sess"]
-        assert not page2.has_more and page2.next_cursor is None
-        seen = [row.session_id for row in (*page1.sessions, *page2.sessions)]
+        assert not page2.page.has_more and page2.page.next_cursor is None
+        seen = [row.session_id for row in (*page1.items, *page2.items)]
         assert len(seen) == len(set(seen)) == 4
 
         ws1 = service.workspace.sessions(work, view="all", limit=2)
-        assert [row.session_id for row in ws1.sessions] == [
+        assert [row.session_id for row in ws1.items] == [
             "z-named", "a-sess"]
-        assert ws1.has_more and ws1.next_cursor
+        assert ws1.page.has_more and ws1.page.next_cursor
         ws2 = service.workspace.sessions(
-            work, view="all", limit=2, cursor=ws1.next_cursor)
-        assert [row.session_id for row in ws2.sessions] == [
+            work, view="all", limit=2,
+            cursor=ws1.page.next_cursor.value)
+        assert [row.session_id for row in ws2.items] == [
             "b-sess", "c-sess"]
-        assert not ws2.has_more
+        assert not ws2.page.has_more
 
         with mock.patch("time.time", return_value=2000.0):
             write_event_session(
                 store, "0-sess", "SYS",
                 [{"role": "user", "content": "hi"}])
         after_append = service.session.list(
-            work, view="all", limit=2, cursor=page1.next_cursor)
-        assert [row.session_id for row in after_append.sessions] == [
+            work, view="all", limit=2,
+            cursor=page1.page.next_cursor.value)
+        assert [row.session_id for row in after_append.items] == [
             "b-sess", "c-sess"], "旧游标页不重复已翻页对象"
-        assert after_append.total_known == 5
+        assert after_append.page.total_known == 5
 
         for call in (
             lambda: service.session.list(work, view="all", limit=0),
@@ -794,7 +823,8 @@ def test_session_workspace_pagination_and_count_states():
             lambda: service.workspace.sessions(
                 work, view="all", cursor="bad-cursor"),
             lambda: service.session.list(
-                work, view="main", cursor=page1.next_cursor),
+                work, view="main",
+                cursor=page1.page.next_cursor.value),
         ):
             _assert_error(call, "invalid_argument")
 
@@ -824,8 +854,8 @@ def test_session_workspace_pagination_and_count_states():
         ws_service._session_count = _probe
         try:
             first = ws_service.workspace.list(limit=2)
-            assert len(first.items) == 2 and first.has_more
-            assert first.next_cursor
+            assert len(first.items) == 2 and first.page.has_more
+            assert first.page.next_cursor
         finally:
             ws_service._session_count = orig_count
         assert scanned == [], "workspace.list 默认不得扫描会话目录"
@@ -843,9 +873,9 @@ def test_session_workspace_pagination_and_count_states():
             pages += 1
             collected.extend((item.root, item.session_count_state)
                              for item in page.items)
-            if not page.has_more:
+            if not page.page.has_more:
                 break
-            cursor = page.next_cursor
+            cursor = page.page.next_cursor.value
             assert pages < 10, "工作区分页未收敛"
         assert [root_ for root_, _s in collected] == sorted(ws_dirs)
         assert len({root_ for root_, _s in collected}) == len(ws_dirs)
@@ -853,7 +883,8 @@ def test_session_workspace_pagination_and_count_states():
 
         other = HarnessService(_work("harness_page_other_"))
         _assert_error(
-            lambda: other.workspace.list(cursor=first.next_cursor),
+            lambda: other.workspace.list(
+                cursor=first.page.next_cursor.value),
             "invalid_argument")
         for call in (
             lambda: ws_service.workspace.list(limit=0),
@@ -913,7 +944,7 @@ def test_open_resume_close_and_attachment():
         _assert_error(
             lambda: service.session.open(ref, owner_id="u1"),
             "attachment_conflict")
-        assert service.turn.status(handle).depth == 1
+        assert service.turn.status(handle).pending.page.depth == 1
 
         observer = service.attachment.attach(handle, "observer")
         assert observer.role == "observer"
@@ -1033,13 +1064,16 @@ def test_create_pending_fork_stream():
             {"seq": 1}, {"seq": 2}, {"seq": 3},
         ]
         batches = list(service.event.stream(handle, 0, limit=2))
-        seqs = [ev.seq for batch in batches for ev in batch.events]
+        assert all(isinstance(batch, PageResult) for batch in batches)
+        assert all(isinstance(batch.page, EventPageMeta) for batch in batches)
+        seqs = [ev.seq for page in batches for ev in page.items]
         assert seqs == [1, 2, 3]
-        assert [batch.next_cursor for batch in batches] == [2, 3]
+        assert [page.items[-1].seq for page in batches] == [2, 3]
+        assert all(page.page.kind == "event" for page in batches)
         assert len(list(service.event.stream(
             handle, 0, limit=2, max_batches=1))) == 1
         iterator = service.event.stream(handle, 0)
-        assert next(iterator).events
+        assert next(iterator).items
         iterator.close()
         _assert_error(
             lambda: service.event.stream(handle, -1), "invalid_argument")
@@ -1077,9 +1111,9 @@ def test_runtime_wrappers_delegate():
         accepted = service.turn.submit(handle, "hi")
         assert accepted.accepted and accepted.item_id == "in-1"
         status = service.turn.status(handle)
-        assert status.depth == 1
-        assert isinstance(status.pending[0], QueueItemInfo)
-        assert status.pending[0].item_id == "in-1"
+        assert status.pending.page.depth == 1
+        assert isinstance(status.pending.items[0], QueueItemInfo)
+        assert status.pending.items[0].item_id == "in-1"
         assert service.queue.update(handle, "in-1", "edited") is True
         assert service.queue.remove(handle, "in-1") is True
         assert service.queue.clear(handle) == 1
@@ -1089,11 +1123,45 @@ def test_runtime_wrappers_delegate():
 
         snap = service.event.snapshot(handle)
         assert snap.cursor == 3
-        assert service.event.since(handle, 0).next_cursor == 0
-        assert service.event.history(handle).cursor == 3
+        empty_since = service.event.since(handle, 0)
+        assert isinstance(empty_since, PageResult)
+        assert isinstance(empty_since.page, EventPageMeta)
+        assert empty_since.items == ()
+        assert empty_since.page.has_more is False
+        assert empty_since.page.next_cursor is None
+        runtime = service._runtime(handle)
+        runtime._events = [{
+            "seq": 1, "event_id": "evt-page", "kind": "turn",
+            "payload": {"turn": {"role": "user", "parts": []}},
+            "ts": "t"}]
+        runtime.events_has_more = True
+        runtime.events_truncated = True
+        truncated_page = service.event.since(handle, 0, limit=1)
+        assert truncated_page.items[0].event_id == "evt-page"
+        assert truncated_page.items[0].payload == {
+            "turn": {"role": "user", "parts": []}}
+        assert truncated_page.page.has_more is True
+        assert truncated_page.page.next_cursor.kind == "seq"
+        assert truncated_page.page.next_cursor.value == 1
+        assert truncated_page.page.next_cursor.direction == "forward"
+        assert truncated_page.page.truncated is True
+        assert truncated_page.page.snapshot_required is True
+        runtime.events_has_more = False
+        runtime.events_truncated = False
+        tail_page = service.event.since(handle, 1, limit=1)
+        assert tail_page.items == ()
+        assert tail_page.page.has_more is False
+        assert tail_page.page.next_cursor is None
+        assert tail_page.page.truncated is False
+        history = service.event.history(handle)
+        assert isinstance(history, PageResult)
+        assert history.items == () and history.page.has_more is False
         targets = service.event.targets(handle, limit=50)
-        assert targets["rows"][0][0] == "evt-1"
-        assert targets["has_more"] is False
+        assert isinstance(targets, PageResult)
+        assert targets.items[0] == TargetRow(
+            event_id="evt-1", label="evt-1 user: hi",
+            footer="seq 1 · user")
+        assert targets.page.has_more is False
         runtime = service._runtime(handle)
         assert runtime.target_args == (50, None)
         for bad_limit in ("x", 0, -1, 501, True):
@@ -1122,15 +1190,15 @@ def test_runtime_wrappers_delegate():
             handle, "/o")["mode"] == "command"
 
         assert service.config.source(handle)["layer"] == "local"
-        assert service.config.sections(handle) == ("providers",)
-        assert service.config.keys(handle) == ("providers.fake",)
+        assert service.config.sections(handle).items == ("providers",)
+        assert service.config.keys(handle).items == ("providers.fake",)
         service.config.set(handle, "a.b", 1)
         assert service.config.unset(handle, "a.b")["removed"] is True
         backups_page = service.config.backups(handle)
-        assert isinstance(backups_page, BackupsPage), backups_page
+        assert isinstance(backups_page, PageResult), backups_page
         assert backups_page.items[0]["name"] == "b1"
-        assert backups_page.has_more is False
-        assert backups_page.next_cursor is None
+        assert backups_page.page.has_more is False
+        assert backups_page.page.next_cursor is None
         service.config.backups(
             handle, limit=2, cursor="c1", target="permissions")
         assert runtime.config_backups_args == ("permissions", 2, "c1")
@@ -1145,12 +1213,13 @@ def test_runtime_wrappers_delegate():
         assert runtime.cost_report_args == (True, True)
         turns_page = service.cost.turns(
             handle, limit=9, before_turn_id="t9", owner="main")
-        assert turns_page.owner == "main"
+        assert turns_page.page.owner == "main"
         assert runtime.cost_turns_args == (9, "t9", "main")
         steps = service.cost.steps(
             handle, turn_id="t1", before_step_id="x:0", limit=7,
             owner="subagent:sa-1")
-        assert steps.schema == 1 and steps.owner == "subagent:sa-1"
+        assert steps.page.schema == 1
+        assert steps.page.owner == "subagent:sa-1"
         assert runtime.cost_steps_args == (
             7, "t1", "x:0", "subagent:sa-1", None, None), \
             runtime.cost_steps_args
@@ -1162,7 +1231,10 @@ def test_runtime_wrappers_delegate():
             50, None, None, "main", None, "a1:2"), runtime.cost_steps_args
 
         service.input_history.record(handle, "hello")
-        assert service.input_history.list(handle) == ("h1", "h2")
+        history_view = service.input_history.list(handle)
+        assert history_view.items == ("h1", "h2")
+        assert history_view.total == 2 and history_view.complete is True
+        assert history_view.bound == 200
         service.input_history.clear(handle)
 
         assert service.session.revert_plan(
@@ -1323,15 +1395,16 @@ def test_queue_crud_and_in_flight():
         assert info.ts and info.ts == created.ts, (info, created)
         assert service.queue.get(handle, "in-missing") is None
 
-        # R1/3B：list 与 list_items 收敛为同一 typed 分页 QueuePage
+        # R1/3B：list 与 list_items 收敛为同一 typed 分页 PageResult
         page = service.queue.list(handle)
-        assert isinstance(page, QueuePage), page
+        assert isinstance(page, PageResult), page
+        assert isinstance(page.page, QueuePageMeta), page
         assert len(page.items) == 1, page
         assert page.items[0] == info
-        assert page.depth == 1 and page.has_more is False
-        assert page.next_cursor is None
+        assert page.page.depth == 1 and page.page.has_more is False
+        assert page.page.next_cursor is None
         typed = service.queue.list_items(handle)
-        assert isinstance(typed, QueuePage), typed
+        assert isinstance(typed, PageResult), typed
         assert typed == page, (typed, page)
         assert isinstance(typed.items[0], QueueItemInfo), typed
 
@@ -1658,7 +1731,7 @@ def test_turn_submit_then_stream_no_duplicate():
         submitted = service.turn.submit(handle, "queued")
         assert submitted.accepted is True
         status = service.turn.status(handle)
-        assert status.depth == 1 and status.pending[0].item_id == (
+        assert status.pending.page.depth == 1 and status.pending.items[0].item_id == (
             submitted.item_id)
 
         # 卡住首条（submit 的）handler，稳定观察 stream 是否只入队自己一条
@@ -1688,12 +1761,12 @@ def test_turn_submit_then_stream_no_duplicate():
             assert queue_obj.in_flight == submitted.item_id
             # stream 只把**自己的一条**加入 pending（不是重复入队）
             status = service.turn.status(handle)
-            assert status.depth == 1, status
+            assert status.pending.page.depth == 1, status
             assert status.in_flight["item_id"] == submitted.item_id
             gate.set()
             events = list(stream)
             assert events, "stream 自己的条目必须产出事件"
-            assert service.turn.status(handle).depth == 0
+            assert service.turn.status(handle).pending.page.depth == 0
         finally:
             gate.set()
             handlers.user_text = original
@@ -1719,7 +1792,7 @@ def test_queue_owned_by_session_on_new():
             "text": "/new",
             "ctx_kwargs": {"confirm": lambda *_a: True}})
         u1 = service.queue.create(handle, "user_text", "u1")
-        assert service.turn.status(handle).depth == 3
+        assert service.turn.status(handle).pending.page.depth == 3
 
         # U0 在 S0 执行（FIFO 队首）
         first = service.turn.drive(handle, u0.item_id)
@@ -1747,7 +1820,7 @@ def test_queue_owned_by_session_on_new():
         # 旧 handle 失效；new_handle 可继续入队/驱动
         _assert_error(lambda: service.turn.status(handle), "session_not_open")
         status = service.turn.status(switched.handle)
-        assert status.depth == 0 and status.in_flight is None
+        assert status.pending.page.depth == 0 and status.in_flight is None
         after = service.queue.create(switched.handle, "user_text", "after")
         drove = service.turn.drive(switched.handle, after.item_id)
         list(drove.events)
@@ -1771,7 +1844,7 @@ def test_new_cancel_keeps_session_and_queue():
         assert outcome.session_ref is None and outcome.new_handle is None
         assert runtime.input_queue is queue_obj and queue_obj.closed is False
         assert service.queue.get(handle, keep.item_id) is not None
-        assert service.turn.status(handle).depth == 1
+        assert service.turn.status(handle).pending.page.depth == 1
         assert any("已取消" in line.text for line in outcome.output), (
             outcome.output)
 
@@ -1800,7 +1873,7 @@ def test_new_cancel_keeps_session_and_queue():
         # 取消不丢弃既有 pending（旧 session/queue 保持）
         keep2 = service.queue.create(handle, "user_text", "keep-2")
         assert service.queue.get(handle, keep2.item_id) is not None
-        assert service.turn.status(handle).depth == 1
+        assert service.turn.status(handle).pending.page.depth == 1
         assert service.queue.clear(handle) == 1
     print("✅ /new 取消：旧队列保持 + cancelled 可见 + 无 new_handle；"
           "drive confirm/select 注入")
@@ -2013,7 +2086,7 @@ def test_submit_drive_events_and_queue_create_attachments():
         assert typed.items and typed.items[0] == info, (typed, info)
         # K/3B：list 与 list_items 同一 typed 页（不再有 legacy dict 行）
         listed = service.queue.list(handle)
-        assert isinstance(listed, QueuePage) and listed == typed
+        assert isinstance(listed, PageResult) and listed == typed
 
         # G：queue.create(user_text, attachments) → drive 附件进入
         drove = service.turn.drive(handle, created.item_id)
@@ -2299,6 +2372,26 @@ def _checkpoint_of(work: str, sid: str) -> dict:
     return dict((loaded or {}).get("checkpoint") or {})
 
 
+def _anchor_snapshot(runtime) -> tuple:
+    """(model_ref.spec.id, model_ref.model, subagent.active_spec.id) 快照。"""
+    ref = getattr(runtime.components, "model_ref", None) or {}
+    mgr = getattr(runtime, "_subagent_mgr", None)
+    deps = getattr(mgr, "_deps", None)
+    return (getattr(ref.get("spec"), "id", ""), ref.get("model"),
+            getattr(getattr(deps, "active_spec", None), "id", ""))
+
+
+def _effective_targets(runtime) -> dict:
+    """通道 C（summarize/title/reviewer）的 effective (provider, model)。"""
+    svc = runtime.model_calls
+    out = {}
+    for name in ("summarize", "title", "reviewer"):
+        spec = svc.spec(name)
+        targets = svc._resolve_targets(spec, svc.call_config(name))
+        out[name] = (svc.effective_provider(name), targets[0]["model"])
+    return out
+
+
 def test_session_config_snapshot_open_resume():
     """PLAN-000418 T1-T4：首次快照 / open 不恢复 / resume 恢复 / 失败可见。"""
     with scoped_user_config(prefix="harness_home_"):
@@ -2568,6 +2661,154 @@ def test_startup_pricing_live_after_session_resume():
           "provider/model/agent/thinking/context 一致")
 
 
+def test_session_resume_syncs_model_anchors():
+    """OUT-000826 / PLAN-000486：API/WebUI resume 同步模型锚（H7/H8）。
+
+    启动 A（alpha）+ checkpoint B（beta）→ session.resume：
+      - components.model_ref == B（H7）；
+      - 显式子代理 manager 的 active_spec == B.spec（H8，同一对象）；
+      - summarize/title/reviewer effective target == B；
+      - fake 客户端捕获实际请求 model/provider（通道 C 真打到 B）；
+      - session.open 不恢复（锚保持启动模型——契约不被混淆）。
+    """
+    with scoped_user_config(prefix="harness_home_"):
+        work = _work("harness_model_anchor_")
+        write_config(work, "deeparche.toml", _SNAPSHOT_TOML, encoding="utf-8")
+        orig = _providers_mod.build_adapter
+        _providers_mod.build_adapter = lambda **k: _FakeAdapter()
+        os.environ["ALPHA_KEY"] = "a"
+        os.environ["BETA_KEY"] = "b"
+        try:
+            sid = _seed(work, "ses_model_anchor", [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "yo"},
+            ], checkpoint={"provider": "beta", "model": "beta-model",
+                           "agent": "code"})
+
+            # 契约：session.open **不**应用产品恢复——锚保持启动模型 A。
+            opened_svc = HarnessService(
+                work, runtime_factory=_snapshot_factory("alpha", "alpha-model"))
+            opened = opened_svc.session.open(
+                SessionRef(work, sid, 0), owner_id="anchor-open")
+            ort = opened_svc._host.get(opened.session_ref)
+            assert _anchor_snapshot(ort) == ("alpha", "alpha-model", "alpha"), \
+                _anchor_snapshot(ort)
+            assert all(target == ("alpha", "alpha-model")
+                       for target in _effective_targets(ort).values()), \
+                _effective_targets(ort)
+            opened_svc.session.close(opened)
+
+            # resume：启动 A + checkpoint B -> 锚与通道 C 全部指向 B。
+            service = HarnessService(
+                work, runtime_factory=_snapshot_factory("alpha", "alpha-model"))
+            resumed = service.session.resume(
+                SessionRef(work, sid, 0), owner_id="anchor-resume")
+            runtime = service._host.get(resumed.session_ref)
+            ref = runtime.components.model_ref
+            assert getattr(ref.get("spec"), "id", "") == "beta", ref
+            assert ref.get("model") == "beta-model", ref
+            mgr = runtime._subagent_mgr
+            assert mgr is not None, "服务面应持有子代理管理器"
+            assert getattr(mgr._deps.active_spec, "id", "") == "beta", mgr._deps
+            assert mgr._deps.active_spec is ref["spec"], \
+                "H8 active_spec 应与 H7 是同一 spec 对象"
+            targets = _effective_targets(runtime)
+            for name, target in targets.items():
+                assert target == ("beta", "beta-model"), (name, target)
+
+            # fake 客户端捕获**实际请求**（summary/title 走通道 C）。
+            captured: list = []
+            real_client = _providers_mod.build_llm_client
+
+            class _CaptureClient:
+                def __init__(self, text):
+                    self._text = text
+
+                def stream(self, messages, tools=None, **kwargs):
+                    def _gen():
+                        yield SimpleNamespace(type="text", delta=self._text)
+                        yield SimpleNamespace(type="done", usage=None,
+                                              finish_reason="stop")
+                    return _gen()
+
+            def _capture(text):
+                def _build(**kw):
+                    captured.append(kw)
+                    return _CaptureClient(text)
+                return _build
+
+            svc = runtime.model_calls
+            try:
+                _providers_mod.build_llm_client = _capture(
+                    "## 目标\n- 继续原任务\n")
+                res = svc.invoke_detailed("summarize", turns="[user] hi")
+            finally:
+                _providers_mod.build_llm_client = real_client
+            assert res.ok is True, res.error
+            assert (res.provider, res.model) == ("beta", "beta-model"), res
+            assert captured[-1]["model"] == "beta-model", captured[-1]
+            assert captured[-1]["base_url"] == "https://beta.local", captured[-1]
+
+            try:
+                _providers_mod.build_llm_client = _capture('{"title": "T"}')
+                res_title = svc.invoke_detailed(
+                    "title", first_user_message="hi", assistant_summary="")
+            finally:
+                _providers_mod.build_llm_client = real_client
+            assert res_title.ok is True, res_title.error
+            assert (res_title.provider, res_title.model) == ("beta", "beta-model")
+            assert captured[-1]["model"] == "beta-model", captured[-1]
+            service.session.close(resumed)
+        finally:
+            _providers_mod.build_adapter = orig
+            os.environ.pop("ALPHA_KEY", None)
+            os.environ.pop("BETA_KEY", None)
+    print("✅ session.resume 模型锚：model_ref/subagent/通道 C 目标/实际请求 == "
+          "checkpoint；open 不恢复")
+
+
+def test_cli_resume_syncs_model_anchors():
+    """OUT-000826：CLI `/sessions resume`（cmd_resume）不回归——锚与通道 C
+    目标同样跟随 checkpoint（与 API resume 单点一致）。"""
+    with scoped_user_config(prefix="harness_home_"):
+        work = _work("harness_cli_anchor_")
+        write_config(work, "deeparche.toml", _SNAPSHOT_TOML, encoding="utf-8")
+        orig = _providers_mod.build_adapter
+        _providers_mod.build_adapter = lambda **k: _FakeAdapter()
+        os.environ["ALPHA_KEY"] = "a"
+        os.environ["BETA_KEY"] = "b"
+        try:
+            sid = _seed(work, "ses_cli_anchor", [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "yo"},
+            ], checkpoint={"provider": "beta", "model": "beta-model",
+                           "agent": "code"})
+            service = HarnessService(
+                work, runtime_factory=_snapshot_factory("alpha", "alpha-model"))
+            pending = service.session.create(work)
+            runtime = service._host.get(pending.session_ref)
+            outcome = service.command.execute(
+                pending, f"/sessions resume main {sid}")
+            assert outcome.ok is True, outcome.last_command_result
+            assert outcome.new_handle is not None, outcome
+            ref = runtime.components.model_ref
+            assert getattr(ref.get("spec"), "id", "") == "beta", ref
+            assert ref.get("model") == "beta-model", ref
+            mgr = runtime._subagent_mgr
+            assert mgr is not None, "CLI resume 应持有子代理管理器"
+            assert getattr(mgr._deps.active_spec, "id", "") == "beta", mgr._deps
+            targets = _effective_targets(runtime)
+            for name, target in targets.items():
+                assert target == ("beta", "beta-model"), (name, target)
+            service.session.close(outcome.new_handle)
+        finally:
+            _providers_mod.build_adapter = orig
+            os.environ.pop("ALPHA_KEY", None)
+            os.environ.pop("BETA_KEY", None)
+    print("✅ CLI /sessions resume：model_ref/subagent/通道 C 目标 == "
+          "checkpoint（无回归）")
+
+
 def test_startup_pricing_live_fallback_unpriced():
     """OUT-000671 D：fallback/unpriced 启动台显示 live 来源，不伪装精确。
 
@@ -2803,9 +3044,13 @@ def test_real_runtime_roundtrip():
             snapshot = service.event.snapshot(handle)
             assert isinstance(snapshot, Snapshot) and snapshot.cursor > 0
             batch = service.event.since(handle, 0)
-            assert isinstance(batch, EventBatch)
+            assert isinstance(batch, PageResult)
+            assert isinstance(batch.page, EventPageMeta)
+            assert batch.page.kind == "event"
             page = service.event.history(handle)
-            assert isinstance(page, HistoryPage)
+            assert isinstance(page, PageResult)
+            assert isinstance(page.page, InteractionPageMeta)
+            assert isinstance(snapshot.state["transcript"], PageResult)
 
             cmd = service.command.execute(handle, "/cost")
             assert cmd.ok is True and cmd.output
@@ -2817,7 +3062,7 @@ def test_real_runtime_roundtrip():
             accepted = service.turn.submit(handle, "queued")
             assert accepted.accepted is True
             status = service.turn.status(handle)
-            assert status.depth == 1
+            assert status.pending.page.depth == 1
             assert service.queue.update(
                 handle, accepted.item_id, "edited") is True
             assert service.queue.remove(handle, accepted.item_id) is True
@@ -2825,7 +3070,7 @@ def test_real_runtime_roundtrip():
 
             assert service.config.source(handle)["layer"] in {
                 "local", "user", "none"}
-            assert service.config.keys(handle)
+            assert service.config.keys(handle).items
             assert service.turn.status(handle).in_flight is None
 
             assert service.cost.summary(handle)
@@ -2833,17 +3078,25 @@ def test_real_runtime_roundtrip():
             report = service.cost.report(handle)
             assert report.schema == 1 and report.source == "derived"
             turns_page = service.cost.turns(handle)
-            assert turns_page.session_id == handle.session_ref.session_id
+            assert (turns_page.page.session_id
+                    == handle.session_ref.session_id)
             runtime = service._runtime(handle)
             harness_steps = service.cost.steps(handle)
-            assert harness_steps == runtime.cost_steps(), harness_steps
-            assert harness_steps.schema == 1
+            runtime_steps = runtime.cost_steps()
+            assert isinstance(harness_steps, PageResult)
+            assert isinstance(harness_steps.page, CostPageMeta)
+            assert harness_steps.items == tuple(runtime_steps.items)
+            assert harness_steps.page.schema == runtime_steps.page.schema == 1
+            assert harness_steps.page.source == runtime_steps.page.source
+            assert (harness_steps.page.diagnostics
+                    == runtime_steps.page.diagnostics)
+            assert harness_steps.page.partial == runtime_steps.page.partial
             assert any(s.state == "completed"
-                       for s in harness_steps.steps), harness_steps
-            json.dumps(harness_steps.to_dict())
+                       for s in harness_steps.items), harness_steps
+            json.dumps([row.to_dict() for row in harness_steps.items])
 
             service.input_history.record(handle, "history-item")
-            assert "history-item" in service.input_history.list(handle)
+            assert "history-item" in service.input_history.list(handle).items
             service.input_history.clear(handle)
 
             service.session.save(handle)
@@ -2947,8 +3200,11 @@ def test_real_create_materialize_fork_stream():
             assert sid in _seed_session_ids(work), "首次 turn 物化会话索引"
 
             batches = list(service.event.stream(handle, 0, limit=100))
-            seqs = [ev.seq for batch in batches for ev in batch.events]
+            seqs = [ev.seq for page in batches for ev in page.items]
             assert seqs and seqs == sorted(set(seqs)), "stream 顺序/去重"
+            assert all(isinstance(page, PageResult) for page in batches)
+            assert all(isinstance(page.page, EventPageMeta)
+                       for page in batches)
 
             forked = service.session.fork(handle)
             forked_sid = forked.session_ref.session_id
@@ -2957,8 +3213,8 @@ def test_real_create_materialize_fork_stream():
             assert sid in _seed_session_ids(work), "fork 保留原会话"
             branch = service.turn.run(forked, "branch")
             assert branch.final_content == "harness-ok"
-            forked_seqs = [ev.seq for batch in service.event.stream(
-                forked, 0, limit=100) for ev in batch.events]
+            forked_seqs = [ev.seq for page in service.event.stream(
+                forked, 0, limit=100) for ev in page.items]
             assert forked_seqs and forked_seqs == sorted(set(forked_seqs))
 
             _assert_error(lambda: service.turn.status(handle),
@@ -2994,7 +3250,7 @@ def test_fork_title_result_gated_between_plan_and_commit_no_stale():
             def chat_stream(self, messages, tools=None, capabilities=None,
                             format=None, **kwargs):
                 text = json.dumps(messages, ensure_ascii=False)
-                if "为下面这段对话起一个简短标题" in text:
+                if "会话标题生成器" in text:
                     title_requests.append("request")
                     gate["title_started"].set()
                     assert gate["fork_done"].wait(timeout=5)
@@ -3691,23 +3947,23 @@ def test_real_turn_stream_and_command_session_change():
             steps_page = service.cost.steps(handle)
             assert any(row.step_id == step_ev.step_id
                        and row.state == "completed"
-                       for row in steps_page.steps), steps_page
+                       for row in steps_page.items), steps_page
 
             # 热窗口单事件查询：source=hot_context；与历史页同一 step 行。
             hot = service.cost.steps(
                 handle, event_id=step_ev.assistant_event_id)
-            assert hot.source == "hot_context", hot
-            hot_row = next(row for row in hot.steps
+            assert hot.page.source == "hot_context", hot
+            hot_row = next(row for row in hot.items
                            if row.step_id == step_ev.step_id)
-            history_row = next(row for row in steps_page.steps
+            history_row = next(row for row in steps_page.items
                                if row.step_id == step_ev.step_id)
             assert hot_row == history_row, (hot_row, history_row)
             exact = service.cost.steps(handle, step_id=step_ev.step_id)
-            assert [row.step_id for row in exact.steps] == [
+            assert [row.step_id for row in exact.items] == [
                 step_ev.step_id], exact
             miss = service.cost.steps(handle, event_id="evt-not-in-window")
-            assert miss.steps == () and miss.source == "hot_context"
-            assert [d["kind"] for d in miss.diagnostics] == [
+            assert miss.items == () and miss.page.source == "hot_context"
+            assert [d["kind"] for d in miss.page.diagnostics] == [
                 "not_in_hot_context"], miss
 
             # done.cost.entries 契约：当前轮 entries 与热 step 一致。
@@ -3735,7 +3991,7 @@ def test_real_turn_stream_and_command_session_change():
             assert api_ev.usage.input_tokens == 1
             assert api_ev.cost is None
             step_ids = {row.step_id
-                        for row in service.cost.steps(handle).steps}
+                        for row in service.cost.steps(handle).items}
             assert {step_ev.step_id, api_ev.step_id} <= step_ids, step_ids
 
             live_meta = stream.result.display_meta
@@ -4260,22 +4516,22 @@ def test_agents_live_options_projection():
     with scoped_user_config(prefix="harness_home_"):
         work = _work("harness_agents_")
         service = HarnessService(work)
-        names = [a.name for a in service.agents.options()]
+        names = [a.name for a in service.agents.options().items]
         assert "code" in names, names
-        assert service.agents.options(work_dir=work) == service.agents.options()
+        assert service.agents.options(work_dir=work).items == service.agents.options().items
 
         anchor = Path(work) / ".deeparche" / "agents" / "live_probe"
         anchor.mkdir(parents=True)
         (anchor / "agent.toml").write_text(
             '[agent]\ndescription = "live probe"\nmode = "all"\n',
             encoding="utf-8")
-        live = service.agents.options()
+        live = service.agents.options().items
         assert any(a.name == "live_probe"
                    and a.description == "live probe" for a in live), live
 
         import shutil
         shutil.rmtree(anchor)
-        after = [a.name for a in service.agents.options()]
+        after = [a.name for a in service.agents.options().items]
         assert "live_probe" not in after, after
     print("✅ agents.options live 重扫（新增/删除立即反映；非 caps 快照）")
 
@@ -4302,7 +4558,7 @@ def test_agents_options_apply_directory_settings():
             encoding="utf-8")
 
         # 无参 = 空配置默认锚定：内置 code 在，显式声明目录不在。
-        base = [a.name for a in service.agents.options()]
+        base = [a.name for a in service.agents.options().items]
         assert "code" in base, base
         assert "cfg_extra" not in base and "cfg_only" not in base, base
 
@@ -4311,12 +4567,12 @@ def test_agents_options_apply_directory_settings():
             '[agents]\ndirectories = ["only_agents"]\n'
             'directories_mode = "replace"\n',
             encoding="utf-8")
-        still = [a.name for a in service.agents.options()]
+        still = [a.name for a in service.agents.options().items]
         assert "code" in still and "cfg_only" not in still, still
 
         # extend：默认锚定 + 额外扫描根（相对 work_dir 解析）。
         extend_cfg = {"agents": {"directories": ["extra_agents"]}}
-        ext = service.agents.options(toml_config=extend_cfg)
+        ext = service.agents.options(toml_config=extend_cfg).items
         rows = [(a.name, a.description) for a in ext]
         assert "code" in [name for name, _ in rows], rows
         assert ("cfg_extra", "extra live") in rows, rows
@@ -4326,7 +4582,7 @@ def test_agents_options_apply_directory_settings():
         replace_cfg = {"agents": {
             "directories": ["only_agents"],
             "directories_mode": "replace"}}
-        rep = service.agents.options(toml_config=replace_cfg)
+        rep = service.agents.options(toml_config=replace_cfg).items
         assert [(a.name, a.description) for a in rep] == [
             ("cfg_only", "only live")], rep
 
@@ -4337,12 +4593,12 @@ def test_agents_options_apply_directory_settings():
             '[agent]\ndescription = "new live"\nmode = "all"\n',
             encoding="utf-8")
         live_names = [a.name for a in service.agents.options(
-            toml_config=extend_cfg)]
+            toml_config=extend_cfg).items]
         assert "cfg_extra_new" in live_names, live_names
         import shutil
         shutil.rmtree(extra)
         removed = [a.name for a in service.agents.options(
-            toml_config=extend_cfg)]
+            toml_config=extend_cfg).items]
         assert "cfg_extra" not in removed, removed
         assert "cfg_extra_new" in removed, removed
     print("✅ agents.options 应用 [agents] 设置"
@@ -4455,12 +4711,12 @@ def test_session_state_and_show_history_parity():
         ref = handle.session_ref
         snap = service.event.snapshot(handle)
         since = service.event.since(handle, 0)
-        latest = since.events[-1].seq if since.events else 0
-        seq_by_id = {ev.event_id: ev.seq for ev in since.events}
+        latest = since.items[-1].seq if since.items else 0
+        seq_by_id = {ev.event_id: ev.seq for ev in since.items}
         state = service.session.state(ref)
         assert state.latest_seq == snap.latest_seq == latest, (
             state.latest_seq, snap.latest_seq, latest)
-        last_record = snap.state["transcript"][-1]
+        last_record = snap.state["transcript"].items[-1].records[-1]
         assert snap.cursor == seq_by_id[last_record["event_id"]], (
             snap.cursor, last_record["event_id"])
         assert state.view_epoch == snap.view_epoch
@@ -4470,40 +4726,42 @@ def test_session_state_and_show_history_parity():
         assert state.runtime.queue_depth == 0
         assert state.runtime.pending_approvals == 0
 
-        full_hist = service.event.history(handle, limit=1000)
-        full_show = service.session.show(ref, limit=1000)
-        assert full_show.records == full_hist.records
-        assert full_show.cursor == full_hist.cursor
-        assert full_show.view_epoch == full_hist.view_epoch
+        full_hist = service.event.history(handle, limit=100)
+        full_show = service.session.show(ref, limit=100)
+        assert [u.start_event_id for u in full_show.items] == [
+            u.start_event_id for u in full_hist.items]
+        assert full_show.page.view_epoch == full_hist.page.view_epoch
 
         tail_hist = service.event.history(handle, limit=3)
         tail_show = service.session.show(ref, limit=3)
-        assert tail_show.cursor == tail_hist.cursor
-        assert tail_show.before_cursor == tail_hist.before_cursor
-        assert tail_show.after_cursor == tail_hist.after_cursor
-        assert tail_show.has_more == tail_hist.has_more
-        assert tail_show.records == tail_hist.records
-        assert tail_show.tool_timings == tail_hist.tool_timings
-        assert tail_show.view_epoch == tail_hist.view_epoch
+        assert len(tail_show.items) == len(tail_hist.items) == 3
+        assert tail_show.page.has_more == tail_hist.page.has_more is True
+        assert tail_show.page.next_cursor == tail_hist.page.next_cursor
+        assert tail_show.page.view_epoch == tail_hist.page.view_epoch
+        assert tail_show.page.tool_timings == tail_hist.page.tool_timings
 
         pages = [tail_show]
-        cursor = tail_show.before_cursor
+        cursor = tail_show.page.next_cursor.value
         while cursor is not None:
-            page = service.session.show(ref, limit=3, before_cursor=cursor)
-            hist = service.event.history(
-                handle, cursor=cursor, direction="before", limit=3)
-            assert page.records == hist.records, (cursor, page.records, hist.records)
-            assert page.cursor == hist.cursor
-            assert page.before_cursor == hist.before_cursor
-            assert page.has_more == hist.has_more
-            assert page.view_epoch == hist.view_epoch
+            page = service.session.show(ref, cursor=cursor, limit=3)
+            hist = service.event.history(handle, cursor=cursor, limit=3)
+            assert [u.start_event_id for u in page.items] == [
+                u.start_event_id for u in hist.items], cursor
+            assert page.page.has_more == hist.page.has_more
+            assert page.page.next_cursor == hist.page.next_cursor
+            assert page.page.view_epoch == hist.page.view_epoch
             pages.append(page)
-            cursor = page.before_cursor
+            nxt = page.page.next_cursor
+            cursor = nxt.value if nxt is not None else None
             assert len(pages) < 100, "分页未收敛"
         collected: list[str] = []
         for page in reversed(pages):
-            collected.extend(r["event_id"] for r in page.records)
-        expected_ids = [r["event_id"] for r in full_show.records]
+            collected.extend(
+                record["event_id"]
+                for unit in page.items for record in unit.records)
+        expected_ids = [
+            record["event_id"]
+            for unit in full_show.items for record in unit.records]
         assert collected == expected_ids, (collected, expected_ids)
         assert len(collected) == len(set(collected)), "翻页不得重复记录"
 
@@ -4530,7 +4788,7 @@ def test_session_state_live_projection_and_no_runtime_creation():
         detail = service.session.get(ref)
         assert detail.info is not None
         page = service.session.show(ref, limit=2)
-        assert page.records
+        assert page.items
         assert service.session.state(ref).runtime is None
         assert service._host.list_sessions() == []
         assert counter[0] == 0, "state/get/show 不得触发 runtime 构造"
@@ -4560,13 +4818,15 @@ def test_session_state_live_projection_and_no_runtime_creation():
 
 
 def test_queue_and_status_pagination_contract():
-    """3B：queue.list/list_items QueuePage 有界游标 + turn.status 首页/depth。"""
+    """3B：queue.list/list_items PageResult 有界游标 + turn.status 首页/depth。"""
     with _real_harness("harness_queue_page_", "ses_queue_page") as (
             service, handle, runtime):
         empty = service.queue.list(handle)
-        assert isinstance(empty, QueuePage)
-        assert empty.items == () and empty.depth == 0
-        assert empty.has_more is False and empty.next_cursor is None
+        assert isinstance(empty, PageResult)
+        assert isinstance(empty.page, QueuePageMeta)
+        assert empty.items == () and empty.page.depth == 0
+        assert empty.page.has_more is False
+        assert empty.page.next_cursor is None
         assert service.queue.list_items(handle) == empty
 
         created = [
@@ -4580,16 +4840,16 @@ def test_queue_and_status_pagination_contract():
         pages = 0
         while True:
             page = service.queue.list(handle, limit=2, cursor=cursor)
-            assert isinstance(page, QueuePage)
-            assert page.depth == 5, page
+            assert isinstance(page, PageResult)
+            assert page.page.depth == 5, page
             assert all(isinstance(item, QueueItemInfo) for item in page.items)
             collected.extend(item.item_id for item in page.items)
             pages += 1
-            if not page.has_more:
-                assert page.next_cursor is None
+            if not page.page.has_more:
+                assert page.page.next_cursor is None
                 break
-            assert page.next_cursor and pages < 10
-            cursor = page.next_cursor
+            assert page.page.next_cursor and pages < 10
+            cursor = page.page.next_cursor.value
         assert pages == 3 and collected == ids, (pages, collected, ids)
         assert service.queue.list_items(handle, limit=2) == \
             service.queue.list(handle, limit=2)
@@ -4606,7 +4866,7 @@ def test_queue_and_status_pagination_contract():
 
         # 稳定游标：翻页间更新文本/删除/追加不重复漏项；depth 精确
         first_page = service.queue.list(handle, limit=2)
-        create_cursor = first_page.next_cursor
+        create_cursor = first_page.page.next_cursor.value
         assert create_cursor
         assert service.queue.update(
             handle, ids[2], "m2-edited") is True
@@ -4615,7 +4875,7 @@ def test_queue_and_status_pagination_contract():
         assert extra.accepted
         second = service.queue.list(
             handle, limit=10, cursor=create_cursor)
-        assert second.depth == 5 and second.has_more is False
+        assert second.page.depth == 5 and second.page.has_more is False
         assert [item.item_id for item in second.items] == [
             ids[2], ids[4], extra.item_id]
         assert second.items[0].text == "m2-edited"
@@ -4633,16 +4893,16 @@ def test_queue_and_status_pagination_contract():
             got = service.queue.get(handle, flight[0].item_id)
             assert got is not None and got.in_flight is True
             pending_page = service.queue.list(handle)
-            assert pending_page.depth == 2
+            assert pending_page.page.depth == 2
             assert [item.item_id for item in pending_page.items] == [
                 flight[1].item_id, flight[2].item_id]
             status = service.turn.status(handle)
-            assert status.depth == 2
+            assert status.pending.page.depth == 2
             assert status.in_flight is not None
             assert status.in_flight["item_id"] == flight[0].item_id
-            assert [item.item_id for item in status.pending] == [
+            assert [item.item_id for item in status.pending.items] == [
                 flight[1].item_id, flight[2].item_id]
-            assert status.pending_has_more is False
+            assert status.pending.page.has_more is False
         finally:
             queue_obj.process_claimed(claim)
         assert service.queue.get(handle, flight[0].item_id) is None
@@ -4656,18 +4916,20 @@ def test_queue_and_status_pagination_contract():
         assert all(item.accepted for item in many)
         many_ids = [item.item_id for item in many]
         status = service.turn.status(handle)
-        assert status.depth == 60 and len(status.pending) == 50
-        assert status.pending_has_more is True
-        assert status.pending_next_cursor
-        assert [item.item_id for item in status.pending] == many_ids[:50]
+        assert (status.pending.page.depth == 60
+                and len(status.pending.items) == 50)
+        assert status.pending.page.has_more is True
+        assert status.pending.page.next_cursor
+        assert [item.item_id for item in status.pending.items] == many_ids[:50]
         status2 = service.turn.status(
-            handle, limit=50, cursor=status.pending_next_cursor)
-        assert status2.depth == 60 and status2.pending_has_more is False
-        assert [item.item_id for item in status2.pending] == many_ids[50:]
+            handle, limit=50, cursor=status.pending.page.next_cursor.value)
+        assert (status2.pending.page.depth == 60
+                and status2.pending.page.has_more is False)
+        assert [item.item_id for item in status2.pending.items] == many_ids[50:]
         q2 = service.queue.list(
-            handle, limit=50, cursor=status.pending_next_cursor)
+            handle, limit=50, cursor=status.pending.page.next_cursor.value)
         assert [item.item_id for item in q2.items] == many_ids[50:]
-        assert q2.depth == 60
+        assert q2.page.depth == 60
         for bad in (0, -1, 501, True):
             _assert_error(
                 lambda b=bad: service.turn.status(handle, limit=b),
@@ -4676,7 +4938,7 @@ def test_queue_and_status_pagination_contract():
             lambda: service.turn.status(handle, cursor="bad"),
             "invalid_argument")
         assert service.queue.clear(handle) == 60
-    print("✅ 3B queue/status 分页（QueuePage/游标稳定/depth 精确/in_flight 排除/"
+    print("✅ 3B queue/status 分页（PageResult/游标稳定/depth 精确/in_flight 排除/"
           "status 首页有界/非法 limit·cursor 拒绝）")
 
 
@@ -4718,9 +4980,10 @@ def test_approval_pagination_merge_and_direct_get():
             publish_request(req)
 
         full = service.approval.list(handle, limit=100)
-        assert isinstance(full, ApprovalPage)
-        assert len(full.items) == 5 and full.has_more is False
-        assert full.next_cursor is None
+        assert isinstance(full, PageResult)
+        assert isinstance(full.page, EntityPageMeta)
+        assert len(full.items) == 5 and full.page.has_more is False
+        assert full.page.next_cursor is None
         full_ids = [row["request_id"] for row in full.items]
         assert len(full_ids) == len(set(full_ids))
         keys = [(float(row["created_at"]), str(row["request_id"]))
@@ -4740,15 +5003,15 @@ def test_approval_pagination_merge_and_direct_get():
         pages = 0
         while True:
             page = service.approval.list(handle, limit=2, cursor=cursor)
-            assert isinstance(page, ApprovalPage)
+            assert isinstance(page, PageResult)
             assert all("request_id" in row for row in page.items)
             collected.extend(row["request_id"] for row in page.items)
             pages += 1
-            if not page.has_more:
-                assert page.next_cursor is None
+            if not page.page.has_more:
+                assert page.page.next_cursor is None
                 break
-            assert page.next_cursor and pages < 10
-            cursor = page.next_cursor
+            assert page.page.next_cursor and pages < 10
+            cursor = page.page.next_cursor.value
         assert pages == 3 and collected == full_ids, (
             pages, collected, full_ids)
 
@@ -4829,9 +5092,10 @@ def test_config_backups_pagination_and_control_snapshots():
             service, handle, runtime):
         work = service.work_dir
         empty = service.config.backups(handle)
-        assert isinstance(empty, BackupsPage)
-        assert empty.items == () and empty.has_more is False
-        assert empty.next_cursor is None
+        assert isinstance(empty, PageResult)
+        assert isinstance(empty.page, EntityPageMeta)
+        assert empty.items == () and empty.page.has_more is False
+        assert empty.page.next_cursor is None
 
         target = Path(config_write_target(work))
         bdir = backup_path(target, kind="deeparche").parent
@@ -4849,17 +5113,17 @@ def test_config_backups_pagination_and_control_snapshots():
         cursor = None
         while True:
             page = service.config.backups(handle, limit=2, cursor=cursor)
-            assert isinstance(page, BackupsPage)
+            assert isinstance(page, PageResult)
             assert all(set(row) == {"name", "mtime", "size"}
                        for row in page.items), page
             assert all(not Path(row["name"]).is_absolute()
                        for row in page.items)
             name_pages.extend(row["name"] for row in page.items)
-            if not page.has_more:
-                assert page.next_cursor is None
+            if not page.page.has_more:
+                assert page.page.next_cursor is None
                 break
-            assert page.next_cursor
-            cursor = page.next_cursor
+            assert page.page.next_cursor
+            cursor = page.page.next_cursor.value
         assert name_pages == expected, name_pages
         assert len(set(name_pages)) == len(expected)
 
@@ -4871,11 +5135,12 @@ def test_config_backups_pagination_and_control_snapshots():
         # target 独立：permissions 空页；deeparche cursor 跨目标拒绝。
         perm_page = service.config.backups(
             handle, target="permissions")
-        assert perm_page.items == () and perm_page.has_more is False
+        assert perm_page.items == () and perm_page.page.has_more is False
         _assert_error(
             lambda: service.config.backups(
                 handle, target="permissions", cursor=cursor
-                or service.config.backups(handle, limit=1).next_cursor),
+                or service.config.backups(
+                    handle, limit=1).page.next_cursor.value),
             "invalid_argument")
 
         # restore 语义不变：仍 name-only、校验回读、恢复前备份。
@@ -4885,12 +5150,13 @@ def test_config_backups_pagination_and_control_snapshots():
         after = len(list(bdir.glob("*.bak.*")))
         assert after == len(spec) + 1, "restore 前备份仍产生且格式不变"
 
-        # capabilities 完整快照 / agents.options live 完整候选：未分页、形状不变。
+        # capabilities 完整快照 / agents.options live 完整候选：
+        # 不套 PageResult（CompletionView.items 完整候选），无 cursor/limit。
         caps = service.capabilities(handle)
         assert isinstance(caps, CapabilitiesInfo)
         assert not hasattr(caps, "next_cursor") and not hasattr(caps, "has_more")
         assert caps.commands and caps.tools
-        opts = service.agents.options(work_dir=work)
+        opts = service.agents.options(work_dir=work).items
         assert isinstance(opts, tuple) and opts
         assert all(isinstance(item, AgentInfo) for item in opts)
 
@@ -5003,17 +5269,25 @@ def test_event_detail_and_complete_display_records():
                 hist = service.event.history(handle, limit=50)
                 shown = service.session.show(
                     SessionRef(work, "ses_big", 0), limit=50)
-                assert isinstance(shown, SessionHistoryPage)
-                assert snap.state["transcript"] == hist.records
-                assert shown.records == hist.records
-                by_id = {r["event_id"]: r for r in hist.records}
+                assert isinstance(shown, PageResult)
+                assert isinstance(shown.page, InteractionPageMeta)
+                hist_records = [
+                    row for unit in hist.items for row in unit.records]
+                shown_records = [
+                    row for unit in shown.items for row in unit.records]
+                snap_records = [
+                    row for unit in snap.state["transcript"].items
+                    for row in unit.records]
+                assert snap_records == hist_records
+                assert shown_records == hist_records
+                by_id = {r["event_id"]: r for r in hist_records}
                 assert len(by_id) == 7, by_id.keys()
                 # 所有记录完整；无裁切标记；media 用 event.detail 引用。
                 small = by_id[ids["small_user"]]
                 assert "truncated" not in small
                 assert small["payload"]["turn"]["parts"][0]["text"] == (
                     "small-user-text")
-                for rec in hist.records:
+                for rec in hist_records:
                     assert "truncated" not in rec, rec["event_id"]
                     assert "truncated_fields" not in rec, rec["event_id"]
                 call_parts = by_id[ids["tool_call"]]["payload"]["turn"][
@@ -5040,11 +5314,18 @@ def test_event_detail_and_complete_display_records():
                 assert "media_base64" not in media
                 assert media["media_ref"]["event_id"] == ids["media"]
                 assert media["media_ref"]["retrieval"] == "event.detail"
-                assert snap.state["transcript"] == hist.records
+                assert snap_records == hist_records
                 # event.since / event.stream 保持完整原始 payload。
                 since = service.event.since(handle, 0, limit=500)
-                assert len(since.events) == len(raw_events)
-                since_by_id = {e.event_id: e for e in since.events}
+                assert isinstance(since, PageResult)
+                assert isinstance(since.page, EventPageMeta)
+                assert since.page.kind == "event"
+                assert since.page.has_more is False
+                assert since.page.next_cursor is None
+                assert since.page.truncated is False
+                assert since.page.snapshot_required is False
+                assert len(since.items) == len(raw_events)
+                since_by_id = {e.event_id: e for e in since.items}
                 for eid, raw_ev in raw_by_id.items():
                     env = since_by_id[eid]
                     assert env.seq == int(raw_ev["seq"])
@@ -5052,13 +5333,13 @@ def test_event_detail_and_complete_display_records():
                     assert env.ts == raw_ev["ts"]
                     assert env.payload == raw_ev["payload"], eid
                 stream_events = [
-                    ev for batch in service.event.stream(
+                    ev for page in service.event.stream(
                         handle, 0, limit=500)
-                    for ev in batch.events]
+                    for ev in page.items]
                 assert [e.event_id for e in stream_events] == [
-                    e.event_id for e in since.events]
+                    e.event_id for e in since.items]
                 assert [e.payload for e in stream_events] == [
-                    e.payload for e in since.events]
+                    e.payload for e in since.items]
                 assert since_by_id[ids["tool_result"]].payload["turn"][
                     "parts"][0]["tool_result"] == raw["big_result"]
                 assert since_by_id[ids["tool_call"]].payload["turn"][
@@ -5102,8 +5383,8 @@ def test_event_detail_and_complete_display_records():
                 att_before = handle.attachment
                 assert service._resolve_handle(handle)[1] == att_before
                 after = service.event.since(
-                    handle, since.next_cursor, limit=10)
-                assert after.events == []
+                    handle, since.items[-1].seq, limit=10)
+                assert after.items == ()
                 assert runtime.session_id == "ses_big"
                 assert service._resolve_handle(handle)[1] == att_before
                 # 存储只读：db 字节哈希与事件内容/数量不变。
@@ -5228,17 +5509,25 @@ def test_durable_readonly_view_capability_matrix():
             hist = service.event.history(handle, limit=50)
             shown = service.session.show(handle, limit=50)
             assert isinstance(snapshot, Snapshot)
-            assert isinstance(hist, HistoryPage)
-            assert isinstance(shown, SessionHistoryPage)
-            assert snapshot.state["transcript"] == hist.records
-            assert shown.records == hist.records
+            assert isinstance(hist, PageResult)
+            assert isinstance(hist.page, InteractionPageMeta)
+            assert isinstance(shown, PageResult)
+            assert isinstance(shown.page, InteractionPageMeta)
+            hist_records = [
+                row for unit in hist.items for row in unit.records]
+            shown_records = [
+                row for unit in shown.items for row in unit.records]
+            snap_records = [
+                row for unit in snapshot.state["transcript"].items
+                for row in unit.records]
+            assert snap_records == hist_records
+            assert shown_records == hist_records
             assert state.latest_seq == snapshot.cursor == snapshot.latest_seq
-            assert state.latest_seq == hist.cursor
-            by_id = {row["event_id"]: row for row in hist.records}
+            by_id = {row["event_id"]: row for row in hist_records}
             assert len(by_id) == 7, by_id.keys()
             # 完整展示：无截断标记；大字段/媒体引用符合当前契约。
             assert "truncated" not in by_id[ids["small_user"]]
-            for row in hist.records:
+            for row in hist_records:
                 assert "truncated" not in row, row["event_id"]
                 assert "truncated_fields" not in row, row["event_id"]
             assert by_id[ids["tool_call"]]["payload"]["turn"]["parts"][2][
@@ -5261,8 +5550,9 @@ def test_durable_readonly_view_capability_matrix():
 
             # event.since 完整 payload + 游标增量无重复/无漏项。
             full_since = service.event.since(handle, 0, limit=500)
-            assert len(full_since.events) == len(raw_events)
-            for env in full_since.events:
+            assert isinstance(full_since.page, EventPageMeta)
+            assert len(full_since.items) == len(raw_events)
+            for env in full_since.items:
                 raw_ev = raw_by_id[env.event_id]
                 assert env.seq == int(raw_ev["seq"])
                 assert env.event_id == raw_ev["event_id"]
@@ -5273,16 +5563,17 @@ def test_durable_readonly_view_capability_matrix():
             cursor = 0
             for _ in range(10):
                 batch = service.event.since(handle, cursor, limit=2)
-                assert all(ev.seq > cursor for ev in batch.events)
-                seen_seqs.extend(ev.seq for ev in batch.events)
-                cursor = batch.next_cursor
-                if not batch.has_more:
+                assert all(ev.seq > cursor for ev in batch.items)
+                seen_seqs.extend(ev.seq for ev in batch.items)
+                if batch.items:
+                    cursor = int(batch.items[-1].seq)
+                if not batch.page.has_more:
                     break
             assert seen_seqs == sorted(int(ev["seq"]) for ev in raw_events)
             empty_future = service.event.since(handle, cursor + 50, limit=5)
-            assert list(empty_future.events) == []
-            assert empty_future.next_cursor == cursor + 50
-            assert empty_future.has_more is False
+            assert list(empty_future.items) == []
+            assert empty_future.page.next_cursor is None
+            assert empty_future.page.has_more is False
 
             # history 反向游标分页 + 前向方向 + show 同源游标。
             collected: list[str] = []
@@ -5291,27 +5582,31 @@ def test_durable_readonly_view_capability_matrix():
             while True:
                 page = service.event.history(
                     handle, cursor=before_cursor, limit=2)
-                collected.extend(row["event_id"] for row in page.records)
+                collected.extend(
+                    row["event_id"]
+                    for unit in page.items for row in unit.records)
                 pages += 1
-                if not page.has_more:
+                if not page.page.has_more:
                     break
-                assert page.before_cursor is not None
-                before_cursor = page.before_cursor
+                assert page.page.next_cursor is not None
+                before_cursor = page.page.next_cursor.value
             # 单个 user unit 在 limit=2 下也必须完整返回（不拆 unit）。
             assert pages == 1
             assert len(collected) == len(set(collected)) == 7
             assert set(collected) == set(ids.values())
             show_tail = service.session.show(handle, limit=2)
-            assert show_tail.has_more is False
-            assert show_tail.before_cursor is None
-            assert len(show_tail.records) == 7
+            assert show_tail.page.has_more is False
+            assert show_tail.page.next_cursor is None
+            assert sum(len(unit.records) for unit in show_tail.items) == 7
             first_visible_seq = int(raw_by_id[ids["small_user"]]["seq"])
             after_page = service.event.history(
                 handle, cursor=first_visible_seq - 1,
-                direction="after", limit=3)
-            assert after_page.records
-            assert {row["event_id"] for row in after_page.records} <= set(
-                ids.values())
+                direction="forward", limit=3)
+            after_ids = {
+                row["event_id"]
+                for unit in after_page.items for row in unit.records}
+            assert after_ids
+            assert after_ids <= set(ids.values())
 
             for bad in ("x", 0, -1, 1001, True):
                 _assert_error(
@@ -5341,7 +5636,7 @@ def test_durable_readonly_view_capability_matrix():
             for bad_before in (-1, "x", True, 1.5, "2"):
                 _assert_error(
                     lambda c=bad_before: service.session.show(
-                        handle, before_cursor=c),
+                        handle, cursor=c),
                     "invalid_argument")
             _assert_error(
                 lambda: service.event.detail(handle, event_id="missing"),
@@ -5356,9 +5651,11 @@ def test_durable_readonly_view_capability_matrix():
             def _concurrent_probe(_: int) -> tuple:
                 return (
                     service.session.state(handle).latest_seq,
-                    len(service.event.snapshot(handle).state["transcript"]),
-                    len(service.event.history(handle, limit=3).records),
-                    len(service.event.since(handle, 0, limit=3).events),
+                    sum(len(unit.records) for unit in (
+                        service.event.snapshot(handle).state[
+                            "transcript"].items)),
+                    len(service.event.history(handle, limit=3).items),
+                    len(service.event.since(handle, 0, limit=3).items),
                 )
 
             with ThreadPoolExecutor(max_workers=3) as pool:
@@ -5650,17 +5947,21 @@ print("done", flush=True)
                 detail_committed = service.event.detail(
                     handle, event_id=committed_id)
                 assert time.monotonic() - started < 5.0
-                event_ids = [ev.event_id for ev in since.events]
+                event_ids = [ev.event_id for ev in since.items]
                 assert committed_id in event_ids
                 assert uncommitted_id not in event_ids
-                assert max(ev.seq for ev in since.events) == (
+                assert max(ev.seq for ev in since.items) == (
                     ready["committed_seq"])
+                transcript_rows = [
+                    row for unit in snapshot.state["transcript"].items
+                    for row in unit.records]
                 assert "CHILD-COMMITTED" in json.dumps(
-                    snapshot.state["transcript"], ensure_ascii=False)
+                    transcript_rows, ensure_ascii=False)
                 assert "CHILD-UNCOMMITTED" not in json.dumps(
-                    snapshot.state["transcript"], ensure_ascii=False)
+                    transcript_rows, ensure_ascii=False)
                 assert committed_id in [
-                    row.get("event_id") for row in shown.records]
+                    row.get("event_id")
+                    for unit in shown.items for row in unit.records]
                 assert detail_committed.payload["turn"]["parts"][0][
                     "text"] == "CHILD-COMMITTED"
                 _assert_error(
@@ -5681,11 +5982,11 @@ print("done", flush=True)
                 assert proc.stdout.readline().strip() == "committed"
                 delta = service.event.since(
                     handle, state.latest_seq, limit=10)
-                assert [ev.event_id for ev in delta.events] == [
+                assert [ev.event_id for ev in delta.items] == [
                     uncommitted_id]
-                assert [ev.seq for ev in delta.events] == [
+                assert [ev.seq for ev in delta.items] == [
                     ready["uncommitted_seq"]]
-                assert delta.events[0].payload["turn"]["parts"][0][
+                assert delta.items[0].payload["turn"]["parts"][0][
                     "text"] == "CHILD-UNCOMMITTED"
                 after_state = service.session.state(handle)
                 assert after_state.latest_seq == ready["uncommitted_seq"]
@@ -5716,7 +6017,7 @@ print("done", flush=True)
             assert closed_state.latest_seq == ready["uncommitted_seq"]
             closed_since = service.event.since(handle, 0, limit=500)
             assert uncommitted_id in [
-                ev.event_id for ev in closed_since.events]
+                ev.event_id for ev in closed_since.items]
             assert runtime_calls == []
         finally:
             if proc.poll() is None:
@@ -5859,13 +6160,19 @@ def test_durable_readonly_failures_and_file_backend():
             snapshot = file_service.event.snapshot(file_handle)
             shown = file_service.session.show(file_handle, limit=50)
             since = file_service.event.since(file_handle, 0, limit=500)
-            assert history.records == shown.records == (
-                snapshot.state["transcript"])
-            assert len(since.events) == len(history.records) or (
-                len(since.events) >= len(history.records))
+            hist_records = [
+                row for unit in history.items for row in unit.records]
+            snap_records = [
+                row for unit in snapshot.state["transcript"].items
+                for row in unit.records]
+            shown_records = [
+                row for unit in shown.items for row in unit.records]
+            assert hist_records == shown_records == snap_records
+            assert len(since.items) == len(hist_records) or (
+                len(since.items) >= len(hist_records))
             detail = file_service.event.detail(
-                file_handle, event_id=since.events[0].event_id)
-            assert detail.event_id == since.events[0].event_id
+                file_handle, event_id=since.items[0].event_id)
+            assert detail.event_id == since.items[0].event_id
             assert {
                 p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                 for p in file_dir.iterdir() if p.is_file()} == file_before
@@ -6022,17 +6329,22 @@ def test_live_observer_read_handle_capability_matrix():
             snap_writer = service.event.snapshot(writer)
             assert snap.state["transcript"] == snap_writer.state["transcript"]
             assert snap.cursor == snap_writer.cursor
-            history = service.event.history(live, limit=1000)
-            shown = service.session.show(live, limit=1000)
-            assert history.records == shown.records
-            assert history.records == service.event.history(
-                writer, limit=1000).records
+            history = service.event.history(live, limit=100)
+            shown = service.session.show(live, limit=100)
+            hist_records = [
+                row for unit in history.items for row in unit.records]
+            shown_records = [
+                row for unit in shown.items for row in unit.records]
+            writer_hist = service.event.history(writer, limit=100)
+            writer_records = [
+                row for unit in writer_hist.items for row in unit.records]
+            assert hist_records == shown_records == writer_records
             since = service.event.since(live, 0, limit=500)
             since_writer = service.event.since(writer, 0, limit=500)
-            assert [e.event_id for e in since.events] == [
-                e.event_id for e in since_writer.events]
-            assert since.events
-            latest = since.events[-1]
+            assert [e.event_id for e in since.items] == [
+                e.event_id for e in since_writer.items]
+            assert since.items
+            latest = since.items[-1]
             detail = service.event.detail(live, event_id=latest.event_id)
             assert detail.event_id == latest.event_id
             assert detail.payload == latest.payload
@@ -6040,10 +6352,12 @@ def test_live_observer_read_handle_capability_matrix():
                 lambda: service.event.detail(live, event_id="missing-live"),
                 "event_not_found")
             streamed = list(service.event.stream(live, 0, limit=500))
-            assert [e.event_id for batch in streamed for e in batch.events] == [
-                e.event_id for e in since.events]
+            assert [e.event_id for page in streamed for e in page.items] == [
+                e.event_id for e in since.items]
             targets = service.event.targets(live, limit=50)
-            assert "rows" in targets and "has_more" in targets
+            assert isinstance(targets, PageResult)
+            assert isinstance(targets.page, EntityPageMeta)
+            assert all(isinstance(row, TargetRow) for row in targets.items)
 
             state = service.session.state(live)
             assert isinstance(state.runtime, SessionRuntimeState)
@@ -6055,18 +6369,18 @@ def test_live_observer_read_handle_capability_matrix():
 
             status = service.turn.status(live)
             assert isinstance(status, TurnStatus)
-            assert status.depth == 2
-            assert [item.item_id for item in status.pending] == [
+            assert status.pending.page.depth == 2
+            assert [item.item_id for item in status.pending.items] == [
                 q1.item_id, q2.item_id]
             qpage = service.queue.list(live, limit=10)
-            assert qpage.depth == 2
+            assert qpage.page.depth == 2
             assert [item.item_id for item in qpage.items] == [
                 q1.item_id, q2.item_id]
             assert service.queue.list_items(live, limit=10) == qpage
             assert service.queue.get(live, q2.item_id).text == "live-q2"
 
             apage = service.approval.list(live, limit=100)
-            assert isinstance(apage, ApprovalPage)
+            assert isinstance(apage, PageResult)
             arow = next(row for row in apage.items
                         if row["request_id"] == req.request_id)
             assert arow["can_decide"] is False
@@ -6078,8 +6392,8 @@ def test_live_observer_read_handle_capability_matrix():
             assert report.session_id == sid
             assert service.cost.summary(live)
             assert service.cost.full(live)
-            assert service.cost.turns(live).session_id == sid
-            assert service.cost.steps(live).session_id == sid
+            assert service.cost.turns(live).page.session_id == sid
+            assert service.cost.steps(live).page.session_id == sid
 
             storage = service.input.storage(live)
             assert isinstance(storage, InputStorageInfo)
@@ -6206,14 +6520,14 @@ def test_live_observer_read_handle_capability_matrix():
                        and runtime.get_attachment(aid).lease_id is None
                        for aid in multi_ids)
             for obs in observers:
-                assert service.turn.status(obs).depth == 2
+                assert service.turn.status(obs).pending.page.depth == 2
                 assert service.session.state(obs).runtime.available is True
             count_before_close = len(runtime._attachments)
             service.session.close(observers[0])
             assert len(runtime._attachments) == count_before_close - 1
             assert runtime.get_attachment(observer_pid) is None
             for obs in observers[1:]:
-                assert service.turn.status(obs).depth == 2
+                assert service.turn.status(obs).pending.page.depth == 2
                 assert service.session.state(obs).runtime.available is True
             assert runtime._closed is False
             assert service._host.acquire_writer(
@@ -6285,8 +6599,8 @@ def test_live_observer_no_runtime_child_and_file_boundary():
                 assert state.runtime is None
                 assert service.event.snapshot(handle).session_ref.session_id == (
                     ref.session_id)
-                assert service.event.since(handle, 0, limit=50).events
-                assert service.session.show(handle, limit=20).records
+                assert service.event.since(handle, 0, limit=50).items
+                assert service.session.show(handle, limit=20).items
             child_handle = service.session.read(child_ref)
             child_state = service.session.state(child_handle)
             assert child_state.info.agent_kind == "subagent"
@@ -6317,7 +6631,7 @@ def test_live_observer_no_runtime_child_and_file_boundary():
         assert service2.session.state(live_child).info.agent_kind == "subagent"
         assert service2.event.snapshot(live_child).session_ref.session_id == (
             "ses-child")
-        assert service2.turn.status(live_child).depth == 1
+        assert service2.turn.status(live_child).pending.page.depth == 1
         service2.session.close(live_child)
         assert service2._host.get(child_writer.session_ref) is not None
         service2.session.close(child_writer)
@@ -6425,7 +6739,7 @@ def test_live_observer_forged_and_error_paths():
         assert runtime.get_attachment(
             writer.attachment.attachment_id) is not None
         assert service._host.get(writer.session_ref) is runtime
-        assert service.turn.status(live).depth == 1
+        assert service.turn.status(live).pending.page.depth == 1
 
         # 旧/错误 generation：fail-visible，不 attach observer。
         before = set(runtime._attachments)
@@ -6460,7 +6774,7 @@ def test_live_observer_forged_and_error_paths():
         pending_live = service.session.read(pending.session_ref)
         assert pending_live.live is True
         assert pending_live.runtime_attached is True
-        assert service.turn.status(pending_live).depth == 1
+        assert service.turn.status(pending_live).pending.page.depth == 1
         service.session.close(pending_live)
         assert service._host.get(pending.session_ref) is not None
         service.session.close(pending)
@@ -6650,10 +6964,17 @@ for line in sys.stdin:
                 assert state.runtime is None
                 assert state.latest_seq == ready["latest_seq"]
                 first = service.event.since(handle, 0, limit=500)
-                cursor = first.next_cursor
+                assert isinstance(first, PageResult)
+                assert isinstance(first.page, EventPageMeta)
+                assert first.page.kind == "event"
+                assert first.page.has_more is False
+                assert first.page.next_cursor is None
+                assert first.page.truncated is False
+                assert first.page.snapshot_required is False
+                cursor = first.items[-1].seq
                 assert cursor == ready["latest_seq"]
-                assert len(first.events) >= 120
-                assert service.event.since(handle, cursor).events == []
+                assert len(first.items) >= 120
+                assert service.event.since(handle, cursor).items == ()
                 assert not meta_path.exists()
                 assert _hashes() == before_hashes
                 assert _lock_snapshot() == lock_before
@@ -6664,13 +6985,17 @@ for line in sys.stdin:
                     "begin_uncommitted evt-uncommitted UNCOMMITTED")
                 assert isinstance(pending, dict)
                 uncommitted_hashes = _hashes()
-                assert service.event.since(handle, cursor).events == []
+                assert service.event.since(handle, cursor).items == ()
                 snapshot = service.event.snapshot(handle)
                 shown = service.session.show(handle, limit=20)
+                snap_rows = [
+                    row for unit in snapshot.state["transcript"].items
+                    for row in unit.records]
                 assert "UNCOMMITTED" not in json.dumps(
-                    snapshot.state["transcript"], ensure_ascii=False)
+                    snap_rows, ensure_ascii=False)
                 assert "evt-uncommitted" not in {
-                    row.get("event_id") for row in shown.records}
+                    row.get("event_id")
+                    for unit in shown.items for row in unit.records}
                 _assert_error(
                     lambda: service.event.detail(
                         handle, event_id="evt-uncommitted"),
@@ -6684,16 +7009,16 @@ for line in sys.stdin:
 
                 assert _send("commit") == "committed"
                 delta = service.event.since(handle, cursor, limit=10)
-                assert [ev.event_id for ev in delta.events] == [
+                assert [ev.event_id for ev in delta.items] == [
                     "evt-uncommitted"]
-                cursor = delta.next_cursor
+                cursor = delta.items[-1].seq
                 assert cursor == pending["seq"]
                 detail = service.event.detail(
                     handle, event_id="evt-uncommitted")
                 assert detail.seq == pending["seq"]
                 assert detail.payload["turn"]["parts"][0]["text"] == (
                     "UNCOMMITTED")
-                assert service.event.since(handle, cursor).events == []
+                assert service.event.since(handle, cursor).items == ()
                 assert service.session.state(handle).latest_seq == cursor
                 assert not meta_path.exists()
                 assert _lock_snapshot() == lock_before
@@ -6706,27 +7031,28 @@ for line in sys.stdin:
                 pages = 0
                 while True:
                     batch = service.event.since(handle, cursor, limit=1)
-                    seen.extend(ev.event_id for ev in batch.events)
-                    cursor = batch.next_cursor
+                    seen.extend(ev.event_id for ev in batch.items)
+                    if batch.items:
+                        cursor = int(batch.items[-1].seq)
                     pages += 1
-                    if not batch.has_more:
+                    if not batch.page.has_more:
                         break
                 assert pages == 2, pages
                 assert seen == loop_ids[:2]
-                assert service.event.since(handle, cursor).events == []
+                assert service.event.since(handle, cursor).items == ()
                 _send(f"append {loop_ids[2]} loop-3-text")
                 last_delta = service.event.since(handle, cursor, limit=10)
-                assert [ev.event_id for ev in last_delta.events] == [
+                assert [ev.event_id for ev in last_delta.items] == [
                     loop_ids[2]]
-                cursor = last_delta.next_cursor
+                cursor = last_delta.items[-1].seq
                 assert not meta_path.exists()
 
                 # 跨进程 payload 边界：snapshot/show 完整；since/detail 完整。
                 _send("append_big evt-big")
                 big_delta = service.event.since(handle, cursor, limit=10)
-                assert [ev.event_id for ev in big_delta.events] == ["evt-big"]
-                cursor = big_delta.next_cursor
-                big_text = big_delta.events[0].payload["turn"]["parts"][0][
+                assert [ev.event_id for ev in big_delta.items] == ["evt-big"]
+                cursor = big_delta.items[-1].seq
+                big_text = big_delta.items[0].payload["turn"]["parts"][0][
                     "text"]
                 assert big_text == "B" * 20000
                 big_detail = service.event.detail(handle, event_id="evt-big")
@@ -6735,14 +7061,15 @@ for line in sys.stdin:
                 big_snap = service.event.snapshot(handle)
                 big_shown = service.session.show(handle, limit=10)
                 records = [
-                    row for row in big_snap.state["transcript"]
+                    row for unit in big_snap.state["transcript"].items
+                    for row in unit.records
                     if row.get("event_id") == "evt-big"]
                 assert len(records) == 1
                 assert "truncated" not in records[0]
                 assert records[0]["payload"]["turn"]["parts"][0][
                     "text"] == big_text
                 shown_big = [
-                    row for row in big_shown.records
+                    row for unit in big_shown.items for row in unit.records
                     if row.get("event_id") == "evt-big"]
                 assert len(shown_big) == 1
                 assert shown_big[0]["payload"]["turn"]["parts"][0][
@@ -6793,9 +7120,9 @@ for line in sys.stdin:
                 assert proc.poll() is None
                 assert all(len(v) > 0 for v in poll_timings.values())
                 perf_delta = service.event.since(handle, cursor, limit=100)
-                assert [ev.event_id for ev in perf_delta.events] == [
+                assert [ev.event_id for ev in perf_delta.items] == [
                     f"evt-perf-{i}" for i in range(10)]
-                cursor = perf_delta.next_cursor
+                cursor = perf_delta.items[-1].seq
 
                 def _stats(values: list[float]) -> tuple[float, float, float]:
                     ordered = sorted(values)
@@ -6838,7 +7165,7 @@ for line in sys.stdin:
                     SqliteEventJournal.page_after = orig_page_after
                 assert flaky_state["failed"] is True
                 assert service.event.since(
-                    handle, cursor, limit=10).events == []
+                    handle, cursor, limit=10).items == ()
                 assert proc.poll() is None
                 assert _lock_snapshot() == lock_before
 
@@ -6854,16 +7181,16 @@ for line in sys.stdin:
                 assert reconnect_state.latest_seq == saved_cursor + 1
                 resumed = service2.event.since(
                     handle2, saved_cursor, limit=10)
-                assert [ev.event_id for ev in resumed.events] == [
+                assert [ev.event_id for ev in resumed.items] == [
                     "evt-reconnect"]
-                resumed_cursor = resumed.next_cursor
+                resumed_cursor = resumed.items[-1].seq
                 assert resumed_cursor == saved_cursor + 1
                 assert service2.event.detail(
                     handle2, event_id="evt-reconnect").payload["turn"][
                         "parts"][0]["text"] == "RECONNECTED"
-                assert service2.session.show(handle2, limit=10).records
+                assert service2.session.show(handle2, limit=10).items
                 assert service.event.since(
-                    handle, resumed_cursor, limit=10).events == []
+                    handle, resumed_cursor, limit=10).items == ()
                 assert not meta_path.exists()
                 assert _lock_snapshot() == lock_before
                 assert service._host.list_sessions() == []
@@ -6886,14 +7213,14 @@ for line in sys.stdin:
                 assert after_crash.latest_seq == resumed_cursor
                 crash_delta = service2.event.since(
                     handle2, resumed_cursor, limit=500)
-                assert crash_delta.events == []
+                assert crash_delta.items == ()
                 _assert_error(
                     lambda: service2.event.detail(
                         handle2, event_id="evt-crash-crashed"),
                     "event_not_found")
                 assert service2.event.since(
-                    handle2, 0, limit=500).next_cursor == resumed_cursor
-                assert service2.session.show(handle2, limit=10).records
+                    handle2, 0, limit=500).items[-1].seq == resumed_cursor
+                assert service2.session.show(handle2, limit=10).items
                 assert not meta_path.exists()
                 crashed_handle = service2.session.read(ref)
                 assert crashed_handle.live is False
@@ -7106,20 +7433,20 @@ for line in sys.stdin:
                     child_handle, 0, limit=100)
                 parent_since = service.event.since(
                     parent_handle, 0, limit=100)
-                assert child_since.events
+                assert child_since.items
                 assert all(ev.session_ref.session_id == child_sid
-                           for ev in child_since.events)
+                           for ev in child_since.items)
                 assert all(ev.session_ref.session_id == parent_sid
-                           for ev in parent_since.events)
-                child_ids = {ev.event_id for ev in child_since.events}
-                parent_ids = {ev.event_id for ev in parent_since.events}
+                           for ev in parent_since.items)
+                child_ids = {ev.event_id for ev in child_since.items}
+                parent_ids = {ev.event_id for ev in parent_since.items}
                 assert "child-seed" not in parent_ids
                 assert child_ids.isdisjoint(parent_ids)
 
                 # 读取不触碰两个 writer 的 lease/lock 文件。
                 assert _lock_snapshot() == lock_before
                 assert service.session.show(
-                    child_handle, limit=10).records
+                    child_handle, limit=10).items
                 assert service.event.snapshot(
                     parent_handle).state["transcript"]
                 assert _lock_snapshot() == lock_before
@@ -7133,23 +7460,27 @@ for line in sys.stdin:
                 assert parent_ack["sid"] == parent_sid
                 assert child_ack["sid"] == child_sid
                 parent_delta = service.event.since(
-                    parent_handle, parent_since.next_cursor, limit=10)
+                    parent_handle, parent_since.items[-1].seq, limit=10)
                 child_delta = service.event.since(
-                    child_handle, child_since.next_cursor, limit=10)
-                assert [ev.event_id for ev in parent_delta.events] == [
+                    child_handle, child_since.items[-1].seq, limit=10)
+                assert [ev.event_id for ev in parent_delta.items] == [
                     "evt-parent-new"]
-                assert [ev.event_id for ev in child_delta.events] == [
+                assert [ev.event_id for ev in child_delta.items] == [
                     "evt-child-new"]
                 assert service.session.state(
                     parent_handle).latest_seq == parent_ack["seq"]
                 assert service.session.state(
                     child_handle).latest_seq == child_ack["seq"]
-                assert "PARENT-NEW" not in json.dumps(
-                    service.event.snapshot(
-                        child_handle).state["transcript"])
-                assert "CHILD-NEW" not in json.dumps(
-                    service.event.snapshot(
-                        parent_handle).state["transcript"])
+                child_snap_rows = [
+                    row for unit in service.event.snapshot(
+                        child_handle).state["transcript"].items
+                    for row in unit.records]
+                parent_snap_rows = [
+                    row for unit in service.event.snapshot(
+                        parent_handle).state["transcript"].items
+                    for row in unit.records]
+                assert "PARENT-NEW" not in json.dumps(child_snap_rows)
+                assert "CHILD-NEW" not in json.dumps(parent_snap_rows)
                 assert _lock_snapshot() == lock_before
                 assert proc.poll() is None
 
@@ -7163,7 +7494,7 @@ for line in sys.stdin:
                     f"append {child_sid} evt-child-2 CHILD-2")
                 child_delta2 = service.event.since(
                     child_handle, child_ack["seq"], limit=10)
-                assert [ev.event_id for ev in child_delta2.events] == [
+                assert [ev.event_id for ev in child_delta2.items] == [
                     "evt-child-2"]
                 assert service.session.state(
                     child_handle).latest_seq == child_ack2["seq"]
@@ -7255,7 +7586,7 @@ def test_readonly_observer_no_writer_privilege_escalation():
         service.session.close(live)
         assert runtime.get_attachment(observer_pid) is not None
         assert runtime.get_attachment(observer_pid).role == "controller"
-        assert service.turn.status(promoted).depth == 1
+        assert service.turn.status(promoted).pending.page.depth == 1
         assert service.queue.create(
             promoted, "user_text", "ok").accepted
         # 已关闭 live 句柄 fail-visible。
@@ -7459,6 +7790,8 @@ def main() -> int:
         test_fork_title_result_gated_between_plan_and_commit_no_stale,
         test_session_config_snapshot_open_resume,
         test_startup_pricing_live_after_session_resume,
+        test_session_resume_syncs_model_anchors,
+        test_cli_resume_syncs_model_anchors,
         test_startup_pricing_live_fallback_unpriced,
         test_injected_runtime_factory_receives_restore,
         test_channel_runtime_host_open_resume_restore,

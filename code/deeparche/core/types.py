@@ -331,6 +331,9 @@ class Turn:
     # 内部 typed 标记（CMP-2A）：`"compaction"` = 压缩摘要轮。识别/分区只看
     # 该字段，不解析任何文本标签；`build_messages` 不序列化它。
     kind: str | None = None
+    # 压缩摘要结构状态（C2）：exact / soft_fallback。只用于压缩摘要轮；
+    # UI/审计字段，不进 build_messages（模型字节只有 role/parts）。
+    schema_status: str | None = None
     # 实计 usage（2026-08-17 压缩全实计化——kilo 消息模型对齐）：loop 每轮
 
     @property
@@ -395,6 +398,8 @@ class Turn:
             d["event_id"] = self.event_id
         if self.kind is not None:
             d["kind"] = self.kind
+        if self.schema_status is not None:
+            d["schema_status"] = self.schema_status
         return d
 
     @classmethod
@@ -412,6 +417,7 @@ class Turn:
             parts=[Part.from_dict(p) for p in data.get("parts", [])],
             event_id=event_id if event_id is not None else data.get("event_id"),
             kind=(data.get("kind") or None),
+            schema_status=(data.get("schema_status") or None),
         )
 
 

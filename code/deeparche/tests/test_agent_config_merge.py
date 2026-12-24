@@ -4,7 +4,7 @@
 覆盖 OUT-000521 的语义核心：
 1. 字段注册表：state / override / extend / policy / replace / section 六策略；
 2. 键对齐：`[agent] max_turns` / `[prompts].loop_messages` /
-   `[model_calls.summarize].prompt` / tools·skills·mcp·hooks section 形状；
+   `[model_calls.summarize].prompt_user` / tools·skills·mcp·hooks section 形状；
 3. `[prompts]`：未提供 = 全局；提供 = **整表覆盖**；
    `[model_calls]`：未提供/空表 = 全局；提供 = **section 级精准覆盖**；
 4. 路径 normalize-then-merge（main→work_dir / agent→preset dir，先绝对化
@@ -178,7 +178,7 @@ def test_prompts_replace_model_calls_sections():
             "prompts": {"framework_prompt": "G",
                         "loop_messages": {"m": "G"}},
             "model_calls": {
-                "summarize": {"prompt": "GS", "provider": "gp"},
+                "summarize": {"prompt_user": "GS", "provider": "gp"},
                 "title": {"enabled": True, "model": "gm"},
                 "reviewer": {"enabled": True, "provider": "gr",
                              "backend": "llm"},
@@ -217,10 +217,10 @@ def test_prompts_replace_model_calls_sections():
 
         # summarize-only：不影响 title/reviewer
         summarize_only = merge_agent_config(
-            base, {"model_calls": {"summarize": {"prompt": "AS"}}},
+            base, {"model_calls": {"summarize": {"prompt_user": "AS"}}},
             work_dir=work, preset_dir=preset)
         mc2 = summarize_only["model_calls"]
-        assert mc2["summarize"] == {"prompt": "AS"}, mc2
+        assert mc2["summarize"] == {"prompt_user": "AS"}, mc2
         assert mc2["title"] == base["model_calls"]["title"], mc2
         assert mc2["reviewer"] == base["model_calls"]["reviewer"], mc2
 
@@ -238,7 +238,8 @@ def test_prompts_replace_model_calls_sections():
 def test_model_call_keyset_and_types():
     """agent 级 MODEL_CALL_KEYS = handler 完整键集；类型/枚举 fail-visible。"""
     assert set(MODEL_CALL_KEYS) == {
-        "enabled", "provider", "model", "api_key", "prompt", "prompt_file",
+        "enabled", "provider", "model", "api_key",
+        "prompt_system", "prompt_user", "prompt_system_file", "prompt_user_file",
         "fallback", "no_response_timeout_s", "max_tokens", "max_retries",
         "thinking", "thinking_effort",
         "backend", "uncertain_band", "instructions",
@@ -248,8 +249,8 @@ def test_model_call_keyset_and_types():
         "provider": "p",
         "model": "m",
         "api_key": "${K}",
-        "prompt": "x",
-        "prompt_file": "x.md",
+        "prompt_system": "S",
+        "prompt_user": "U {tool}",
         "fallback": ["p2"],
         "no_response_timeout_s": 180,
         "max_tokens": 256,
@@ -259,6 +260,10 @@ def test_model_call_keyset_and_types():
         "backend": "discriminator",
         "uncertain_band": [0.30, 0.70],
         "instructions": "是否应允许？",
+    }})
+    validate_model_calls_table({"title": {
+        "prompt_system_file": "s.md",
+        "prompt_user_file": "u.md",
     }})
     bad_sections = [
         {"backend": "other"},
@@ -276,7 +281,19 @@ def test_model_call_keyset_and_types():
             raise AssertionError(f"应 fail-visible: {section}")
         except AgentConfigError:
             pass
-    print("✅ MODEL_CALL_KEYS 15 键 + backend/band/instructions/fallback 类型校验")
+    print("✅ MODEL_CALL_KEYS 17 键 + backend/band/instructions/fallback 类型校验")
+
+
+def test_model_call_old_prompt_keys_fail_visible():
+    """旧 prompt/prompt_file 不在键集 → AgentConfigError（错误含新键名）。"""
+    for old in ({"prompt": "x"}, {"prompt_file": "x.md"}):
+        try:
+            validate_model_calls_table({"reviewer": old})
+        except AgentConfigError as exc:
+            assert "prompt_system" in str(exc) and "prompt_user" in str(exc), exc
+        else:
+            raise AssertionError(f"旧键应 fail-visible: {old}")
+    print("✅ 旧 prompt/prompt_file 在 agent/preset 层 fail-visible（新键可见）")
 
 
 def test_agent_preset_reviewer_discriminator_keys():
@@ -297,13 +314,13 @@ def test_agent_preset_reviewer_discriminator_keys():
         assert preset.model_calls["reviewer"]["backend"] == "discriminator"
         main_cfg = {"model_calls": {
             "title": {"enabled": True},
-            "summarize": {"prompt": "G"}}}
+            "summarize": {"prompt_user": "G"}}}
         effective = preset.effective_config(main_cfg, td)
         mc = effective["model_calls"]
         assert mc["reviewer"]["backend"] == "discriminator", mc
         assert mc["reviewer"]["uncertain_band"] == [0.25, 0.75], mc
         assert mc["title"] == {"enabled": True}, "未出现 section 继承全局"
-        assert mc["summarize"] == {"prompt": "G"}, mc
+        assert mc["summarize"] == {"prompt_user": "G"}, mc
     print("✅ agent 级 reviewer 判别型字段加载 + section 覆盖（全局其余继承）")
 
 
@@ -368,12 +385,12 @@ def test_preset_effective_config_and_modes():
         main_cfg = {"tools": {"paths": ["main.toml"]},
                     "skills": {"directories": ["main-skill"]},
                     "prompts": {"framework_prompt": "G"},
-                    "model_calls": {"summarize": {"prompt": "GS"}}}
+                    "model_calls": {"summarize": {"prompt_user": "GS"}}}
         effective = preset.effective_config(main_cfg, str(Path(td) / "work"))
         tool_paths = effective["tools"]["paths"]
         assert len(tool_paths) == 2 and Path(tool_paths[0]).name == "main.toml"
         assert effective["prompts"] == {"framework_prompt": "G"}
-        assert effective["model_calls"] == {"summarize": {"prompt": "GS"}}
+        assert effective["model_calls"] == {"summarize": {"prompt_user": "GS"}}
     print("✅ AgentPreset 归一化 + effective_config（未提供=全局）")
 
 
@@ -452,6 +469,7 @@ if __name__ == "__main__":
         test_policy_merge,
         test_prompts_replace_model_calls_sections,
         test_model_call_keyset_and_types,
+        test_model_call_old_prompt_keys_fail_visible,
         test_agent_preset_reviewer_discriminator_keys,
         test_scoped_schema_fail_visible,
         test_preset_effective_config_and_modes,

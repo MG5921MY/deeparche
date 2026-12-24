@@ -4,7 +4,7 @@
 公共 PyAPI。本模块只定义**数据与错误**，不含任何业务：
 
 - 值对象复用 `product.api.display` 的稳定 DTO（`SessionRef` / `Attachment` /
-  `EventBatch` / `Snapshot` / `HistoryPage`）与 T6 InputAttachment 的
+  `Snapshot` / `EventEnvelope`）与 T6 InputAttachment 的
   `InputAttachmentRef` / `InputStorageInfo` / `CleanupInfo` / `TurnInput`
   ——不复制第二套；
 - 错误统一为 `HarnessError`（稳定 `code` + 可展示 `message` + 可选
@@ -20,8 +20,11 @@ from typing import Any
 
 from deeparche.product.api.display import (
     ApprovalInfo, Attachment, CostComponentInfo, CostReportInfo,
-    CostStepsPage, CostTurnsPage, HistoryPage, MoneyInfo, PricingInfo,
-    SessionRef, TurnCostInfo, UsageInfo)
+    MoneyInfo, PricingInfo, SessionRef, TurnCostInfo, UsageInfo)
+from deeparche.product.harness.page import (
+    PageResult,
+    QueuePageMeta,
+)
 from deeparche.product.orch.input_attachment import (
     CleanupInfo,
     InputAttachmentRef,
@@ -33,7 +36,6 @@ __all__ = [
     "AgentInfo",
     "ApprovalDecisionInfo",
     "ApprovalInfo",
-    "ApprovalPage",
     "ApprovalRequestSpec",
     "ApprovalTicketInfo",
     "Attachment",
@@ -43,8 +45,6 @@ __all__ = [
     "CommandOutcome",
     "CostComponentInfo",
     "CostReportInfo",
-    "CostStepsPage",
-    "CostTurnsPage",
     "MoneyInfo",
     "PricingInfo",
     "TurnCostInfo",
@@ -66,15 +66,12 @@ __all__ = [
     "QueueAccepted",
     "QueueItemInfo",
     "QueueItemResult",
-    "QueuePage",
     "SessionCopyInfo",
     "SessionDeleteInfo",
     "SessionDetail",
     "SessionHandle",
     "SessionReadHandle",
-    "SessionHistoryPage",
     "SessionInfo",
-    "SessionPage",
     "SessionRef",
     "SessionRuntimeState",
     "SessionSkipInfo",
@@ -85,11 +82,12 @@ __all__ = [
     "TurnInput",
     "TurnResultInfo",
     "TurnStatus",
+    "TargetRow",
     "UNSUPPORTED_CAPABILITIES",
     "WorkspaceBinding",
     "WorkspaceCreateInfo",
     "WorkspaceInfo",
-    "WorkspacePage",
+    "WorkspaceStartupTrust",
     "WorkspaceTrustInfo",
 ]
 
@@ -161,15 +159,6 @@ class WorkspaceCreateInfo:
 
 
 @dataclass(frozen=True)
-class WorkspacePage:
-    """`workspace.list` 游标页（置顶优先 + workspace_id tie-break）。"""
-
-    items: tuple[WorkspaceInfo, ...]
-    next_cursor: str | None = None
-    has_more: bool = False
-
-
-@dataclass(frozen=True)
 class WorkspaceTrustInfo:
     """路径信任状态（登记 + 精确 work_dir 推导——无独立状态字段）。"""
 
@@ -177,6 +166,26 @@ class WorkspaceTrustInfo:
     trusted: bool
     exact: bool
     active: bool
+
+
+@dataclass(frozen=True)
+class WorkspaceStartupTrust:
+    """启动信任决策的公共只读 DTO（canonical 决策 → 稳定投影）。
+
+    `mode` ∈ `trusted | allow-flag | joined | refused`：
+    `trusted` 已登记；`allow-flag` 显式一次性授权（不写声明）；
+    `joined` 交互确认后已写用户级声明；`refused` 未放行。
+    `paths` 是决策时考虑的配置/权限/.env 位置（展示数据单源）；
+    `fix_hint` 是 `refused` 的可执行修复指引。内部 `TrustDecision`
+    不进入 CLI 公共面。
+    """
+
+    allowed: bool
+    mode: str
+    path: str
+    entry: WorkspaceInfo | None = None
+    fix_hint: str = ""
+    paths: tuple[ConfigPathInfo, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -233,41 +242,12 @@ class SessionSkipInfo:
 
 
 @dataclass(frozen=True)
-class SessionPage:
-    """会话列表页（视图过滤 + keyset 游标页的稳定投影 + 扫描诊断）。
-
-    稳定排序键：命名优先 + last_active 倒序 + session_id 升序 tie-break；
-    `limit` 默认 50、上限 500；`next_cursor` 不透明且绑定工作区/视图。
-    """
-
-    view: str
-    sessions: tuple[SessionInfo, ...]
-    total_known: int
-    skipped: tuple[SessionSkipInfo, ...] = ()
-    legacy_ids: tuple[str, ...] = ()
-    errors: tuple[str, ...] = ()
-    next_cursor: str | None = None
-    has_more: bool = False
-
-
-@dataclass(frozen=True)
 class SessionDetail:
     """会话只读详情（仅 metadata + checkpoint；不加载历史、不打开 runtime）。"""
 
     session_ref: SessionRef
     info: SessionInfo | None = None
     checkpoint: dict = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class SessionHistoryPage(HistoryPage):
-    """关闭会话只读历史页（与 `HistoryPage` 同形同源）。
-
-    `records` 只含当前页完整 unit（语义字段不裁切；大 media 以
-    `media_ref` 表示）；页预算 `DISPLAY_PAGE_MAX_BYTES`=8 MiB：至少 1 个；
-    预算内最多；候选超预算整对留在下一页；cursor 只落完整 unit 边界。
-    `limit` 只控制内部事件扫描页大小，不是返回 unit 数。
-    """
 
 
 @dataclass(frozen=True)
@@ -288,7 +268,7 @@ class SessionState:
     `latest_seq` 与 `event.since` 同 seq 坐标（`snapshot.cursor` 是选中完整
     unit 的 end_seq，二者可不同）；空会话为 0。
     `latest_compaction_seq` 是最新 `sys_compaction` 事件 seq（无则 None）。
-    `view_epoch` 复用展示 page_base 控制事件投影（与 HistoryPage 一致）。
+    `view_epoch` 复用展示 page_base 控制事件投影（与交互页 meta 一致）。
 
     `count_state` 由现有计数元数据显式映射：
     `known`（message_count>=0 且非 estimate/stale）、
@@ -440,22 +420,30 @@ class TurnAccepted:
     error: str = ""
 
 
+def _empty_pending_page() -> PageResult[QueueItemInfo, QueuePageMeta]:
+    """空 pending 首页（depth=0；不是旧 tuple 形状）。"""
+    return PageResult(
+        items=(),
+        page=QueuePageMeta(
+            kind="entity", has_more=False, next_cursor=None,
+            total=0, depth=0))
+
+
 @dataclass(frozen=True)
 class TurnStatus:
     """当前会话队列状态（in_flight 不可编辑/清空）。
 
     `driver` 是当前进程内 driver lease 的只读投影（`kind` = `stream` /
     `drive` / `run`，`item_id` 可为空）；None = 无 driver。
-    `pending` 是有界首页（typed `QueueItemInfo`），`pending_next_cursor` /
-    `pending_has_more` 支持继续翻页（也可用 `queue.list` 同一游标）；
-    `depth` 是精确 pending 总数（不靠截断页猜测）。
+    `pending` 是有界首页 `PageResult[QueueItemInfo, QueuePageMeta]`：
+    `pending.items` 为条目，`pending.page.has_more/next_cursor` 支持继续
+    翻页（也可用 `queue.list` 同一游标），`pending.page.depth` 是精确
+    pending 总数（不靠截断页猜测）。
     """
 
     in_flight: dict | None = None
-    pending: tuple[QueueItemInfo, ...] = ()
-    pending_next_cursor: str | None = None
-    pending_has_more: bool = False
-    depth: int = 0
+    pending: PageResult[QueueItemInfo, QueuePageMeta] = field(
+        default_factory=_empty_pending_page)
     driver: dict | None = None
 
 
@@ -474,7 +462,7 @@ class QueueAccepted:
 @dataclass(frozen=True)
 class QueueItemInfo:
     """队列条目只读投影（`queue.get` / `queue.list` / `queue.list_items`
-    与 `turn.status.pending` 同一形状）。
+    与 `turn.status.pending.items` 同一形状）。
 
     `in_flight=True` 表示该条目正被消费——只读，不可编辑/删除/清空。
     `ts` 是条目受理时刻（user_text = 入队 payload 单源；command = 入队
@@ -492,21 +480,6 @@ class QueueItemInfo:
     in_flight: bool = False
     attachments: tuple[dict, ...] = ()
     media_parts: tuple[dict, ...] = ()
-
-
-@dataclass(frozen=True)
-class QueuePage:
-    """pending 队列的 typed 游标页（与 `queue.get` 同一 `QueueItemInfo`）。
-
-    稳定 keyset：入队顺序 `(seq, item_id)` 升序；`limit` 默认 50、上限 500，
-    `limit<=0`/非法 cursor fail-visible；`depth` 是精确 pending 总数（不靠
-    截断页猜测）；`in_flight` 不在 pending 页（用 `queue.get` 读在途条目）。
-    """
-
-    items: tuple[QueueItemInfo, ...] = ()
-    next_cursor: str | None = None
-    has_more: bool = False
-    depth: int = 0
 
 
 @dataclass(frozen=True)
@@ -771,30 +744,12 @@ class ApprovalDecisionInfo:
 
 
 @dataclass(frozen=True)
-class ApprovalPage:
-    """待决审批的游标页（local+bus 合并后的同一 DTO 行形状）。
+class TargetRow:
+    """`event.targets` 的可见 user turn target 行（fork/revert 候选）。"""
 
-    稳定 keyset：`(created_at, request_id)` 升序；`limit` 默认 50、上限 500，
-    `limit<=0`/非法 cursor fail-visible；`items` 为既有 `ApprovalView` 字典行。
-    """
-
-    items: tuple[dict, ...] = ()
-    next_cursor: str | None = None
-    has_more: bool = False
-
-
-@dataclass(frozen=True)
-class BackupsPage:
-    """配置备份的游标页（备份记录 `{name, mtime, size}`；不含绝对路径）。
-
-    稳定 keyset：`(mtime, name)` 倒序（备份名唯一 tie-break）；`limit` 默认 50、
-    上限 500，`limit<=0`/非法 cursor fail-visible；cursor 绑定工作区/备份目录。
-    仅限制读取，不改变备份文件格式/保留策略或 restore 语义。
-    """
-
-    items: tuple[dict, ...] = ()
-    next_cursor: str | None = None
-    has_more: bool = False
+    event_id: str
+    label: str = ""
+    footer: str = ""
 
 
 @dataclass(frozen=True)

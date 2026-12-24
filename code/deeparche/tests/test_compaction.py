@@ -35,8 +35,13 @@ from deeparche.core.compaction import (  # noqa: E402
     DEFAULT_TAIL_WINDOW_FRAC,
     CompactionPolicy,
     LLMSummarizer,
+    SCHEMA_STATUS_EXACT,
+    SCHEMA_STATUS_SOFT_FALLBACK,
     SUMMARY_SYSTEM_PROMPT,
     Summarizer,
+    SummaryResult,
+    inflight_start,
+    validate_summary_output,
 )
 from deeparche.core.token_estimate import estimate_turn_tokens  # noqa: E402
 from deeparche.core.types import Part, StreamEvent, Turn, Usage  # noqa: E402
@@ -74,7 +79,7 @@ class _FixedSummarizer(Summarizer):
     """测试默认摘要器：成功路径不再依赖 mechanical 回退。"""
 
     def summarize(self, messages, instructions="", **kwargs):
-        return "测试摘要"
+        return SummaryResult("测试摘要", SCHEMA_STATUS_SOFT_FALLBACK)
 
 
 class _RecordingSummarizer(_FixedSummarizer):
@@ -83,7 +88,7 @@ class _RecordingSummarizer(_FixedSummarizer):
 
     def summarize(self, messages, instructions="", **kwargs):
         self.messages = list(messages)
-        return "测试摘要"
+        return SummaryResult("测试摘要", SCHEMA_STATUS_SOFT_FALLBACK)
 
 
 def _policy(*args, **kwargs):
@@ -406,7 +411,7 @@ def test_summarizer_protocol_and_fail_closed():
     """Summarizer 协议锚：自定义摘要器生效；None 是失败（不机械折叠）。"""
     class _Custom(Summarizer):
         def summarize(self, messages, instructions=""):
-            return "自定义摘要文本"
+            return SummaryResult("自定义摘要文本", SCHEMA_STATUS_SOFT_FALLBACK)
 
     class _NoneSummarizer(Summarizer):
         def summarize(self, messages, instructions=""):
@@ -556,6 +561,101 @@ def test_compact_summary_failure_is_atomic():
     print("✅ /compact summary_failed：不 apply/append/save，上下文不变")
 
 
+def test_compact_failure_clears_stale_summary_state():
+    """/compact 尝试/失败清理 last_summary/last_compaction（PLAN-000479 D4）。
+
+    上一次成功摘要不得在本次结构拒绝/摘要失败后残留；失败不显示“压缩完成”。
+    """
+    from types import SimpleNamespace
+
+    from deeparche.product.orch.actions.session import cmd_compact
+
+    class _FailPolicy:
+        max_tokens = 100000
+
+        def compact_now(self, turns):
+            return None, "summary_failed"
+
+    policy = _FailPolicy()
+    policy.last_summary = "上一次成功的摘要（不得残留）"
+    policy.last_compaction = {"summary": "上一次成功的摘要（不得残留）"}
+    turns = [_turn("user", "旧问题"), _turn("assistant", "旧回复")]
+    emitted = []
+    ctx = SimpleNamespace(
+        context=SimpleNamespace(turns=turns),
+        components=SimpleNamespace(compaction=policy),
+        messages_log=[{"role": "user", "content": "旧问题"},
+                      {"role": "assistant", "content": "旧回复"}],
+        session_mgr=SimpleNamespace(save=lambda *a, **k: None),
+        current_session_id="s",
+        session=SimpleNamespace(system_message="sys", checkpoint={}),
+        cost_tracker=None,
+        emit=lambda text, level=None: emitted.append(text),
+    )
+    cmd_compact(ctx, "")
+    assert policy.last_summary is None, policy.last_summary
+    assert policy.last_compaction == {}, policy.last_compaction
+    assert not any("压缩完成" in t for t in emitted), emitted
+    print("✅ /compact 失败清理旧摘要状态；不显示“压缩完成”")
+
+
+def test_compact_apply_failure_clears_summary_and_context_intact():
+    """/compact apply 失败：last_summary 为空，上下文/事件/落盘不变。"""
+    from types import SimpleNamespace
+
+    from deeparche.product.orch.actions.session import cmd_compact
+
+    summary_text = "本次摘要正文（apply 失败不得保留）"
+
+    class _ApplyFailPolicy:
+        max_tokens = 100000
+
+        def compact_now(self, turns):
+            self.last_summary = summary_text
+            self.last_compaction = {"index": 1, "source": "model",
+                                    "summary": summary_text,
+                                    "schema_status": "exact",
+                                    "tail_count": 1, "pinned_msgs": []}
+            return [Turn(role="user", kind=COMPACTION_KIND,
+                         parts=[Part(type="text", text=summary_text)]),
+                    turns[-1]], ""
+
+    turns = [_turn("user", "旧问题"), _turn("assistant", "旧回复")]
+    log = [{"role": "user", "content": "旧问题"},
+           {"role": "assistant", "content": "旧回复"}]
+    snap_turns = [(t.event_id, t.text) for t in turns]
+    snap_log = [dict(m) for m in log]
+    saves = []
+    emitted = []
+
+    def _fail_apply(info):
+        raise RuntimeError("apply 失败")
+
+    policy = _ApplyFailPolicy()
+    ctx = SimpleNamespace(
+        context=SimpleNamespace(turns=turns, apply_compaction=_fail_apply),
+        components=SimpleNamespace(compaction=policy),
+        messages_log=log,
+        session_mgr=SimpleNamespace(
+            save=lambda *a, **k: saves.append(1),
+            save_index=lambda *a, **k: saves.append(1)),
+        current_session_id="s",
+        session=SimpleNamespace(system_message="sys", checkpoint={}),
+        cost_tracker=None,
+        emit=lambda text, level=None: emitted.append(text),
+    )
+    result = cmd_compact(ctx, "")
+    assert result is not None and not result.ok, result
+    assert policy.last_summary is None, policy.last_summary
+    assert policy.last_compaction == {}, policy.last_compaction
+    assert [(t.event_id, t.text) for t in turns] == snap_turns
+    assert ctx.messages_log == snap_log, "apply 失败不得写摘要标记"
+    assert saves == [], "apply 失败不得 save_session"
+    assert any("压缩失败" in t for t in emitted), emitted
+    assert not any("压缩完成" in t for t in emitted), emitted
+    print("✅ /compact apply 失败：last_summary 为空；上下文/日志不变；不报成功")
+
+
 
 def test_compaction_card_from_typed_field():
     """CMP-2A：卡片**只认 typed `compaction` 字段**（无 XML、无文本解析）。
@@ -604,6 +704,19 @@ def test_compaction_card_from_typed_field():
             {"index": 4, "source": "mechanical", "summary": "占位"}))
     rendered = buf2.getvalue()
     assert "来源未知" in rendered and "机械折叠" not in rendered, rendered
+
+    # ⑥ C2：soft schema_status 可见（卡片标注结构降级）
+    soft_mark = compaction_mark({"index": 3, "source": "model",
+                                 "schema_status": "soft_fallback",
+                                 "summary": "降级摘要"})
+    assert soft_mark is not None and \
+        soft_mark.schema_status == "soft_fallback", soft_mark
+    buf3 = io.StringIO()
+    with contextlib.redirect_stdout(buf3):
+        render_compaction_card(soft_mark)
+    rendered_soft = buf3.getvalue()
+    assert "soft_fallback" in rendered_soft and "未补段" in rendered_soft, \
+        rendered_soft
     print("✅ typed 压缩卡片（纯摘要 · source 真值 · 无 XML/mechanical 分支）")
 
 
@@ -615,7 +728,7 @@ def test_d2_view_consistency_pinned_persisted():
 
     class _Fixed(Summarizer):
         def summarize(self, messages, instructions="", *, session=None):
-            return "D2摘要"
+            return SummaryResult("D2摘要", SCHEMA_STATUS_SOFT_FALLBACK)
 
     ctx = ContextManager("SYS")
     for i in range(12):
@@ -668,7 +781,7 @@ def test_tail_start_kernel_single_source_and_empty_storage():
 
     class _Fixed(Summarizer):
         def summarize(self, messages, instructions="", *, session=None):
-            return "坐标摘要"
+            return SummaryResult("坐标摘要", SCHEMA_STATUS_SOFT_FALLBACK)
 
     ctx = ContextManager("SYS")
     for i in range(12):
@@ -1030,6 +1143,225 @@ def test_tail_zero_inflight_and_event_replay():
     print("✅ T=0 S（当前 user / 完整工具批次 / 空闲 summary-only；回放保留 S）")
 
 
+def test_compaction_after_summary_only_then_active_users():
+    """R1 回归：已压缩视图 + 在途 user 的第二次 /compact 不得抛 ContextWindowError。
+
+    目标场景（OUT-000816 / PLAN-000479 WP1）：
+    A 先空闲压缩（summary-only 候选，无在途 S）；
+    B 追加 4 条 active user（无 completed assistant）；
+    C 第二次 compact_now 成功；
+    D apply_compaction 不抛 ContextWindowError；
+    E 事件/内存 turns/投影一致；真实活动 S 完整保留，且不进入摘要输入。
+    """
+    from deeparche.core.context import KIND_COMPACTION, ContextManager
+
+    ctx = ContextManager("SYS")
+    ctx.ensure_epoch("SYS", [])
+    for i in range(6):
+        ctx.add_user(f"历史问题{i}" + "（历史内容）" * 8)
+        ctx.add_assistant(Turn(role="assistant", parts=[Part(
+            type="text", text=f"历史回答{i}" + "内容" * 20)]))
+
+    # A. 空闲压缩：无在途回合（最后是 completed assistant）。
+    assert inflight_start(ctx.turns) == len(ctx.turns)
+    p1 = _policy(max_tokens=4096, tail_tokens=0, tail_turns=2,
+                 pinned_user_policy="none")
+    first, why1 = p1.compact_now(ctx.turns)
+    assert first is not None, why1
+    ctx.apply_compaction(p1.last_compaction)
+    assert [t.kind for t in ctx.turns].count(COMPACTION_KIND) == 1
+
+    # B. 追加 4 条 active user（无 assistant ⇒ 整个后缀都是在途 S）。
+    for i in range(4):
+        ctx.add_user(f"活动用户{i}")
+    active = [f"活动用户{i}" for i in range(4)]
+    active_ids = [t.event_id for t in ctx.turns
+                  if (t.text or "") in active]
+    assert len(active_ids) == 4, active_ids
+    before = ctx.turns
+    assert inflight_start(before) == before.index(
+        next(t for t in before if (t.text or "") == "活动用户0"))
+
+    # C. 第二次 /compact 成功，且 tail 完整覆盖活动 S。
+    rec = _RecordingSummarizer()
+    p2 = _policy(max_tokens=4096, tail_tokens=0, tail_turns=2,
+                 pinned_user_policy="none", summarizer=rec)
+    second, why2 = p2.compact_now(ctx.turns)
+    assert second is not None, why2
+    assert p2.last_compaction["tail_count"] == 4, p2.last_compaction
+    assert p2.last_compaction["tail_start_id"] == active_ids[0], \
+        p2.last_compaction["tail_start_id"]
+    tail_index = next(i for i, t in enumerate(before)
+                      if t.event_id == p2.last_compaction["tail_start_id"])
+    assert tail_index <= inflight_start(before) < len(before), \
+        (tail_index, inflight_start(before), len(before))
+    # 活动 S 不进入摘要输入；上一轮 retained tail 的前半段进入折叠。
+    blob = json.dumps(rec.messages, ensure_ascii=False)
+    assert "活动用户" not in blob, blob
+    assert "历史问题4" in blob or "历史问题5" in blob, blob
+
+    # D. apply 不抛 ContextWindowError。
+    event_id = ctx.apply_compaction(p2.last_compaction)
+
+    # E. 事件/投影/回放一致：视图 = 新摘要 + 4 条活动 user（逐字）。
+    view = ctx.turns
+    assert [t.text for t in view if t.kind == COMPACTION_KIND] == ["测试摘要"]
+    assert [t.text for t in view if (t.text or "") in active] == active
+    assert len(view) == 5, [t.text for t in view]
+    events = [e for e in ctx.events if e.kind == KIND_COMPACTION]
+    assert len(events) == 2, [e.kind for e in ctx.events]
+    assert events[-1].event_id == event_id
+    assert events[-1].payload["tail_start_id"] == active_ids[0]
+    replay = ContextManager.from_events(
+        "SYS", [e.to_dict() for e in ctx.events])
+    assert [t.text for t in replay.turns
+            if t.kind == COMPACTION_KIND] == ["测试摘要"]
+    assert [t.text for t in replay.turns
+            if (t.text or "") in active] == active
+    print("✅ 空闲压缩 + 4 条在途 user：第二次 compact/apply 不抛错；S 完整保留")
+
+
+def test_compaction_marker_after_last_assistant_is_boundary():
+    """marker 位于最后 assistant 之后：它是完成边界，不是在途回合起点。
+
+    - `inflight_start([user, assistant, marker])` = 3（marker 后无 S）；
+    - 仅 marker 的视图上再次 apply（无 tail）不得误判“活动回合不可 evict”；
+    - summary-only 视图 + 4 条 active user：第二次 /compact 必须如实
+      nothing_older，不得把 active user 的任意前缀折进摘要。
+    """
+    from deeparche.core.context import ContextManager
+
+    marker = Turn(role="user", kind=COMPACTION_KIND,
+                  parts=[Part(type="text", text="摘要")])
+    assert inflight_start([_turn("user", "旧问"),
+                           _turn("assistant", "旧答"), marker]) == 3
+    assert inflight_start([marker, _turn("user", "活动0")]) == 1
+
+    ctx = ContextManager("SYS")
+    ctx.ensure_epoch("SYS", [])
+    for i in range(4):
+        ctx.add_user(f"历史问题{i}")
+        ctx.add_assistant(Turn(role="assistant", parts=[
+            Part(type="text", text=f"历史回答{i}")]))
+    p = _policy(max_tokens=4096, tail_tokens=0, tail_turns=0,
+                pinned_user_policy="none")
+    first, why = p.compact_now(ctx.turns)
+    assert first is not None, why
+    ctx.apply_compaction(p.last_compaction)
+    assert [t.kind for t in ctx.turns] == [COMPACTION_KIND]
+
+    # marker-only 视图上再次 apply（无 tail）：旧实现 inflight=0 会误拒。
+    event_id = ctx.apply_compaction({
+        "summary": "第二摘要", "source": "model", "index": 2,
+        "schema_status": SCHEMA_STATUS_SOFT_FALLBACK,
+        "tail_start_id": None, "pinned_ids": [], "prefix_ids": [],
+        "folded": 1, "pinned": 0,
+    })
+    assert event_id
+    assert [t.text for t in ctx.turns if t.kind == COMPACTION_KIND] == ["第二摘要"]
+
+    for i in range(4):
+        ctx.add_user(f"活动用户{i}")
+    assert inflight_start(ctx.turns) == 1
+    for tail_turns in (2, 0):
+        rec = _RecordingSummarizer()
+        p2 = _policy(max_tokens=4096, tail_tokens=0, tail_turns=tail_turns,
+                     pinned_user_policy="none", summarizer=rec)
+        out, why2 = p2.compact_now(ctx.turns)
+        assert out is None and why2 == "nothing_older", (tail_turns, out, why2)
+        assert rec.messages == [], "在途 user 不得进入摘要请求"
+        assert p2.last_compaction == {}
+    print("✅ marker 在最后 assistant 之后 = 完成边界；在途 user 不被折叠")
+
+
+def test_compaction_unclosed_tool_batch_structural_refusal():
+    """未闭合工具批次：请求摘要前结构拒绝；闭合后整个 S（含批次）保留。"""
+    from deeparche.core.context import ContextManager
+
+    ctx = ContextManager("SYS")
+    ctx.ensure_epoch("SYS", [])
+    for i in range(4):
+        ctx.add_user(f"历史问题{i}" + "（历史）" * 10)
+        ctx.add_assistant(Turn(role="assistant", parts=[
+            Part(type="text", text=f"历史回答{i}")]))
+    ctx.add_user("当前问题")
+    ctx.add_assistant(Turn(role="assistant", parts=[Part(
+        type="tool_call", tool_call_id="c1", tool_name="fake_read",
+        tool_arguments={"path": "a.py"})]))
+
+    rec = _RecordingSummarizer()
+    p = _policy(max_tokens=4096, tail_tokens=0, tail_turns=2,
+                pinned_user_policy="none", summarizer=rec)
+    before_events = [(e.event_id, e.kind) for e in ctx.events]
+    before_turns = [t.to_dict() for t in ctx.turns]
+    out, why = p.compact_now(ctx.turns)
+    assert out is None and why == "unclosed_batch", (out, why)
+    assert rec.messages == [], "结构拒绝不得发送摘要请求"
+    assert p.last_summary is None and p.last_compaction == {}
+    assert [(e.event_id, e.kind) for e in ctx.events] == before_events
+    assert [t.to_dict() for t in ctx.turns] == before_turns
+
+    # 闭合批次（结果到达）后：整个活动 S 逐字保留，apply 不抛错。
+    ctx.add_tool_result("c1", "fake_read", "文件内容")
+    out2, why2 = p.compact_now(ctx.turns)
+    assert out2 is not None, why2
+    assert p.last_compaction["tail_count"] == 5, p.last_compaction
+    assert [t.role for t in out2] == [
+        "user", "user", "assistant", "user", "assistant", "tool"], out2
+    assert out2[-3].text == "当前问题" and out2[-1].parts[0].tool_result == "文件内容"
+    event_id = ctx.apply_compaction(p.last_compaction)
+    view = ctx.turns
+    assert [t.role for t in view] == [
+        "user", "user", "assistant", "user", "assistant", "tool"]
+    assert view[0].kind == COMPACTION_KIND
+    assert view[-3].text == "当前问题"
+    assert view[-1].parts[0].tool_result == "文件内容"
+    events = [e for e in ctx.events if e.kind == "sys_compaction"]
+    assert events and events[-1].event_id == event_id
+    print("✅ 未闭合批次请求前结构拒绝（无摘要/无事件）；闭合后批次整体保留")
+
+
+def test_compaction_consecutive_twice_no_error():
+    """连续两次 /compact：第二次如实结构跳过，不抛 ContextWindowError。"""
+    from deeparche.core.context import ContextManager
+
+    ctx = ContextManager("SYS")
+    ctx.ensure_epoch("SYS", [])
+    for i in range(6):
+        ctx.add_user(f"历史问题{i}")
+        ctx.add_assistant(Turn(role="assistant", parts=[
+            Part(type="text", text=f"历史回答{i}" + "内容" * 20)]))
+    p = _policy(max_tokens=4096, tail_tokens=0, tail_turns=2,
+                pinned_user_policy="none")
+    first, why = p.compact_now(ctx.turns)
+    assert first is not None, why
+    ctx.apply_compaction(p.last_compaction)
+    before_turns = [t.to_dict() for t in ctx.turns]
+    before_events = [(e.event_id, e.kind) for e in ctx.events]
+
+    second, why2 = p.compact_now(ctx.turns)
+    assert second is None and why2 == "nothing_older", (second, why2)
+    assert [t.to_dict() for t in ctx.turns] == before_turns
+    assert [(e.event_id, e.kind) for e in ctx.events] == before_events
+
+    # T=0 后视图只剩 marker：第二次 /compact 如实 no_turns（不抛错）。
+    ctx2 = ContextManager("SYS")
+    ctx2.ensure_epoch("SYS", [])
+    for i in range(4):
+        ctx2.add_user(f"问题{i}")
+        ctx2.add_assistant(Turn(role="assistant", parts=[
+            Part(type="text", text=f"回答{i}")]))
+    p0 = _policy(max_tokens=4096, tail_tokens=0, tail_turns=0,
+                 pinned_user_policy="none")
+    r1, why3 = p0.compact_now(ctx2.turns)
+    assert r1 is not None, why3
+    ctx2.apply_compaction(p0.last_compaction)
+    assert [t.kind for t in ctx2.turns] == [COMPACTION_KIND]
+    r2, why4 = p0.compact_now(ctx2.turns)
+    assert r2 is None and why4 == "no_turns", (r2, why4)
+    print("✅ 连续两次 /compact（T>0 nothing_older / T=0 no_turns；无异常）")
+
+
 def test_tail_tokens_extends_complete_rounds_only():
     """tail_tokens=0 不吸收旧 tail；>0 只向前扩完整回合，不削减 R_base。"""
     turns = []
@@ -1100,14 +1432,16 @@ def test_cmd_compact_persists_session():
 
     class _Policy:
         max_tokens = 100000
-        last_summary = summary_text
-        # 内核在每次 `_compact` 后必给出 typed 压缩信息——展示层据此落盘，
-        # 不得反推（CMP-2A：纯摘要 + source/index + 视图锚点）。
-        last_compaction = {"index": 1, "source": "model",
-                           "summary": summary_text,
-                           "tail_count": 1, "pinned_msgs": []}
 
         def compact_now(self, turns):
+            # 与内核契约一致：成功时才写尝试级摘要状态（命令在尝试开始会
+            # 先清理；此处必须重新写入，否则视为无摘要元信息）。
+            self.last_summary = summary_text
+            # 内核在每次 `_compact` 后必给出 typed 压缩信息——展示层据此落盘，
+            # 不得反推（CMP-2A：纯摘要 + source/index + 视图锚点）。
+            self.last_compaction = {"index": 1, "source": "model",
+                                    "summary": summary_text,
+                                    "tail_count": 1, "pinned_msgs": []}
             return [Turn(role="user", kind=COMPACTION_KIND,
                          parts=[Part(type="text", text=summary_text)]),
                     turns[-1]], ""
@@ -1515,7 +1849,7 @@ def test_previous_summary_merged_single_active_marker():
     class _SecondSummary(_RecordingSummarizer):
         def summarize(self, messages, instructions="", **kwargs):
             self.messages = list(messages)
-            return "第二摘要"
+            return SummaryResult("第二摘要", SCHEMA_STATUS_SOFT_FALLBACK)
 
     turns = _long_turns(10)
     first_policy = _policy(max_tokens=4096, tail_turns=2,
@@ -1552,7 +1886,7 @@ def test_previous_summary_event_preserved_and_replay():
             self._text = text
 
         def summarize(self, messages, instructions="", **kwargs):
-            return self._text
+            return SummaryResult(self._text, SCHEMA_STATUS_SOFT_FALLBACK)
 
     ctx = ContextManager("SYS")
     ctx.ensure_epoch("SYS", [])
@@ -1610,7 +1944,8 @@ def test_summary_prompt_tag_contract():
     assert positions == sorted(positions), "8 段顺序必须固定"
     for phrase in ("不是 goal/todo 工具", "空标签", "省略", "不得虚构",
                    "原始路径", "错误码", "命令原文", "(none)",
-                   "摘要语言与对话主要语言一致"):
+                   "标题必须逐字使用英文原文",
+                   "除 8 个标题外，正文语言与对话主要语言一致"):
         assert phrase in prompt, f"摘要提示词缺少约束: {phrase!r}"
     for old in ("## Objective", "## Details",
                 "## Decisions & rationale", "## Pending & next step"):
@@ -1631,8 +1966,10 @@ def test_llm_summarizer_uses_tag_prompt():
 
     llm = _FakeLLM()
     summarizer = LLMSummarizer(llm, no_response_timeout_s=180)
-    out = summarizer.summarize([{"role": "user", "content": "早期内容"}])
-    assert out and "[GOAL]" in out
+    result = summarizer.summarize([{"role": "user", "content": "早期内容"}])
+    assert result is not None
+    assert result.schema_status == SCHEMA_STATUS_EXACT
+    assert result.text and "[GOAL]" in result.text
     assert llm.messages and llm.messages[0]["role"] == "system"
     assert llm.messages[0]["content"] == SUMMARY_SYSTEM_PROMPT
     assert "[GOAL]" in llm.messages[0]["content"]
@@ -1640,7 +1977,7 @@ def test_llm_summarizer_uses_tag_prompt():
 
 
 def test_llm_summarizer_validates_output_contract():
-    """C3：core LLMSummarizer 同样校验 8 段/截断/toolCall（fail-closed）。"""
+    """C1：core LLMSummarizer 接受 exact/soft；hard invalid fail-closed。"""
     import warnings
 
     class _FakeLLM:
@@ -1659,14 +1996,30 @@ def test_llm_summarizer_validates_output_contract():
             yield StreamEvent(type="done", finish_reason=self._finish)
 
     good = _summary8()
-    out = LLMSummarizer(_FakeLLM(good), no_response_timeout_s=180).summarize(
+    exact = LLMSummarizer(_FakeLLM(good), no_response_timeout_s=180).summarize(
         [{"role": "user", "content": "早期内容"}])
-    assert out == good.strip(), out
+    assert exact is not None and exact.text == good.strip(), exact
+    assert exact.schema_status == SCHEMA_STATUS_EXACT, exact
 
     missing = good.replace("## Blockers\n- (none)\n", "")
+    soft = LLMSummarizer(_FakeLLM(missing), no_response_timeout_s=180).summarize(
+        [{"role": "user", "content": "早期内容"}])
+    assert soft is not None and soft.text == missing.strip(), \
+        "soft 必须保留原文（不自动补段）"
+    assert soft.schema_status == SCHEMA_STATUS_SOFT_FALLBACK, soft
+    assert "## Blockers" not in soft.text
+
+    length = LLMSummarizer(
+        _FakeLLM(good, finish="length"),
+        no_response_timeout_s=180).summarize(
+            [{"role": "user", "content": "早期内容"}])
+    assert length is not None and length.text == good.strip(), \
+        "length 是正常长度终止（DEC-000150）"
+    assert length.schema_status == SCHEMA_STATUS_EXACT
+
     bad_cases = [
-        ("missing-heading", _FakeLLM(missing)),
-        ("finish-length", _FakeLLM(good, finish="length")),
+        ("finish-tool-calls", _FakeLLM(good, finish="tool_calls")),
+        ("finish-content-filter", _FakeLLM(good, finish="content_filter")),
         ("toolcall", _FakeLLM(
             good, tool_call={"id": "c1", "name": "x", "arguments": {}})),
     ]
@@ -1679,7 +2032,300 @@ def test_llm_summarizer_validates_output_contract():
         assert out is None, name
         assert any("checkpoint" in str(w.message) for w in caught), \
             [str(w.message) for w in caught]
-    print("✅ LLMSummarizer 输出契约验证（8 段/截断/toolCall → fail-closed）")
+    print("✅ LLMSummarizer 输出契约验证（exact/soft 接受；hard invalid fail-closed）")
+
+
+def test_compaction_schema_status_result_event_context():
+    """C2：exact/soft 的 schema_status 进入结果、事件与下一上下文。
+
+    - exact -> schema_status=exact；
+    - soft -> schema_status=soft_fallback，摘要原文不变（不补段）；
+    - hard invalid -> fail-closed，事件/上下文不变；
+    - 摘要请求只发生一次（无额外语义请求）。
+    """
+    import warnings
+
+    from deeparche.core.context import KIND_COMPACTION, ContextManager
+
+    class _FakeLLM:
+        def __init__(self, text: str, *, finish: str = "stop"):
+            self._text = text
+            self._finish = finish
+            self.calls = 0
+
+        def stream(self, messages, tools=None, capabilities=None, **kwargs):
+            self.calls += 1
+            yield StreamEvent(type="text", delta=self._text)
+            yield StreamEvent(type="done", finish_reason=self._finish)
+
+    def _rounds() -> ContextManager:
+        ctx = ContextManager("SYS")
+        for i in range(6):
+            ctx.add_user(f"用户问题 {i}")
+            ctx.add_assistant(Turn(role="assistant", parts=[
+                Part(type="text", text="回答" * 120)]))
+        return ctx
+
+    def _compact(text: str, *, finish: str = "stop"):
+        ctx = _rounds()
+        llm = _FakeLLM(text, finish=finish)
+        policy = _policy(max_tokens=100000, tail_turns=2,
+                         pinned_user_policy="none",
+                         summarizer=LLMSummarizer(
+                             llm, no_response_timeout_s=180))
+        result, why = policy.compact_now(ctx.turns)
+        return ctx, policy, result, why, llm
+
+    exact_text = _summary8()
+    ctx, policy, result, why, llm = _compact(exact_text)
+    assert result is not None, why
+    assert llm.calls == 1, "一次压缩只能有一次摘要请求"
+    assert policy.last_compaction["schema_status"] == SCHEMA_STATUS_EXACT, \
+        policy.last_compaction
+    marker = next(t for t in result if t.kind == COMPACTION_KIND)
+    assert marker.schema_status == SCHEMA_STATUS_EXACT
+    assert marker.text == exact_text.strip()
+    event_id = ctx.apply_compaction(policy.last_compaction)
+    event = next(e for e in ctx.events if e.event_id == event_id)
+    assert event.payload["schema_status"] == SCHEMA_STATUS_EXACT, event.payload
+    projected = next(t for t in ctx.turns if t.kind == COMPACTION_KIND)
+    assert projected.schema_status == SCHEMA_STATUS_EXACT
+    assert projected.text == exact_text.strip()
+
+    soft_text = exact_text.replace("## Blockers\n- (none)\n", "")
+    ctx, policy, result, why, llm = _compact(soft_text)
+    assert result is not None, why
+    assert llm.calls == 1, "soft 不得触发额外语义请求"
+    assert policy.last_compaction["schema_status"] == \
+        SCHEMA_STATUS_SOFT_FALLBACK, policy.last_compaction
+    marker = next(t for t in result if t.kind == COMPACTION_KIND)
+    assert marker.schema_status == SCHEMA_STATUS_SOFT_FALLBACK
+    assert marker.text == soft_text.strip(), "soft 必须保留摘要原文"
+    assert "## Blockers" not in marker.text, "不得自动补段"
+    event_id = ctx.apply_compaction(policy.last_compaction)
+    event = next(e for e in ctx.events if e.event_id == event_id)
+    assert event.payload["schema_status"] == SCHEMA_STATUS_SOFT_FALLBACK
+    assert event.payload["summary"] == soft_text.strip()
+    projected = next(t for t in ctx.turns if t.kind == COMPACTION_KIND)
+    assert projected.schema_status == SCHEMA_STATUS_SOFT_FALLBACK
+    assert projected.text == soft_text.strip()
+
+    # hard invalid：fail-closed，不写事件、不改上下文。
+    ctx = _rounds()
+    before_events = [e.to_dict() for e in ctx.events]
+    before_turns = [(t.event_id, t.text, t.kind) for t in ctx.turns]
+    llm = _FakeLLM(exact_text, finish="tool_calls")
+    policy = _policy(max_tokens=100000, tail_turns=2,
+                     pinned_user_policy="none",
+                     summarizer=LLMSummarizer(llm, no_response_timeout_s=180))
+    with warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        result, why = policy.compact_now(ctx.turns)
+    assert result is None and why == "summary_failed", (result, why)
+    assert llm.calls == 1
+    assert policy.last_summary is None and policy.last_compaction == {}
+    assert [e.to_dict() for e in ctx.events] == before_events
+    assert [(t.event_id, t.text, t.kind) for t in ctx.turns] == before_turns
+    assert not any(e.kind == KIND_COMPACTION for e in ctx.events)
+    print("✅ C2 schema_status：结果/事件/下一上下文可见；soft 原文保留；"
+          "hard 事件上下文不变")
+
+
+def test_summary_validation_hard_invalid():
+    """C1：hard invalid 必须 fail-closed（空/非字符串/toolCall/异常终止）。"""
+    good = _summary8()
+    hard_cases = [
+        ("empty", "", {}),
+        ("whitespace", "  \n\t ", {}),
+        ("non-string", None, {}),
+        ("tool-calls-reason", good, {"finish_reason": "tool_calls"}),
+        ("content-filter", good, {"finish_reason": "content_filter"}),
+        ("unknown-reason", good, {"finish_reason": "error"}),
+        ("missing-reason", good, {"finish_reason": ""}),
+        ("toolcall-text", good + '\n<tool_call>{"name": "x"}</tool_call>\n',
+         {}),
+        ("toolcall-event", good, {"tool_calls": [{"id": "c1"}]}),
+        ("over-output", good,
+         {"output_tokens": 300, "max_output_tokens": 200}),
+    ]
+    for name, text, kwargs in hard_cases:
+        options = dict(kwargs)
+        options.setdefault("finish_reason", "stop")
+        check = validate_summary_output(text, **options)
+        assert check.text is None and check.schema_status is None, name
+        assert check.hard_error, name
+    for reason in ("stop", "length", "max_tokens", "end_turn",
+                   "stop_sequence"):
+        check = validate_summary_output(good, finish_reason=reason)
+        assert check.schema_status == SCHEMA_STATUS_EXACT, reason
+    print("✅ summary hard invalid fail-closed；正常终止集合接受")
+
+
+def test_summary_validation_exact_soft_canonical():
+    """C1：exact/canonical -> exact；结构偏差 -> soft 保留原文。"""
+    good = _summary8()
+    exact = validate_summary_output(good, finish_reason="stop")
+    assert exact.schema_status == SCHEMA_STATUS_EXACT
+    assert exact.text == good.strip()
+    assert exact.canonicalized is False and exact.missing_sections == ()
+
+    # 全 ### 层级 + 大小写/空白：已知 heading 无损归一后 exact
+    h3 = "\n".join(
+        ("###   " + line[3:].lower() + "  ") if line.startswith("## ")
+        else line
+        for line in good.splitlines())
+    canon = validate_summary_output(h3, finish_reason="stop")
+    assert canon.schema_status == SCHEMA_STATUS_EXACT
+    assert canon.canonicalized is True
+    assert canon.text.startswith("## Goal\n")
+
+    # 固定中文本地化别名 -> exact（标题逐字归一为英文）
+    zh = (
+        "## 目标\n- g\n"
+        "## 约束与偏好\n- c\n"
+        "## 已完成工作\n- d\n"
+        "## 当前状态\n- s\n"
+        "## 阻塞\n- b\n"
+        "## 关键决策\n- k\n"
+        "## 待处理的用户请求\n- p\n"
+        "## 关键上下文与文件\n- f\n"
+    )
+    zh_check = validate_summary_output(zh, finish_reason="stop")
+    assert zh_check.schema_status == SCHEMA_STATUS_EXACT
+    assert zh_check.text.splitlines()[0] == "## Goal"
+
+    # 非空纯文本（无任何二级 heading/section）：non_summary hard invalid
+    plain = validate_summary_output("不是 8 段摘要", finish_reason="stop")
+    assert plain.text is None and plain.schema_status is None
+    assert plain.hard_error == "non_summary", plain.hard_error
+
+    # 缺段：soft，保留原文，不自动补段
+    missing_text = good.replace("## Blockers\n- (none)\n", "")
+    missing = validate_summary_output(missing_text, finish_reason="stop")
+    assert missing.schema_status == SCHEMA_STATUS_SOFT_FALLBACK
+    assert missing.text == missing_text.strip()
+    assert "## Blockers" in missing.missing_sections
+    assert missing.text.count("## ") == 7
+
+    # 归一后仍非 exact：soft 保留原文（不返回归一后的文本）
+    h3_missing_text = "\n".join(
+        ("### " + line[3:]) if line.startswith("## ") else line
+        for line in missing_text.splitlines())
+    canon_soft = validate_summary_output(h3_missing_text, finish_reason="stop")
+    assert canon_soft.schema_status == SCHEMA_STATUS_SOFT_FALLBACK
+    assert canon_soft.canonicalized is True
+    assert canon_soft.text == h3_missing_text.strip()
+    assert "### Goal" in canon_soft.text
+
+    # 额外段
+    extra_text = good + "## Extra\n- x\n"
+    extra = validate_summary_output(extra_text, finish_reason="stop")
+    assert extra.schema_status == SCHEMA_STATUS_SOFT_FALLBACK
+    assert "## Extra" in extra.extra_sections
+    assert extra.text == extra_text.strip()
+
+    # 顺序偏差
+    swapped_text = good.replace(
+        "## Blockers\n- (none)\n"
+        "## Key Decisions\n- [决策] 采用 8 段 + 标签骨架\n",
+        "## Key Decisions\n- [决策] 采用 8 段 + 标签骨架\n"
+        "## Blockers\n- (none)\n")
+    assert swapped_text != good
+    swapped = validate_summary_output(swapped_text, finish_reason="stop")
+    assert swapped.schema_status == SCHEMA_STATUS_SOFT_FALLBACK
+
+    # 非标准 preamble
+    pre_text = "以下是摘要：\n" + good
+    pre = validate_summary_output(pre_text, finish_reason="stop")
+    assert pre.schema_status == SCHEMA_STATUS_SOFT_FALLBACK
+    assert pre.preamble is True
+    assert pre.text == pre_text.strip()
+
+    # 空 section -> soft
+    empty_text = good.replace("## Blockers\n- (none)\n", "## Blockers\n\n")
+    empty = validate_summary_output(empty_text, finish_reason="stop")
+    assert empty.schema_status == SCHEMA_STATUS_SOFT_FALLBACK
+    assert "## Blockers" in empty.empty_sections
+
+    # 正文内部 ### 不提升；未知 ### 不升级
+    nested_text = good.replace(
+        "## Completed Work\n- [已执行] 摘要请求已隔离\n",
+        "## Completed Work\n- [已执行] 摘要请求已隔离\n"
+        "### Goal\n- 内部子标题\n### Note\n- 未知标题\n")
+    nested = validate_summary_output(nested_text, finish_reason="stop")
+    assert nested.schema_status == SCHEMA_STATUS_EXACT
+    assert "### Goal" in nested.text and "### Note" in nested.text
+
+    # 重复段 -> soft（extra 记录）
+    dup_text = good + "## Goal\n- duplicate\n"
+    dup = validate_summary_output(dup_text, finish_reason="stop")
+    assert dup.schema_status == SCHEMA_STATUS_SOFT_FALLBACK
+    assert "## Goal" in dup.extra_sections
+    print("✅ summary exact/canonical -> exact；缺/多/序/preamble/空段 -> "
+          "soft 保留原文")
+
+
+def test_summary_structure_gate_zero_sections_reject():
+    """PLAN-000479 D3：0 个二级 heading/section -> non_summary hard invalid。
+
+    普通回答、agents 编排文本、自定义 agent 的自然语言摘要都没有按摘要
+    协议分段——结构判定与 agent 身份无关（同一契约）。
+    """
+    zero_cases = [
+        ("ordinary-answer", "I can help with that. Let me know what you need."),
+        ("agents-orchestration",
+         "Agents orchestration: 已把任务分派给 coder 子代理；等待结果返回。"),
+        ("custom-agent-natural",
+         "本次会话主要完成了压缩窗口修复，剩余工作是补齐回归。"),
+        # 只有一级 heading（不是二级 section）仍视为 0 段
+        ("heading-level-1-only", "# 摘要\n没有二级 section 的正文。"),
+    ]
+    for name, text in zero_cases:
+        check = validate_summary_output(text, finish_reason="stop")
+        assert check.text is None, name
+        assert check.schema_status is None, name
+        assert check.hard_error == "non_summary", (name, check.hard_error)
+        assert check.accepted_result() is None, name
+    print("✅ 0 个二级 heading/section -> non_summary（普通回答/agents/自定义）")
+
+
+def test_summary_structure_gate_one_to_seven_soft():
+    """PLAN-000479 D3：1–7 个二级 heading/section -> soft_fallback。"""
+    # 1 个二级 heading + 其余为空/(none)：短会话合法
+    short = (
+        "## Current State\n- (none)\n"
+        "## Blockers\n\n"
+        "## Pending User Asks\n(none)\n"
+    )
+    one_heading = "## Goal\n- (none)\n"
+    for name, text in (("short-session-one-heading", one_heading),
+                       ("short-session-extra-empty", short)):
+        check = validate_summary_output(text, finish_reason="stop")
+        assert check.text == text.strip(), name
+        assert check.schema_status == SCHEMA_STATUS_SOFT_FALLBACK, name
+        assert check.headings, name
+
+    # 任意文本二级 heading 均计入（不要求官方 heading）
+    unknown = "## 实际进展\n- 摘要正文\n"
+    unknown_check = validate_summary_output(unknown, finish_reason="stop")
+    assert unknown_check.schema_status == SCHEMA_STATUS_SOFT_FALLBACK
+    assert unknown_check.text == unknown.strip()
+
+    # 7 个规范 heading、缺 1 段 -> soft（保留原文，不补段）
+    good = _summary8()
+    seven = good.replace("## Blockers\n- (none)\n", "")
+    seven_check = validate_summary_output(seven, finish_reason="stop")
+    assert seven_check.schema_status == SCHEMA_STATUS_SOFT_FALLBACK
+    assert seven_check.text == seven.strip()
+    assert len(seven_check.headings) == 7, seven_check.headings
+    assert "## Blockers" in seven_check.missing_sections
+    assert "## Blockers" not in seven_check.text, "不得自动补段"
+
+    # 8 个规范段（全部非空、顺序正确、无 preamble）-> exact
+    exact = validate_summary_output(good, finish_reason="stop")
+    assert exact.schema_status == SCHEMA_STATUS_EXACT
+    assert exact.text == good.strip()
+    print("✅ 1–7 段 -> soft（允许空/(none)/任意 heading）；8 段 -> exact")
 
 
 def test_llm_summarizer_no_response_falls_back():
@@ -1716,7 +2362,8 @@ def test_injected_flag_uses_capability_not_session_acceptance():
 
         def summarize(self, messages, instructions="", *, session=None, **kw):
             assert session is not None
-            return "session-summary"
+            return SummaryResult("session-summary",
+                                 SCHEMA_STATUS_SOFT_FALLBACK)
 
     turns = _long_turns()
     prefix = {"messages": [{"role": "user", "content": "prefix"}], "tools": []}
@@ -2392,7 +3039,7 @@ def test_previous_summary_usage_boundary_replay():
             self._text = text
 
         def summarize(self, messages, instructions="", **kwargs):
-            return self._text
+            return SummaryResult(self._text, SCHEMA_STATUS_SOFT_FALLBACK)
 
     ctx = _usage_ctx(4, 90000)
     p1 = _compaction_policy(summarizer=_Fixed("S1"))
@@ -2446,9 +3093,16 @@ if __name__ == "__main__":
         test_short_tail_boundary_nothing_older,
         test_pinned_user_policy_matrix_and_summary_input,
         test_tail_zero_inflight_and_event_replay,
+        test_compaction_after_summary_only_then_active_users,
+        test_compaction_marker_after_last_assistant_is_boundary,
+        test_compaction_unclosed_tool_batch_structural_refusal,
+        test_compaction_consecutive_twice_no_error,
         test_tail_tokens_extends_complete_rounds_only,
         test_notice_counts_as_user_boundary_and_pin,
         test_compact_failure_leaves_context_intact,
+        test_compact_summary_failure_is_atomic,
+        test_compact_failure_clears_stale_summary_state,
+        test_compact_apply_failure_clears_summary_and_context_intact,
         test_compaction_event_tail_anchor,
         test_compaction_card_from_typed_field,
         test_g_single_caliber_guard,
@@ -2468,7 +3122,12 @@ if __name__ == "__main__":
         test_previous_summary_event_preserved_and_replay,
         test_summary_prompt_tag_contract,
         test_llm_summarizer_uses_tag_prompt,
+        test_summary_validation_hard_invalid,
+        test_summary_validation_exact_soft_canonical,
+        test_summary_structure_gate_zero_sections_reject,
+        test_summary_structure_gate_one_to_seven_soft,
         test_llm_summarizer_validates_output_contract,
+        test_compaction_schema_status_result_event_context,
         test_llm_summarizer_no_response_falls_back,
         test_injected_flag_uses_capability_not_session_acceptance,
         test_event_context_wired_to_llm_summarizer,

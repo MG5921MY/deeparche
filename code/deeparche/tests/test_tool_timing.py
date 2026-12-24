@@ -387,11 +387,10 @@ def test_projection_and_restart_replay():
                               page_events=16, max_cached_pages=2)
     page = window.tail()
     assert page is not None
-    assert page.tool_timings == [{
+    assert page.tool_timings == ({
         "call_id": "c1", "tool_name": "echo",
         "duration_ms": 12, "read_only": False,
-    }], page.tool_timings
-    assert page.to_dict()["tool_timings"] == page.tool_timings
+    },), page.tool_timings
 
     timings = project_tool_timings(page.records)
     assert timings == [], "展示记录不重复携带耗时（单一事件源）"

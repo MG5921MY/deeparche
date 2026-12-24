@@ -274,14 +274,11 @@ class SessionDetailView:
 
 @dataclass(frozen=True)
 class SessionHistoryView:
-    """`show` 结果：关闭会话只读历史页（与 HistoryPage 同形；完整字段）。
+    """`show` 结果：关闭会话只读交互页（Harness 公共面再转 PageResult）。
 
-    `records` 是完整展示记录：正常语义字段不裁切；大 media_base64 以
-    `media_ref`（`retrieval="event.detail"`）表示。
-    `cursor`/`before_cursor`/`after_cursor`/`has_more` 与 HistoryPage 同源：
-    records 只含当前页完整 unit（页预算 `DISPLAY_PAGE_MAX_BYTES`=8 MiB；
-    至少 1 个；预算内最多；候选超预算整对留在下一页），cursor 只落
-    完整 unit 边界。`limit` 只控制内部事件扫描页大小，不是返回 unit 数。
+    `page` 是窗口读取结果（完整 unit 列表 + 方向化 has_more + 边界游标）；
+    `limit` 是 InteractionUnit 数（默认 20，范围 1..100），不是事件扫描页；
+    没有 max_bytes/8 MiB 页预算。
     """
 
     session_id: str = ""
@@ -291,13 +288,7 @@ class SessionHistoryView:
         default_factory=SessionRefResolution)
     meta: Any = None
     checkpoint: dict = field(default_factory=dict)
-    cursor: int = 0
-    before_cursor: int | None = None
-    after_cursor: int | None = None
-    has_more: bool = False
-    records: tuple[dict, ...] = ()
-    tool_timings: tuple[dict, ...] = ()
-    view_epoch: int = 0
+    page: Any = None
 
 
 @dataclass(frozen=True)
@@ -472,10 +463,13 @@ class SessionService:
         return self._load_detail(resolution)
 
     def show(self, ref: str, *, limit: int = 20,
-             before_cursor: int | None = None) -> SessionHistoryView:
-        """关闭会话只读历史页（与 event.history 同源；不打开 runtime）。"""
-        size = _validate_history_limit(limit)
-        cursor = _validate_before_cursor(before_cursor)
+             cursor: int | None = None) -> SessionHistoryView:
+        """关闭会话只读交互页（最多 `limit` 个完整 unit；不打开 runtime）。"""
+        from deeparche.product.orch.transcript_view import (
+            validate_interaction_unit_limit)
+
+        size = validate_interaction_unit_limit(limit)
+        cursor_seq = _validate_before_cursor(cursor)
         resolution = self.resolve(ref, allow_missing=True)
         if resolution.error:
             return SessionHistoryView(
@@ -501,36 +495,40 @@ class SessionService:
                 resolution=detail.resolution)
         try:
             from deeparche.product.orch.transcript_view import (
-                TranscriptWindow, display_record,
+                TranscriptWindow, WindowInteractionUnit,
                 filter_display_records)
+            from dataclasses import replace
+
+            config = self.display_config()
             window = TranscriptWindow(
-                journal, page_events=size, max_cached_pages=1)
-            page = (window.tail(size) if cursor is None
-                    else window.before(cursor, size))
+                journal,
+                page_events=int(config.display_event_page_size),
+                max_cached_pages=1)
+            page = (window.tail(size) if cursor_seq is None
+                    else window.before(cursor_seq, size))
             if page is None:
-                return SessionHistoryView(
-                    session_id=sid,
-                    resolution=detail.resolution,
-                    meta=detail.meta,
-                    checkpoint=detail.checkpoint,
-                    cursor=int(cursor or 0),
-                    view_epoch=int(window.base.view_epoch),
-                )
-            records = tuple(
-                display_record(rec)
-                for rec in filter_display_records(page.records, policy))
+                from deeparche.product.orch.transcript_view import (
+                    InteractionWindowPage)
+                page = InteractionWindowPage(
+                    units=(), start_seq=int(cursor_seq or 0),
+                    end_seq=int(cursor_seq or 0), has_more=False,
+                    before_cursor=None, after_cursor=None,
+                    view_epoch=int(window.base.view_epoch))
+            units = []
+            for unit in page.units:
+                records = tuple(filter_display_records(unit.records, policy))
+                if not records:
+                    continue
+                units.append(WindowInteractionUnit(
+                    records=records, start_seq=unit.start_seq,
+                    end_seq=unit.end_seq))
+            page = replace(page, units=tuple(units))
             return SessionHistoryView(
                 session_id=sid,
                 resolution=detail.resolution,
                 meta=detail.meta,
                 checkpoint=detail.checkpoint,
-                cursor=int(page.end_seq),
-                before_cursor=page.before_cursor,
-                after_cursor=page.after_cursor,
-                has_more=bool(page.has_more),
-                records=records,
-                tool_timings=tuple(dict(t) for t in page.tool_timings),
-                view_epoch=int(page.view_epoch),
+                page=page,
             )
         except SessionIndexUnsupported as exc:
             return SessionHistoryView(
@@ -841,13 +839,6 @@ def _close_journal(journal: Any) -> None:
         journal.close()
     except Exception:  # noqa: BLE001 —— 关闭不掩盖主异常
         pass
-
-
-def _validate_history_limit(limit: Any) -> int:
-    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
-        raise ValueError(f"limit 必须是正整数：{limit!r}")
-    from deeparche.core.event_window import validate_page_limit
-    return validate_page_limit(limit)
 
 
 def _validate_before_cursor(before_cursor: Any) -> int | None:

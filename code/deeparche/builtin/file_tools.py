@@ -752,9 +752,12 @@ def register_file_tools(
             # 不静默破坏原文件。新文件 = UTF-8 + LF（三端一致、git 友好）。
             if os.path.exists(full_path):
                 tf = read_text(full_path, encodings=text_encodings)
-                write_text(full_path, content, encoding=tf.encoding,
-                           newline=tf.newline, bom=tf.bom)
-                kept = f"（保持 {tf.label}）"
+                # 回执必须用**写入结果**（实际 encoded bytes）而非读取快照的
+                # size——tf 是操作前的事实，写入后文件已是新大小（2026-12-23）。
+                new_size = write_text(full_path, content, encoding=tf.encoding,
+                                      newline=tf.newline, bom=tf.bom)
+                kept = (f"（保持 {tf.fidelity} · "
+                        f"原 {tf.size}B → 新 {new_size}B）")
             else:
                 write_text(full_path, content, encoding="utf-8", newline="\n")
                 kept = "（新建：utf-8 · LF）"
@@ -831,8 +834,8 @@ def register_file_tools(
                         f"（出现在这些行附近：{', '.join(hits) or '?'}——"
                         "请扩大 old_string 使其唯一，或用更长的上下文锚定）")
             new_content = content.replace(old_string, new_string, 1)
-            write_text(full_path, new_content, encoding=tf.encoding,
-                       newline=tf.newline, bom=tf.bom)
+            new_size = write_text(full_path, new_content, encoding=tf.encoding,
+                                  newline=tf.newline, bom=tf.bom)
             # 成功回执：给出**变更行 ±2 行摘要**（替代"改完再 file_read 确认"的往返）
             new_lines = new_content.split("\n")
             first_line = content.count("\n", 0, content.index(old_string)) + 1
@@ -840,8 +843,9 @@ def register_file_tools(
             lo = max(0, first_line - 3)
             hi = min(len(new_lines), first_line + added + 1)
             excerpt = "\n".join(f"{i + 1:>6}\t{new_lines[i]}" for i in range(lo, hi))
-            return (f"Replaced in {path}（第 {first_line} 行起 "
-                    f"{old_string.count(chr(10)) + 1} 行 → {added} 行；保持 {tf.label}）\n"
+            return (f"Replaced in {path} （第 {first_line} 行起 "
+                    f"{old_string.count(chr(10)) + 1} 行 → {added} 行；"
+                    f"保持 {tf.fidelity} · 原 {tf.size}B → 新 {new_size}B）\n"
                     f"{excerpt}")
         except ToolError:
             raise

@@ -76,6 +76,8 @@ _LIMIT_SOURCES: dict[str, tuple[str, str]] = {
     "shell_error_detail_chars": ("shell", "error_detail_chars"),
     "recall_max_hits": ("recall", "max_hits"),
     "recall_snippet_chars": ("recall", "snippet_chars"),
+    "recall_file_max_bytes": ("recall", "file_max_bytes"),
+    "recall_footer_reserve": ("recall", "footer_reserve"),
     "websearch_timeout_s": ("websearch", "timeout_s"),
     "websearch_max_bytes": ("websearch", "max_bytes"),
     "websearch_max_results": ("websearch", "max_results"),
@@ -96,6 +98,8 @@ _LIMIT_SOURCES: dict[str, tuple[str, str]] = {
     "tools_audit_page_size": ("goal", "audit_page_size"),
     "model_info_page_size": ("model_info", "page_size"),
     "todo_list_limit": ("todo", "list_limit"),
+    "memory_search_limit": ("memory", "search_limit"),
+    "memory_snippet_chars": ("memory", "snippet_chars"),
 }
 
 
@@ -547,6 +551,7 @@ def register_builtin_packages(
         dump_dir: str | None = None,
         limits: ToolLimits | None = None,
         state_getter: Any = None,
+        memory_state_getter: Any = None,
         process_owner: str | None = None,
         permission_rules: Any = None,
         memory_dir: str | Path | None = None,
@@ -579,6 +584,7 @@ def register_builtin_packages(
         "dump_dir": dump_dir,
         "limits": limits,
         "state_getter": state_getter,
+        "memory_state_getter": memory_state_getter,
         "process_owner": process_owner,
         "permission_rules": permission_rules,
         "memory_dir": str(memory_dir) if memory_dir is not None else None,
@@ -588,7 +594,7 @@ def register_builtin_packages(
     }
     units = []
     managed = {"file", "shell", "process", "web", "repo_map", "todo",
-               "recall", "persistent"}
+               "memory", "recall", "persistent"}
     for spec in BUILTIN_PACKAGES:
         name = spec.name
         if name not in managed:
@@ -878,6 +884,7 @@ def register_product_tools(
     # 会话级工具状态接线（**唯一分发点**）：入参只有"当前会话 id"，落点/命名
     # 由 `_state.session_state_getter` 单源决定 ⇒ 各面接线面收窄到一个问题。
     todo_state_getter = None
+    memory_state_getter = None
     if session_id_getter is not None:
         from deeparche.product.tools._state import (
             register_tool_state,
@@ -890,6 +897,7 @@ def register_product_tools(
 
         # ① builtin 工具：经**注册函数参数**注入（builtin 不依赖产品层）
         todo_state_getter = _state_for("todo")
+        memory_state_getter = _state_for("memory")
         # ② pack 工具：登记到**本注册表**（pack 的 register 契约无注入位 ⇒
         #    运行期按注册表实例取——子代理实例装配自己的注册表时各持一份）
         register_tool_state(registry, "goal", _state_for("goal"))
@@ -905,6 +913,7 @@ def register_product_tools(
         dump_dir=resolved_dump,
         limits=lim,
         state_getter=todo_state_getter,
+        memory_state_getter=memory_state_getter,
         process_owner=process_owner,
         permission_rules=permission_rules,
         memory_dir=memory_dir or paths.memory_dir(work_dir),

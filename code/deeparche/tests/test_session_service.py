@@ -195,24 +195,26 @@ def test_get_show_history_limit_and_errors():
 
         page = service.show("main-1", limit=2)
         assert not page.error and page.session_id == "main-1"
-        assert page.records and all(
+        from deeparche.product.orch.transcript_view import display_record
+        rows = [display_record(rec) for rec in page.page.records]
+        assert rows and all(
             {"event_id", "ts", "kind", "role", "payload", "visible"}
-            <= set(row) for row in page.records)
-        # 默认 8 MiB 页预算：3 个完整 unit 同页返回（limit 只是扫描页大小）。
-        assert len(page.records) == 6
-        assert page.has_more is False and page.before_cursor is None
-        assert page.cursor > 0
+            <= set(row) for row in rows)
+        # limit = InteractionUnit 数：2 个完整 unit（每 unit 2 条记录）。
+        assert len(page.page.units) == 2
+        assert len(rows) == 4
+        assert page.page.has_more is True and page.page.before_cursor is not None
+        assert page.page.end_seq > 0
 
-        # 小预算下单页只选一个完整 unit；before 连续、无重复。
+        # 小 limit 单页只选一个完整 unit；before 连续、无重复。
         from deeparche.product.orch.transcript_view import TranscriptWindow
         journal = store.open_journal("main-1")
         try:
             window = TranscriptWindow(
-                journal, page_events=2, max_cached_pages=2,
-                page_max_bytes=1)
-            tail = window.tail()
+                journal, page_events=2, max_cached_pages=2)
+            tail = window.tail(1)
             assert tail.has_more and tail.before_cursor is not None
-            older = window.before(tail.before_cursor)
+            older = window.before(tail.before_cursor, 1)
             assert older is not None and older.records
             assert not ({r.event_id for r in tail.records}
                         & {r.event_id for r in older.records})
@@ -237,11 +239,11 @@ def test_get_show_history_limit_and_errors():
                 raise AssertionError(f"非法 limit 未拒绝: {bad!r}")
         for bad_cursor in (-1, True, "x", 1.5):
             try:
-                service.show("main-1", before_cursor=bad_cursor)
+                service.show("main-1", cursor=bad_cursor)
             except ValueError:
                 pass
             else:
-                raise AssertionError(f"非法 before_cursor 未拒绝: {bad_cursor!r}")
+                raise AssertionError(f"非法 cursor 未拒绝: {bad_cursor!r}")
         print("✅ service get/show：metadata-only/记录页/limit/cursor/缺失/前缀")
 
 
@@ -576,9 +578,11 @@ def test_mixed_workspace_service_ops_and_legacy_by_id():
             assert service.resolve("new-1").session_id == "new-1"
             assert service.get("new-1").error == ""
             shown = service.show("new-1", limit=1)
-            assert shown.error == "" and len(shown.records) == 2
-            assert all(isinstance(row, dict) for row in shown.records)
-            assert not hasattr(shown, "messages") and not hasattr(shown, "page")
+            from deeparche.product.orch.transcript_view import display_record
+            rows = [display_record(rec) for rec in shown.page.records]
+            assert shown.error == "" and len(rows) == 2
+            assert all(isinstance(row, dict) for row in rows)
+            assert not hasattr(shown, "messages")
             renamed = service.rename("new-1", "改名")
             assert renamed.renamed and renamed.name == "改名"
             assert {m.session_id: m.name
@@ -870,7 +874,7 @@ def test_session_state_durable_fields_both_backends():
                 state3 = service.state("main-1")
                 page = service.show("main-1", limit=20)
                 assert state3.latest_seq == base_seq + 3
-                assert state3.view_epoch == page.view_epoch
+                assert state3.view_epoch == page.page.view_epoch
                 assert state3.view_epoch >= 1
 
                 class _MetaWrap:
@@ -925,8 +929,8 @@ def test_session_state_durable_fields_both_backends():
             assert state.last_event_at is None
             assert state.updated_at is not None
             page = service.show("empty-1")
-            assert page.cursor == 0 and not page.records
-            assert page.has_more is False and page.view_epoch == 0
+            assert page.page.end_seq == 0 and not page.page.records
+            assert page.page.has_more is False and page.page.view_epoch == 0
             detail = service.get("empty-1")
             assert not detail.error
             assert getattr(detail.meta, "message_count", -1) == 0
@@ -1019,9 +1023,11 @@ def test_show_respects_display_command_visibility():
             page = SessionService(store, work_dir=str(root)).show(
                 "cmd-1", limit=20)
             assert not page.error
+            from deeparche.product.orch.transcript_view import display_record
+            rows = [display_record(rec) for rec in page.page.records]
             assert not any(r.get("kind") == "sys_command"
-                           for r in page.records), page.records
-            assert [r["event_id"] for r in page.records] == ["c2"]
+                           for r in rows), rows
+            assert [r["event_id"] for r in rows] == ["c2"]
         finally:
             store.close()
     print("✅ show：复用 [display.commands] 可见性过滤单源")
@@ -1047,31 +1053,33 @@ def test_mixed_workspace_harness_diagnostics_and_legacy_errors():
             service.workspace.create(str(ws_b))
 
             page = service.session.list(str(work), view="all")
-            assert {info.session_id for info in page.sessions} == {
+            assert {info.session_id for info in page.items} == {
                 "new-1", "new-2"}
-            assert page.legacy_ids == (LEGACY_ID,), page.legacy_ids
+            assert page.page.legacy_ids == (LEGACY_ID,), page.page.legacy_ids
             assert any(skip.session_id == LEGACY_ID
                        and skip.reason == "legacy"
-                       for skip in page.skipped), page.skipped
-            assert page.errors == ()
-            assert not page.has_more and page.next_cursor is None
+                       for skip in page.page.skipped), page.page.skipped
+            assert page.page.errors == ()
+            assert not page.page.has_more and page.page.next_cursor is None
 
             ws_page = service.workspace.sessions(str(work), view="all")
-            assert {info.session_id for info in ws_page.sessions} == {
+            assert {info.session_id for info in ws_page.items} == {
                 "new-1", "new-2"}
-            assert ws_page.legacy_ids == (LEGACY_ID,), ws_page.legacy_ids
+            assert ws_page.page.legacy_ids == (LEGACY_ID,), \
+                ws_page.page.legacy_ids
             assert any(skip.session_id == LEGACY_ID
                        and skip.reason == "legacy"
-                       for skip in ws_page.skipped), ws_page.skipped
-            assert ws_page.errors == ()
+                       for skip in ws_page.page.skipped), ws_page.page.skipped
+            assert ws_page.page.errors == ()
             ws1 = service.workspace.sessions(
                 str(work), view="all", limit=1)
-            assert len(ws1.sessions) == 1 and ws1.has_more
+            assert len(ws1.items) == 1 and ws1.page.has_more
             ws2 = service.workspace.sessions(
-                str(work), view="all", limit=1, cursor=ws1.next_cursor)
-            assert len(ws2.sessions) == 1 and not ws2.has_more
-            assert {ws1.sessions[0].session_id,
-                    ws2.sessions[0].session_id} == {"new-1", "new-2"}
+                str(work), view="all", limit=1,
+                cursor=ws1.page.next_cursor.value)
+            assert len(ws2.items) == 1 and not ws2.page.has_more
+            assert {ws1.items[0].session_id,
+                    ws2.items[0].session_id} == {"new-1", "new-2"}
             for bad_call in (
                 lambda: service.session.list(str(work), view="all", limit=0),
                 lambda: service.session.list(
@@ -1089,7 +1097,8 @@ def test_mixed_workspace_harness_diagnostics_and_legacy_errors():
 
             new_ref = SessionRef(str(work), "new-1", 0)
             assert service.session.get(new_ref).info is not None
-            assert service.session.show(new_ref).records
+            shown = service.session.show(new_ref)
+            assert shown.items and shown.items[0].records
             renamed = service.session.rename(new_ref, "Harness改名")
             assert renamed.name == "Harness改名", renamed
             copied = service.session.copy(new_ref, str(ws_b))
@@ -1162,14 +1171,19 @@ def test_show_complete_projection_both_backends():
                     page = service.show("big-1", limit=50)
                     again = service.show("big-1", limit=50)
                 assert not page.error, page
-                assert page.records == again.records
-                assert len(page.records) == 7, page.records
-                by_id = {r["event_id"]: r for r in page.records}
+                from deeparche.product.orch.transcript_view import (
+                    display_record)
+                rows = [display_record(rec) for rec in page.page.records]
+                again_rows = [
+                    display_record(rec) for rec in again.page.records]
+                assert rows == again_rows
+                assert len(rows) == 7, rows
+                by_id = {r["event_id"]: r for r in rows}
                 small = by_id[event_ids["small_user"]]
                 assert "truncated" not in small
                 assert small["payload"]["turn"]["parts"][0]["text"] == (
                     "small-user-text")
-                for rec in page.records:
+                for rec in rows:
                     assert "truncated" not in rec, (label, rec["event_id"])
                     assert "truncated_fields" not in rec, (
                         label, rec["event_id"])

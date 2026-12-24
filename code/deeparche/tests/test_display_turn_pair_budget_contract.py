@@ -1,20 +1,17 @@
-"""T0 展示问答对预算契约（DEC-000143 / PLAN-000458）。
+"""分页 v2 交互页契约（PLAN-000476 / PROP-000118 / DEC-000147）。
 
 锁定：
 - 完整展示单元边界（user 起点；reset/revert/branch 边界；leading control）；
 - assistant/tool/control/turn_meta/notice/compaction 归属同一 unit，不拆；
-- 页预算 = unit JSON 序列化 UTF-8 字节；至少 1 个、预算内最多、
-  单 unit 超预算允许整对；
-- 已选 >=1 候选超预算：候选整对退出、不裁切、不跳过、
-  has_more/cursor 停在候选边界；
+- InteractionPage 的唯一页预算是 limit = InteractionUnit 数
+  （默认 20，范围 1..100）；没有 max_bytes/8 MiB 页选择；
+- 单 unit 无论多大都完整返回；候选超 limit 留在下一页，不裁切/不跳过；
 - before/after 分页连续（无重复/无 gap）；cursor 只落完整 unit 边界；
-- media_ref/event.detail；DISPLAY_PAGE_MAX_BYTES=8 MiB 与
-  DISPLAY_FIELD_MAX_BYTES=4 MiB 冻结文本。
+- media_ref/event.detail；DISPLAY_FIELD_MAX_BYTES 已删除（P4）。
 
-本文件是 T0 的**可执行契约模型**：unit 分组与预算选择均已迁移到
-生产单源（`product.orch.transcript_view.split_display_units` /
-`select_units_by_budget`）；测试只提供 unit 尺寸/seq 的合成数据与
-cursor/has_more 的契约断言，不得删除/弱化本契约断言。
+本文件是交互页的**可执行契约模型**：unit 分组已迁移到生产单源
+（`product.orch.transcript_view.split_display_units`）；测试只提供
+unit 尺寸/seq 的合成数据与 cursor/has_more 的契约断言。
 
 运行：python tests/test_display_turn_pair_budget_contract.py
 """
@@ -34,24 +31,23 @@ from deeparche.core.context import (  # noqa: E402
     KIND_BRANCH, KIND_RESET, KIND_REVERT)
 from deeparche.orch.transcript import (  # noqa: E402
     ROLE_ASSISTANT, ROLE_CONTROL, ROLE_TOOL, ROLE_USER, TranscriptRecord)
-from deeparche.product.orch.transcript_view import (  # noqa: E402
-    select_units_by_budget, split_display_units)
+from deeparche.product.orch.transcript_view import split_display_units  # noqa: E402
 
-#: T0 冻结值（DEC-000143 D4 / D1）。
-DISPLAY_PAGE_MAX_BYTES = 8 * 1024 * 1024
-DISPLAY_FIELD_MAX_BYTES = 4 * 1024 * 1024
+#: 测试用“旧 8 MiB 页预算”尺寸 fixture：只用于证明单 unit 超旧阈值也完整
+#: 返回；生产侧没有该常量，也不以字节选择页面。
+_LEGACY_PAGE_FIXTURE_BYTES = 8 * 1024 * 1024
 
 #: media_ref 冻结字段（DEC-000143 D3）。
 MEDIA_REF_FIELDS = frozenset({
     "event_id", "part_index", "kind", "media_type", "mime_type", "retrieval"})
 
-_CONTRACT_MARKER = "## 展示问答对预算契约（DEC-000143 / PLAN-000458 T0）"
+_CONTRACT_MARKER = "## 分页契约 v2（DEC-000147 / PLAN-000476 / PROP-000118）"
 
 
 def _contract_section() -> str:
     contract = Path(__file__).resolve().parent.parent / "CONTRACT.md"
     content = contract.read_text(encoding="utf-8")
-    assert _CONTRACT_MARKER in content, "CONTRACT 缺少 T0 展示预算契约节"
+    assert _CONTRACT_MARKER in content, "CONTRACT 缺少分页 v2 契约节"
     return content[content.index(_CONTRACT_MARKER):]
 
 
@@ -142,26 +138,26 @@ def _names(units) -> list[str]:
     return [unit.name for unit in units]
 
 
-def _select_before(units, budget: int):
-    """生产选择器（新→旧）→ (selected 正序, rejected, cursor, has_more)。"""
-    selected_rev, rejected = select_units_by_budget(
-        list(reversed(units)),
-        size_of=lambda unit: unit.size_bytes, budget=budget)
+def _select_before(units, limit: int):
+    """unit 数选择模型（新→旧取前 limit 个）→ (正序, 下一更旧候选, cursor, has_more)。"""
+    newest_first = list(reversed(units))
+    selected_rev = newest_first[:limit]
+    rejected = (newest_first[limit]
+                if len(newest_first) > limit else None)
     selected = list(reversed(selected_rev))
     older = [unit for unit in units
-             if not selected or unit.start_seq < selected[0].start_seq]
+             if selected and unit.start_seq < selected[0].start_seq]
     has_more = bool(older)
     cursor = selected[0].start_seq if (selected and older) else None
     return selected, rejected, cursor, has_more
 
 
-def _select_after(units, budget: int, cursor_seq: int):
-    """生产选择器（旧→新）→ (selected 正序, rejected, after_cursor)。"""
+def _select_after(units, limit: int, cursor_seq: int):
+    """unit 数选择模型（旧→新取前 limit 个）→ (正序, 下一更新候选, after_cursor)。"""
     candidates = [unit for unit in units if unit.start_seq > cursor_seq]
-    selected, rejected = select_units_by_budget(
-        candidates, size_of=lambda unit: unit.size_bytes, budget=budget)
-    newer = [unit for unit in candidates
-             if not selected or unit.start_seq > selected[-1].start_seq]
+    selected = candidates[:limit]
+    rejected = candidates[limit] if len(candidates) > limit else None
+    newer = candidates[limit:]
     after_cursor = selected[-1].end_seq if (selected and newer) else None
     return selected, rejected, after_cursor
 
@@ -180,27 +176,41 @@ def _media_ref(event_id: str, part_index: int, *, media_type: str,
 
 
 def test_contract_document_frozen() -> None:
-    """CONTRACT 追加节存在，冻结值/规则文本完整。"""
+    """CONTRACT 分页 v2 节存在，页面族/limit/无字节预算/视图文本完整。"""
     section = _contract_section()
     required = [
-        "DISPLAY_PAGE_MAX_BYTES = 8 * 1024 * 1024",
-        "DISPLAY_FIELD_MAX_BYTES = 4 * 1024 * 1024",
-        "完整展示单元",
-        "至少 1 个完整 unit",
-        "候选 unit 整对退出当前页",
-        "不裁切候选",
-        "不跳过候选",
-        "has_more=true",
+        "PageResult",
+        "PageMeta",
+        "PageCursor",
+        "InteractionUnit",
+        "EntityPage",
+        "EventPage",
+        "InteractionPage",
+        "默认 20",
+        "1..100",
+        "没有 max_bytes",
+        "transport",
+        "至少 1 个",
+        "不裁切",
+        "不跳过",
+        "before_cursor",
+        "after_cursor",
+        "has_more",
         "media_ref",
         'retrieval="event.detail"',
         "event.detail",
         "event.since",
-        "WebUI",
+        "BoundedView",
+        "CompletionView",
+        "MetadataView",
         "supersede",
+        "8 MiB",
+        "DISPLAY_FIELD_MAX_BYTES",
+        "WebUI",
     ]
     for token in required:
         assert token in section, f"CONTRACT 缺冻结文本: {token!r}"
-    print("✅ CONTRACT：unit/预算/cursor/media/阈值冻结文本完整")
+    print("✅ CONTRACT：页面族/limit/cursor/media/视图冻结文本完整")
 
 
 def test_unit_grouping_keeps_turn_metadata() -> None:
@@ -287,101 +297,88 @@ def test_invisible_records_excluded() -> None:
 
 
 def test_unit_size_is_utf8_bytes() -> None:
-    """预算按 UTF-8 字节，不按字符数。"""
+    """unit 展示记录 JSON 的字节口径（诊断；不是页预算）。"""
     unit = (_user("u1", "中文🙂"),)
     raw = json.dumps([record.to_dict() for record in unit],
                      ensure_ascii=False, separators=(",", ":"),
                      sort_keys=True)
     assert unit_size_bytes(unit) == len(raw.encode("utf-8"))
-    assert unit_size_bytes(unit) > len(raw), "预算误按字符数计算"
-    print("✅ 页预算：JSON 序列化 UTF-8 字节")
+    assert unit_size_bytes(unit) > len(raw), "字节口径误按字符数计算"
+    print("✅ unit 字节口径：JSON 序列化 UTF-8（非页预算）")
 
 
-def test_budget_selects_max_units_and_exact_fit() -> None:
-    """预算内尽量多选；恰好等于预算允许。"""
+def test_limit_selects_max_units_and_tail_boundary() -> None:
+    """unit 数预算：最多 limit 个完整 unit；cursor 落选中边界。"""
     mib = 1024 * 1024
     units = [_sized(100, 2 * mib, "U1"), _sized(200, 3 * mib, "U2"),
              _sized(300, 2 * mib, "U3")]
-    selected, rejected, cursor, has_more = _select_before(
-        units, DISPLAY_PAGE_MAX_BYTES)
-    assert _names(selected) == ["U1", "U2", "U3"], _names(selected)
-    assert rejected is None and cursor is None and not has_more
-    assert sum(u.size_bytes for u in selected) == 7 * mib
+    selected, rejected, cursor, has_more = _select_before(units, 2)
+    assert _names(selected) == ["U2", "U3"], _names(selected)
+    assert rejected is units[0] and cursor == units[1].start_seq and has_more
 
-    exact = [_sized(100, 4 * mib, "U1"), _sized(200, 4 * mib, "U2")]
-    selected, rejected, _cursor, has_more = _select_before(
-        exact, DISPLAY_PAGE_MAX_BYTES)
-    assert _names(selected) == ["U1", "U2"], _names(selected)
-    assert rejected is None and not has_more, (rejected, has_more)
-    print("✅ 预算内最多 unit；恰好等于预算允许")
+    all_selected, rejected, cursor, has_more = _select_before(units, 3)
+    assert _names(all_selected) == ["U1", "U2", "U3"], _names(all_selected)
+    assert rejected is None and cursor is None and not has_more
+    print("✅ unit 数预算：最多 limit 个；cursor/候选边界正确")
 
 
 def test_single_oversized_unit_returned_whole() -> None:
-    """0 个已选时单 unit 超预算：整对返回，不裁切。"""
+    """单 unit 无字节上限：limit=1 时整对返回，不裁切。"""
     mib = 1024 * 1024
     newest = _sized(200, 9 * mib, "U5")
     older = _sized(100, 1 * mib, "U4")
     selected, rejected, cursor, has_more = _select_before(
-        [older, newest], DISPLAY_PAGE_MAX_BYTES)
+        [older, newest], 1)
     assert _names(selected) == ["U5"], _names(selected)
-    assert selected[0].size_bytes > DISPLAY_PAGE_MAX_BYTES
+    assert selected[0].size_bytes > _LEGACY_PAGE_FIXTURE_BYTES
     assert rejected is older, "更旧候选应保留给下一页"
     assert cursor == newest.start_seq and has_more
     assert "U4" not in _names(selected), "候选被错误并入/跳过处理"
 
-    selected, rejected, cursor, has_more = _select_before(
-        [newest], DISPLAY_PAGE_MAX_BYTES)
+    selected, rejected, cursor, has_more = _select_before([newest], 1)
     assert _names(selected) == ["U5"] and rejected is None
     assert cursor is None and not has_more
-    print("✅ 单 unit 超预算：整对返回，允许该页超预算")
+    print("✅ 单 unit 超大：整对返回，无字节预算")
 
 
 def test_candidate_overflow_stops_without_skip() -> None:
-    """已选 >=1 候选超预算：整对退出、不跳过、cursor/has_more 候选边界。"""
+    """超过 limit 的候选留在下一页；不跳过、不重复。"""
     mib = 1024 * 1024
     units = [_sized(100, 1 * mib, "U1"), _sized(200, 4 * mib, "U2"),
              _sized(300, 3 * mib, "U3"), _sized(400, 2 * mib, "U4")]
-    selected, rejected, cursor, has_more = _select_before(
-        units, DISPLAY_PAGE_MAX_BYTES)
+    selected, rejected, cursor, has_more = _select_before(units, 2)
     assert _names(selected) == ["U3", "U4"], _names(selected)
     assert rejected is units[1] and rejected.name == "U2"
     assert cursor == units[2].start_seq and has_more
     assert "U1" not in _names(selected), "不得跳过候选去取更老 unit"
 
     next_selected, next_rejected, next_cursor, next_has_more = (
-        _select_before(units[:2], DISPLAY_PAGE_MAX_BYTES))
+        _select_before(units[:2], 2))
     assert _names(next_selected) == ["U1", "U2"], _names(next_selected)
     assert next_rejected is None and next_cursor is None
     assert not next_has_more
     combined = _names(selected) + _names(next_selected)
     assert combined == ["U3", "U4", "U1", "U2"], combined
     assert len(set(combined)) == len(combined), "分页出现重复 unit"
-    print("✅ 候选超预算：整对退出、不跳过、cursor/has_more 候选边界")
+    print("✅ 候选超 limit：留在下一页、不跳过、cursor/has_more 边界")
 
 
 def test_middle_oversized_unit_not_skipped() -> None:
-    """中间超大 unit：本页停止；下一页整对返回，不跳取更老。"""
+    """中间超大 unit：按 unit 数分页，不跳过。"""
     mib = 1024 * 1024
     units = [_sized(100, 1 * mib, "U1"), _sized(200, 9 * mib, "U2"),
              _sized(300, 2 * mib, "U3"), _sized(400, 3 * mib, "U4")]
-    page1, rejected1, cursor1, more1 = _select_before(
-        units, DISPLAY_PAGE_MAX_BYTES)
+    page1, rejected1, cursor1, more1 = _select_before(units, 2)
     assert _names(page1) == ["U3", "U4"], _names(page1)
     assert rejected1 is units[1] and cursor1 == units[2].start_seq and more1
 
-    page2, rejected2, cursor2, more2 = _select_before(
-        units[:2], DISPLAY_PAGE_MAX_BYTES)
-    assert _names(page2) == ["U2"], _names(page2)
-    assert page2[0].size_bytes > DISPLAY_PAGE_MAX_BYTES
-    assert rejected2 is units[0] and cursor2 == units[1].start_seq and more2
-
-    page3, rejected3, cursor3, more3 = _select_before(
-        units[:1], DISPLAY_PAGE_MAX_BYTES)
-    assert _names(page3) == ["U1"] and rejected3 is None
-    assert cursor3 is None and not more3
-    combined = _names(page1) + _names(page2) + _names(page3)
-    assert combined == ["U3", "U4", "U2", "U1"], combined
-    print("✅ 中间超大 unit：不跳过；下一页整对返回")
+    page2, rejected2, cursor2, more2 = _select_before(units[:2], 2)
+    assert _names(page2) == ["U1", "U2"], _names(page2)
+    assert page2[1].size_bytes > _LEGACY_PAGE_FIXTURE_BYTES
+    assert rejected2 is None and cursor2 is None and not more2
+    combined = _names(page1) + _names(page2)
+    assert combined == ["U3", "U4", "U1", "U2"], combined
+    print("✅ 中间超大 unit：不跳过；按 unit 数分页")
 
 
 def test_after_pages_contiguous() -> None:
@@ -389,20 +386,18 @@ def test_after_pages_contiguous() -> None:
     mib = 1024 * 1024
     units = [_sized(100, 2 * mib, "U1"), _sized(200, 3 * mib, "U2"),
              _sized(300, 4 * mib, "U3"), _sized(400, 1 * mib, "U4")]
-    page1, rejected1, after1 = _select_after(
-        units, DISPLAY_PAGE_MAX_BYTES, 0)
+    page1, rejected1, after1 = _select_after(units, 2, 0)
     assert _names(page1) == ["U1", "U2"], _names(page1)
     assert rejected1 is units[2] and after1 == units[1].end_seq
     assert after1 in {unit.end_seq for unit in units}, "after_cursor 不在边界"
 
-    page2, rejected2, after2 = _select_after(
-        units, DISPLAY_PAGE_MAX_BYTES, after1)
+    page2, rejected2, after2 = _select_after(units, 2, after1)
     assert _names(page2) == ["U3", "U4"], _names(page2)
     assert rejected2 is None and after2 is None
     combined = _names(page1) + _names(page2)
     assert combined == ["U1", "U2", "U3", "U4"], combined
     assert len(set(combined)) == len(combined), "after 分页重复 unit"
-    assert page2[0] is rejected1, "下一页起点不是被预算拒绝的候选"
+    assert page2[0] is rejected1, "下一页起点不是被 limit 拒绝的候选"
     print("✅ after 分页连续：候选边界续读，无重复/无 gap")
 
 
@@ -411,17 +406,16 @@ def test_cursor_only_on_unit_boundary() -> None:
     mib = 1024 * 1024
     units = [_sized(100, 2 * mib, "U1"), _sized(200, 4 * mib, "U2"),
              _sized(300, 2 * mib, "U3")]
-    selected, _rejected, before_cursor, _has_more = _select_before(
-        units, 5 * mib)
+    selected, _rejected, before_cursor, _has_more = _select_before(units, 1)
     starts = {unit.start_seq for unit in units}
     ends = {unit.end_seq for unit in units}
     assert [u.name for u in selected] == ["U3"], selected
     assert before_cursor in starts, before_cursor
 
-    page, _rejected2, after_cursor = _select_after(units, 3 * mib, 0)
+    page, _rejected2, after_cursor = _select_after(units, 1, 0)
     assert [u.name for u in page] == ["U1"], page
     assert after_cursor in ends, after_cursor
-    page2, _rejected3, after_cursor2 = _select_after(units, 3 * mib, after_cursor)
+    page2, _rejected3, after_cursor2 = _select_after(units, 1, after_cursor)
     assert [u.name for u in page2] == ["U2"], page2
     assert after_cursor2 in ends, after_cursor2
     print("✅ cursor 只落完整 unit 边界")
@@ -429,7 +423,7 @@ def test_cursor_only_on_unit_boundary() -> None:
 
 def test_media_ref_contract() -> None:
     """media_ref 字段冻结；大 base64 不内联，原始数据走 event.detail。"""
-    big = "T" * (DISPLAY_FIELD_MAX_BYTES + 1024)
+    big = "T" * (4 * 1024 * 1024 + 1024)
     ref = _media_ref("evt-media", 2, media_type="image",
                      mime_type="image/png")
     assert set(ref) == MEDIA_REF_FIELDS, ref
@@ -447,16 +441,18 @@ def test_media_ref_contract() -> None:
     print("✅ media_ref/event.detail：不内联大 base64，不返回半截")
 
 
-def test_field_safety_threshold_not_page_policy() -> None:
-    """4 MiB 只是安全/告警阈值；不得用于语义裁切。"""
-    assert DISPLAY_FIELD_MAX_BYTES == 4 * 1024 * 1024
-    assert DISPLAY_FIELD_MAX_BYTES < DISPLAY_PAGE_MAX_BYTES
+def test_no_legacy_field_byte_budget() -> None:
+    """P4：DISPLAY_FIELD_MAX_BYTES/PAGE_MAX_BYTES 已删除，不再有假阈值。"""
+    from deeparche.product.orch import transcript_view
+    assert not hasattr(transcript_view, "DISPLAY_FIELD_MAX_BYTES")
+    assert not hasattr(transcript_view, "DISPLAY_PAGE_MAX_BYTES")
+    assert not hasattr(transcript_view, "page_max_bytes")
+    assert not hasattr(transcript_view, "select_units_by_budget")
     section = _contract_section()
-    assert "不再作为正常展示字段的裁剪策略" in section
-    assert "不得为满足页预算裁切任何字段" in section
-    assert "仍完整返回当前 unit" in section
-    assert "整条记录/整个 unit" in section
-    print("✅ DISPLAY_FIELD_MAX_BYTES=4 MiB：安全阈值，不裁切")
+    assert "DISPLAY_FIELD_MAX_BYTES" in section
+    assert "已删除" in section
+    assert "不再以 8 MiB 选择页面" in section
+    print("✅ 4 MiB/8 MiB 遗留常量已删除（无假告警/无页预算）")
 
 
 def main() -> int:
@@ -468,14 +464,14 @@ def main() -> int:
         test_leading_control_and_control_only_session,
         test_invisible_records_excluded,
         test_unit_size_is_utf8_bytes,
-        test_budget_selects_max_units_and_exact_fit,
+        test_limit_selects_max_units_and_tail_boundary,
         test_single_oversized_unit_returned_whole,
         test_candidate_overflow_stops_without_skip,
         test_middle_oversized_unit_not_skipped,
         test_after_pages_contiguous,
         test_cursor_only_on_unit_boundary,
         test_media_ref_contract,
-        test_field_safety_threshold_not_page_policy,
+        test_no_legacy_field_byte_budget,
     ]
     failed = 0
     for fn in tests:
@@ -487,10 +483,10 @@ def main() -> int:
             print(f"❌ {fn.__name__}: {exc}")
             traceback.print_exc()
     if failed:
-        print(f"\n问答对预算契约: {len(tests) - failed}/{len(tests)} 通过，"
+        print(f"\n交互页契约: {len(tests) - failed}/{len(tests)} 通过，"
               f"{failed} 失败")
         return 1
-    print(f"\n问答对预算契约全部通过 ✅（{len(tests)} 项）")
+    print(f"\n交互页契约全部通过 ✅（{len(tests)} 项）")
     return 0
 
 

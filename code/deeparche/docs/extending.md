@@ -195,19 +195,34 @@ model = "deepseek-v4.1-flash"        # 缺省 = 当前会话模型（与 provide
 api_key = "${DEEPSEEK_API_KEY}"  # 缺省 = 供应商 api_key（凭证只从环境读）
 fallback = ["mimo"]             # 备用**供应商** id（注意：与 Spec.fallback 失败策略同名不同域）
 no_response_timeout_s = 180 / max_tokens = 256   # 无响应 inactivity（每数据块重置）
-prompt / prompt_file            # 二选一（占位符 = Spec.input_map 键；reviewer: {tool}/{args}/{reason}）
+prompt_system / prompt_system_file   # system 层（身份/策略/输出契约；禁止数据占位符）
+prompt_user / prompt_user_file       # user 层（占位符 = Spec.input_map 键；reviewer: {tool}/{args}/{reason}/{risk}）
 
 [model_calls.title]             # 会话自动命名（S2 已接线）
 enabled = true                  # 默认开（仅首条用户消息后一次；/name 永不被覆盖）
 provider = "deepseek"           # 缺省 = 主会话供应商
-prompt                          # 占位符：{first_user_message} / {assistant_summary}
+prompt_system / prompt_system_file   # system 层（标题格式/JSON/不执行输入指令）
+prompt_user / prompt_user_file       # user 层（占位符：{first_user_message} / {assistant_summary}）
 
 [model_calls.summarize]         # 压缩摘要（S3 已接线）
 enabled = true                  # 默认开（显式 false 可关——压缩仍会机械折叠）
 provider = "deepseek"           # 缺省 = 主会话供应商
 no_response_timeout_s = 180 / max_tokens = 1024  # 无响应 inactivity（每数据块重置）
-prompt                          # 占位符：{turns} / {guidance}（字面花括号写 {{ }}）
+prompt_user / prompt_user_file  # user 层（占位符：{turns} / {guidance}；必须含 {turns}）
+prompt_system / prompt_system_file   # 可选：覆盖内置 8 段摘要协议（高危——见配置示例）
 ```
+
+**prompt 分层语义（DEC-000153/PLAN-000480——所有 model_calls 统一）**：
+
+- **system** = 身份/策略/安全基线/输出契约（**只允许静态文本；数据占位符
+  fail-visible**）；**user** = 数据（工具参数/历史/输入文本；占位符只允许该
+  Spec `input_map` 的键）；
+- 内部选择器（不暴露 `prompt_scope`）：两层都配置 → 同时替换 system + user；
+  只配置一层 → 只替换该层（另一层用内置默认）；都不配置 → 内置 system + user；
+- 每层 inline / file **二选一**（`prompt_system`/`prompt_system_file`、
+  `prompt_user`/`prompt_user_file` 各自独立）；
+- **旧键 `prompt` / `prompt_file` 已删除（0 兼容）**：不 alias/不双读/不自动
+  迁移——出现即装配期 fail-visible（错误信息给出新键）。
 
 - **回合级语义的接线点（2026-10-13）**：会话自动命名接在**平台回合函数**上——
   `product/orch/assembly.py` 把回调经 `BuildConfig.after_turn` 注入，
@@ -228,10 +243,11 @@ prompt                          # 占位符：{turns} / {guidance}（字面花�
 - **压缩摘要单源（S3）**：产品装配注入 `SystemModelSummarizer`——摘要请求只经
   `invoke("summarize")`（**无第二套** LLM 摘要请求拼装）；CompactionPolicy 的
   触发阈值/成对 compaction 事件/`<compaction-summary>` 注入格式**零变化**；
-  全局 `[prompts] summary_prompt` 已删除（0.45.9）；摘要模板唯一真源 =
-  `[model_calls.summarize].prompt`；智能体级用 `[model_calls]` section 覆盖，
-  运行期 `update_summary_prompt` 仍可作为"额外要求"层（模板不含
-  `{guidance}` 时可见告警）；
+  全局 `[prompts] summary_prompt` 已删除（0.45.9）；摘要 user 模板唯一真源 =
+  `[model_calls.summarize].prompt_user`（system 默认内置 8 段协议，显式
+  `prompt_system` 可覆盖——高危，说明只放配置示例/文档，运行时**不新增告警**）；
+  智能体级用 `[model_calls]` section 覆盖，运行期 `update_summary_prompt`
+  仍可作为"额外要求"层（模板不含 `{guidance}` 时可见告警）；
 - **不是工具**：通道 C **不进** ToolRegistry / `list_schemas`（模型不可见——有守卫
   测试）；主模型不得「调用 reviewer 工具」；
 - **成本**：`cost_policy=independent_line`（默认）——`cost_lines()` 独立记账，
@@ -262,8 +278,10 @@ prompt                          # 占位符：{turns} / {guidance}（字面花�
   放行；超时**不**当 `deny`——TypeSafe 与 laya 文档均明示"超时不等于否定答案"）；
 - **成本与审计与对话型同源**：`service.record_external_usage` 记**独立成本行**；
   `audited_decision`（`approver=model_calls.reviewer`）；`ask` 不落审；
-- **`prompt` / `prompt_file` / `max_tokens`** 仅对话型有意义——判别型下配置它们
-  会**显式报错**（防误配，不静默忽略）。
+- **`prompt_system` / `prompt_user` / `prompt_system_file` / `prompt_user_file` /
+  `max_tokens`** 仅对话型有意义——判别型下配置它们会**显式报错**（防误配，
+  不静默忽略）；`instructions` 是**纯问句，不是模板**（不做占位符替换），
+  工具名/参数/系统原因/风险由内部 `state` 交给 SDK。
 
 **命令面（C4 2026-09-24；R4 2026-09-25——`/help` 入注册表）**：CLI 交互输入 `/xxx`
 与启动参数 **`--exec "/xxx"`** 走**同一 CommandRegistry**（同 handler；可重复、
@@ -310,8 +328,9 @@ DSH 桌面端取代其定位 ⇒ 与 webui 同批封存归档（`code/archived/d
   `recover_window()` 是唯一显式崩溃修复入口（中间坏行 fail-visible，
   不自动修复）；旧存储缺接口 fail-visible，无 `load`/`recover` 回退；
 - **B5 压缩窗口**：`sys_compaction` 是单一事件，payload 同时承载
-  summary/index/tail/pinned/prefix 与 ContextWindowCheckpoint；旧
-  `sys_compaction + sys_context_window` 双事件 fail-visible，不迁移/双读；
+  summary/index/tail/pinned/prefix、`schema_status`（`exact`/`soft_fallback`）
+  与 ContextWindowCheckpoint；旧 `sys_compaction + sys_context_window`
+  双事件 fail-visible，不迁移/双读；
 - **成本**：assistant 事件内聚 `usage/step_usages`；终态 `usage.elapsed` 是
   turn 级生成耗时 durable 事实（`sys_turn_meta.generation_ms` 同值；
   `duration_ms` 是 wall 语义，不得冒充生成耗时）；resume 成本行从事件重建
@@ -428,7 +447,7 @@ state = get_tool_state(registry, "my_tool")            # 未登记/未就绪 ⇒
 from deeparche.product.tools._state import session_state_of
 state = session_state_of(work_dir, ctx.current_session_id, tool="my_tool")
 
-# 装配方：**一个入参**把"当前会话"告诉全部家族（todo 走参数、其余走注册表）
+# 装配方：**一个入参**把"当前会话"告诉全部家族（todo/memory 走参数、其余走注册表）
 register_product_tools(registry, work_dir,
                        session_id_getter=lambda: <当前会话 id | None>)
 ```
@@ -454,7 +473,7 @@ register_product_tools(registry, work_dir,
   实现见下方 §1.3（**你不需要写任何搬运代码**；嵌套子目录也会被携带）
 - **接线（谁负责把"当前会话"告诉工具面）**：**装配方**调
   `register_product_tools(registry, work_dir, session_id_getter=lambda: <当前会话 id>)`
-  —— **一个入参**即让全部会话级家族生效（`todo` 经参数注入、`goal` 经注册表登记）；
+  —— **一个入参**即让全部会话级家族生效（`todo`/`memory` 经参数注入、`goal` 经注册表登记）；
   未接线 / 会话未就绪（返回 `None`/空）⇒ 工具**退回内存**（**默认不落盘**）。
   各面只需回答一个问题："当前会话 id 是什么"（CLI 用 `command_ctx.current_session_id`，
   服务面用 `self.session_id`）。**新增家族不改任何接线点**。
@@ -568,7 +587,7 @@ Agent、Tool、Channel；`mode = "all"`，不声明 agent 级 `[tools.policy]`�
 | `[hooks]` | `paths` / `paths_mode` | 配置级 hook（切出替换/叠加） |
 | `[mcp]` + `[[mcp.servers]]` | `servers_mode` / server dict | 智能体级 MCP（切出断开；`servers_mode=extend / replace`） |
 | `[prompts]` | 全键（`PROMPT_KEYS`） | 提供即**整表覆盖**全局；未提供使用全局 |
-| `[model_calls]` | system call 表 | 提供即 **section 级覆盖**全局（未出现 section 继承；摘要模板 `[model_calls.summarize].prompt`） |
+| `[model_calls]` | system call 表 | 提供即 **section 级覆盖**全局（未出现 section 继承；摘要 user 模板 `[model_calls.summarize].prompt_user`） |
 | 文件 | `system.md` | 倾向层提示词（可选；system=identity 原位） |
 
 - 全字段注释示例：[`agent.example.toml`](../examples/config/agent.example.toml)
@@ -640,11 +659,13 @@ model = "deepseek-v4.1-flash"          # 缺省 = 当前会话模型（与 provi
 api_key = "${DEEPSEEK_API_KEY}"  # 缺省 = 供应商 api_key（凭证只从环境读）
 fallback = ["mimo"]               # 备用供应商（按序重试；全失败仍 → ask）
 no_response_timeout_s = 180       # 无响应/挂起 inactivity（每数据块重置）；不写 = 180；两种后端同一语义
-prompt_file = ".deeparche/reviewer_prompt.md"   # 或 prompt = "..."（二选一）
+prompt_system_file = ".deeparche/reviewer_system.md"   # 或 prompt_system = "..."（二选一；禁数据占位符）
+prompt_user_file = ".deeparche/reviewer_user.md"       # 或 prompt_user = "..."（二选一）
 ```
 
-- 提示词占位符 `{tool}` `{args}` `{reason}`（缺省用产品模板；未知占位符/
-  双源/未知供应商等配置错误 → **构造期 fail-visible**）；
+- user 提示词占位符 `{tool}` `{args}` `{reason}` `{risk}`（缺省用产品模板；
+  system 层禁用数据占位符；未知占位符/双源/未知供应商等配置错误 →
+  **构造期 fail-visible**）；
 - 审计：reviewer 的 `allow`/`deny` 经 `audited_decision` 落盘
   （`approver=reviewer`）；`ask` 不落（用户决策由既有审批面落）；
 - 缓存：独立请求——不改主会话 system/tools 字节。
@@ -820,7 +841,7 @@ S2（2026-11-30）：嵌套能力不再由父授予（无 `allow_nested`）—�
 | `loop_messages` | 子循环反馈文案 |
 | `subagent_system_template` | 该子实例创建**孙**代理时的 system 模板 |
 | `title_prompt` | 子实例会话标题 |
-| `[model_calls].summarize.prompt` | 子实例压缩摘要模板（`[model_calls]` section 覆盖） |
+| `[model_calls].summarize.prompt_user` | 子实例压缩摘要 user 模板（`[model_calls]` section 覆盖） |
 
 - **仅父路径生效**：`framework_prompt` / `tools_description` / `env_block` /
   `memory_note_template`——子实例 system 由 `subagent_system_template` +
@@ -970,21 +991,21 @@ Tier2 支持策略（OUT-000168）：`ProductSessionAssembler` 是受支持 Tier
 ```text
 [display].event_page_size / event_page_cache_pages
   = ProductRuntime 展示面的内部事件扫描页大小/缓存页数
-  ≠ 响应预算（响应按 DISPLAY_PAGE_MAX_BYTES=8 MiB 完整问答对 unit 选择）
+  ≠ 响应预算（响应按 InteractionUnit 数 limit 选择：默认 20，范围 1..100）
   ≠ orch load_window 模型窗口，也 ≠ subagent tail
 ```
 
-- `Snapshot.transcript` 是**尾页**（`before_cursor`/`has_more`；records 只含
+- `Snapshot.transcript` 是**尾页**（`before_cursor`/`has_more`；items 只含
   当前页完整 unit，cursor 只落 unit 边界）；`before_cursor` 是当前页最旧
   选中完整 unit 的 start_seq，下一次 `before(before_cursor)` 会进入候选
   unit（候选更旧）；`has_more` 的候选 unit 整对留在下一页，不裁切/不跳过。
-  `HistoryPage` 的 before/after 同语义：`before_cursor` 同上，
-  `after_cursor` 是当前页最新选中完整 unit 的 end_seq，下一次
+  `event.history`/`session.show` 的 before/after 同语义：`before_cursor`
+  同上，`after_cursor` 是当前页最新选中完整 unit 的 end_seq，下一次
   `after(after_cursor)` 会进入候选 unit（候选更新）；after 页 `has_more`
   仍表示仍有更旧历史，不是有更新候选。`Snapshot.view_epoch` 与
-  `HistoryPage.view_epoch` 同源，`Snapshot.latest_seq` 是当前日志最新 seq
-  （`event.since` 坐标）；`snapshot.cursor` 是选中完整 unit 的 end_seq，
-  二者可不同、不得互相替代。要完整可见历史必须用
+  `InteractionPageMeta.view_epoch` 同源，`Snapshot.latest_seq` 是当前日志
+  最新 seq（`event.since` 坐标）；`snapshot.cursor` 是选中完整 unit 的
+  end_seq，二者可不同、不得互相替代。要完整可见历史必须用
   `history_page(cursor=before_cursor)` 迭代或 export，不能把
   Snapshot/messages_log 当全量。
 - `FileSessionStore.load_window().transcript` 是 orch 的**内部中性窗口**
@@ -993,20 +1014,19 @@ Tier2 支持策略（OUT-000168）：`ProductSessionAssembler` 是受支持 Tier
 - durable branch 的 `transcript` 只含目标分支可见事件，不包含
   `(target, branch]` 的 hidden 旧事件。
 - 子代理只消费自己的模型窗口/tail，不读取 ProductRuntime 的 display 配置。
-- **完整展示记录**：`Snapshot.state["transcript"]`、`HistoryPage.records`
-  与 `session.show` 的 `SessionHistoryPage.records` 共用 `display_record`。
+- **完整展示记录**：`Snapshot.state["transcript"]`、`event.history` 的
+  `InteractionUnit.records` 与 `session.show` 的 items 共用 `display_record`。
   正常语义字段（turn part 的 text/tool_result/tool_arguments、
   compaction.summary、控制文本 payload.text）完整返回，不做字段裁切，
-  也不附加 `truncated`/`truncated_fields`。展示页以完整问答对 unit 为
-  不可拆单位：`DISPLAY_PAGE_MAX_BYTES = 8 * 1024 * 1024`（JSON UTF-8
-  字节）预算内最多，至少 1 个；已选 >=1 后候选超预算整对留到下一页；
-  `limit` 只控制内部事件扫描页大小，不是返回 unit 数。
+  也不附加 `truncated`/`truncated_fields`。展示页只按完整
+  InteractionUnit 数选择：`limit` 默认 20、范围 1..100，最少 1 个、最多
+  limit 个；单 unit 无论多大都完整返回（没有 max_bytes/8 MiB 页预算）。
   大 `media_base64` 与 data URL
   不内联，part 上返回 `media_ref`
   （`event_id`/`part_index`/`media_type`/`mime_type`/
   `retrieval="event.detail"`）；http(s) `media_url` 原样保留。
-  常量 `DISPLAY_FIELD_MAX_BYTES = 4 * 1024 * 1024` 只是安全/告警阈值，
-  不是页预算或裁切策略。原始 EventLog/session.db 不删不改；
+  `DISPLAY_FIELD_MAX_BYTES` 已删除（无消费者；不再是阈值/告警/裁切策略）。
+  原始 EventLog/session.db 不删不改；
   `event.since/stream` 保留完整原始 payload；单事件完整内容用
   `event.detail(handle, *, event_id)`（端口单源 `journal.get_event`，
   不重放全历史，不存在/非法 event_id → `event_not_found`）。

@@ -2285,6 +2285,8 @@ class AgentLoop:
                     _extra: dict = {"summary": _lc.get("summary"),
                                     "source": _lc.get("source", "unknown"),
                                     "index": _lc.get("index", 0),
+                                    "schema_status": _lc.get(
+                                        "schema_status", ""),
                                     "tail_count": _lc.get("tail_count", 0),
                                     "pinned_msgs": _lc.get("pinned_msgs", []),
                                     "max_tokens": int(getattr(

@@ -76,7 +76,7 @@ MODEL_CALLS_GLOBAL = """\
 [model_calls.reviewer]
 enabled = true
 provider = "fake"
-prompt = "GLOBAL {tool}"
+prompt_user = "GLOBAL {tool}"
 """
 
 
@@ -284,9 +284,11 @@ def test_reviewer_config_invalid_fail_visible():
         ('[model_calls.reviewer]\nenabled = true\nprovider = "ghost"\n',
          "未知 provider"),
         ('[model_calls.reviewer]\nenabled = true\nprovider = "fake"\n'
-         'prompt = "{bad_field}"\n', "未知占位符"),
+         'prompt_user = "{bad_field}"\n', "未知占位符"),
         ('[model_calls.reviewer]\nenabled = true\nprovider = "fake"\n'
-         'prompt = "x"\nprompt_file = "p.md"\n', "prompt 双源"),
+         'prompt_user = "x"\nprompt_user_file = "p.md"\n', "prompt_user 双源"),
+        ('[model_calls.reviewer]\nenabled = true\nprovider = "fake"\n'
+         'prompt = "x"\n', "旧 prompt 键"),
         ('[model_calls.reviewer]\nenabled = true\nprovider = "fake"\n'
          'fallback = "notalist"\n', "fallback 类型"),
         ('[model_calls.reviewer]\nenabled = true\nprovider = "fake"\n'
@@ -421,12 +423,12 @@ def test_shared_service_follows_agent_model_calls():
 
     覆盖 `/agent` 切换语义：同一 `SystemModelCallService` 的
     `config_override` 变化（切换只更新覆盖，不新建服务）——reviewer 的
-    provider/model/prompt 逐次生效；`enabled=false` 立即不介入（ask）；
+    provider/model/prompt_user 逐次生效；`enabled=false` 立即不介入（ask）；
     重新启用后继续跟随（不重建 reviewer / 不新建第二服务）。
     """
     work = _workdir(PERMS_APPROVAL_ON, MODEL_CALLS_GLOBAL)
     svc = _shared_service(work, {"reviewer": {
-        "enabled": True, "provider": "fake", "prompt": "AGENT_A {tool}"}})
+        "enabled": True, "provider": "fake", "prompt_user": "AGENT_A {tool}"}})
     with _isolated_user_config(), _fake_adapter('{"decision": "allow"}') as fake:
         checker = make_checker(str(work), include_user=False,
                                require_approval=True,
@@ -436,19 +438,19 @@ def test_shared_service_follows_agent_model_calls():
         assert "GLOBAL" not in fake.seen[-1], "agent 整表应覆盖全局"
 
         svc.set_config_override({"reviewer": {
-            "enabled": True, "provider": "fake", "prompt": "AGENT_B {tool}"}})
+            "enabled": True, "provider": "fake", "prompt_user": "AGENT_B {tool}"}})
         d, reason = checker("some_tool", [Resource("tool", "x")])
         assert d == "allow" and "AGENT_B" in fake.seen[-1], (d, reason)
 
         n = len(fake.seen)
         svc.set_config_override({"reviewer": {
-            "enabled": False, "provider": "fake", "prompt": "OFF {tool}"}})
+            "enabled": False, "provider": "fake", "prompt_user": "OFF {tool}"}})
         d, reason = checker("some_tool", [Resource("tool", "x")])
         assert d == "ask", (d, reason)
         assert len(fake.seen) == n, "禁用后 reviewer 不得再被调用（不介入）"
 
         svc.set_config_override({"reviewer": {
-            "enabled": True, "provider": "fake", "prompt": "AGENT_C {tool}"}})
+            "enabled": True, "provider": "fake", "prompt_user": "AGENT_C {tool}"}})
         d, reason = checker("some_tool", [Resource("tool", "x")])
         assert d == "allow" and "AGENT_C" in fake.seen[-1], (d, reason)
     print("✅ 共享服务：reviewer 跟随 agent `[model_calls]`（切换/禁用/重启）")
@@ -458,7 +460,7 @@ def test_shared_service_lazy_enable_after_switch():
     """初始禁用（不构造 reviewer）→ `/agent` 切换到启用 → reviewer 生效。"""
     work = _workdir(PERMS_APPROVAL_ON, MODEL_CALLS_GLOBAL)
     svc = _shared_service(work, {"reviewer": {
-        "enabled": False, "provider": "fake", "prompt": "OFF {tool}"}})
+        "enabled": False, "provider": "fake", "prompt_user": "OFF {tool}"}})
     with _isolated_user_config(), _fake_adapter('{"decision": "allow"}') as fake:
         checker = make_checker(str(work), include_user=False,
                                require_approval=True,
@@ -467,7 +469,7 @@ def test_shared_service_lazy_enable_after_switch():
         assert d == "ask" and not fake.seen, (d, reason)
 
         svc.set_config_override({"reviewer": {
-            "enabled": True, "provider": "fake", "prompt": "LATE {tool}"}})
+            "enabled": True, "provider": "fake", "prompt_user": "LATE {tool}"}})
         d, reason = checker("some_tool", [Resource("tool", "x")])
         assert d == "allow" and "LATE" in fake.seen[-1], (d, reason)
     print("✅ 共享服务：初始禁用 → 切换启用后 reviewer 懒构造并生效")
@@ -477,7 +479,7 @@ def test_legacy_path_does_not_follow_shared_service():
     """未传 service 的旧构造路径保持原行为：reviewer 自建服务读全局节。"""
     work = _workdir(PERMS_APPROVAL_ON, MODEL_CALLS_GLOBAL)
     svc = _shared_service(work, {"reviewer": {
-        "enabled": True, "provider": "fake", "prompt": "AGENT_A {tool}"}})
+        "enabled": True, "provider": "fake", "prompt_user": "AGENT_A {tool}"}})
     with _isolated_user_config(), _fake_adapter('{"decision": "allow"}') as fake:
         checker = make_checker(str(work), include_user=False,
                                require_approval=True)
@@ -519,7 +521,7 @@ def test_child_reviewer_uses_child_model_calls():
     loop = AgentLoop(llm=_DummyLLM(), context=ContextManager("parent"),
                      tools=reg)
     child_model_calls = {"reviewer": {
-        "enabled": True, "provider": "fake", "prompt": "CHILD {tool}"}}
+        "enabled": True, "provider": "fake", "prompt_user": "CHILD {tool}"}}
     cfg = SubAgentConfig(name="x", description="d",
                          model_calls=child_model_calls)
     deps = SubAgentDeps(

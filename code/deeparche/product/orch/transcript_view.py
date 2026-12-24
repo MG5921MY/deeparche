@@ -12,10 +12,9 @@
 
 from __future__ import annotations
 
-import json
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence, TypeVar
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 from deeparche.core.context import (
     KIND_BRANCH, KIND_RECOVERY, KIND_RESET, KIND_REVERT)
@@ -24,7 +23,7 @@ from deeparche.core.tool_timing import project_tool_timings
 from deeparche.core.types import Turn
 from deeparche.orch.transcript import (
     ROLE_ASSISTANT, ROLE_CONTROL, ROLE_TOOL, ROLE_USER, PAGE_BASE_KINDS,
-    CompactionOperation, DisplayPage, DisplayPageBase, DisplayProjector,
+    CompactionOperation, DisplayPageBase, DisplayProjector,
     TranscriptCache, TranscriptRecord,
     project_compaction_operations, visible_count)
 from deeparche.product.orch.command_visibility import (
@@ -37,23 +36,36 @@ from deeparche.product.orch.command_visibility import (
 COMMAND_ROLE = "command"
 INTERNAL_ROLE = "internal"
 
-#: 安全/告警阈值（UTF-8 字节；单源常量），**不是**裁切策略：
-#: 正常 text/tool_result/tool_arguments/compaction.summary 一律完整返回；
-#: 超过该阈值的字段仍完整返回当前 unit（DEC-000143 / CONTRACT §6）。
-#: event.snapshot / event.history / session.show 共用 `display_record`；
-#: 原始 EventLog/session.db 不变，完整内容经 event.detail 读取。
-DISPLAY_FIELD_MAX_BYTES = 4 * 1024 * 1024
+#: media_ref 的检索口径（DEC-000143 D3；单源常量）。
+MEDIA_REF_RETRIEVAL = "event.detail"
 
 #: media_ref 的检索口径（DEC-000143 D3；单源常量）。
 MEDIA_REF_RETRIEVAL = "event.detail"
 
-#: 单页响应预算（DEC-000143 D4 / CONTRACT「展示问答对预算契约」§2）。
-#: 预算单位 = unit 展示记录 JSON 紧凑序列化 UTF-8 字节
-#: （`display_unit_size_bytes` 冻结口径）；至少返回 1 个完整 unit，
-#: 单 unit 超预算允许整对返回。
-DISPLAY_PAGE_MAX_BYTES = 8 * 1024 * 1024
+#: InteractionPage 的页预算单位 = 完整 unit 数（DEC-000147 D2）。
+#: 这是内部选择器的单源常量；公开端点（harness.page）复用同一取值并由
+#: 契约测试锁定一致。limit 只限制本页 unit 数，不保证响应字节上限；
+#: 没有 max_bytes/PageBudget/8 MiB 页选择。
+INTERACTION_PAGE_MIN_LIMIT = 1
+INTERACTION_PAGE_DEFAULT_LIMIT = 20
+INTERACTION_PAGE_MAX_LIMIT = 100
 
-_UnitT = TypeVar("_UnitT")
+
+def validate_interaction_unit_limit(limit: Any) -> int:
+    """校验交互页 unit 数（1..100；拒绝 bool/None/浮点/字符串）。"""
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise ValueError(
+            f"InteractionPage.limit 必须是 int，实际 {type(limit).__name__}: "
+            f"{limit!r}")
+    if limit < INTERACTION_PAGE_MIN_LIMIT:
+        raise ValueError(
+            f"InteractionPage.limit 必须 >= {INTERACTION_PAGE_MIN_LIMIT}，"
+            f"实际 {limit}")
+    if limit > INTERACTION_PAGE_MAX_LIMIT:
+        raise ValueError(
+            f"InteractionPage.limit 不能超过 {INTERACTION_PAGE_MAX_LIMIT}，"
+            f"实际 {limit}")
+    return int(limit)
 
 
 @dataclass(frozen=True)
@@ -73,6 +85,52 @@ class DisplayUnit:
     def to_dicts(self) -> list[dict]:
         """展示 API dict 列表（完整字段；media 使用 media_ref）。"""
         return [display_record(record) for record in self.records]
+
+
+@dataclass(frozen=True)
+class WindowInteractionUnit:
+    """窗口选择结果中的一个完整 unit（带 unit 边界 seq）。
+
+    与 `DisplayUnit` 同源（`split_display_units`），额外携带 start/end
+    seq，供公开 `InteractionUnit` 与 unit 游标使用；不按字节裁切。
+    """
+
+    records: tuple[TranscriptRecord, ...]
+    start_seq: int
+    end_seq: int
+
+    @property
+    def start_event_id(self) -> str:
+        return self.records[0].event_id if self.records else ""
+
+    @property
+    def end_event_id(self) -> str:
+        return self.records[-1].event_id if self.records else ""
+
+
+@dataclass(frozen=True)
+class InteractionWindowPage:
+    """交互页读取结果（完整 unit 列表 + 方向化 has_more + 边界游标）。
+
+    `has_more` 按本次读取方向：`tail`/`before` 表示仍有更旧 unit，
+    `after` 表示仍有更新 unit。`before_cursor`/`after_cursor` 只落完整
+    unit 边界；`records` 是 unit 展开后的只读视图（不复制单元语义）。
+    """
+
+    units: tuple[WindowInteractionUnit, ...]
+    start_seq: int
+    end_seq: int
+    has_more: bool
+    before_cursor: int | None
+    after_cursor: int | None
+    view_epoch: int = 0
+    tool_timings: tuple[dict, ...] = ()
+    compaction_operations: tuple[CompactionOperation, ...] = ()
+
+    @property
+    def records(self) -> list[TranscriptRecord]:
+        """unit 展开后的记录（时间正序；派生只读视图）。"""
+        return [record for unit in self.units for record in unit.records]
 
 
 def _is_user_turn_record(record: TranscriptRecord) -> bool:
@@ -179,50 +237,6 @@ def display_record(record: TranscriptRecord) -> dict:
     if isinstance(payload, dict):
         _replace_media_with_refs(payload, record.event_id)
     return data
-
-
-def display_unit_size_bytes(unit: DisplayUnit) -> int:
-    """页预算冻结口径：unit 展示记录 JSON 紧凑序列化 UTF-8 字节数。
-
-    `DISPLAY_PAGE_MAX_BYTES` 的唯一计量函数（CONTRACT §2）：
-    `json.dumps([display_record(r) ...], ensure_ascii=False,
-    separators=(",", ":"), sort_keys=True).encode("utf-8")`。
-    含 event_id/ts/kind/role/payload/visible 封套与 media_ref；
-    不按字符数、不按事件数。
-    """
-    raw = json.dumps(
-        [display_record(record) for record in unit.records],
-        ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-    return len(raw.encode("utf-8"))
-
-
-def select_units_by_budget(
-        units: Sequence[_UnitT], *, size_of: Callable[[_UnitT], int],
-        budget: int) -> tuple[list[_UnitT], _UnitT | None]:
-    """完整 unit 预算选择单源（T2；tail/before/after 共用）。
-
-    按传入顺序选择（tail/before 传新→旧，after 传旧→新）：
-    - 至少选 1 个完整 unit（即使单个 unit 超预算，整对返回）；
-    - 预算内尽可能多选；恰好等于预算允许；
-    - 已选 >=1 后候选超预算 => 候选整对退出，返回 `rejected`，
-      不裁切、不跳过；调用方据此设置 has_more 与 cursor：
-      before 页 `before_cursor` = 本页最旧选中 unit 的 start_seq，
-      after 页 `after_cursor` = 本页最新选中 unit 的 end_seq；
-      下一次 `before(before_cursor)` 会进入候选 unit（候选更旧），
-      下一次 `after(after_cursor)` 会进入候选 unit（候选更新）；
-      after 页 `has_more` 仍表示仍有更旧历史，不是有更新候选。
-    """
-    if isinstance(budget, bool) or not isinstance(budget, int) or budget < 1:
-        raise ValueError(f"page budget 必须是正整数：{budget!r}")
-    selected: list[_UnitT] = []
-    total = 0
-    for unit in units:
-        size = int(size_of(unit))
-        if selected and total + size > budget:
-            return selected, unit
-        selected.append(unit)
-        total += size
-    return selected, None
 
 
 def _plain(value: Any) -> Any:
@@ -507,14 +521,17 @@ class TranscriptWindow:
       （不调用 `iter_events`/`load_events` 全量扫描）；
     - 页基线（reset/revert/overlay 元数据）只按控制事件增量扩展，记录从不
       常驻；目标解析批量查询 event_id → seq，不逐目标 `get_event`；
+    - `tail/before/after` 的 `limit` 是**本页 InteractionUnit 数**
+      （默认 20，范围 1..100），不是事件扫描页；`page_events` 只是内部
+      扫描 chunk；单 unit 无论多大都完整返回，没有字节页预算；
     - 页缓存有界（默认 3 页，上限 16；构造参数非法即 fail-visible）；
+      缓存键包含 direction/cursor/unit_limit/base.last_seq/view_epoch；
       缓存只是派生投影，不写盘、不是第二内容源。
     """
 
     def __init__(self, journal: Any, *,
                  page_events: int = DEFAULT_PAGE_LIMIT,
-                 max_cached_pages: int = DEFAULT_EVENT_PAGE_CACHE_PAGES,
-                 page_max_bytes: int = DISPLAY_PAGE_MAX_BYTES) -> None:
+                 max_cached_pages: int = DEFAULT_EVENT_PAGE_CACHE_PAGES) -> None:
         self._journal = journal
         self._page_events = validate_page_limit(page_events)
         if (isinstance(max_cached_pages, bool)
@@ -523,17 +540,11 @@ class TranscriptWindow:
             raise ValueError(
                 "max_cached_pages 必须在 "
                 f"1..{MAX_EVENT_PAGE_CACHE_PAGES}，实际 {max_cached_pages!r}")
-        if (isinstance(page_max_bytes, bool)
-                or not isinstance(page_max_bytes, int)
-                or page_max_bytes < 1):
-            raise ValueError(
-                f"page_max_bytes 必须是正整数，实际 {page_max_bytes!r}")
         self._max_cached_pages = max_cached_pages
-        self._page_max_bytes = page_max_bytes
         self._base: DisplayPageBase | None = None
         #: event_id → seq 坐标（只存元数据；页基线目标解析用，不重扫日志）。
         self._seq_by_id: dict[str, int] = {}
-        self._cache: OrderedDict[tuple, DisplayPage] = OrderedDict()
+        self._cache: OrderedDict[tuple, InteractionWindowPage] = OrderedDict()
         #: 会话级压缩生命周期只读投影缓存（按 journal 最新 seq 失效）。
         self._operations: list[CompactionOperation] | None = None
         self._operations_seq: int | None = None
@@ -631,7 +642,9 @@ class TranscriptWindow:
 
     # -- 页读取 ---------------------------------------------------------
 
-    def _remember(self, key: tuple, page: DisplayPage) -> DisplayPage:
+    def _remember(
+            self, key: tuple,
+            page: InteractionWindowPage) -> InteractionWindowPage:
         self._cache[key] = page
         self._cache.move_to_end(key)
         while len(self._cache) > self._max_cached_pages:
@@ -659,57 +672,55 @@ class TranscriptWindow:
                 f"展示 unit 边界事件缺少 seq（跨页坐标不一致）：{event_id!r}")
         return int(seq)
 
-    @staticmethod
-    def _unit_size(unit: DisplayUnit,
-                   cache: dict[tuple[str, str], int]) -> int:
-        key = (unit.start_event_id, unit.end_event_id)
-        size = cache.get(key)
-        if size is None:
-            size = display_unit_size_bytes(unit)
-            cache[key] = size
-        return size
+    def _window_unit(
+            self, unit: DisplayUnit,
+            seq_by_id: Mapping[str, int]) -> WindowInteractionUnit:
+        """完整 unit + seq 坐标 → 窗口选择单元（不按字节裁切）。"""
+        return WindowInteractionUnit(
+            records=unit.records,
+            start_seq=self._unit_seq(unit.start_event_id, seq_by_id),
+            end_seq=self._unit_seq(unit.end_event_id, seq_by_id))
 
     def _page_from_units(
-            self, units: Sequence[DisplayUnit], events: Sequence[Mapping], *,
+            self, units: Sequence[WindowInteractionUnit],
+            events: Sequence[Mapping], *,
             start_seq: int, end_seq: int, has_more: bool,
             before_cursor: int | None,
-            after_cursor: int | None) -> DisplayPage:
-        """完整 unit 选择结果 → DisplayPage（cursor 只落 unit 边界）。"""
+            after_cursor: int | None) -> InteractionWindowPage:
+        """完整 unit 选择结果 → 交互页（cursor 只落 unit 边界）。"""
         base = self._base
         assert base is not None
-        return DisplayPage(
-            records=[record for unit in units for record in unit.records],
+        return InteractionWindowPage(
+            units=tuple(units),
             start_seq=int(start_seq),
             end_seq=int(end_seq),
             has_more=bool(has_more),
             before_cursor=before_cursor,
             after_cursor=after_cursor,
             view_epoch=base.view_epoch,
-            tool_timings=[t.to_dict()
-                          for t in project_tool_timings(list(events))],
-            compaction_operations=self.compaction_operations(),
+            tool_timings=tuple(
+                t.to_dict() for t in project_tool_timings(list(events))),
+            compaction_operations=tuple(self.compaction_operations()),
         )
 
     def _select_before(
-            self, cursor: int, limit: int
-    ) -> tuple[list[DisplayUnit], list[dict], int, int, bool] | None:
-        """从 cursor 向旧按完整 unit + 页预算选择一页。
+            self, cursor: int, unit_limit: int
+    ) -> tuple[list[WindowInteractionUnit], list[dict], int, int, bool] | None:
+        """从 cursor 向旧按完整 unit 数选择一页。
 
         只经 `page_before` 逐事件页读取（不重扫全量）；unit 可跨多个事件页。
-        已选 >=1 后候选超预算即停止（候选整对退出，不裁切/不跳过）。
+        选满 `unit_limit` 个完整 unit 即停止；单 unit 多大都完整返回，
+        不按字节裁切/跳过。
         返回：(units 时间正序, tool timing 事件段, start_seq, end_seq,
         has_older)；start_seq = 本页最旧选中 unit 的 start_seq
-        （before_cursor），下一次 `before(before_cursor)` 会进入候选 unit
-        （候选更旧）。
+        （before_cursor），下一次 `before(before_cursor)` 会进入更旧 unit。
         """
         base = self._base
         assert base is not None
-        candidates: list[DisplayUnit] = []          # 新 → 旧
-        sizes: dict[tuple[str, str], int] = {}
+        candidates: list[WindowInteractionUnit] = []  # 新 → 旧
         prefix: list[TranscriptRecord] = []         # 尚未确认起点的最旧记录
         batches: list[list[dict]] = []              # 新批次在前
         seq_by_id: dict[str, int] = {}
-        total = 0
         has_before = True
         scan_cursor = int(cursor)
         while True:
@@ -728,14 +739,13 @@ class TranscriptWindow:
                             newest.records[0])):
                     break
                 units.pop()
-                candidates.append(newest)
-                total += self._unit_size(newest, sizes)
-                if total > self._page_max_bytes:
+                candidates.append(self._window_unit(newest, seq_by_id))
+                if len(candidates) >= unit_limit:
                     break
             prefix = [record for unit in units for record in unit.records]
-            if total > self._page_max_bytes or not has_before:
+            if len(candidates) >= unit_limit or not has_before:
                 break
-            page = self._journal.page_before(scan_cursor, limit)
+            page = self._journal.page_before(scan_cursor, self._page_events)
             evs = list(page.events)
             if not evs:
                 # 已到日志开头：回到顶部用 has_before=False 再确认/弹出
@@ -753,51 +763,42 @@ class TranscriptWindow:
             scan_cursor = int(evs[0]["seq"])
         if not candidates:
             return None
-        selected, rejected = select_units_by_budget(
-            candidates,
-            size_of=lambda unit: self._unit_size(unit, sizes),
-            budget=self._page_max_bytes)
-        if not selected:
-            return None
-        units_asc = list(reversed(selected))
-        start_seq = self._unit_seq(units_asc[0].start_event_id, seq_by_id)
-        end_seq = self._unit_seq(units_asc[-1].end_event_id, seq_by_id)
+        units_asc = list(reversed(candidates))
+        start_seq = units_asc[0].start_seq
+        end_seq = units_asc[-1].end_seq
         events = [ev for batch in reversed(batches) for ev in batch]
         events = [ev for ev in events if int(ev["seq"]) >= start_seq]
-        has_older = (rejected is not None or bool(prefix) or has_before)
+        has_older = bool(prefix) or has_before
         return units_asc, events, start_seq, end_seq, has_older
 
     def _select_after(
-            self, cursor: int, limit: int
-    ) -> tuple[list[DisplayUnit], list[dict], int, int, bool] | None:
-        """从 cursor 向新按完整 unit + 页预算选择一页。
+            self, cursor: int, unit_limit: int
+    ) -> tuple[list[WindowInteractionUnit], list[dict], int, int, bool] | None:
+        """从 cursor 向新按完整 unit 数选择一页。
 
         cursor 是完整 unit 边界；只经 `page_after` 逐事件页读取（不重扫
-        全量）；已选 >=1 后候选超预算即停止，候选留给下一次 after。
+        全量）；选满 `unit_limit` 个完整 unit 即停止，候选留给下一次 after。
         返回：(units 时间正序, tool timing 事件段, start_seq, end_seq,
         has_newer)；end_seq = 本页最新选中 unit 的 end_seq（after_cursor），
-        下一次 `after(after_cursor)` 会进入候选 unit（候选更新）。
+        下一次 `after(after_cursor)` 会进入更新 unit。
         """
         base = self._base
         assert base is not None
-        candidates: list[DisplayUnit] = []          # 旧 → 新
-        sizes: dict[tuple[str, str], int] = {}
+        candidates: list[WindowInteractionUnit] = []  # 旧 → 新
         suffix: list[TranscriptRecord] = []         # 最新 unit 的未完成后缀
         batches: list[list[dict]] = []              # 旧批次在前
         seq_by_id: dict[str, int] = {}
-        total = 0
         has_after = True
         trailing: DisplayUnit | None = None
         scan_cursor = int(cursor)
         while True:
-            page = self._journal.page_after(scan_cursor, limit)
+            page = self._journal.page_after(scan_cursor, self._page_events)
             evs = list(page.events)
             if not evs:
                 # 日志末尾：把上一批保留的唯一后缀 unit 视为已完整，
                 # 不能因“可能还有后续事件”而丢失它。
                 if trailing is not None:
-                    candidates.append(trailing)
-                    total += self._unit_size(trailing, sizes)
+                    candidates.append(self._window_unit(trailing, seq_by_id))
                     trailing = None
                     suffix = []
                 has_after = False
@@ -813,9 +814,7 @@ class TranscriptWindow:
             if newer_exists and units:
                 complete -= 1
             for index in range(complete):
-                unit = units[index]
-                candidates.append(unit)
-                total += self._unit_size(unit, sizes)
+                candidates.append(self._window_unit(units[index], seq_by_id))
             if complete < len(units):
                 trailing = units[-1]
                 suffix = list(trailing.records)
@@ -825,29 +824,24 @@ class TranscriptWindow:
             batches.append(evs)
             has_after = newer_exists
             scan_cursor = int(evs[-1]["seq"])
-            if total > self._page_max_bytes or not has_after:
+            if len(candidates) >= unit_limit or not has_after:
                 break
         if not candidates:
             return None
-        selected, rejected = select_units_by_budget(
-            candidates,
-            size_of=lambda unit: self._unit_size(unit, sizes),
-            budget=self._page_max_bytes)
-        if not selected:
-            return None
-        units_asc = list(selected)
-        start_seq = self._unit_seq(units_asc[0].start_event_id, seq_by_id)
-        end_seq = self._unit_seq(units_asc[-1].end_event_id, seq_by_id)
+        units_asc = candidates[:unit_limit]
+        start_seq = units_asc[0].start_seq
+        end_seq = units_asc[-1].end_seq
         events = [ev for batch in batches for ev in batch]
         events = [ev for ev in events if int(ev["seq"]) >= start_seq]
         boundary = None
-        if rejected is not None:
-            boundary = self._unit_seq(rejected.start_event_id, seq_by_id)
+        if len(candidates) > len(units_asc):
+            boundary = candidates[len(units_asc)].start_seq
         elif trailing is not None:
             boundary = self._unit_seq(trailing.start_event_id, seq_by_id)
         if boundary is not None:
             events = [ev for ev in events if int(ev["seq"]) < boundary]
-        has_newer = rejected is not None or has_after
+        has_newer = (len(candidates) > len(units_asc)
+                     or trailing is not None or has_after)
         return units_asc, events, start_seq, end_seq, has_newer
 
     @property
@@ -860,23 +854,31 @@ class TranscriptWindow:
         """journal 最新事件 seq（与 `Snapshot.latest_seq` 同坐标）。"""
         return int(self._refresh_base().last_seq)
 
-    def tail(self, limit: int | None = None) -> DisplayPage:
-        """初始尾页（完整 unit + 页预算；不加载全量事件）。
+    @staticmethod
+    def _unit_limit(limit: int | None) -> int:
+        if limit is None:
+            return INTERACTION_PAGE_DEFAULT_LIMIT
+        return validate_interaction_unit_limit(limit)
 
-        `before_cursor` = 本页最旧选中 unit 的 start_seq；下一次
-        `before(before_cursor)` 会进入候选 unit（候选更旧）。
-        `has_more` 表示仍有更旧完整 unit。
+    def tail(self, limit: int | None = None) -> InteractionWindowPage:
+        """初始尾页（最多 `limit` 个完整 unit；不加载全量事件）。
+
+        `limit` 是 InteractionUnit 数（默认 20，范围 1..100），不是事件
+        扫描页；单 unit 多大都完整返回。`before_cursor` = 本页最旧选中
+        unit 的 start_seq；下一次 `before(before_cursor)` 会进入候选 unit
+        （候选更旧）；`has_more` 表示仍有更旧完整 unit。
         """
         base = self._refresh_base()
-        size = self._page_events if limit is None else validate_page_limit(limit)
-        key = ("tail", size, base.last_seq)
+        size = self._unit_limit(limit)
+        key = ("tail", size, base.last_seq, base.view_epoch)
         cached = self._cache.get(key)
         if cached is not None:
             self._cache.move_to_end(key)
             return cached
         selection = self._select_before(_MAX_SEQ, size)
         if selection is None:
-            page = DisplayPage([], 0, 0, False, None, None, base.view_epoch)
+            page = InteractionWindowPage(
+                (), 0, 0, False, None, None, base.view_epoch)
         else:
             units, events, start_seq, end_seq, has_older = selection
             before_cursor = start_seq if has_older else None
@@ -890,18 +892,20 @@ class TranscriptWindow:
                 after_cursor=None)
         return self._remember(key, page)
 
-    def before(self, cursor: int, limit: int | None = None) -> DisplayPage | None:
+    def before(self, cursor: int,
+               limit: int | None = None) -> InteractionWindowPage | None:
         """读 cursor（不含）之前的一页；无更旧完整 unit → None。
 
-        返回页 `before_cursor` = 本页最旧选中 unit 的 start_seq；下一次
-        `before(before_cursor)` 会进入候选 unit（候选更旧）。
-        `has_more` 仍表示仍有更旧完整 unit。
+        `limit` 是 InteractionUnit 数（默认 20，范围 1..100）。返回页
+        `before_cursor` = 本页最旧选中 unit 的 start_seq；下一次
+        `before(before_cursor)` 会进入候选 unit（候选更旧）；`has_more`
+        表示仍有更旧完整 unit。
         """
         if not isinstance(cursor, int) or cursor < 0:
             raise ValueError(f"非法 history cursor={cursor!r}")
         base = self._refresh_base()
-        size = self._page_events if limit is None else validate_page_limit(limit)
-        key = ("before", cursor, size, base.last_seq)
+        size = self._unit_limit(limit)
+        key = ("before", cursor, size, base.last_seq, base.view_epoch)
         cached = self._cache.get(key)
         if cached is not None:
             self._cache.move_to_end(key)
@@ -921,18 +925,20 @@ class TranscriptWindow:
             after_cursor=end_seq)
         return self._remember(key, page)
 
-    def after(self, cursor: int, limit: int | None = None) -> DisplayPage | None:
+    def after(self, cursor: int,
+              limit: int | None = None) -> InteractionWindowPage | None:
         """读 cursor（不含）之后的一页；无更新完整 unit → None。
 
-        返回页 `after_cursor` = 本页最新选中 unit 的 end_seq；下一次
-        `after(after_cursor)` 会进入候选 unit（候选更新）。after 页
-        `has_more` 仍表示仍有更旧历史，不是有更新候选。
+        `limit` 是 InteractionUnit 数（默认 20，范围 1..100）。返回页
+        `after_cursor` = 本页最新选中 unit 的 end_seq；下一次
+        `after(after_cursor)` 会进入候选 unit（候选更新）；`has_more`
+        表示仍有更新完整 unit（按 forward 方向）。
         """
         if not isinstance(cursor, int) or cursor < 0:
             raise ValueError(f"非法 history cursor={cursor!r}")
         base = self._refresh_base()
-        size = self._page_events if limit is None else validate_page_limit(limit)
-        key = ("after", cursor, size, base.last_seq)
+        size = self._unit_limit(limit)
+        key = ("after", cursor, size, base.last_seq, base.view_epoch)
         cached = self._cache.get(key)
         if cached is not None:
             self._cache.move_to_end(key)
@@ -943,14 +949,15 @@ class TranscriptWindow:
         units, events, start_seq, end_seq, has_newer = selection
         page = self._page_from_units(
             units, events, start_seq=start_seq, end_seq=end_seq,
-            has_more=cursor > 0,
+            has_more=has_newer,
             before_cursor=start_seq if cursor > 0 else None,
             after_cursor=end_seq if has_newer else None)
         return self._remember(key, page)
 
-    def iter_pages(self, limit: int | None = None) -> Iterator[DisplayPage]:
-        """从最旧到最新逐页读取（流式；调用方逐页渲染/丢弃）。"""
-        size = self._page_events if limit is None else validate_page_limit(limit)
+    def iter_pages(
+            self, limit: int | None = None) -> Iterator[InteractionWindowPage]:
+        """从最旧到最新逐页读取（`limit` = 每页 unit 数）。"""
+        size = self._unit_limit(limit)
         cursor = 0
         while True:
             page = self.after(cursor, size)
@@ -969,7 +976,7 @@ class TranscriptWindow:
         return len(self._cache)
 
 
-def messages_from_page(page: DisplayPage) -> list[dict]:
+def messages_from_page(page: InteractionWindowPage) -> list[dict]:
     """一页展示记录 → legacy UI messages（只读派生）。
 
     传入页附带的压缩生命周期投影（`page.compaction_operations`）：
@@ -1025,8 +1032,9 @@ __all__ = [
     "messages_from_transcript", "messages_from_page", "TranscriptWindow",
     "filter_display_records", "filter_display_messages",
     "display_record", "DisplayUnit", "split_display_units",
-    "display_unit_size_bytes", "select_units_by_budget",
-    "DISPLAY_FIELD_MAX_BYTES", "DISPLAY_PAGE_MAX_BYTES",
+    "WindowInteractionUnit", "InteractionWindowPage",
+    "INTERACTION_PAGE_MIN_LIMIT", "INTERACTION_PAGE_DEFAULT_LIMIT",
+    "INTERACTION_PAGE_MAX_LIMIT", "validate_interaction_unit_limit",
     "MEDIA_REF_RETRIEVAL", "compaction_operation_text",
     "DEFAULT_EVENT_PAGE_CACHE_PAGES", "MAX_EVENT_PAGE_CACHE_PAGES",
 ]

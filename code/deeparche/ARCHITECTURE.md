@@ -39,7 +39,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 
 ### 分层模块树
 
-*由 gen_feature_tree.py 生成（262 个模块）——模块 docstring 首行 = 功能一句话；每层折叠块，点击展开*
+*由 gen_feature_tree.py 生成（265 个模块）——模块 docstring 首行 = 功能一句话；每层折叠块，点击展开*
 
 <details open><summary>🧠 <b>core/</b> —— 内核（引擎——零外部依赖）（37 模块）</summary>
 
@@ -144,16 +144,18 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 
 </details>
 
-<details open><summary>🧰 <b>builtin/</b> —— 平台·通用工具（只依赖 core.tools——约定工具归 product/tools）（22 模块）</summary>
+<details open><summary>🧰 <b>builtin/</b> —— 平台·通用工具（只依赖 core.tools——约定工具归 product/tools）（24 模块）</summary>
 
 | 模块 | 功能 |
 |------|------|
+| _bm25.py | BM25 检索（内置会话记忆的检索算法——纯标准库）。 |
 | command_surface.py | 命令面平台 parser（tree-sitter Bash/PowerShell；best-effort，不是完整 shell）。 |
 | file_io.py | 文件读写**保真层**（2026-10-03——file_tools 根本修复的底座）。 |
 | file_tools.py | DeepArche 内置文件工具模块 |
 | ignore_rules.py | ignore 规则单源（gitignore 语义——`grep` / `glob` 共用）。 |
 | limits.py | 内置工具默认值单源（2026-09-13——工具默认与信息可见性批次·子任务 A/B）。 |
 | mcp.py | MCP（Model Context Protocol）客户端——官方 SDK v2（mcp 2.0.0） |
+| memory_tool.py | memory 工具——会话级结构化记忆（主动检索/保存/删除）。 |
 | minimal_subagent.py | 极简子代理执行器（通道一——只依赖内核，前台同步执行）。 |
 | model_info_tool.py | model_info 工具注册——模型目录查询（builtin 薄封装——2026-08-19 P3'）。 |
 | output_store.py | 工具输出落盘（统一能力——2026-09-13 工具默认与信息可见性批次·子任务 B）。 |
@@ -173,7 +175,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 
 </details>
 
-<details open><summary>📦 <b>product/</b> —— 产品层（产品编排/服务契约/展示——第一个产品：harness/CLI）（119 模块）</summary>
+<details open><summary>📦 <b>product/</b> —— 产品层（产品编排/服务契约/展示——第一个产品：harness/CLI）（120 模块）</summary>
 
 | 模块 | 功能 |
 |------|------|
@@ -213,6 +215,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | harness/bootstrap.py | Harness 启动前只读投影（BootstrapInfo——不建 runtime/journal）。 |
 | harness/cmd_service.py | CommandService：既有命令能力的薄公共面（不复制 grammar/parser）。 |
 | harness/contracts.py | Harness 契约：read_only/live=False/能力矩阵/跨进程只读句柄。 |
+| harness/page.py | 分页 v2 page kernel（PLAN-000476 P0 / PROP-000118；内部单源）。 |
 | harness/service.py | HarnessService：session.read/SessionReadHandle 只读/read_only_live_unavailable。 |
 | harness/state_access.py | Harness 只读 State Access（R2：read/list/watch）。 |
 | harness/state_watch.py | Harness 只读 State Watch（进程级共享 Hub：`.state/` 变化订阅）。 |
@@ -381,7 +384,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | `/verbose` | 明细显示开关：/verbose [on\|off\|status]（无参 = 切换） |
 | `/workspace` | 工作区登记（tree/list [--ids] [--limit N] [--cursor C]/add [路径]/remove/use/rename；add 缺省 = 当前工作目录） |
 
-#### 模型可见工具（builtin 注册面——30 个）
+#### 模型可见工具（builtin 注册面——31 个）
 
 > subagent 工具族（subagent/subagent_wait/subagent_status/subagent_cancel/subagent_session/subagent_list/subagent_cancel_all——2026-08-19 管理工具集完备）经展示层回调注入；MCP 工具（mcp__{name}__{tool}）随配置动态。
 
@@ -402,12 +405,13 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | `goal_update` | **修改**本会话目标正文（实现过程微调）。**锁定态 ⇒ 拒绝**（用户 `/goal lock` 之后，模型不得修改/变更/关闭目标；**暂停与继续推进不受限**）。只能改正文——**预算属用户**（本工具不接受预算参数）。 |
 | `grep` | 内容搜索（内置正则，任何环境可用）。递归搜索目录内文件，支持 include/exclude 过滤（如 *.py、*.{ts,tsx}）。命中行格式 文件:行号:内容，上下文行格式 文件-行号-内容，块间以 -- 分隔；结果按路径与行号**稳定排序**。multiline=true 跨行匹配（如整块标签/结构）；literal=true 按字面量搜索（免手工转义）。需要看命中附近代码时直接用 b… |
 | `hot_reload` | 触发一次**工具面热重载**（源：tools = 用户工具 / 当前智能体工具 / 渠道工具根；mcp = 全局 + 当前智能体 MCP）——重新读取磁盘并应用，**无需重启进程**。无源时明确返回 no sources。源集合由 `[tools] hot_reload_sources_mode`（extend\|replace）与 `hot_reload_sources`（tools\|mcp）决… |
+| `memory` | 会话记忆（scope=session）：search 检索 / read 读取 / save 保存 / forget 删除；条目含 type（小写自由字符串，缺省 fact）、title、description、body——用于主动记录/回查本会话事实，不自动注入上下文 |
 | `process_output` | 读取常驻进程日志尾部（默认 200 行，最多 2000 行；只返回尾部以避免输出撑爆上下文）。 |
 | `process_start` | 启动常驻进程（开发服务器、监听端口、watch、长任务）。返回 id/pid/log 路径；用 process_status / process_output / process_stop 管理。**不要**用 shell_execute 的 Start-Process / nohup / &amp; 启动常驻进程——前台命令结束会清理后代。 |
 | `process_status` | 查询常驻进程状态；省略 id 列出当前工作区全部进程。active&gt;0 表示直接进程已退出但仍有后代存活，可用 process_stop 清理。 |
 | `process_stop` | 停止常驻进程及其后代（Job Object / 进程组；有界回收）。已退出的进程也可调用，用于清理残留后代。 |
 | `read` | 读取文件或目录。文件：支持 offset/limit 分页（默认 500 行；limit&lt;=0 = 全部行），每行带**行号前缀**（line_numbers 默认 true；行号仅供定位，**不要**写进 edit 的 old_string）；页脚给出总行数、续读 offset 与编码/换行/大小事实。文本按**原文件编码**解码（UTF-8 家族；其它编码需在 [tools.file] te… |
-| `recall` | 检索长期记忆目录中的历史记录——关键词匹配返回命中片段（默认上限 50 条；max_hits=0 不限；含总数页脚）；用于跨会话回顾决策/约定/教训 |
+| `recall` | 检索记忆目录中的历史记录——关键词匹配（空格分词，任一命中）返回命中片段与总数页脚；片段带路径与行号；用于跨会话回顾决策/约定/教训 |
 | `repo_map` | Scan the project and return a multi-language code symbol map (Python/JavaScript/TypeScript/Go/Rust/Java/C/C++/C#/Ruby/PHP; classes, functions, methods, types ranked by importance) to understand proje… |
 | `shell_execute` | 执行 shell 命令（平台 shell），返回 stdout + stderr。文件读写/搜索优先用专用工具（read/write/edit、repo_map），内容搜索用 rg（三端互通）勿用 grep；目录树用 Get-ChildItem -Recurse 勿用 tree；不确定命令用法或推荐命令时先调用 shell_manual 阅读手册。 |
 | `shell_manual` | Shell 操作手册（按需阅读）：三端互通命令优先（rg/fd/jq），PowerShell/cmd/Unix 语法要点与命令对照表。不确定命令用法或想确认推荐命令时调用。 |
@@ -665,6 +669,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
     [tools.recall]
     [tools.model_info]
     [tools.todo]
+    [tools.memory]
     [tools.persistent]
     [tools.skill]
     [tools.subagent]
@@ -782,7 +787,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | `truncate` | orch.service |
 | `truncate_result` | core.tools |
 
-#### 测试套件（228 个——run_all_tests.ps1 一键全量）
+#### 测试套件（233 个——run_all_tests.ps1 一键全量）
 
 - test_adapter_protocol.py
 - test_agent_config_merge.py
@@ -829,6 +834,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 - test_commands_side_effects.py
 - test_compaction.py
 - test_compaction_attempt_observer.py
+- test_compaction_checkpoint_guard.py
 - test_compaction_internal_notice.py
 - test_compaction_long_session.py
 - test_compaction_recovery_display.py
@@ -907,6 +913,8 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 - test_mcp.py
 - test_media.py
 - test_media_gating.py
+- test_memory_tool.py
+- test_memory_tool_state.py
 - test_message_assembly.py
 - test_message_roles.py
 - test_migration_cli_first_turn.py
@@ -920,6 +928,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 - test_model_variants.py
 - test_output_store.py
 - test_ownership_guard.py
+- test_pagination_v2_contract.py
 - test_pathutil.py
 - test_perf_smoke.py
 - test_permission.py
@@ -1010,6 +1019,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 - test_workspace_command.py
 - test_workspace_scaffold.py
 - test_workspace_service.py
+- test_workspace_startup_trust.py
 - test_workspace_use_rename.py
 - test_write_fence_contract.py
 
@@ -1125,12 +1135,14 @@ mindmap
       service/media.py
       service/stream.py
     builtin 平台·通用工具（只依赖 core.tools——约定工具归 product/tools）
+      _bm25.py
       command_surface.py
       file_io.py
       file_tools.py
       ignore_rules.py
       limits.py
       mcp.py
+      memory_tool.py
       minimal_subagent.py
       model_info_tool.py
       output_store.py
@@ -1184,6 +1196,7 @@ mindmap
       harness/bootstrap.py
       harness/cmd_service.py
       harness/contracts.py
+      harness/page.py
       harness/service.py
       harness/state_access.py
       harness/state_watch.py
@@ -1338,9 +1351,10 @@ mindmap
   （`invalid_argument`）；`event.detail` 缺失 `event_not_found`；每次读取
   按需打开/关闭只读 journal，reader 无跨调用状态；保留返回 cursor 可在读取
   中断（`session_corrupt` fail-visible）或重连（新 `HarnessService`/新 read
-  handle）后无重无漏续读。展示投影返回完整字段（大 media 以 `media_ref`
-  引用，`retrieval="event.detail"`；records 只含当前页完整 unit，页预算
-  8 MiB，cursor 只落 unit 边界），`event.since/detail` 保持完整 payload。
+   handle）后无重无漏续读。展示投影返回完整字段（大 media 以 `media_ref`
+   引用，`retrieval="event.detail"`；items 只含当前页完整 unit，limit =
+   unit 数默认 20/范围 1..100，没有 max_bytes/8 MiB 页预算，cursor 只落
+   unit 边界），`event.since/detail` 保持完整 payload。
   不新增 activity persistence/schema，不引入 Host
   daemon/IPC/第二 runtime/第二真源。
 - **live observer**：复用 `Attachment.role="observer"`（无 writer lease/
@@ -1899,7 +1913,7 @@ python code/deeparche/scripts/check_terminology.py    # 术语一致性（reason
 python code/deeparche/scripts/check_feature_tree.py   # 功能实现树漂移检测（生成区与代码一致）
 ```
 
-Test suites（tests/ 目录——**228 个测试套件 + 21 个检查脚本 = 249 项**全量回归，`run_all_tests.py` / `run_all_tests.ps1` 一键；数字以 `run_all_tests.py` 实测为准——2026-12-20 校准）：
+Test suites（tests/ 目录——**233 个测试套件 + 21 个检查脚本 = 254 项**全量回归，`run_all_tests.py` / `run_all_tests.ps1` 一键；数字以 `run_all_tests.py` 实测为准——2026-12-23 校准）：
 ```bash
 python code/deeparche/tests/test_api.py               # api 层（展示服务）
 python code/deeparche/tests/test_subagent.py          # 子代理

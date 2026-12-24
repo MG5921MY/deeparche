@@ -298,8 +298,8 @@ def test_errors_carry_key_path_and_discoverability():
         ('[model_calls.reviewer]\nenabled = true\nprovider = "ghost"\n',
          "model_calls.reviewer.provider", True),
         ('[model_calls.reviewer]\nenabled = true\nprovider = "fake"\n'
-         'prompt = "x"\nprompt_file = "p.md"\n',
-         "model_calls.reviewer.prompt", False),
+         'prompt_system = "x"\nprompt_system_file = "p.md"\n',
+         "model_calls.reviewer.prompt_system", False),
         ('[model_calls.reviewer]\nenabled = true\nprovider = "fake"\n'
          'no_response_timeout_s = -1\n',
          "model_calls.reviewer.no_response_timeout_s", False),
@@ -662,11 +662,11 @@ def test_output_mode_text_and_json_contract():
     work = _workdir()
     text_spec = ModelCallSpec(
         name="digest", kind="assistive",
-        prompt="历史:\n{text}", input_map={"text": "text"},
+        prompt_user="历史:\n{text}", input_map={"text": "text"},
         output_mode="text", fallback="")
     json_spec = ModelCallSpec(
         name="digest", kind="assistive",
-        prompt="历史:\n{text}", input_map={"text": "text"},
+        prompt_user="历史:\n{text}", input_map={"text": "text"},
         output_schema={"required": ["summary"]})
 
     def _svc(spec):
@@ -878,6 +878,207 @@ def test_llm_transport_retry_fake_sdk():
     print("✅ fake SDK：无输出重试 3 / 耗尽失败 / None 与 0 均不重试")
 
 
+def _invoke_layers(work: Path, name: str, *, adapter_text: str,
+                   **fields) -> tuple[list[dict], list, SystemModelCallService]:
+    """调用并返回实际 messages/tools（请求形状矩阵证据）。"""
+    with _isolated_user_config(), _scripted_adapter([adapter_text]) as calls:
+        svc = SystemModelCallService(str(work), fallback_provider="fake",
+                                     fallback_model="fake-model")
+        res = svc.invoke_detailed(name, **fields)
+        assert res.ok, (name, res.error)
+        return calls[-1]["messages"], calls[-1]["tools"], svc
+
+
+def test_reviewer_title_layered_request_shape():
+    """默认 reviewer/title：system=策略/契约，user=数据（不互串）。"""
+    work = _workdir(model_calls=(
+        '[model_calls.reviewer]\nenabled = true\nprovider = "fake"\n'
+        '\n[model_calls.title]\nprovider = "fake"\n'))
+    msgs, tools, _ = _invoke_layers(
+        work, "reviewer", adapter_text='{"decision": "allow"}',
+        tool="t-review", args="A-ARGS", reason="R-REASON", risk="只读")
+    assert [m["role"] for m in msgs] == ["system", "user"], msgs
+    assert tools == []
+    system, user = msgs[0]["content"], msgs[1]["content"]
+    assert "只输出 JSON" in system and "不确定" in system, system
+    assert "工具: t-review" not in system and "A-ARGS" not in system, system
+    assert "工具: t-review" in user and "参数摘要: A-ARGS" in user, user
+    assert "风险: 只读" in user and "系统判定原因: R-REASON" in user, user
+
+    msgs, tools, _ = _invoke_layers(
+        work, "title", adapter_text='{"title": "标题"}',
+        first_user_message="FIRST-MSG", assistant_summary="SUMMARY-DATA")
+    assert [m["role"] for m in msgs] == ["system", "user"], msgs
+    assert tools == []
+    system, user = msgs[0]["content"], msgs[1]["content"]
+    assert "标题" in system and "只输出 JSON" in system, system
+    assert "FIRST-MSG" not in system and "SUMMARY-DATA" not in system, system
+    assert "FIRST-MSG" in user and "SUMMARY-DATA" in user, user
+
+    work = _workdir(model_calls='\n[model_calls.summarize]\nenabled = true\n'
+                               'provider = "fake"\n')
+    msgs, tools, _ = _invoke_layers(
+        work, "summarize", adapter_text="摘要正文", turns="TURNS-DATA")
+    assert [m["role"] for m in msgs] == ["system", "user"], msgs
+    assert tools == []
+    system, user = msgs[0]["content"], msgs[1]["content"]
+    assert "[GOAL]" in system and "{turns}" not in system, system[:400]
+    assert "TURNS-DATA" not in system, system[:400]
+    assert "TURNS-DATA" in user, user[:400]
+    print("✅ 默认分层：reviewer/title/summarize = [system, user]（数据不串层）")
+
+
+def test_prompt_layer_selector_matrix():
+    """内部 selector：默认/仅 system/仅 user/双层（不引入 prompt_scope）。"""
+    base = ('[model_calls.reviewer]\nenabled = true\nprovider = "fake"\n')
+    fields = {"tool": "t", "args": "A", "reason": "R", "risk": "只读"}
+    out = '{"decision": "allow"}'
+
+    # 只配 system → 只替换 system；user 用内置默认
+    work = _workdir(model_calls=base + 'prompt_system = "CUSTOM-SYSTEM"\n')
+    msgs, _, _ = _invoke_layers(work, "reviewer", adapter_text=out, **fields)
+    assert msgs[0]["content"] == "CUSTOM-SYSTEM", msgs[0]
+    assert "工具: t" in msgs[1]["content"], msgs[1]
+
+    # 只配 user → 只替换 user；system 用内置默认
+    work = _workdir(model_calls=(
+        base + 'prompt_user = "CUSTOM-USER {tool}/{args}/{reason}/{risk}"\n'))
+    msgs, _, _ = _invoke_layers(work, "reviewer", adapter_text=out, **fields)
+    assert "只输出 JSON" in msgs[0]["content"], msgs[0]
+    assert msgs[1]["content"] == "CUSTOM-USER t/A/R/只读", msgs[1]
+
+    # 两层都配 → 同时替换
+    work = _workdir(model_calls=(
+        base + 'prompt_system = "SYS-BOTH"\n'
+               'prompt_user = "USER-BOTH {tool}"\n'))
+    msgs, _, _ = _invoke_layers(work, "reviewer", adapter_text=out, **fields)
+    assert msgs[0]["content"] == "SYS-BOTH", msgs[0]
+    assert msgs[1]["content"] == "USER-BOTH t", msgs[1]
+
+    # 都不配 → 内置 system + user（请求仍两条、tools=[]）
+    work = _workdir(model_calls=base)
+    msgs, tools, _ = _invoke_layers(work, "reviewer", adapter_text=out, **fields)
+    assert len(msgs) == 2 and tools == [], (msgs, tools)
+    print("✅ 内部 selector：默认/仅 system/仅 user/双层（无 prompt_scope）")
+
+
+def test_prompt_layer_files_and_conflicts():
+    """文件键生效（每层独立）；同层 inline+file → fail-visible。"""
+    work = _workdir(model_calls=(
+        '[model_calls.reviewer]\nenabled = true\nprovider = "fake"\n'
+        'prompt_system_file = "sys.md"\nprompt_user_file = "usr.md"\n'))
+    (work / "sys.md").write_text("FILE-SYSTEM", encoding="utf-8")
+    (work / "usr.md").write_text("FILE-USER {tool}", encoding="utf-8")
+    msgs, _, _ = _invoke_layers(
+        work, "reviewer", adapter_text='{"decision": "allow"}',
+        tool="t-file", args="", reason="", risk="")
+    assert msgs[0]["content"] == "FILE-SYSTEM", msgs[0]
+    assert msgs[1]["content"] == "FILE-USER t-file", msgs[1]
+
+    # 只配 system_file → user 用内置默认
+    work = _workdir(model_calls=(
+        '[model_calls.reviewer]\nenabled = true\nprovider = "fake"\n'
+        'prompt_system_file = "sys.md"\n'))
+    (work / "sys.md").write_text("FILE-SYSTEM-ONLY", encoding="utf-8")
+    msgs, _, _ = _invoke_layers(
+        work, "reviewer", adapter_text='{"decision": "allow"}',
+        tool="t", args="", reason="", risk="")
+    assert msgs[0]["content"] == "FILE-SYSTEM-ONLY", msgs[0]
+    assert "工具: t" in msgs[1]["content"], msgs[1]
+
+    # 同层 inline + file → 构造期 fail-visible
+    cases = [
+        ('prompt_system = "x"\nprompt_system_file = "sys.md"\n', "prompt_system"),
+        ('prompt_user = "x"\nprompt_user_file = "usr.md"\n', "prompt_user"),
+    ]
+    for extra, key in cases:
+        work = _workdir(model_calls=(
+            '[model_calls.reviewer]\nenabled = true\nprovider = "fake"\n' + extra))
+        with _isolated_user_config():
+            svc = SystemModelCallService(str(work), fallback_provider="fake",
+                                         fallback_model="fake-model")
+            try:
+                svc.validate("reviewer")
+            except SpecError as exc:
+                assert f"model_calls.reviewer.{key}" in str(exc), exc
+                assert "二选一" in str(exc), exc
+            else:
+                raise AssertionError(f"{key} inline+file 应 fail-visible")
+    print("✅ prompt_*_file 生效（每层独立）+ 同层双源 fail-visible")
+
+
+def test_prompt_layers_reject_data_and_unknown_placeholders():
+    """system 数据占位符 / user 未知占位符 / summarize 缺 turns → fail-visible。"""
+    cases = [
+        ('[model_calls.reviewer]\nenabled = true\nprovider = "fake"\n'
+         'prompt_system = "策略 {tool}"\n', "prompt_system", "数据占位符"),
+        ('[model_calls.title]\nprovider = "fake"\n'
+         'prompt_system = "格式 {first_user_message}"\n',
+         "prompt_system", "数据占位符"),
+        ('\n[model_calls.summarize]\nenabled = true\nprovider = "fake"\n'
+         'prompt_system = "协议 {turns}"\n', "prompt_system", "数据占位符"),
+        ('[model_calls.reviewer]\nenabled = true\nprovider = "fake"\n'
+         'prompt_user = "X {bogus}"\n', "prompt_user", "未知占位符"),
+        ('\n[model_calls.summarize]\nenabled = true\nprovider = "fake"\n'
+         'prompt_user = "总结: {guidance}"\n',
+         "prompt_user", "缺少必需占位符"),
+    ]
+    for toml_text, key, marker in cases:
+        work = _workdir(model_calls=toml_text)
+        name = next(n for n in ("reviewer", "title", "summarize")
+                    if toml_text.find(f"model_calls.{n}]") >= 0)
+        with _isolated_user_config():
+            svc = SystemModelCallService(str(work), fallback_provider="fake",
+                                         fallback_model="fake-model")
+            try:
+                svc.validate(name)
+            except SpecError as exc:
+                assert f"model_calls.{name}.{key}" in str(exc), exc
+                assert marker in str(exc), exc
+            else:
+                raise AssertionError(f"{key}/{marker} 应 fail-visible")
+    print("✅ 模板边界：system 禁数据占位符 / user 未知占位符 / 缺 turns 均 fail-visible")
+
+
+def test_system_template_accepts_static_braces():
+    """system 不执行 format：JSON/未知/未配对花括号 → 接受且原样发送。"""
+    out = '{"decision": "allow"}'
+    for system_text in ('策略 {"a": 1} 原样', '规则 {foo} 保持静态',
+                        '未配对 { 也接受'):
+        toml_escape = system_text.replace("\\", "\\\\").replace('"', '\\"')
+        work = _workdir(model_calls=(
+            '[model_calls.reviewer]\nenabled = true\nprovider = "fake"\n'
+            f'prompt_system = "{toml_escape}"\n'))
+        msgs, _, _ = _invoke_layers(
+            work, "reviewer", adapter_text=out,
+            tool="t", args="", reason="", risk="只读")
+        assert msgs[0]["role"] == "system", msgs
+        assert msgs[0]["content"] == system_text, (system_text, msgs[0])
+        assert "工具: t" in msgs[1]["content"], msgs[1]
+    print("✅ system 静态花括号（JSON/未知/未配对）接受且原样发送")
+
+
+def test_prompt_old_keys_rejected_with_migration_hint():
+    """旧 prompt/prompt_file → 装配期 fail-visible（0 兼容；提示新键）。"""
+    for old, new in (('prompt = "x"', "prompt_user"),
+                     ('prompt_file = "p.md"', "prompt_user_file")):
+        work = _workdir(model_calls=(
+            '[model_calls.reviewer]\nenabled = true\nprovider = "fake"\n'
+            f'{old}\n'))
+        with _isolated_user_config():
+            svc = SystemModelCallService(str(work), fallback_provider="fake",
+                                         fallback_model="fake-model")
+            try:
+                svc.validate("reviewer")
+            except SpecError as exc:
+                assert f"model_calls.reviewer.{old.split(' ')[0]}" in str(exc), exc
+                assert new in str(exc), exc
+                assert "已删除" in str(exc), exc
+            else:
+                raise AssertionError(f"旧键 {old!r} 应 fail-visible（不静默忽略）")
+    print("✅ 旧 prompt/prompt_file fail-visible（迁移到 prompt_user/prompt_user_file）")
+
+
 if __name__ == "__main__":
     tests = [
         test_invoke_forced_json_and_fallbacks,
@@ -899,6 +1100,12 @@ if __name__ == "__main__":
         test_retry_zero_is_not_unlimited,
         test_summarize_transport_retries_propagation,
         test_llm_transport_retry_fake_sdk,
+        test_reviewer_title_layered_request_shape,
+        test_prompt_layer_selector_matrix,
+        test_prompt_layer_files_and_conflicts,
+        test_prompt_layers_reject_data_and_unknown_placeholders,
+        test_system_template_accepts_static_braces,
+        test_prompt_old_keys_rejected_with_migration_hint,
     ]
     failed = 0
     for fn in tests:

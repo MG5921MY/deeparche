@@ -49,7 +49,12 @@ laya 官方文档明确"超时不等于否定答案"）。
 | `provider` / `model` / `api_key` / `fallback` | **复用**既有键（语义不变） |
 | `no_response_timeout_s` | 无响应/连接挂起 **inactivity** 秒（缺省 180——与摘要/标题同一单源）；`0`/负数非法 |
 | `uncertain_band` | 本后端专属：`[low, high]`；缺省 `[0.30, 0.70]` |
-| `instructions` | 可选：覆盖默认问句 |
+| `instructions` | 可选：覆盖默认问句（**纯问句，不是模板**——不做占位符替换） |
+
+对话型 prompt 键（`prompt_system` / `prompt_user` / `prompt_system_file` /
+`prompt_user_file`）在判别型下**显式拒绝**（fail-visible，不静默忽略）；
+`tool` / `arguments` / `system_reason` / `risk` 由内部 `build_state` 作为
+`state` 交给 SDK，不进入问句。
 
 **无响应语义（2026-10-31 T2 收尾——与摘要/标题统一）**
 
@@ -197,12 +202,18 @@ class DiscriminatorReviewer:
         self._service = service
         self._tool_getter = tool_getter
 
-        # 仅对话型有意义的键在判别型下**显式报错**（防误配——静默忽略最坏）
-        for bad in ("prompt", "prompt_file", "max_tokens"):
+        # 仅对话型有意义的键在判别型下**显式报错**（防误配——静默忽略最坏）。
+        # 四个 prompt 键与旧 prompt/prompt_file/max_tokens 同一处理：判别型
+        # 只使用 instructions/uncertain_band，没有 LLM prompt 路径。
+        for bad in ("prompt", "prompt_file",
+                    "prompt_system", "prompt_user",
+                    "prompt_system_file", "prompt_user_file",
+                    "max_tokens"):
             if self._cfg.get(bad) is not None:
                 raise ValueError(
                     f"model_calls.reviewer.{bad} 对判别型后端无意义"
-                    f"（backend=\"discriminator\"）——请移除该项")
+                    f"（backend=\"discriminator\"）——请移除该项；"
+                    f"判别型只使用 instructions / uncertain_band")
 
         # 旧键 `timeout_s`（判别型专属、30s 单次请求级）已删除（2026-10-31）：
         # 审批链不得有第二套超时语义 ⇒ 显式报错并给出新键（不静默忽略）。
@@ -216,6 +227,8 @@ class DiscriminatorReviewer:
         self._sdk = sdk if sdk is not None else _load_decision_sdk()
 
         self._band = parse_band(self._cfg.get("uncertain_band"))
+        # instructions 是**纯自然语言问句**，不是模板：不做任何占位符替换
+        # （tool/arguments/system_reason/risk 由 build_state 作为 state 传给 SDK）。
         instr = str(self._cfg.get("instructions") or "").strip()
         self._instructions = instr or DEFAULT_INSTRUCTIONS
         # 无响应阈值（与摘要/标题同一键、同一语义、同一缺省）

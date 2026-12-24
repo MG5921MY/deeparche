@@ -24,9 +24,10 @@
                                    第二个 -> HarnessError("turn_busy")
     queue.create/get/list/...   -> InputQueue 公共 CRUD（唯一业务队列；
                                    create 仅 user_text/command；in_flight 只读；
-                                   list 与 list_items 同形同源 = typed 分页
-                                   QueuePage；get 与页内条目同一 QueueItemInfo
-                                   形状；turn.status pending 首页同形有界）
+                                   list 与 list_items 同形同源 =
+                                   PageResult[QueueItemInfo, QueuePageMeta]；
+                                   get 与页内条目同一 QueueItemInfo 形状；
+                                   turn.status pending 首页同形有界）
     turn.run(on_event=...)      -> 透传现有 DisplayEvent 回调
     on_approval(ApprovalInfo)   -> 单参审批回调（身份+展示；无五参门面）
     command.execute             -> 现有命令注册表/handler/审计（CommandOutcome）
@@ -35,8 +36,9 @@
     event/queue/approval/
     attachment/config/cost/
     input_history               -> 现有 ProductRuntime 单源
-                                   （config.backups 游标分页为 BackupsPage；
-                                     input_history 已有 200 条/1MB 硬上限，不分页）
+                                   （config.backups 游标分页为
+                                     PageResult[dict, EntityPageMeta]；
+                                      input_history 已有 200 条/1MB 硬上限，不分页）
     session.read / SessionReadHandle -> Layer A durable 只读视图（无 runtime/
                                    tools/lease/写盘）或 Layer B 已有 runtime 的
                                    observer 只读连接（live=True/runtime_attached=True；
@@ -48,7 +50,7 @@
                                    其余 read_only_unsupported；live observer close
                                    只释放自身 attachment
     state.list/read/watch        -> 只读工具持久化的会话 `.state/`（StateRecord/
-                                   StateNamespacePage/StateWatch）；与
+                                   MetadataView/StateWatch）；与
                                    `session.state`（会话运行态/索引投影）不同；
                                    无 write/delete、无模型事件/自动 UI 推送；
                                    list/watch 只给元数据，read 返回完整 data
@@ -100,11 +102,9 @@ from deeparche.product.harness.contracts import (
     AgentInfo,
     ApprovalDecisionInfo,
     ApprovalInfo,
-    ApprovalPage,
     ApprovalRequestSpec,
     ApprovalTicketInfo,
     Attachment,
-    BackupsPage,
     CapabilitiesInfo,
     CleanupInfo,
     CommandInfo,
@@ -116,8 +116,6 @@ from deeparche.product.harness.contracts import (
     ConfigSourceInfo,
     CostComponentInfo,
     CostReportInfo,
-    CostStepsPage,
-    CostTurnsPage,
     HarnessError,
     InputAttachmentRef,
     InputStorageInfo,
@@ -132,15 +130,12 @@ from deeparche.product.harness.contracts import (
     QueueAccepted,
     QueueItemInfo,
     QueueItemResult,
-    QueuePage,
     SessionCopyInfo,
     SessionDeleteInfo,
     SessionDetail,
     SessionHandle,
     SessionReadHandle,
-    SessionHistoryPage,
     SessionInfo,
-    SessionPage,
     SessionRef,
     SessionRestoreInfo,
     SessionRuntimeState,
@@ -148,6 +143,7 @@ from deeparche.product.harness.contracts import (
     SessionState,
     SkillCapability,
     StartupInfo,
+    TargetRow,
     TurnAccepted,
     TurnCostInfo,
     TurnInput,
@@ -157,13 +153,27 @@ from deeparche.product.harness.contracts import (
     WorkspaceBinding,
     WorkspaceCreateInfo,
     WorkspaceInfo,
-    WorkspacePage,
+    WorkspaceStartupTrust,
     WorkspaceTrustInfo,
+)
+from deeparche.product.harness.page import (
+    BoundedView,
+    CompletionView,
+    CostPageMeta,
+    EntityPageMeta,
+    EventPageMeta,
+    InteractionPageMeta,
+    InteractionUnit,
+    MetadataView,
+    PageCursor,
+    PageMeta,
+    PageResult,
+    QueuePageMeta,
+    SessionPageMeta,
 )
 from deeparche.product.harness.service import HarnessService
 from deeparche.product.harness.state_access import (
     StateAccessService,
-    StateNamespacePage,
     StateRecord,
 )
 from deeparche.product.harness.state_watch import (
@@ -174,9 +184,7 @@ from deeparche.product.harness.state_watch import (
     get_default_state_watch_hub,
 )
 from deeparche.product.api.display import (
-    EventBatch,
     EventEnvelope,
-    HistoryPage,
     Snapshot,
 )
 
@@ -184,12 +192,11 @@ __all__ = [
     "AgentInfo",
     "ApprovalDecisionInfo",
     "ApprovalInfo",
-    "ApprovalPage",
     "ApprovalRequestSpec",
     "ApprovalTicketInfo",
     "Attachment",
-    "BackupsPage",
     "BootstrapInfo",
+    "BoundedView",
     "CapabilitiesInfo",
     "CleanupInfo",
     "CommandInfo",
@@ -198,39 +205,44 @@ __all__ = [
     "CommandResultInfo",
     "CommandService",
     "CompactionInfo",
+    "CompletionView",
     "ConfigPathInfo",
     "ConfigSourceInfo",
     "CostComponentInfo",
+    "CostPageMeta",
     "CostReportInfo",
-    "CostStepsPage",
-    "CostTurnsPage",
-    "EventBatch",
+    "EntityPageMeta",
     "EventEnvelope",
+    "EventPageMeta",
     "HarnessError",
     "HarnessService",
-    "HistoryPage",
     "InputAttachmentRef",
     "InputStorageInfo",
+    "InteractionPageMeta",
+    "InteractionUnit",
     "McpServerInfo",
     "MediaBuildInfo",
     "MediaCapabilities",
+    "MetadataView",
     "ModelEffortsInfo",
     "MoneyInfo",
+    "PageCursor",
+    "PageMeta",
+    "PageResult",
     "PricingInfo",
     "PresetInfo",
     "ProviderInfo",
     "QueueAccepted",
     "QueueItemInfo",
     "QueueItemResult",
-    "QueuePage",
+    "QueuePageMeta",
     "SessionCopyInfo",
     "SessionDeleteInfo",
     "SessionDetail",
     "SessionHandle",
     "SessionReadHandle",
-    "SessionHistoryPage",
     "SessionInfo",
-    "SessionPage",
+    "SessionPageMeta",
     "SessionRef",
     "SessionRestoreInfo",
     "SessionRuntimeState",
@@ -240,8 +252,8 @@ __all__ = [
     "Snapshot",
     "StartupInfo",
     "StateAccessService",
+    "TargetRow",
     "StateChange",
-    "StateNamespacePage",
     "StateRecord",
     "StateWatch",
     "StateWatchConfig",
@@ -257,7 +269,7 @@ __all__ = [
     "WorkspaceBinding",
     "WorkspaceCreateInfo",
     "WorkspaceInfo",
-    "WorkspacePage",
+    "WorkspaceStartupTrust",
     "WorkspaceTrustInfo",
     "SESSION_LIST_DEFAULT_LIMIT",
     "SESSION_LIST_MAX_LIMIT",

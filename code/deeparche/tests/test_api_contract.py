@@ -84,8 +84,9 @@ CLI_DISPLAY_ORCH_EXCEPTIONS: dict[tuple[str, str, tuple[str, ...]], str] = {
      ("unwrap",)):
         "通知文本展示（display-only）",
     ("input_stack.py", "deeparche.product.orch.command_completion",
-     ("config_completion_kind", "resolve_completion")):
-        "slash 命令补全 resolver（display-only）",
+     ("COMPLETION_EXTENSION_KEY", "config_completion_kind",
+      "resolve_completion")):
+        "slash 命令补全 resolver + 本地命令扩展命名空间（display-only）",
     ("input_stack.py", "deeparche.product.orch.completion_view",
      ("CompletionView", "visible_event_rows")):
         "命令补全只读数据视图（display-only）",
@@ -1365,7 +1366,7 @@ def _agent_surfaces(rt, attachment_id: str, service, work: Path,
     api = rt.command_candidates(attachment_id, "/agent ")["candidates"]
     harness = [(str(agent.name), str(agent.description))
                for agent in service.agents.options(
-                   work_dir=str(work), toml_config=cfg)]
+                   work_dir=str(work), toml_config=cfg).items]
     cli = repl_mod._agent_options_from_harness(
         SimpleNamespace(service=service), str(work), cfg)
     assert harness == cli, ("Harness/CLI 候选不一致", harness, cli)
@@ -1373,7 +1374,15 @@ def _agent_surfaces(rt, attachment_id: str, service, work: Path,
         {"value": quote_token(str(value)), "label": str(value),
          "detail": str(footer)}
         for value, _label, footer in resolve_args("agents", agents=harness)]
-    assert api == expected, ("API/CLI 候选不一致", api, expected)
+    # P1：/agent 当前 agent 带可选 active；候选形状/顺序比较剥离该展示字段。
+    plain = [{key: value for key, value in row.items() if key != "active"}
+             for row in api]
+    assert plain == expected, ("API/CLI 候选不一致", plain, expected)
+    active = {row["value"] for row in api if row.get("active")}
+    candidate_values = {row["value"] for row in expected}
+    current = quote_token(str(rt._active_agent))
+    assert active == ({current} & candidate_values), (
+        "active agent 必须且只能是当前候选", active, current)
     return harness
 
 
@@ -1760,6 +1769,400 @@ def test_command_candidates_business_commands_real_data():
           "persistent/cleanup）")
 
 
+def test_command_candidates_approval_mode_active():
+    """`/approval mode` 只给当前生效模式可选 active；其余行/字段不变。"""
+    from deeparche.product.api import ProductRuntime
+    from deeparche.product.orch import approval_modes
+    from deeparche.product.orch.command_args import STATIC_ARGS
+    from deeparche.tests._test_bootstrap import scoped_user_config
+
+    with scoped_user_config(prefix="contract_active_home_"):
+        work = Path(tempfile.mkdtemp(prefix="contract_active_ws_"))
+        write_config(work, "deeparche.toml", _TOML, encoding="utf-8")
+        rt = None
+        try:
+            with _fake_provider():
+                rt = ProductRuntime(
+                    provider="fake", api_key="k", work_dir=str(work),
+                    sandbox_mode="passthrough", load_env=False)
+                att = rt.attach("observer")
+
+                def rows(text):
+                    return rt.command_candidates(
+                        att.attachment_id, text)["candidates"]
+
+                by_value = {row["value"]: row for row in rows(
+                    "/approval mode ")}
+                assert set(by_value) == {
+                    "full", "reviewer", "manual", "status", "reset"}, by_value
+                assert by_value["full"].get("active") is True
+                for value in ("reviewer", "manual", "status", "reset"):
+                    assert "active" not in by_value[value], by_value[value]
+                expected = {
+                    value: (label, detail)
+                    for value, label, detail
+                    in STATIC_ARGS["approval_mode_args"]}
+                assert {value: (row["label"], row["detail"])
+                        for value, row in by_value.items()} == expected
+
+                approval_modes.set_mode(work, "manual")
+                try:
+                    manual = {row["value"]: row for row in rows(
+                        "/approval mode ")}
+                    assert manual["manual"].get("active") is True
+                    assert not any(
+                        "active" in manual[value]
+                        for value in ("full", "reviewer", "status", "reset"))
+                    assert rows("/approval mode ma") == [manual["manual"]]
+                finally:
+                    approval_modes.clear_mode(work)
+
+                # P1 后 `/approval presenter` `/agent` 会带 active；严格键形状
+                # 由无 active 命令守护（`/auth reauth` 复用 providers source，
+                # 但 command 不同 ⇒ 不得误标供应商 active）。
+                for text in ("/auth reauth ",):
+                    for row in rows(text):
+                        assert set(row) == {
+                            "value", "label", "detail"}, (text, row)
+        finally:
+            if rt is not None:
+                rt.close()
+            shutil.rmtree(work, ignore_errors=True)
+    print("✅ /approval mode active 可选字段（当前 mode 标记；其余不变）")
+
+
+def test_command_candidates_active_p1_state_commands():
+    """P1 状态命令按 command/source 标记**真实当前值**；未命中不伪造。"""
+    from types import SimpleNamespace
+
+    from deeparche.product.api import ProductRuntime
+    from deeparche.product.orch import approval_presenters
+    from deeparche.tests._test_bootstrap import scoped_user_config
+
+    with scoped_user_config(prefix="contract_active_p1_home_"):
+        work = Path(tempfile.mkdtemp(prefix="contract_active_p1_ws_"))
+        write_config(work, "deeparche.toml", _TOML, encoding="utf-8")
+        rt = None
+        approval_presenters._reset_for_tests()
+        try:
+            with _fake_provider():
+                rt = ProductRuntime(
+                    provider="fake", api_key="k", work_dir=str(work),
+                    sandbox_mode="passthrough", load_env=False)
+                att = rt.attach("observer")
+
+                def rows(text):
+                    return rt.command_candidates(
+                        att.attachment_id, text)["candidates"]
+
+                def by_value(text):
+                    return {row["value"]: row for row in rows(text)}
+
+                def active_values(text):
+                    return {row["value"] for row in rows(text)
+                            if row.get("active")}
+
+                # /approval presenter：declared 才是当前值；auto 不标 effective。
+                plan = approval_presenters.resolve(work, tty=False)
+                assert (plan.declared, plan.effective) == ("auto", "bus"), plan
+                presenter = by_value("/approval presenter ")
+                assert set(presenter) == {
+                    "auto", "local", "bus", "status", "reset"}, presenter
+                assert presenter["auto"].get("active") is True
+                for value in ("local", "bus", "status", "reset"):
+                    assert "active" not in presenter[value], presenter[value]
+                approval_presenters.set_presenter(work, "local")
+                assert active_values("/approval presenter ") == {"local"}
+                approval_presenters.set_presenter(work, "bus")
+                assert active_values("/approval presenter ") == {"bus"}
+                approval_presenters.clear_presenter(work)
+                assert active_values("/approval presenter ") == {"auto"}
+
+                # /provider /model /agent：当前值 active；其他候选不受影响。
+                assert active_values("/provider ") == {"fake"}
+                assert active_values("/model ") == {"fake-model"}
+                current_agent = str(rt._active_agent)
+                assert active_values("/agent ") == {current_agent}
+                saved = (rt._active_provider, rt._active_model,
+                         rt._active_agent)
+                try:
+                    rt._active_provider = "ghost-provider"
+                    assert active_values("/provider ") == set()
+                    rt._active_model = "ghost-model"
+                    assert active_values("/model ") == set()
+                    rt._active_agent = "ghost-agent"
+                    assert active_values("/agent ") == set()
+                finally:
+                    (rt._active_provider, rt._active_model,
+                     rt._active_agent) = saved
+
+                # /auth reauth 复用 providers source，但命令不同 ⇒ 不误标。
+                auth = by_value("/auth reauth ")
+                assert set(auth) == {"fake"}, auth
+                assert "active" not in auth["fake"], auth
+
+                # /thinking：仅 enabled + effort 才 active；不在候选不伪造。
+                adapter = (getattr(getattr(rt.components, "llm", None),
+                                   "adapter", None)
+                           or getattr(rt.components, "adapter", None))
+                assert adapter is not None
+                old_thinking = getattr(adapter, "thinking", None)
+                try:
+                    adapter.thinking = None
+                    assert active_values("/thinking ") == set()
+                    adapter.thinking = SimpleNamespace(
+                        enabled=True, effort="high")
+                    assert active_values("/thinking ") == {"high"}
+                    adapter.thinking = SimpleNamespace(
+                        enabled=False, effort="high")
+                    assert active_values("/thinking ") == set()
+                    adapter.thinking = SimpleNamespace(
+                        enabled=True, effort="ultra")
+                    assert active_values("/thinking ") == set()
+                finally:
+                    adapter.thinking = old_thinking
+
+                # /sandbox mode：当前 mode active；其他 mode 不标记。
+                sandbox = by_value("/sandbox mode ")
+                assert sandbox["passthrough"].get("active") is True
+                for value in ("auto", "docker", "subprocess",
+                              "capability_guard"):
+                    assert "active" not in sandbox[value], sandbox[value]
+
+                # /verbose 与 /cost-display 共用 onoff_status，必须按命令区分。
+                rt._verbose = True
+                rt._cost_display = False
+                assert active_values("/verbose ") == {"on"}
+                assert active_values("/cost-display ") == {"off"}
+                assert "active" not in by_value("/verbose ")["status"]
+                assert "active" not in by_value("/cost-display ")["status"]
+                rt._verbose = False
+                rt._cost_display = True
+                assert active_values("/verbose ") == {"off"}
+                assert active_values("/cost-display ") == {"on"}
+                # provider 直接契约：共用 onoff_status 时按各自命令取值，
+                # 未知 source 不标记（命令自有 extensions；runtime 无名单）。
+                from deeparche.product.orch.command_completion import (
+                    COMPLETION_EXTENSION_KEY)
+
+                def own_active(spec_name, source):
+                    spec = rt._command_registry().find_command(spec_name)
+                    section = ((spec.extensions or {}).get(
+                        COMPLETION_EXTENSION_KEY) or {})
+                    provider = section.get("active")
+                    assert callable(provider), (spec_name, spec.extensions)
+                    return tuple(provider(
+                        rt._completion_context(), spec_name, source, ""))
+
+                assert own_active("/verbose", "onoff_status") == ("off",)
+                assert own_active("/cost-display", "onoff_status") == ("on",)
+                assert own_active("/verbose", "onoff_statusx") == ()
+        finally:
+            approval_presenters._reset_for_tests()
+            if rt is not None:
+                rt.close()
+            shutil.rmtree(work, ignore_errors=True)
+    print("✅ P1 active（presenter/provider/model/agent/thinking/sandbox/"
+          "verbose/cost-display；按 command/source 区分；未命中不伪造）")
+
+
+def test_command_candidates_command_owned_extensions():
+    """新工具只靠自己的 CommandDef.extensions 提供 active；runtime 不感知。"""
+    from deeparche.core.command_grammar import A, G
+    from deeparche.core.tools import CommandDef
+    from deeparche.product.api import ProductRuntime
+    from deeparche.product.orch.command_args import STATIC_ARGS
+    from deeparche.product.orch.command_completion import (
+        COMPLETION_EXTENSION_KEY)
+    from deeparche.tests._test_bootstrap import scoped_user_config
+
+    with scoped_user_config(prefix="contract_owned_ext_home_"):
+        work = Path(tempfile.mkdtemp(prefix="contract_owned_ext_ws_"))
+        write_config(work, "deeparche.toml", _TOML, encoding="utf-8")
+        rt = None
+        try:
+            with _fake_provider():
+                rt = ProductRuntime(
+                    provider="fake", api_key="k", work_dir=str(work),
+                    sandbox_mode="passthrough", load_env=False)
+                att = rt.attach("observer")
+                calls = []
+
+                def owned_active(context, command, source, text=""):
+                    calls.append((command, source, context is not None))
+                    if source != "onoff_status":
+                        return ()
+                    return ("off",)
+
+                rt._command_registry().add_command(CommandDef(
+                    "/ext-demo", "扩展演示：新工具自带 active provider",
+                    lambda ctx, arg: None,
+                    grammar=G(positionals=(A("onoff_status",),)),
+                    extensions={COMPLETION_EXTENSION_KEY: {
+                        "active": owned_active}}))
+
+                rows = rt.command_candidates(
+                    att.attachment_id, "/ext-demo ")["candidates"]
+                by_value = {row["value"]: row for row in rows}
+                assert set(by_value) == {
+                    value for value, _label, _detail
+                    in STATIC_ARGS["onoff_status"]}, by_value
+                assert by_value["off"].get("active") is True, by_value
+                for value in ("on", "status"):
+                    assert "active" not in by_value[value], by_value[value]
+                    assert set(by_value[value]) == {
+                        "value", "label", "detail"}, by_value[value]
+                assert calls and calls[0][0] == "/ext-demo", calls
+                assert calls[0][2] is True, calls
+
+                # 既有命令仍由各自 provider 决定（runtime 无 /ext-demo 名单，
+                # 也无共享状态污染）：默认 verbose=False ⇒ 只标 off。
+                verbose_active = {
+                    row["value"] for row in rt.command_candidates(
+                        att.attachment_id, "/verbose ")["candidates"]
+                    if row.get("active")}
+                assert verbose_active == {"off"}, verbose_active
+        finally:
+            if rt is not None:
+                rt.close()
+            shutil.rmtree(work, ignore_errors=True)
+    print("✅ 命令自有 extensions active（新工具零 runtime 修改；候选形状不变）")
+
+
+def test_command_candidates_workspace_use_active():
+    """P2：`/workspace use` 只标当前 work_dir 候选；不在候选不伪造。"""
+    from deeparche.core.command_grammar import quote_token
+    from deeparche.product.api import ProductRuntime
+    from deeparche.product.orch.command_args import resolve_args
+    from deeparche.product.orch.workspaces import entries_for, normalize_path
+    from deeparche.tests._test_bootstrap import scoped_user_config
+
+    with scoped_user_config(prefix="contract_active_p2_home_"):
+        work = Path(tempfile.mkdtemp(prefix="contract_active_p2_ws_"))
+        other = Path(tempfile.mkdtemp(prefix="contract_active_p2_other_"))
+        work_norm = normalize_path(str(work))
+        other_norm = normalize_path(str(other))
+        write_config(
+            work, "deeparche.toml",
+            _TOML + f"\n[workspace.'{work_norm}']\nname = \"当前工作区\"\n"
+                    f"\n[workspace.'{other_norm}']\nname = \"其他工作区\"\n",
+            encoding="utf-8")
+        rt = None
+        try:
+            with _fake_provider():
+                rt = ProductRuntime(
+                    provider="fake", api_key="k", work_dir=str(work),
+                    sandbox_mode="passthrough", load_env=False)
+                att = rt.attach("observer")
+
+                def rows(text):
+                    return rt.command_candidates(
+                        att.attachment_id, text)["candidates"]
+
+                def by_value(text):
+                    return {row["value"]: row for row in rows(text)}
+
+                # 候选 value/label/detail 与 resolve_args 完全一致（顺序/内容
+                # 不变），唯一差异是当前 work_dir 行多可选 active:true。
+                expected = [(quote_token(value), label, detail)
+                            for value, label, detail in resolve_args(
+                                "workspaces",
+                                workspaces=entries_for(str(work)))]
+                assert [(row["value"], row["label"], row["detail"])
+                        for row in rows("/workspace use ")] == expected
+
+                current = quote_token(work_norm)
+                other_quoted = quote_token(other_norm)
+                use = by_value("/workspace use ")
+                assert set(use) == {current, other_quoted}, use
+                assert use[current].get("active") is True, use[current]
+                assert "active" not in use[other_quoted], use[other_quoted]
+                assert set(use[other_quoted]) == {
+                    "value", "label", "detail"}, use[other_quoted]
+
+                before_dir = (str(rt.work_dir), rt.session_id)
+
+                # P2 修复：remove/rename 的候选是操作目标，不是当前设置，
+                # 任何行都不得带 active；无 subcommand 也不得伪造 active。
+                before_files = _file_state(work)
+                for negative_text in ("/workspace remove ",
+                                      "/workspace rename "):
+                    negative = by_value(negative_text)
+                    assert set(negative) == {current, other_quoted}, negative
+                    assert not any("active" in row
+                                   for row in negative.values()), negative_text
+                top_level = rows("/workspace ")
+                assert top_level, top_level
+                assert not any("active" in row for row in top_level), top_level
+                assert rows("/workspace nope ") == []
+                # 只读：不执行/不切换工作区/不写盘/不建会话。
+                assert (str(rt.work_dir), rt.session_id) == before_dir
+                assert _file_state(work) == before_files
+                assert rt.session_mgr.list_sessions() == []
+
+                # 当前 work_dir 不在候选：不伪造 active（只改声明，不碰 work_dir）。
+                write_config(
+                    work, "deeparche.toml",
+                    _TOML + f"\n[workspace.'{other_norm}']\n"
+                            "name = \"其他工作区\"\n",
+                    encoding="utf-8")
+                before_files = _file_state(work)
+                ghost = by_value("/workspace use ")
+                assert set(ghost) == {other_quoted}, ghost
+                assert not any("active" in row for row in ghost.values()), ghost
+
+                # 只读：不执行 /workspace、不切换工作区、不写盘、不建会话。
+                assert (str(rt.work_dir), rt.session_id) == before_dir
+                assert rt.work_dir == str(work)
+                assert _file_state(work) == before_files
+                assert rt.session_mgr.list_sessions() == []
+        finally:
+            if rt is not None:
+                rt.close()
+            shutil.rmtree(work, ignore_errors=True)
+            shutil.rmtree(other, ignore_errors=True)
+    print("✅ P2 /workspace use active（当前 work_dir 标记；不在候选不伪造；"
+          "work_dir/写盘/会话不变）")
+
+
+def test_command_candidates_pending_no_side_effects():
+    """pending 会话调用候选只读：不物化会话/不写 sys_command/不落盘。"""
+    from deeparche.product.api import ProductRuntime
+    from deeparche.tests._test_bootstrap import scoped_user_config
+
+    with scoped_user_config(prefix="contract_active_pending_home_"):
+        work = Path(tempfile.mkdtemp(prefix="contract_active_pending_ws_"))
+        write_config(work, "deeparche.toml", _TOML, encoding="utf-8")
+        rt = None
+        try:
+            with _fake_provider():
+                rt = ProductRuntime(
+                    provider="fake", api_key="k", work_dir=str(work),
+                    sandbox_mode="passthrough", load_env=False)
+                att = rt.attach("observer")
+                sessions_dir = Path(rt.session_mgr.sessions_dir)
+
+                def snapshot():
+                    if not sessions_dir.exists():
+                        return []
+                    return sorted(str(path.relative_to(sessions_dir))
+                                  for path in sessions_dir.rglob("*"))
+
+                before_files = snapshot()
+                before_events = len(rt.components.context.events)
+                for text in ("/approval mode ", "/approval mode ma"):
+                    assert rt.command_candidates(
+                        att.attachment_id, text)["candidates"], text
+                assert snapshot() == before_files
+                assert len(rt.components.context.events) == before_events
+                assert rt.session_mgr.list_sessions() == []
+        finally:
+            if rt is not None:
+                rt.close()
+            shutil.rmtree(work, ignore_errors=True)
+    print("✅ pending 会话候选只读（无会话目录/无 sys_command/不物化）")
+
+
 def test_command_candidates_full_token_spans():
     """U4：command.candidates 使用完整 raw + cursor；span 覆盖完整 raw token。"""
     from deeparche.core.command_grammar import quote_token
@@ -1901,7 +2304,8 @@ def test_display_snapshot_optional_transport_fields():
     """Snapshot 单一契约：尾页 transport 字段 + view_epoch/latest_seq，无 version。"""
     from dataclasses import fields
 
-    from deeparche.product.api import EventBatch, SessionRef, Snapshot
+    import deeparche.product.api as api_pkg
+    from deeparche.product.api import SessionRef, Snapshot
 
     ref = SessionRef("/w", "s", 1)
     snap = Snapshot(ref, 0, {}, "t")
@@ -1912,9 +2316,8 @@ def test_display_snapshot_optional_transport_fields():
     assert names[4:6] == ["before_cursor", "has_more"]
     assert names[-2:] == ["view_epoch", "latest_seq"]
     assert "version" not in names
-    batch = EventBatch()
-    assert batch.events == [] and batch.next_cursor == 0
-    assert batch.truncated is False and batch.snapshot_required is False
+    # P4：旧 EventBatch 已删除（事件页统一 PageResult/EventPageMeta）。
+    assert not hasattr(api_pkg, "EventBatch")
     print("✅ Snapshot 单一契约（before_cursor/has_more/view_epoch/latest_seq；无 version）")
 
 
@@ -1983,6 +2386,11 @@ if __name__ == "__main__":
         test_command_candidates_agents_api_settings_snapshot,
         test_agent_candidates_api_cli_live_parity,
         test_command_candidates_business_commands_real_data,
+        test_command_candidates_approval_mode_active,
+        test_command_candidates_active_p1_state_commands,
+        test_command_candidates_command_owned_extensions,
+        test_command_candidates_workspace_use_active,
+        test_command_candidates_pending_no_side_effects,
         test_command_candidates_full_token_spans,
         test_approval_presenter_compat,
         test_runtime_min_smoke_mock_llm,

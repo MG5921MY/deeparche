@@ -3,7 +3,7 @@
 ## 为什么需要本模块
 
 一次"模型变更"（`/provider` `/model` `/agent` 带 model、`/sessions resume`、`--task` 续接、
-服务面恢复）必须让 **6 组持有者**同时指向目标模型：
+服务面恢复）必须让 **8 组持有者**同时指向目标模型：
 
 | # | 持有者 | 内容 |
 |---|---|---|
@@ -13,14 +13,20 @@
 | H4 | `ctx.model` / `thinking` / `thinking_effort` / `max_output_tokens` / `context_window` | 命令面真源 |
 | H5 | `ctx.active_spec` | 供应商 spec（reviewer 供应商继承 / 子代理供应商解析与计费 / `/config` 显示） |
 | H6 | `session.checkpoint["provider"/"model"]` | 会话级持久化 |
+| H7 | `components.model_ref["spec"/"model"]` | 系统调用（title / summarize / reviewer）的「继承当前会话」可变锚 |
+| H8 | `subagent_mgr.active_spec`（显式 manager） | 子代理供应商基准（白黑名单 / 模型列表校验 / 继承父模型定价） |
 
 审计实测：**H1 有单点实现（`rebuild_llm`），H2–H6 靠每个变更点手抄** ⇒ 抄漏即静默
 不一致（当时查出 5 处活缺口：`/agent` 缺 H3/H6、`/sessions resume` 缺 H3/H4/H5）。
-本模块把这件事收成三个**单职责**函数，变更点只允许调它们：
+H7/H8 同理（OUT-000826）：API/WebUI `session.resume` 只经 `apply_to_components`
+恢复 H1–H3 ⇒ `components.model_ref` 与子代理 `active_spec` 仍指启动模型，
+summarize / title / reviewer 实际请求继承旧模型。
+本模块把这件事收成四个**单职责**函数，变更点只允许调它们：
 
     st = resolve_model_state(model, toml, spec=spec, explicit_effort=...)  # 纯：解析
-    apply_to_components(components, st, presets=..., media_exts=...)       # 副作用 H1–H3
-    write_command_state(ctx, st, persist=True)                             # 副作用 H4–H6
+    apply_to_components(components, st, presets=..., media_exts=...)       # 副作用 H1–H3 + H7
+    write_command_state(ctx, st, persist=True)                             # 副作用 H4–H6 + H8
+    sync_model_anchors(components, st, subagent_mgr=...)                   # 副作用 H7–H8（幂等复用）
 
 **解析只能有一个入口**：`resolve_model_config(model, toml, {}, model_map=...)`
 —— 第三个参数（显式覆盖）恒为 `{}`，因为"把上一个模型解析出来的值当显式覆盖"
@@ -158,16 +164,42 @@ def snapshot_session_config(ctx: Any) -> None:
     )
 
 
+def sync_model_anchors(components: Any, st: ModelState, *,
+                       subagent_mgr: Any = None) -> None:
+    """把状态同步到**系统调用继承源与子代理基准**（H7–H8，单点）。
+
+    - H7 `components.model_ref["spec"/"model"]`：title / summarize / reviewer
+      的「继承当前会话」读这个可变锚（`assembly.py` 的 live getter）；
+    - H8 显式 `subagent_mgr.set_active_spec`：子代理供应商基准（白黑名单判定 /
+      单段模型列表校验 / 继承父模型时的定价都读它）。
+
+    `st.spec is None` 时**不写**：未知供应商不能污染锚（否则系统调用会指向
+    一个不存在的 spec、子代理按空基准算策略）。调用方（`apply_to_components`
+    / `write_command_state` / `restore_llm_settings`）共用本函数——幂等。
+    """
+    if st.spec is None:
+        return
+    ref = getattr(components, "model_ref", None)
+    if isinstance(ref, dict):
+        ref["spec"] = st.spec
+        ref["model"] = st.model
+    if subagent_mgr is not None and hasattr(subagent_mgr, "set_active_spec"):
+        subagent_mgr.set_active_spec(st.spec)
+
+
 def apply_to_components(components: Any, st: ModelState, *,
                         presets: Any = None, media_exts: Any = None) -> None:
-    """把状态应用到**组件层**（H1–H3，单点）。
+    """把状态应用到**组件层**（H1–H3 + H7，单点）。
 
     - H1 `rebuild_llm`（adapter / 组件引用 / 定价 / 连接层；FallbackLLM 整链重建）；
     - H2 `compaction.max_tokens`（目标模型窗口——压缩判定基准）；
-    - H3 `loop.capabilities`（媒体门控——切换/恢复后历史媒体按新模型重新门控）。
+    - H3 `loop.capabilities`（媒体门控——切换/恢复后历史媒体按新模型重新门控）；
+    - H7 `components.model_ref`（系统调用继承源锚——与重建同步，防止
+      恢复路径只换 adapter、title/summarize/reviewer 仍打启动模型）。
 
     `spec` 缺失（`ModelState.spec is None`）时**不重建**：不知道目标供应商就无法
-    重建连接层，静默沿用当前 adapter 比乱建更安全；调用方应保证 spec 在场。
+    重建连接层，静默沿用当前 adapter 比乱建更安全；调用方应保证 spec 在场
+    （H7 同步同样跳过——不写未知供应商）。
     """
     from deeparche.core.media import media_capabilities
     from deeparche.llm.adapter import ThinkingConfig
@@ -199,10 +231,13 @@ def apply_to_components(components: Any, st: ModelState, *,
     if st.context_window:
         components.compaction.max_tokens = st.context_window
     components.loop.capabilities = media_capabilities(st.cfg, media_exts)
+    # H7：系统调用通道（title / summarize / reviewer）的继承源锚——组件层
+    # 重建后必须同步；此前恢复路径漏写 ⇒ 通道 C 仍打启动模型（OUT-000826）。
+    sync_model_anchors(components, st)
 
 
 def write_command_state(ctx: Any, st: ModelState, *, persist: bool = False) -> None:
-    """把状态写到**命令面真源与会话**（H4–H6，单点）。
+    """把状态写到**命令面真源与会话**（H4–H6 + H8，单点）。
 
     Args:
         ctx: 命令上下文（`CommandContext`——需有 `model` / `thinking` /
@@ -220,17 +255,10 @@ def write_command_state(ctx: Any, st: ModelState, *, persist: bool = False) -> N
     if st.spec is None:
         return
     ctx.active_spec = st.spec
-    # 装配链审计 C：系统调用通道（title / summarize / reviewer）的继承源锚
-    # 也在这里**单点**更新——否则 `/provider` `/model` 后仍继承旧供应商/旧模型。
-    _ref = getattr(getattr(ctx, "components", None), "model_ref", None)
-    if isinstance(_ref, dict):
-        _ref["spec"] = st.spec
-        _ref["model"] = st.model
-    # 装配链审计 B：子代理的供应商基准同样跟随（白黑名单判定 / 单段模型列表
-    # 校验 / 继承父模型时的定价都读 `deps.active_spec`——不跟随即按旧供应商算）。
-    _mgr = getattr(ctx, "subagent_mgr", None)
-    if _mgr is not None and hasattr(_mgr, "set_active_spec"):
-        _mgr.set_active_spec(st.spec)
+    # H7/H8：系统调用继承源锚 + 子代理供应商基准——与 `apply_to_components`
+    # 复用同一单点（此前两处手抄，抄漏即静默不一致）。
+    sync_model_anchors(getattr(ctx, "components", None), st,
+                       subagent_mgr=getattr(ctx, "subagent_mgr", None))
     if not persist:
         return
     ctx.session.checkpoint["provider"] = st.provider

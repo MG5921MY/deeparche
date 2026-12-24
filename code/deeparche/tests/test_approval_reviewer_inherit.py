@@ -274,14 +274,14 @@ def test_r7_agent_model_calls_reaches_reviewer():
         write_config(work, "deeparche.toml",
                      _PROVIDER_TOML +
                      '\n[model_calls.reviewer]\nenabled = true\n'
-                     'provider = "fake"\nprompt = "GLOBAL {tool}"\n')
+                     'provider = "fake"\nprompt_user = "GLOBAL {tool}"\n')
         write_config(work, "permissions.toml", "[approval]\nenabled = true\n")
         providers = load_providers(toml_config)
         agent_preset = dataclasses.replace(
             base_cfg.start_preset,
             model_calls={"reviewer": {
                 "enabled": True, "provider": "fake",
-                "prompt": "AGENT {tool}"}})
+                "prompt_user": "AGENT {tool}"}})
         cfg = dataclasses.replace(
             base_cfg, toml_config=toml_config, active_spec=providers["fake"],
             api_key="k", start_model="fake-model", start_preset=agent_preset,
@@ -298,7 +298,7 @@ def test_r7_agent_model_calls_reaches_reviewer():
             agent_preset, name="switch-b",
             model_calls={"reviewer": {
                 "enabled": True, "provider": "fake",
-                "prompt": "AGENT_B {tool}"}})
+                "prompt_user": "AGENT_B {tool}"}})
         apply_preset(loop, components.context, components.session, components,
                      components.tools, preset_b, "", work_dir=str(work))
         decision2, reason2 = loop._check_safety("read", {"path": "../.."})

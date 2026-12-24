@@ -177,8 +177,44 @@ def test_edit_near_miss_hint_and_receipt():
         assert p.read_text(encoding="utf-8") == original, "近错提示**不得**自动应用改动"
         ok = reg.execute("edit", {"path": "a.py", "old_string": "return 1",
                                        "new_string": "return 2"})
-        assert "Replaced" in ok and "     2\t" in ok, ok
+        # 路径与中文括号之间有一个空格（双击路径不连带括号）
+        assert ok.startswith("Replaced in a.py （第 2 行起 "), ok
+        assert "     2\t" in ok, ok
         print("✅ edit：近错提示仅提示 + 成功回执摘要")
+
+
+def test_write_edit_receipt_reports_old_and_new_size():
+    """覆盖 write/edit 回执 = 原 size → 实际写入 encoded bytes（4B → 11B）。
+
+    根因守卫：`TextFile` 是操作前快照，成功回执不得再用 `tf.label`（旧 size）。
+    新建提示、read 页脚、近错提示保持原口径（不出现"原 → 新"）。
+    """
+    with tempfile.TemporaryDirectory() as t:
+        a = Path(t) / "a.txt"
+        a.write_bytes(b"abcd")                       # 4B
+        reg = _reg(t)
+        w = reg.execute("write", {"path": "a.txt", "content": "hello world"})
+        assert "原 4B → 新 11B" in w, w
+        assert a.read_bytes() == b"hello world", a.read_bytes()
+
+        b = Path(t) / "b.txt"
+        b.write_bytes(b"abcd")                       # 4B
+        miss = reg.execute("edit", {"path": "b.txt", "old_string": "zzz",
+                                    "new_string": "hello world"})
+        assert "4B" in miss and "原 " not in miss, miss   # 近错提示仍是旧 size
+        assert b.read_bytes() == b"abcd", b.read_bytes()
+
+        e = reg.execute("edit", {"path": "b.txt", "old_string": "abcd",
+                                 "new_string": "hello world"})
+        assert "原 4B → 新 11B" in e, e
+        assert b.read_bytes() == b"hello world", b.read_bytes()
+
+        n = reg.execute("write", {"path": "new.txt", "content": "abcd"})
+        assert "（新建：utf-8 · LF）" in n and "原 " not in n, n
+
+        r = reg.execute("read", {"path": "b.txt"})
+        assert "11B" in r, r[-160:]                 # read 页脚 = 当前 size
+        print("✅ write/edit 回执：原 4B → 新 11B；新建/read/近错提示不变")
 
 
 def test_edit_multi_match_reports_lines():
@@ -340,6 +376,7 @@ if __name__ == "__main__":
         test_default_behavior_unchanged,
         test_read_line_numbers_default_on,
         test_edit_near_miss_hint_and_receipt,
+        test_write_edit_receipt_reports_old_and_new_size,
         test_edit_multi_match_reports_lines,
         test_grep_case_default_exact_and_smart,
         test_grep_status_line_reports_filter_and_cap,

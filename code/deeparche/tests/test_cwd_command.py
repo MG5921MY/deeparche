@@ -152,6 +152,8 @@ def test_cd_allows_trusted_and_reports_boundary():
             text = _text(out)
             assert "已切换到工作区" in text, text
             assert "新会话" in text and "s-new" in text, text     # 重装配 + 新会话可见
+            # 新会话 ID 与中文括号之间有一个空格（双击 id 不连带括号）
+            assert "新会话：s-new （原会话已收口——" in text, text
             assert ctx.work_dir == os.path.realpath(str(proj)), ctx.work_dir
             assert "已重建" in text and "workspace" in text, text
             assert "未重建" in text and "channel_tools" in text, text

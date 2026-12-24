@@ -1,0 +1,165 @@
+{
+  "schema": "deeparche.compaction_checkpoint_samples.v1",
+  "note": "静态脱敏样本：仅回放模型输出文本与终止/用法元数据，不调用任何 API、不写用户会话；路径/ID/内容已替换为合成占位。",
+  "samples": [
+    {
+      "name": "exact_sanitized",
+      "provenance": "模型输出静态快照（已脱敏；路径/ID/内容为合成占位）",
+      "text": "## Goal\n- [GOAL] 完成 0.54.0 压缩 checkpoint 稳定性硬化（C3）。\n- [事实] 分支 dev_self_maintain；当前 HEAD 77fd29f4。\n\n## Constraints & Preferences\n- [约束] 质量优先；不改用户摘要 provider / thinking / temperature。\n- [约束] exact 8 段是首选结构；soft 只保留原文并标记。\n- [风险] 不引入 shared-prefix；不做 JSON fallback。\n\n## Completed Work\n- [已执行] C1 hard/soft 分类与 canonicalizer 已提交。\n- [已执行] C2 schema_status 已贯穿结果、事件与下一上下文。\n\n## Current State\n- [下一步] 新增 test_compaction_checkpoint_guard.py 并跑 L1/L2。\n- [事实] 工作区除本任务报告外无未提交改动。\n\n## Blockers\n- (none)\n\n## Key Decisions\n- [决策] soft_fallback 只标记，不补段、不伪装 exact。\n- [决策] hard invalid 单次失败，上下文与事件不变。\n\n## Pending User Asks\n- [等待决定] C3 PASS 后是否进入发布审计。\n\n## Critical Context & Files\n- [文件] code/deeparche/core/compaction.py\n- [文件] code/deeparche/tests/test_compaction.py\n- [命令] python code/deeparche/scripts/run_all_tests.py\n",
+      "finish_reason": "stop",
+      "expected": "exact",
+      "expected_text": "## Goal\n- [GOAL] 完成 0.54.0 压缩 checkpoint 稳定性硬化（C3）。\n- [事实] 分支 dev_self_maintain；当前 HEAD 77fd29f4。\n\n## Constraints & Preferences\n- [约束] 质量优先；不改用户摘要 provider / thinking / temperature。\n- [约束] exact 8 段是首选结构；soft 只保留原文并标记。\n- [风险] 不引入 shared-prefix；不做 JSON fallback。\n\n## Completed Work\n- [已执行] C1 hard/soft 分类与 canonicalizer 已提交。\n- [已执行] C2 schema_status 已贯穿结果、事件与下一上下文。\n\n## Current State\n- [下一步] 新增 test_compaction_checkpoint_guard.py 并跑 L1/L2。\n- [事实] 工作区除本任务报告外无未提交改动。\n\n## Blockers\n- (none)\n\n## Key Decisions\n- [决策] soft_fallback 只标记，不补段、不伪装 exact。\n- [决策] hard invalid 单次失败，上下文与事件不变。\n\n## Pending User Asks\n- [等待决定] C3 PASS 后是否进入发布审计。\n\n## Critical Context & Files\n- [文件] code/deeparche/core/compaction.py\n- [文件] code/deeparche/tests/test_compaction.py\n- [命令] python code/deeparche/scripts/run_all_tests.py",
+      "canonicalized": false,
+      "preamble": false,
+      "missing_sections": [],
+      "extra_sections": [],
+      "empty_sections": []
+    },
+    {
+      "name": "canonical_h3_zh_sanitized",
+      "provenance": "模型输出静态快照（已脱敏；全 ### 中文标题）",
+      "text": "### 目标\n- [GOAL] 完成 0.54.0 压缩 checkpoint 稳定性硬化（C3）。\n- [事实] 分支 dev_self_maintain；当前 HEAD 77fd29f4。\n\n### 约束与偏好\n- [约束] 质量优先；不改用户摘要 provider / thinking / temperature。\n- [约束] exact 8 段是首选结构；soft 只保留原文并标记。\n- [风险] 不引入 shared-prefix；不做 JSON fallback。\n\n### 已完成工作\n- [已执行] C1 hard/soft 分类与 canonicalizer 已提交。\n- [已执行] C2 schema_status 已贯穿结果、事件与下一上下文。\n\n### 当前状态\n- [下一步] 新增 test_compaction_checkpoint_guard.py 并跑 L1/L2。\n- [事实] 工作区除本任务报告外无未提交改动。\n\n### 阻塞\n- (none)\n\n### 关键决策\n- [决策] soft_fallback 只标记，不补段、不伪装 exact。\n- [决策] hard invalid 单次失败，上下文与事件不变。\n\n### 待处理的用户请求\n- [等待决定] C3 PASS 后是否进入发布审计。\n\n### 关键上下文与文件\n- [文件] code/deeparche/core/compaction.py\n- [文件] code/deeparche/tests/test_compaction.py\n- [命令] python code/deeparche/scripts/run_all_tests.py\n",
+      "finish_reason": "stop",
+      "expected": "exact",
+      "expected_text": "## Goal\n- [GOAL] 完成 0.54.0 压缩 checkpoint 稳定性硬化（C3）。\n- [事实] 分支 dev_self_maintain；当前 HEAD 77fd29f4。\n\n## Constraints & Preferences\n- [约束] 质量优先；不改用户摘要 provider / thinking / temperature。\n- [约束] exact 8 段是首选结构；soft 只保留原文并标记。\n- [风险] 不引入 shared-prefix；不做 JSON fallback。\n\n## Completed Work\n- [已执行] C1 hard/soft 分类与 canonicalizer 已提交。\n- [已执行] C2 schema_status 已贯穿结果、事件与下一上下文。\n\n## Current State\n- [下一步] 新增 test_compaction_checkpoint_guard.py 并跑 L1/L2。\n- [事实] 工作区除本任务报告外无未提交改动。\n\n## Blockers\n- (none)\n\n## Key Decisions\n- [决策] soft_fallback 只标记，不补段、不伪装 exact。\n- [决策] hard invalid 单次失败，上下文与事件不变。\n\n## Pending User Asks\n- [等待决定] C3 PASS 后是否进入发布审计。\n\n## Critical Context & Files\n- [文件] code/deeparche/core/compaction.py\n- [文件] code/deeparche/tests/test_compaction.py\n- [命令] python code/deeparche/scripts/run_all_tests.py",
+      "canonicalized": true,
+      "preamble": false,
+      "missing_sections": [],
+      "extra_sections": [],
+      "empty_sections": []
+    },
+    {
+      "name": "soft_missing_extra_sanitized",
+      "provenance": "模型输出静态快照（已脱敏；缺 Blockers + 额外 Next Steps）",
+      "text": "## Goal\n- [GOAL] 完成 0.54.0 压缩 checkpoint 稳定性硬化（C3）。\n- [事实] 分支 dev_self_maintain；当前 HEAD 77fd29f4。\n\n## Constraints & Preferences\n- [约束] 质量优先；不改用户摘要 provider / thinking / temperature。\n- [约束] exact 8 段是首选结构；soft 只保留原文并标记。\n- [风险] 不引入 shared-prefix；不做 JSON fallback。\n\n## Completed Work\n- [已执行] C1 hard/soft 分类与 canonicalizer 已提交。\n- [已执行] C2 schema_status 已贯穿结果、事件与下一上下文。\n\n## Current State\n- [下一步] 新增 test_compaction_checkpoint_guard.py 并跑 L1/L2。\n- [事实] 工作区除本任务报告外无未提交改动。\n\n## Key Decisions\n- [决策] soft_fallback 只标记，不补段、不伪装 exact。\n- [决策] hard invalid 单次失败，上下文与事件不变。\n\n## Pending User Asks\n- [等待决定] C3 PASS 后是否进入发布审计。\n\n## Critical Context & Files\n- [文件] code/deeparche/core/compaction.py\n- [文件] code/deeparche/tests/test_compaction.py\n- [命令] python code/deeparche/scripts/run_all_tests.py\n\n## Next Steps\n- [下一步] 继续执行 L1/L2 并提交报告。\n",
+      "finish_reason": "stop",
+      "expected": "soft_fallback",
+      "expected_text": "## Goal\n- [GOAL] 完成 0.54.0 压缩 checkpoint 稳定性硬化（C3）。\n- [事实] 分支 dev_self_maintain；当前 HEAD 77fd29f4。\n\n## Constraints & Preferences\n- [约束] 质量优先；不改用户摘要 provider / thinking / temperature。\n- [约束] exact 8 段是首选结构；soft 只保留原文并标记。\n- [风险] 不引入 shared-prefix；不做 JSON fallback。\n\n## Completed Work\n- [已执行] C1 hard/soft 分类与 canonicalizer 已提交。\n- [已执行] C2 schema_status 已贯穿结果、事件与下一上下文。\n\n## Current State\n- [下一步] 新增 test_compaction_checkpoint_guard.py 并跑 L1/L2。\n- [事实] 工作区除本任务报告外无未提交改动。\n\n## Key Decisions\n- [决策] soft_fallback 只标记，不补段、不伪装 exact。\n- [决策] hard invalid 单次失败，上下文与事件不变。\n\n## Pending User Asks\n- [等待决定] C3 PASS 后是否进入发布审计。\n\n## Critical Context & Files\n- [文件] code/deeparche/core/compaction.py\n- [文件] code/deeparche/tests/test_compaction.py\n- [命令] python code/deeparche/scripts/run_all_tests.py\n\n## Next Steps\n- [下一步] 继续执行 L1/L2 并提交报告。",
+      "canonicalized": false,
+      "preamble": false,
+      "missing_sections": [
+        "## Blockers"
+      ],
+      "extra_sections": [
+        "## Next Steps"
+      ],
+      "empty_sections": []
+    },
+    {
+      "name": "soft_preamble_sanitized",
+      "provenance": "模型输出静态快照（已脱敏；非标准 preamble）",
+      "text": "以下是从真实模型输出中脱敏的续接摘要：\n\n## Goal\n- [GOAL] 完成 0.54.0 压缩 checkpoint 稳定性硬化（C3）。\n- [事实] 分支 dev_self_maintain；当前 HEAD 77fd29f4。\n\n## Constraints & Preferences\n- [约束] 质量优先；不改用户摘要 provider / thinking / temperature。\n- [约束] exact 8 段是首选结构；soft 只保留原文并标记。\n- [风险] 不引入 shared-prefix；不做 JSON fallback。\n\n## Completed Work\n- [已执行] C1 hard/soft 分类与 canonicalizer 已提交。\n- [已执行] C2 schema_status 已贯穿结果、事件与下一上下文。\n\n## Current State\n- [下一步] 新增 test_compaction_checkpoint_guard.py 并跑 L1/L2。\n- [事实] 工作区除本任务报告外无未提交改动。\n\n## Blockers\n- (none)\n\n## Key Decisions\n- [决策] soft_fallback 只标记，不补段、不伪装 exact。\n- [决策] hard invalid 单次失败，上下文与事件不变。\n\n## Pending User Asks\n- [等待决定] C3 PASS 后是否进入发布审计。\n\n## Critical Context & Files\n- [文件] code/deeparche/core/compaction.py\n- [文件] code/deeparche/tests/test_compaction.py\n- [命令] python code/deeparche/scripts/run_all_tests.py\n",
+      "finish_reason": "stop",
+      "expected": "soft_fallback",
+      "expected_text": "以下是从真实模型输出中脱敏的续接摘要：\n\n## Goal\n- [GOAL] 完成 0.54.0 压缩 checkpoint 稳定性硬化（C3）。\n- [事实] 分支 dev_self_maintain；当前 HEAD 77fd29f4。\n\n## Constraints & Preferences\n- [约束] 质量优先；不改用户摘要 provider / thinking / temperature。\n- [约束] exact 8 段是首选结构；soft 只保留原文并标记。\n- [风险] 不引入 shared-prefix；不做 JSON fallback。\n\n## Completed Work\n- [已执行] C1 hard/soft 分类与 canonicalizer 已提交。\n- [已执行] C2 schema_status 已贯穿结果、事件与下一上下文。\n\n## Current State\n- [下一步] 新增 test_compaction_checkpoint_guard.py 并跑 L1/L2。\n- [事实] 工作区除本任务报告外无未提交改动。\n\n## Blockers\n- (none)\n\n## Key Decisions\n- [决策] soft_fallback 只标记，不补段、不伪装 exact。\n- [决策] hard invalid 单次失败，上下文与事件不变。\n\n## Pending User Asks\n- [等待决定] C3 PASS 后是否进入发布审计。\n\n## Critical Context & Files\n- [文件] code/deeparche/core/compaction.py\n- [文件] code/deeparche/tests/test_compaction.py\n- [命令] python code/deeparche/scripts/run_all_tests.py",
+      "canonicalized": false,
+      "preamble": true,
+      "missing_sections": [],
+      "extra_sections": [],
+      "empty_sections": []
+    },
+    {
+      "name": "soft_heading_level_sanitized",
+      "provenance": "模型输出静态快照（已脱敏；末段 #### 层级偏差）",
+      "text": "## Goal\n- [GOAL] 完成 0.54.0 压缩 checkpoint 稳定性硬化（C3）。\n- [事实] 分支 dev_self_maintain；当前 HEAD 77fd29f4。\n\n## Constraints & Preferences\n- [约束] 质量优先；不改用户摘要 provider / thinking / temperature。\n- [约束] exact 8 段是首选结构；soft 只保留原文并标记。\n- [风险] 不引入 shared-prefix；不做 JSON fallback。\n\n## Completed Work\n- [已执行] C1 hard/soft 分类与 canonicalizer 已提交。\n- [已执行] C2 schema_status 已贯穿结果、事件与下一上下文。\n\n## Current State\n- [下一步] 新增 test_compaction_checkpoint_guard.py 并跑 L1/L2。\n- [事实] 工作区除本任务报告外无未提交改动。\n\n## Blockers\n- (none)\n\n## Key Decisions\n- [决策] soft_fallback 只标记，不补段、不伪装 exact。\n- [决策] hard invalid 单次失败，上下文与事件不变。\n\n## Pending User Asks\n- [等待决定] C3 PASS 后是否进入发布审计。\n\n#### Critical Context & Files\n- [文件] code/deeparche/core/compaction.py\n- [文件] code/deeparche/tests/test_compaction.py\n- [命令] python code/deeparche/scripts/run_all_tests.py\n",
+      "finish_reason": "stop",
+      "expected": "soft_fallback",
+      "expected_text": "## Goal\n- [GOAL] 完成 0.54.0 压缩 checkpoint 稳定性硬化（C3）。\n- [事实] 分支 dev_self_maintain；当前 HEAD 77fd29f4。\n\n## Constraints & Preferences\n- [约束] 质量优先；不改用户摘要 provider / thinking / temperature。\n- [约束] exact 8 段是首选结构；soft 只保留原文并标记。\n- [风险] 不引入 shared-prefix；不做 JSON fallback。\n\n## Completed Work\n- [已执行] C1 hard/soft 分类与 canonicalizer 已提交。\n- [已执行] C2 schema_status 已贯穿结果、事件与下一上下文。\n\n## Current State\n- [下一步] 新增 test_compaction_checkpoint_guard.py 并跑 L1/L2。\n- [事实] 工作区除本任务报告外无未提交改动。\n\n## Blockers\n- (none)\n\n## Key Decisions\n- [决策] soft_fallback 只标记，不补段、不伪装 exact。\n- [决策] hard invalid 单次失败，上下文与事件不变。\n\n## Pending User Asks\n- [等待决定] C3 PASS 后是否进入发布审计。\n\n#### Critical Context & Files\n- [文件] code/deeparche/core/compaction.py\n- [文件] code/deeparche/tests/test_compaction.py\n- [命令] python code/deeparche/scripts/run_all_tests.py",
+      "canonicalized": false,
+      "preamble": false,
+      "missing_sections": [
+        "## Critical Context & Files"
+      ],
+      "extra_sections": [],
+      "empty_sections": []
+    },
+    {
+      "name": "hard_toolcall_text_sanitized",
+      "provenance": "模型输出静态快照（已脱敏；文本中混入 tool_call 标记）",
+      "text": "## Goal\n- [GOAL] 完成 0.54.0 压缩 checkpoint 稳定性硬化（C3）。\n- [事实] 分支 dev_self_maintain；当前 HEAD 77fd29f4。\n\n## Constraints & Preferences\n- [约束] 质量优先；不改用户摘要 provider / thinking / temperature。\n- [约束] exact 8 段是首选结构；soft 只保留原文并标记。\n- [风险] 不引入 shared-prefix；不做 JSON fallback。\n\n## Completed Work\n- [已执行] C1 hard/soft 分类与 canonicalizer 已提交。\n- [已执行] C2 schema_status 已贯穿结果、事件与下一上下文。\n\n## Current State\n- [下一步] 新增 test_compaction_checkpoint_guard.py 并跑 L1/L2。\n- [事实] 工作区除本任务报告外无未提交改动。\n\n## Blockers\n- (none)\n\n## Key Decisions\n- [决策] soft_fallback 只标记，不补段、不伪装 exact。\n- [决策] hard invalid 单次失败，上下文与事件不变。\n\n## Pending User Asks\n- [等待决定] C3 PASS 后是否进入发布审计。\n\n## Critical Context & Files\n- [文件] code/deeparche/core/compaction.py\n- [文件] code/deeparche/tests/test_compaction.py\n- [命令] python code/deeparche/scripts/run_all_tests.py\n\n<tool_call>{\"name\": \"read\"}</tool_call>\n",
+      "finish_reason": "stop",
+      "expected": "reject",
+      "hard_error": "tool_call"
+    },
+    {
+      "name": "hard_empty_sanitized",
+      "provenance": "模型输出静态快照（已脱敏；空输出）",
+      "text": "",
+      "finish_reason": "stop",
+      "expected": "reject",
+      "hard_error": "empty"
+    },
+    {
+      "name": "hard_whitespace_sanitized",
+      "provenance": "模型输出静态快照（已脱敏；纯空白输出）",
+      "text": "   \n\t ",
+      "finish_reason": "stop",
+      "expected": "reject",
+      "hard_error": "empty"
+    },
+    {
+      "name": "hard_finish_tool_calls_sanitized",
+      "provenance": "模型输出静态快照（已脱敏；异常终止 tool_calls）",
+      "text": "## Goal\n- [GOAL] 完成 0.54.0 压缩 checkpoint 稳定性硬化（C3）。\n- [事实] 分支 dev_self_maintain；当前 HEAD 77fd29f4。\n\n## Constraints & Preferences\n- [约束] 质量优先；不改用户摘要 provider / thinking / temperature。\n- [约束] exact 8 段是首选结构；soft 只保留原文并标记。\n- [风险] 不引入 shared-prefix；不做 JSON fallback。\n\n## Completed Work\n- [已执行] C1 hard/soft 分类与 canonicalizer 已提交。\n- [已执行] C2 schema_status 已贯穿结果、事件与下一上下文。\n\n## Current State\n- [下一步] 新增 test_compaction_checkpoint_guard.py 并跑 L1/L2。\n- [事实] 工作区除本任务报告外无未提交改动。\n\n## Blockers\n- (none)\n\n## Key Decisions\n- [决策] soft_fallback 只标记，不补段、不伪装 exact。\n- [决策] hard invalid 单次失败，上下文与事件不变。\n\n## Pending User Asks\n- [等待决定] C3 PASS 后是否进入发布审计。\n\n## Critical Context & Files\n- [文件] code/deeparche/core/compaction.py\n- [文件] code/deeparche/tests/test_compaction.py\n- [命令] python code/deeparche/scripts/run_all_tests.py\n",
+      "finish_reason": "tool_calls",
+      "expected": "reject",
+      "hard_error": "finish_reason"
+    },
+    {
+      "name": "hard_finish_unknown_sanitized",
+      "provenance": "模型输出静态快照（已脱敏；未知终止 content_filter）",
+      "text": "## Goal\n- [GOAL] 完成 0.54.0 压缩 checkpoint 稳定性硬化（C3）。\n- [事实] 分支 dev_self_maintain；当前 HEAD 77fd29f4。\n\n## Constraints & Preferences\n- [约束] 质量优先；不改用户摘要 provider / thinking / temperature。\n- [约束] exact 8 段是首选结构；soft 只保留原文并标记。\n- [风险] 不引入 shared-prefix；不做 JSON fallback。\n\n## Completed Work\n- [已执行] C1 hard/soft 分类与 canonicalizer 已提交。\n- [已执行] C2 schema_status 已贯穿结果、事件与下一上下文。\n\n## Current State\n- [下一步] 新增 test_compaction_checkpoint_guard.py 并跑 L1/L2。\n- [事实] 工作区除本任务报告外无未提交改动。\n\n## Blockers\n- (none)\n\n## Key Decisions\n- [决策] soft_fallback 只标记，不补段、不伪装 exact。\n- [决策] hard invalid 单次失败，上下文与事件不变。\n\n## Pending User Asks\n- [等待决定] C3 PASS 后是否进入发布审计。\n\n## Critical Context & Files\n- [文件] code/deeparche/core/compaction.py\n- [文件] code/deeparche/tests/test_compaction.py\n- [命令] python code/deeparche/scripts/run_all_tests.py\n",
+      "finish_reason": "content_filter",
+      "expected": "reject",
+      "hard_error": "finish_reason"
+    },
+    {
+      "name": "hard_finish_missing_sanitized",
+      "provenance": "模型输出静态快照（已脱敏；缺少终止原因）",
+      "text": "## Goal\n- [GOAL] 完成 0.54.0 压缩 checkpoint 稳定性硬化（C3）。\n- [事实] 分支 dev_self_maintain；当前 HEAD 77fd29f4。\n\n## Constraints & Preferences\n- [约束] 质量优先；不改用户摘要 provider / thinking / temperature。\n- [约束] exact 8 段是首选结构；soft 只保留原文并标记。\n- [风险] 不引入 shared-prefix；不做 JSON fallback。\n\n## Completed Work\n- [已执行] C1 hard/soft 分类与 canonicalizer 已提交。\n- [已执行] C2 schema_status 已贯穿结果、事件与下一上下文。\n\n## Current State\n- [下一步] 新增 test_compaction_checkpoint_guard.py 并跑 L1/L2。\n- [事实] 工作区除本任务报告外无未提交改动。\n\n## Blockers\n- (none)\n\n## Key Decisions\n- [决策] soft_fallback 只标记，不补段、不伪装 exact。\n- [决策] hard invalid 单次失败，上下文与事件不变。\n\n## Pending User Asks\n- [等待决定] C3 PASS 后是否进入发布审计。\n\n## Critical Context & Files\n- [文件] code/deeparche/core/compaction.py\n- [文件] code/deeparche/tests/test_compaction.py\n- [命令] python code/deeparche/scripts/run_all_tests.py\n",
+      "finish_reason": "",
+      "expected": "reject",
+      "hard_error": "finish_reason"
+    },
+    {
+      "name": "hard_tool_calls_list_sanitized",
+      "provenance": "模型输出静态快照（已脱敏；协议层 toolCall）",
+      "text": "## Goal\n- [GOAL] 完成 0.54.0 压缩 checkpoint 稳定性硬化（C3）。\n- [事实] 分支 dev_self_maintain；当前 HEAD 77fd29f4。\n\n## Constraints & Preferences\n- [约束] 质量优先；不改用户摘要 provider / thinking / temperature。\n- [约束] exact 8 段是首选结构；soft 只保留原文并标记。\n- [风险] 不引入 shared-prefix；不做 JSON fallback。\n\n## Completed Work\n- [已执行] C1 hard/soft 分类与 canonicalizer 已提交。\n- [已执行] C2 schema_status 已贯穿结果、事件与下一上下文。\n\n## Current State\n- [下一步] 新增 test_compaction_checkpoint_guard.py 并跑 L1/L2。\n- [事实] 工作区除本任务报告外无未提交改动。\n\n## Blockers\n- (none)\n\n## Key Decisions\n- [决策] soft_fallback 只标记，不补段、不伪装 exact。\n- [决策] hard invalid 单次失败，上下文与事件不变。\n\n## Pending User Asks\n- [等待决定] C3 PASS 后是否进入发布审计。\n\n## Critical Context & Files\n- [文件] code/deeparche/core/compaction.py\n- [文件] code/deeparche/tests/test_compaction.py\n- [命令] python code/deeparche/scripts/run_all_tests.py\n",
+      "finish_reason": "stop",
+      "tool_calls": true,
+      "expected": "reject",
+      "hard_error": "tool_call"
+    },
+    {
+      "name": "hard_over_output_sanitized",
+      "provenance": "模型输出静态快照（已脱敏；输出 token 超上限）",
+      "text": "## Goal\n- [GOAL] 完成 0.54.0 压缩 checkpoint 稳定性硬化（C3）。\n- [事实] 分支 dev_self_maintain；当前 HEAD 77fd29f4。\n\n## Constraints & Preferences\n- [约束] 质量优先；不改用户摘要 provider / thinking / temperature。\n- [约束] exact 8 段是首选结构；soft 只保留原文并标记。\n- [风险] 不引入 shared-prefix；不做 JSON fallback。\n\n## Completed Work\n- [已执行] C1 hard/soft 分类与 canonicalizer 已提交。\n- [已执行] C2 schema_status 已贯穿结果、事件与下一上下文。\n\n## Current State\n- [下一步] 新增 test_compaction_checkpoint_guard.py 并跑 L1/L2。\n- [事实] 工作区除本任务报告外无未提交改动。\n\n## Blockers\n- (none)\n\n## Key Decisions\n- [决策] soft_fallback 只标记，不补段、不伪装 exact。\n- [决策] hard invalid 单次失败，上下文与事件不变。\n\n## Pending User Asks\n- [等待决定] C3 PASS 后是否进入发布审计。\n\n## Critical Context & Files\n- [文件] code/deeparche/core/compaction.py\n- [文件] code/deeparche/tests/test_compaction.py\n- [命令] python code/deeparche/scripts/run_all_tests.py\n",
+      "finish_reason": "stop",
+      "output_tokens": 300,
+      "max_output_tokens": 200,
+      "expected": "reject",
+      "hard_error": "over_output"
+    },
+    {
+      "name": "hard_non_string_sanitized",
+      "provenance": "模型输出静态快照（已脱敏；非字符串正文）",
+      "text": null,
+      "finish_reason": "stop",
+      "expected": "reject",
+      "hard_error": "non_string"
+    },
+    {
+      "name": "exact_finish_length_sanitized",
+      "provenance": "模型输出静态快照（已脱敏；length 正常长度终止）",
+      "text": "## Goal\n- [GOAL] 完成 0.54.0 压缩 checkpoint 稳定性硬化（C3）。\n- [事实] 分支 dev_self_maintain；当前 HEAD 77fd29f4。\n\n## Constraints & Preferences\n- [约束] 质量优先；不改用户摘要 provider / thinking / temperature。\n- [约束] exact 8 段是首选结构；soft 只保留原文并标记。\n- [风险] 不引入 shared-prefix；不做 JSON fallback。\n\n## Completed Work\n- [已执行] C1 hard/soft 分类与 canonicalizer 已提交。\n- [已执行] C2 schema_status 已贯穿结果、事件与下一上下文。\n\n## Current State\n- [下一步] 新增 test_compaction_checkpoint_guard.py 并跑 L1/L2。\n- [事实] 工作区除本任务报告外无未提交改动。\n\n## Blockers\n- (none)\n\n## Key Decisions\n- [决策] soft_fallback 只标记，不补段、不伪装 exact。\n- [决策] hard invalid 单次失败，上下文与事件不变。\n\n## Pending User Asks\n- [等待决定] C3 PASS 后是否进入发布审计。\n\n## Critical Context & Files\n- [文件] code/deeparche/core/compaction.py\n- [文件] code/deeparche/tests/test_compaction.py\n- [命令] python code/deeparche/scripts/run_all_tests.py\n",
+      "finish_reason": "length",
+      "expected": "exact",
+      "expected_text": "## Goal\n- [GOAL] 完成 0.54.0 压缩 checkpoint 稳定性硬化（C3）。\n- [事实] 分支 dev_self_maintain；当前 HEAD 77fd29f4。\n\n## Constraints & Preferences\n- [约束] 质量优先；不改用户摘要 provider / thinking / temperature。\n- [约束] exact 8 段是首选结构；soft 只保留原文并标记。\n- [风险] 不引入 shared-prefix；不做 JSON fallback。\n\n## Completed Work\n- [已执行] C1 hard/soft 分类与 canonicalizer 已提交。\n- [已执行] C2 schema_status 已贯穿结果、事件与下一上下文。\n\n## Current State\n- [下一步] 新增 test_compaction_checkpoint_guard.py 并跑 L1/L2。\n- [事实] 工作区除本任务报告外无未提交改动。\n\n## Blockers\n- (none)\n\n## Key Decisions\n- [决策] soft_fallback 只标记，不补段、不伪装 exact。\n- [决策] hard invalid 单次失败，上下文与事件不变。\n\n## Pending User Asks\n- [等待决定] C3 PASS 后是否进入发布审计。\n\n## Critical Context & Files\n- [文件] code/deeparche/core/compaction.py\n- [文件] code/deeparche/tests/test_compaction.py\n- [命令] python code/deeparche/scripts/run_all_tests.py",
+      "canonicalized": false,
+      "preamble": false,
+      "missing_sections": [],
+      "extra_sections": [],
+      "empty_sections": []
+    }
+  ]
+}

@@ -33,8 +33,10 @@ sys.path.insert(0, str(code_dir))
 from deeparche.tests._test_bootstrap import setup_stdout  # noqa: E402,F401
 
 from deeparche.core.compaction import (  # noqa: E402
+    SCHEMA_STATUS_SOFT_FALLBACK,
     CompactionPolicy,
     Summarizer,
+    SummaryResult,
 )
 from deeparche.core.context import ContextManager  # noqa: E402
 from deeparche.core.loop import AgentLoop  # noqa: E402
@@ -459,7 +461,7 @@ def test_compaction_ms_from_actual_end_events():
 
 class _FixedSummarizer(Summarizer):
     def summarize(self, messages, instructions="", **kwargs):
-        return _SUMMARY
+        return SummaryResult(_SUMMARY, SCHEMA_STATUS_SOFT_FALLBACK)
 
 
 def test_mid_turn_compaction_keeps_early_tool_unknown():

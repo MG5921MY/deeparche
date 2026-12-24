@@ -105,6 +105,8 @@ def test_only_one_active_goal():
             raise AssertionError(f"存在 {state} 目标时不得再建（预算闸门会被摊薄）")
         except GoalError as exc:
             assert first.id in str(exc), exc
+            # 目标 ID 与中文括号之间有一个空格（双击 id 不连带括号）
+            assert f"已有未完成目标 {first.id} （state={state}）——" in str(exc), exc
     finish(store)
     second = set_goal(store, "目标二")
     assert second.id != first.id and store.load().state == ACTIVE

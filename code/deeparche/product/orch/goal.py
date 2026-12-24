@@ -375,7 +375,7 @@ def set_goal(store: GoalStore, text: str, *, by: str = "user",
     if cur is not None and cur.state != DONE:
         if cur.locked:
             _guard_locked(cur, actor=by, action="替换目标（建立新目标）")
-        raise GoalError(f"已有未完成目标 {cur.id}（state={cur.state}）——"
+        raise GoalError(f"已有未完成目标 {cur.id} （state={cur.state}）——"
                         f"请先 `/goal complete` 结束，或继续推进/唤醒它")
     cfg = store.goal_cfg
     limit = {"max_rounds": int(cfg["max_rounds"]), "max_cost": float(cfg["max_cost"]),

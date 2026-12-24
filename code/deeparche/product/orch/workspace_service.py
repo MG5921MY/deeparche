@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from deeparche.product.orch import workspaces as _workspaces
 from deeparche.product.orch.paths import sessions_dir
@@ -185,6 +185,24 @@ class WorkspaceService:
         return WorkspaceTrustStatus(
             path=target, trusted=entry is not None, exact=exact,
             active=active, entry=entry)
+
+    def startup_trust(
+            self, path: str, *,
+            interactive: bool,
+            allow_flag: bool = False,
+            confirm: Callable[[str], bool] | None = None,
+    ) -> _workspaces.TrustDecision:
+        """启动信任决策（canonical `require_trusted` 单源——不复制写逻辑）。
+
+        路径按服务 `work_dir` 锚定后交给 `workspaces.require_trusted`：
+        `y` ⇒ `joined`（写用户级声明）；`--allow-workdir` ⇒ `allow-flag`
+        （一次性放行、不写）；`n`/非交互 ⇒ `refused`。返回内部
+        `TrustDecision`，公共 DTO 映射由 Harness facade 单源完成。
+        """
+        target = self.path_candidate(path)
+        return _workspaces.require_trusted(
+            target, interactive=interactive, allow_flag=allow_flag,
+            confirm=confirm)
 
     # ---- 写操作（只写用户级/条目所在层——复用 workspaces 写纪律）----
 

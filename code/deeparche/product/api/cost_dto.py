@@ -3,20 +3,21 @@
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from deeparche.core.types import Usage
 from deeparche.product.api.display import (
     CostComponentInfo,
     CostReportInfo,
-    CostStepsPage,
-    CostTurnsPage,
     MoneyInfo,
     PricingInfo,
     TurnCostInfo,
     UsageInfo,
 )
 from deeparche.product.orch.cost_presenter import present_turn_cost_info
+
+if TYPE_CHECKING:
+    from deeparche.product.harness.page import CostPageMeta, PageResult
 
 REPORT_TURN_ROWS_LIMIT = 50
 
@@ -158,21 +159,38 @@ def turn_info_from_step(step: Any) -> TurnCostInfo:
     return replace(info, text=present_turn_cost_info(info))
 
 
-def steps_page_from_view(view: Any) -> CostStepsPage:
+def steps_page_from_view(
+        view: Any) -> "PageResult[TurnCostInfo, CostPageMeta]":
+    """内部 step 视图 → `PageResult[TurnCostInfo, CostPageMeta]`（entity 页）。
+
+    页元数据保留 schema/session/owner/source/diagnostics/partial；
+    `next_cursor` 只在 has_more 时给出（keyset = next_before_step_id）。
+    """
+    from deeparche.product.harness.page import (
+        CostPageMeta, PageCursor, PageResult)
+
     steps = tuple(turn_info_from_step(step)
                   for step in (getattr(view, "steps", ()) or ()))
     partial = getattr(view, "partial", None)
-    return CostStepsPage(
-        schema=int(getattr(view, "schema", 1) or 1),
-        session_id=str(getattr(view, "session_id", "") or ""),
-        owner=str(getattr(view, "owner", "main") or "main"),
-        steps=steps,
-        partial=dict(partial) if partial is not None else None,
-        diagnostics=tuple(dict(d) for d in
-                          (getattr(view, "diagnostics", ()) or ())),
-        next_before_step_id=getattr(view, "next_before_step_id", None),
-        has_more=bool(getattr(view, "has_more", False)),
-        source=str(getattr(view, "source", "history") or "history"),
+    next_before = getattr(view, "next_before_step_id", None)
+    has_more = bool(getattr(view, "has_more", False))
+    next_cursor = (
+        PageCursor(kind="keyset", value=str(next_before), direction="backward")
+        if has_more and next_before else None)
+    return PageResult(
+        items=steps,
+        page=CostPageMeta(
+            kind="entity",
+            has_more=has_more,
+            next_cursor=next_cursor,
+            schema=int(getattr(view, "schema", 1) or 1),
+            session_id=str(getattr(view, "session_id", "") or ""),
+            owner=str(getattr(view, "owner", "main") or "main"),
+            source=str(getattr(view, "source", "history") or "history"),
+            diagnostics=tuple(dict(d) for d in
+                              (getattr(view, "diagnostics", ()) or ())),
+            partial=dict(partial) if partial is not None else None,
+        ),
     )
 
 
@@ -206,7 +224,11 @@ def turns_page_from_turn_costs(
     turns: list[Any], *, session_id: str, owner: str, limit: int,
     before_turn_id: str | None = None, texts: dict[str, str] | None = None,
     diagnostics: tuple[dict, ...] = (),
-) -> CostTurnsPage:
+) -> "PageResult[TurnCostInfo, CostPageMeta]":
+    """派生账本 turn 列表 → `PageResult[TurnCostInfo, CostPageMeta]`。"""
+    from deeparche.product.harness.page import (
+        CostPageMeta, PageCursor, PageResult)
+
     page_turns, next_before, has_more, cursor_diag = slice_turn_costs(
         turns, limit=limit, before_turn_id=before_turn_id)
     texts = texts if isinstance(texts, dict) else {}
@@ -220,14 +242,22 @@ def turns_page_from_turn_costs(
     diags = list(diagnostics)
     if cursor_diag is not None:
         diags.append(cursor_diag)
-    return CostTurnsPage(
-        session_id=session_id,
-        owner=owner,
-        turns=tuple(rows),
-        next_before_turn_id=next_before,
-        has_more=bool(has_more),
-        diagnostics=tuple(diags),
-        source="derived",
+    next_cursor = (
+        PageCursor(kind="keyset", value=str(next_before), direction="backward")
+        if has_more and next_before else None)
+    return PageResult(
+        items=tuple(rows),
+        page=CostPageMeta(
+            kind="entity",
+            has_more=bool(has_more),
+            next_cursor=next_cursor,
+            schema=None,
+            session_id=session_id,
+            owner=owner,
+            source="derived",
+            diagnostics=tuple(diags),
+            partial=None,
+        ),
     )
 
 

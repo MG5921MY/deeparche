@@ -171,6 +171,8 @@ def _compaction_record(ev: dict, payload: dict) -> TranscriptRecord:
                  COMPACTION_FIELD: {
                      "index": int(payload.get("index") or 0),
                      "source": normalize_compaction_source(payload.get("source")),
+                     "schema_status": str(
+                         payload.get("schema_status") or ""),
                      "summary": summary}},
         visible=True)
 

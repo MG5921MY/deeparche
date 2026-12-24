@@ -42,6 +42,7 @@ from deeparche.product.harness.contracts import (
     SessionReadHandle,
     SessionRef,
 )
+from deeparche.product.harness.page import MetadataView
 from deeparche.product.harness.state_watch import (
     StateWatch,
     StateWatchHub,
@@ -58,7 +59,7 @@ from deeparche.product.tools._state import (
 if TYPE_CHECKING:
     from deeparche.product.harness.service import HarnessService
 
-__all__ = ["StateAccessService", "StateNamespacePage", "StateRecord"]
+__all__ = ["StateAccessService", "StateRecord"]
 
 
 @dataclass(frozen=True)
@@ -76,18 +77,6 @@ class StateRecord:
     data: Any = None
     size_bytes: int = 0
     revision: str = ""
-
-
-@dataclass(frozen=True)
-class StateNamespacePage:
-    """会话 `.state/` 顶层可见命名空间页（metadata-only）。
-
-    `namespaces` 按 namespace 升序；只含普通、可见、当前后缀的 JSON，
-    不含点开头临时文件、子目录或非法 key。
-    """
-
-    session_ref: SessionRef
-    namespaces: tuple[StateRecord, ...] = ()
 
 
 class StateAccessService:
@@ -119,8 +108,12 @@ class StateAccessService:
 
     def list(
         self, session_ref: SessionReadHandle | SessionRef
-    ) -> StateNamespacePage:
-        """列会话 `.state/` 顶层可见命名空间（不读 data、不开 runtime）。
+    ) -> MetadataView[StateRecord]:
+        """列会话 `.state/` 顶层可见命名空间（metadata-only `MetadataView`）。
+
+        不是 Page：没有 cursor/limit，也不套 `PageResult`。`items` 按
+        namespace 升序；只含普通、可见、当前后缀的 JSON，不含点开头临时
+        文件、子目录或非法 key。
 
         Raises:
             HarnessError: `session_not_found` / `state_corrupt` /
@@ -135,12 +128,10 @@ class StateAccessService:
                 rows = store.list_records(include_data=False)
             except StateStoreError as exc:
                 raise _corrupt(ref.session_id, "") from exc
-            return StateNamespacePage(
-                session_ref=ref,
-                namespaces=tuple(
-                    _record_from_row(row, include_data=False)
-                    for row in rows),
-            )
+            items = tuple(
+                _record_from_row(row, include_data=False)
+                for row in rows)
+            return MetadataView(items=items, total=len(items))
 
     def read(
         self, session_ref: SessionReadHandle | SessionRef, namespace: str

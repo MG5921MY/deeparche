@@ -83,7 +83,7 @@ env_block = "预设环境块"
 loop_messages = { max_turns_reached = "预设轮次用尽 {max_turns}" }
 
 [model_calls.summarize]
-prompt = "预设摘要提示词"
+prompt_user = "预设摘要提示词"
 """
 
 
@@ -188,7 +188,7 @@ def test_preset_channel_fields_and_inline_removed():
         assert cfg.tools_mode == "replace" and cfg.skills_mode == "extend"
         assert cfg.hooks and Path(cfg.hooks[0].rsplit(":", 1)[0]).is_absolute()
         assert cfg.mcp and cfg.mcp[0].get("name") == "kb-mcp", cfg.mcp
-        assert cfg.model_calls["summarize"]["prompt"] == "预设摘要提示词"
+        assert cfg.model_calls["summarize"]["prompt_user"] == "预设摘要提示词"
         assert cfg.sampling.temperature == 0.42, cfg.sampling
         assert cfg.prompts.get("title_prompt") == "预设标题提示词"
         assert cfg.max_turns == 7
@@ -319,13 +319,13 @@ def test_parent_not_polluted_by_child_overrides():
 
     def loader(loop, registry, sub_cfg, *, work_dir):
         summary_calls.append((sub_cfg.model_calls or {}).get(
-            "summarize", {}).get("prompt"))
+            "summarize", {}).get("prompt_user"))
         return None
 
     from deeparche.product.tools.policy import PolicySpec
 
     cfg = SubAgentConfig(name="research", description="检索",
-                         model_calls={"summarize": {"prompt": "子代理摘要提示词"}},
+                         model_calls={"summarize": {"prompt_user": "子代理摘要提示词"}},
                          system_prompt="子倾向",
                          # 非空能力触发装配侧 loader（本测试只观察生效 cfg）
                          tools=["preset_tool.toml"],
@@ -408,7 +408,7 @@ def test_child_prompts_reach_child_instance():
         "subagent_system_template": "GLOBAL {name} / {description}",
     }
     global_model_calls = {
-        "summarize": {"prompt": "全局摘要提示词"},
+        "summarize": {"prompt_user": "全局摘要提示词"},
         "title": {"enabled": True},
     }
     cfg = SubAgentConfig(
@@ -418,7 +418,7 @@ def test_child_prompts_reach_child_instance():
             "title_prompt": "智能体级标题提示词",
             "subagent_system_template": "AGENT {name} / {description}",
         },
-        model_calls={"summarize": {"prompt": "智能体级摘要提示词"}},
+        model_calls={"summarize": {"prompt_user": "智能体级摘要提示词"}},
         tools=["preset_tool.toml"])  # 非空能力触发装配侧 loader
     loaded: list = []
 
@@ -442,7 +442,7 @@ def test_child_prompts_reach_child_instance():
     # model_calls：类型出现的 section 覆盖全局；未出现的 title 继承全局
     assert loaded, "子实例 loader 未调用"
     effective_calls = loaded[0][1]
-    assert effective_calls["summarize"] == {"prompt": "智能体级摘要提示词"}, \
+    assert effective_calls["summarize"] == {"prompt_user": "智能体级摘要提示词"}, \
         effective_calls
     assert effective_calls["title"] == {"enabled": True}, \
         f"未出现的 section 应继承全局: {effective_calls}"
@@ -485,7 +485,7 @@ def test_discover_presets_carries_fields():
         assert cfg.tool_policy.only_tools == ("read",)
         assert len(cfg.skills) == 1 and Path(cfg.skills[0]).is_absolute()
         assert len(cfg.tools) == 1 and Path(cfg.tools[0]).is_absolute()
-        assert cfg.model_calls["summarize"]["prompt"] == "预设摘要提示词"
+        assert cfg.model_calls["summarize"]["prompt_user"] == "预设摘要提示词"
         assert cfg.prompts.get("title_prompt") == "预设标题提示词"
     print("✅ 判据 1：discover_presets（统一发现）路径字段与单目录加载一致")
 

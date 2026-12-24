@@ -253,6 +253,8 @@ def test_cli_control_sessions_use_current_workdir():
     """A4：`CliControl.sessions` 使用 adopt 后的当前 work_dir（旧目录禁留）。"""
     from types import SimpleNamespace
     from deeparche.product.cli.control import CliControl
+    from deeparche.product.harness import (
+        PageResult, SessionPageMeta)
 
     wd_old = scratch_path("r5_sess_old_")
     wd_new = scratch_path("r5_sess_new_")
@@ -261,8 +263,11 @@ def test_cli_control_sessions_use_current_workdir():
     class _SessionAPI:
         def list(self, work_dir, *, view="all", limit=50, cursor=None):
             calls.append(str(work_dir))
-            return SimpleNamespace(
-                sessions=(), next_cursor=None, has_more=False)
+            return PageResult(
+                items=(),
+                page=SessionPageMeta(
+                    kind="entity", has_more=False, next_cursor=None,
+                    total=0, view=view, total_known=0))
 
     class _FakeService:
         session = _SessionAPI()
@@ -285,6 +290,8 @@ def test_cli_control_iter_sessions_pages_explicitly():
     """CLI 内部遍历显式走 cursor 分页（不依赖无界全量默认）。"""
     from types import SimpleNamespace
     from deeparche.product.cli.control import CliControl
+    from deeparche.product.harness import (
+        PageCursor, PageResult, SessionPageMeta)
 
     calls: list[tuple] = []
 
@@ -292,11 +299,20 @@ def test_cli_control_iter_sessions_pages_explicitly():
         def list(self, work_dir, *, view="all", limit=50, cursor=None):
             calls.append((str(work_dir), view, limit, cursor))
             if cursor is None:
-                return SimpleNamespace(
-                    sessions=("a",), next_cursor="tok-1", has_more=True)
+                return PageResult(
+                    items=("a",),
+                    page=SessionPageMeta(
+                        kind="entity", has_more=True,
+                        next_cursor=PageCursor(
+                            kind="keyset", value="tok-1",
+                            direction="backward"),
+                        total=2, view=view, total_known=2))
             assert cursor == "tok-1"
-            return SimpleNamespace(
-                sessions=("b",), next_cursor=None, has_more=False)
+            return PageResult(
+                items=("b",),
+                page=SessionPageMeta(
+                    kind="entity", has_more=False, next_cursor=None,
+                    total=2, view=view, total_known=2))
 
     class _FakeService:
         session = _PagedSessionAPI()
@@ -320,13 +336,17 @@ def test_cli_control_event_targets_forwards():
     from types import SimpleNamespace
 
     from deeparche.product.cli.control import CliControl
+    from deeparche.product.harness import EntityPageMeta, PageResult
 
     calls: list = []
 
     class _EventAPI:
         def targets(self, handle, *, limit=100, before_seq=None):
             calls.append((handle, limit, before_seq))
-            return {"rows": [], "has_more": False, "next_before_seq": None}
+            return PageResult(
+                items=(),
+                page=EntityPageMeta(
+                    kind="entity", has_more=False, next_cursor=None))
 
     class _FakeService:
         event = _EventAPI()
@@ -336,7 +356,8 @@ def test_cli_control_event_targets_forwards():
     handle = SimpleNamespace(session_ref=SimpleNamespace(session_id="s"))
     ctl.handle = handle
     page = ctl.event_targets(limit=25, before_seq=7)
-    assert page == {"rows": [], "has_more": False, "next_before_seq": None}
+    assert isinstance(page, PageResult)
+    assert page.items == () and page.page.has_more is False
     assert calls == [(handle, 25, 7)], calls
     print("✅ CliControl.event_targets 转发 harness 单源")
 

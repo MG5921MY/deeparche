@@ -495,6 +495,8 @@ def render_compaction_card(mark) -> None:
     title = f"上下文压缩 #{mark.index}（{src}）"
     head = "─" * max(6, 50 - len(title))
     print(f"{DIM}  ┌─ {title} {head}{RESET}")
+    if getattr(mark, "schema_status", "") == "soft_fallback":
+        print(f"{DIM}  │ 结构状态: soft_fallback（原文保留，未补段）{RESET}")
     for line in (mark.body or "").splitlines() or [""]:
         print(f"{DIM}  │{RESET} {line}")
     print(f"{DIM}  └{'─' * 52}{RESET}")

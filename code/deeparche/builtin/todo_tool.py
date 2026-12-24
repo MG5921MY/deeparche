@@ -147,7 +147,7 @@ def register_todo_tool(registry: ToolRegistry, *,
                 data["tasks"][tid] = {"description": desc, "status": "pending",
                                       "order": seq, "created_at": time.time()}
                 _save(data)
-            return _done(f"已添加任务: {tid}（{desc}）")
+            return _done(f"已添加任务: {tid} （{desc}）")
         if action == "update":
             with _lock:
                 data = _load()

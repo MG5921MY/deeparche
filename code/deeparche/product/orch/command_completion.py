@@ -4,6 +4,10 @@
 输出：命令名或参数候选（value/label/footer）+ 当前前缀/位置。
 
 语法只在 `core.command_grammar`；本模块不做第二套词法/子命令表，也不读盘。
+
+active（当前生效标记）由**命令持有者**通过 `CommandDef.extensions` 的固定
+产品命名空间（`COMPLETION_EXTENSION_KEY`）提供 provider；本模块只把只读
+`CompletionContext` 传给 provider 并按候选值过滤——runtime 不维护命令名单。
 """
 
 from __future__ import annotations
@@ -21,6 +25,11 @@ from deeparche.product.orch.command_args import config_completion_kind
 from deeparche.product.orch.completion_view import CompletionView
 
 
+#: 产品补全语义在 `CommandDef.extensions` 中的固定命名空间。
+#: core 只保存 opaque extensions；本模块（产品编排）是唯一解释方。
+COMPLETION_EXTENSION_KEY = "deeparche.product.completion"
+
+
 @dataclass(frozen=True)
 class CompletionResult:
     mode: str                         # "command" | "args" | ""
@@ -32,6 +41,7 @@ class CompletionResult:
     token_start: int = 0
     token_end: int = 0
     raw_prefix: str = ""
+    active: tuple[str, ...] = ()
 
 
 def _command_specs(registry: Any, extra: Iterable[Any]) -> dict[str, Any]:
@@ -117,6 +127,48 @@ def _filter(rows: Iterable[tuple[str, str, str]], prefix: str
     low = str(prefix or "").lower()
     return [(str(v), str(l), str(f)) for v, l, f in rows
             if not low or low in str(v).lower() or low in str(l).lower()]
+
+
+def _active_provider(spec: Any) -> Any:
+    """当前 CommandDef 自有的 active provider（无/非法 ⇒ None）。
+
+    extensions 是 core 的 opaque 槽；本函数只读固定产品命名空间。
+    """
+    extensions = getattr(spec, "extensions", None)
+    if not isinstance(extensions, Mapping):
+        return None
+    section = extensions.get(COMPLETION_EXTENSION_KEY)
+    if not isinstance(section, Mapping):
+        return None
+    provider = section.get("active")
+    return provider if callable(provider) else None
+
+
+def _active_values(spec: Any, view: CompletionView, command: str,
+                   sources: Iterable[str], text: str,
+                   rows: Iterable[tuple[str, str, str]]) -> tuple[str, ...]:
+    """当前生效候选值——由**当前命令自己的 extensions provider** 提供。
+
+    runtime 不维护 command/source 名单；provider 无/异常/值不在候选中 ⇒
+    不标记（候选面不得阻断输入，也不伪造当前值）。
+    """
+    provider = _active_provider(spec)
+    if provider is None:
+        return ()
+    values = {str(value) for value, _label, _footer in rows}
+    out: list[str] = []
+    for source in sources:
+        try:
+            produced = provider(view.context, str(command), str(source),
+                                str(text or ""))
+            active = tuple(str(value) for value in (produced or ())
+                           if str(value))
+        except Exception:                                  # noqa: BLE001
+            continue
+        for value in active:
+            if value in values and value not in out:
+                out.append(value)
+    return tuple(out)
 
 
 def _cursor_token(tokens: list[Token], cursor: int) -> tuple[int, Token]:
@@ -235,8 +287,10 @@ def _resolve_completion(text: str, cursor: int | None, registry: Any,
             if pending.value_free_text or not pending.value_source:
                 return CompletionResult("args", head.value, pos_count, prefix, (), False)
             rows = _filter(_rows_for_source(view, pending.value_source, filter_text), prefix)
-            return CompletionResult("args", head.value, pos_count, prefix,
-                                    tuple(rows), False)
+            return CompletionResult(
+                "args", head.value, pos_count, prefix, tuple(rows), False,
+                active=_active_values(spec, view, head.value,
+                                      (pending.value_source,), filter_text, rows))
 
     if _is_flag(prefix):
         rows = _flag_rows(flag_nodes, used)
@@ -247,12 +301,19 @@ def _resolve_completion(text: str, cursor: int | None, registry: Any,
     if not prefix:
         if node.subcommands and pos_count == 0:
             rows = list(_sub_rows(node, view, filter_text))
+            sources: list[str] = []
+            if node.label_source:
+                sources.append(node.label_source)
             if node.positionals:
                 arg = node.positionals[0]
                 if ((not arg.free_text or arg.source == "paths")
                         and arg.source):
                     rows.extend(_rows_for_source(view, arg.source, filter_text))
-            return CompletionResult("args", head.value, pos_count, "", tuple(rows), False)
+                    sources.append(arg.source)
+            return CompletionResult(
+                "args", head.value, pos_count, "", tuple(rows), False,
+                active=_active_values(spec, view, head.value, sources,
+                                      filter_text, rows))
         if pos_count < len(node.positionals):
             arg = node.positionals[pos_count]
             if ((arg.free_text and arg.source != "paths")
@@ -260,7 +321,10 @@ def _resolve_completion(text: str, cursor: int | None, registry: Any,
                 # 自由文本位显式无边：不把 flags 混进自由文本候选。
                 return CompletionResult("args", head.value, pos_count, "", (), False)
             rows = _rows_for_source(view, arg.source, filter_text)
-            return CompletionResult("args", head.value, pos_count, "", tuple(rows), False)
+            return CompletionResult(
+                "args", head.value, pos_count, "", tuple(rows), False,
+                active=_active_values(spec, view, head.value, (arg.source,),
+                                      filter_text, rows))
         if node.rest == "free_text":
             return CompletionResult("args", head.value, pos_count, "", (), False)
         rows = _flag_rows(flag_nodes, used)
@@ -272,21 +336,31 @@ def _resolve_completion(text: str, cursor: int | None, registry: Any,
             return CompletionResult("args", head.value, pos_count, prefix,
                                     (), False)
         rows = _sub_rows(node, view, filter_text)
+        sources: list[str] = []
+        if node.label_source:
+            sources.append(node.label_source)
         if node.positionals:
             arg = node.positionals[0]
             if ((not arg.free_text or arg.source == "paths")
                     and arg.source):
                 rows.extend(_rows_for_source(view, arg.source, filter_text))
-        return CompletionResult("args", head.value, pos_count, prefix,
-                                tuple(_filter(rows, prefix)), False)
+                sources.append(arg.source)
+        filtered = _filter(rows, prefix)
+        return CompletionResult(
+            "args", head.value, pos_count, prefix, tuple(filtered), False,
+            active=_active_values(spec, view, head.value, sources,
+                                  filter_text, filtered))
     if pos_count < len(node.positionals):
         arg = node.positionals[pos_count]
         if ((arg.free_text and arg.source != "paths")
                 or not arg.source or arg.source in ("", "none")):
             return CompletionResult("args", head.value, pos_count, prefix, (), False)
         rows = _rows_for_source(view, arg.source, filter_text)
-        return CompletionResult("args", head.value, pos_count, prefix,
-                                tuple(_filter(rows, prefix)), False)
+        filtered = _filter(rows, prefix)
+        return CompletionResult(
+            "args", head.value, pos_count, prefix, tuple(filtered), False,
+            active=_active_values(spec, view, head.value, (arg.source,),
+                                  filter_text, filtered))
     if node.rest == "free_text":
         return CompletionResult("args", head.value, pos_count, prefix, (), False)
     rows = _flag_rows(flag_nodes, used)
@@ -320,4 +394,5 @@ def resolve_completion(text: str, cursor: int | None, registry: Any,
                    raw_prefix=raw_prefix)
 
 
-__all__ = ["CompletionResult", "resolve_completion"]
+__all__ = ["COMPLETION_EXTENSION_KEY", "CompletionResult",
+           "resolve_completion"]

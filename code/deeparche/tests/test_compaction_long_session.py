@@ -24,7 +24,9 @@ code_dir = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(code_dir))
 from deeparche.core.compaction import (
     COMPACTION_KIND,
+    SCHEMA_STATUS_SOFT_FALLBACK,
     CompactionPolicy,
+    SummaryResult,
 )
 from deeparche.core.token_estimate import estimate_turn_tokens
 from deeparche.core.types import Part, Turn
@@ -37,9 +39,10 @@ class _StubSummarizer:
     def __init__(self) -> None:
         self.calls: list[int] = []
 
-    def summarize(self, messages, instructions: str = "") -> str | None:
+    def summarize(self, messages, instructions: str = "") -> SummaryResult | None:
         self.calls.append(len(messages))
-        return f"[摘要] 覆盖 {len(messages)} 条"
+        return SummaryResult(f"[摘要] 覆盖 {len(messages)} 条",
+                             SCHEMA_STATUS_SOFT_FALLBACK)
 
 
 def _turn(role: str, text: str) -> Turn:

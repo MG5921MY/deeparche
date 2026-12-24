@@ -84,7 +84,7 @@ mode = "all"  # primary = 仅主代理；all = 主代理 + 子代理（默认）
 # [prompts]    主代理的提示词/模板内容（system、工具描述、环境、规则、
 #              loop 反馈、提醒、注入文案、子代理模板等）。
 # [model_calls] 系统侧辅助模型调用（summarize/title 等）的 Spec：
-#              provider/model/prompt/fallback/超时/思考等。
+#              provider/model/prompt_system/prompt_user/fallback/超时/思考等。
 #
 # 两者独立，覆盖规则**不同**：
 #   [prompts]：整表 replace。
@@ -100,7 +100,7 @@ mode = "all"  # primary = 仅主代理；all = 主代理 + 子代理（默认）
 # 特别区分：
 #   [prompts].title_prompt          = 平台/子代理命名路径
 #                                     （orch/title.py generate_session_title）
-#   [model_calls.title].prompt      = 主代理自动命名通道 C（auto_title.py）
+#   [model_calls.title].prompt_user = 主代理自动命名通道 C（auto_title.py）
 #   二者不是同一个配置；主代理自动命名看 [model_calls.title]。
 
 # ===========================================================================
@@ -130,7 +130,8 @@ mode = "all"  # primary = 仅主代理；all = 主代理 + 子代理（默认）
 # ===========================================================================
 # [model_calls] 智能体级覆盖（section 级）
 # ===========================================================================
-# 完整字段说明（provider/model/prompt/fallback/超时/思考/判别型等）见主配置：
+# 完整字段说明（provider/model/prompt_system/prompt_user/fallback/超时/思考/判别型等）
+# 见主配置：
 #   deeparche.example.toml → [model_calls]
 # 本节只说明 agent 级覆盖层级与最小可复制示例，不再复制完整表。
 #
@@ -148,10 +149,12 @@ mode = "all"  # primary = 仅主代理；all = 主代理 + 子代理（默认）
 # 本示例不选择任何模型调用 section；按需取消注释并填写。
 # 当前 handler 使用的 section 见主配置 [model_calls]。
 #
-# agent 级 section 键集与全局完全一致（15 键；未知键 fail-visible）：
-#   enabled / provider / model / api_key / prompt / prompt_file / fallback /
-#   no_response_timeout_s / max_tokens / max_retries / thinking / thinking_effort /
+# agent 级 section 键集与全局完全一致（17 键；未知键 fail-visible）：
+#   enabled / provider / model / api_key / prompt_system / prompt_user /
+#   prompt_system_file / prompt_user_file / fallback / no_response_timeout_s /
+#   max_tokens / max_retries / thinking / thinking_effort /
 #   backend / uncertain_band / instructions
+# 当前键集不含 prompt / prompt_file——出现即未知键 fail-visible。
 # backend / uncertain_band / instructions 是判别型字段；
 # 其余 section 按主配置 [model_calls] 的对应说明使用。
 #

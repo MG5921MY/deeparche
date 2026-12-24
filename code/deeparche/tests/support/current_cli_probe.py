@@ -1154,7 +1154,7 @@ def _capture(args) -> dict:
         }
         session_ids.extend(
             str(row.session_id) for row in service.session.list(
-                str(work), view="all").sessions)
+                str(work), view="all").items)
         service.session.close(handle)
 
         channel_fixture = _channel_probes(work)
@@ -1250,16 +1250,16 @@ class _ControlAdapter:
 
     def sessions(self, *, view="all", limit=50, cursor=None):
         page = self.session_page(view=view, limit=limit, cursor=cursor)
-        return tuple(page.sessions)
+        return tuple(page.items)
 
     def iter_sessions(self, *, view="all", limit=500):
         cursor = None
         while True:
             page = self.session_page(view=view, limit=limit, cursor=cursor)
-            yield from page.sessions
-            if not page.has_more:
+            yield from page.items
+            if not page.page.has_more:
                 break
-            cursor = page.next_cursor
+            cursor = page.page.next_cursor.value
 
     def approval_page(self, *, limit=50, cursor=None):
         return self.service.approval.list(
@@ -1270,9 +1270,9 @@ class _ControlAdapter:
         while True:
             page = self.approval_page(limit=limit, cursor=cursor)
             yield from page.items
-            if not page.has_more:
+            if not page.page.has_more:
                 break
-            cursor = page.next_cursor
+            cursor = page.page.next_cursor.value
 
     def queue_page(self, *, limit=50, cursor=None):
         return self.service.queue.list(
@@ -1283,9 +1283,9 @@ class _ControlAdapter:
         while True:
             page = self.queue_page(limit=limit, cursor=cursor)
             yield from page.items
-            if not page.has_more:
+            if not page.page.has_more:
                 break
-            cursor = page.next_cursor
+            cursor = page.page.next_cursor.value
 
     def queue_remove(self, item_id):
         return self.service.queue.remove(self.handle, item_id)

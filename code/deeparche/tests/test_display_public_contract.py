@@ -1,9 +1,9 @@
-"""T3 展示公共契约（PLAN-000458 / DEC-000143 / CONTRACT「展示问答对预算契约」）。
+"""T3 展示公共契约（PLAN-000476 / DEC-000147 / CONTRACT「分页契约 v2」）。
 
 锁定：
-- Snapshot / HistoryPage / SessionHistoryView 公共 DTO 文档、字段与页预算；
-- 8 MiB 完整问答对预算：至少 1 个、预算内最多、候选超预算整对退出；
-- CLI `/sessions show` 消费同一契约：无 truncated 标记，footer 说明页预算；
+- Snapshot / 交互页 / SessionHistoryView 公共 DTO 文档、字段与 unit 数预算；
+- InteractionPage limit = InteractionUnit 数（默认 20，范围 1..100）；
+- CLI `/sessions show` 消费同一契约：无 truncated 标记，footer 说明 unit 数；
 - media_ref/event.detail 完整；展示源不再有字段裁切路径。
 
 运行：python tests/test_display_public_contract.py
@@ -30,15 +30,14 @@ from deeparche.orch.session import FileSessionStore  # noqa: E402
 from deeparche.orch.transcript import DisplayProjector  # noqa: E402
 from deeparche.product.api import SessionRef  # noqa: E402
 from deeparche.product.api.display import (  # noqa: E402
-    HistoryPage, Snapshot, event_detail_from_journal,
-    history_page_from_window, snapshot_from_window)
+    Snapshot, event_detail_from_journal,
+    interaction_window_page_from_window, snapshot_from_window)
 from deeparche.product.harness.contracts import (  # noqa: E402
-    SessionHistoryPage, SessionState)
+    SessionState)
 from deeparche.product.orch.session_service import (  # noqa: E402
     SessionHistoryView, SessionService)
 from deeparche.product.orch.transcript_view import (  # noqa: E402
-    DISPLAY_FIELD_MAX_BYTES, DISPLAY_PAGE_MAX_BYTES, TranscriptWindow,
-    display_unit_size_bytes, split_display_units)
+    TranscriptWindow, display_record, split_display_units)
 from deeparche.tests.support.context_fixture import (  # noqa: E402
     prompt_spec_dict, write_large_payload_session)
 
@@ -119,9 +118,8 @@ def _after_cursor_doc_problems(text: str) -> list[str]:
             or ("进入" not in window and "包含" not in window)):
         problems.append(
             "after(after_cursor) 未说明会进入候选 unit（候选更新）")
-    if not re.search(
-            r"has_more[^。；]{0,100}?更旧[^。；]{0,60}?不是", normalized):
-        problems.append("after 页 has_more 未说明仍有更旧历史（不是有新候选）")
+    if not re.search(r"has_more[^。；]{0,100}?更新", normalized):
+        problems.append("after 页 has_more 未说明仍有更新 unit")
     return problems
 
 
@@ -143,34 +141,31 @@ def test_public_dto_docs_and_no_truncation_path():
     cli = (package / "product" / "orch" / "actions" / "session.py").read_text(
         encoding="utf-8")
 
-    assert DISPLAY_PAGE_MAX_BYTES == 8 * 1024 * 1024
-    assert DISPLAY_FIELD_MAX_BYTES == 4 * 1024 * 1024
-    assert DISPLAY_FIELD_MAX_BYTES < DISPLAY_PAGE_MAX_BYTES
-    assert "DISPLAY_PAGE_MAX_BYTES = 8 * 1024 * 1024" in transcript
-    assert "DISPLAY_FIELD_MAX_BYTES = 4 * 1024 * 1024" in transcript
+    assert "DISPLAY_FIELD_MAX_BYTES" not in transcript
+    assert "DISPLAY_PAGE_MAX_BYTES" not in transcript
+    assert "page_max_bytes" not in transcript
     assert "bounded_display_record" not in transcript
     assert "truncated_fields" not in transcript
     assert 'rec.get("truncated")' not in cli
     assert "记录已裁剪" not in cli
 
-    for cls in (Snapshot, HistoryPage, SessionHistoryPage,
-                SessionHistoryView):
-        doc = cls.__doc__ or ""
-        assert "完整" in doc, (cls.__name__, doc)
-        assert "8 MiB" in doc, (cls.__name__, doc)
+    snapshot_doc = Snapshot.__doc__ or ""
+    assert "完整" in snapshot_doc and "InteractionUnit" in snapshot_doc
+    assert "20 个" in snapshot_doc and "没有 max_bytes" in snapshot_doc
+    view_doc = SessionHistoryView.__doc__ or ""
+    assert "完整 unit" in view_doc and "InteractionUnit" in view_doc
     state_doc = SessionState.__doc__ or ""
     assert "snapshot.cursor" in state_doc and "可不同" in state_doc, state_doc
     names = [field.name for field in fields(SessionHistoryView)]
     assert names == [
         "session_id", "error", "detail", "resolution", "meta", "checkpoint",
-        "cursor", "before_cursor", "after_cursor", "has_more", "records",
-        "tool_timings", "view_epoch",
+        "page",
     ], names
     print("✅ 公共 DTO 文档/字段；无字段裁切/CLI 旧裁切标记路径")
 
 
 def test_public_page_budget_max_units_and_cursor():
-    """Snapshot/HistoryPage：预算内最多；候选整对退出；cursor 只落 unit 边界。"""
+    """Snapshot/交互页：unit 数最多 limit；cursor 只落 unit 边界。"""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         ctx = ContextManager("SYS")
@@ -199,38 +194,32 @@ def test_public_page_budget_max_units_and_cursor():
         events, units = _project(root, "s1")
         assert len(units) == 4, [len(unit.records) for unit in units]
         seq = {str(event["event_id"]): int(event["seq"]) for event in events}
-        sizes = [display_unit_size_bytes(unit) for unit in units]
-        budget = sizes[2] + sizes[3]
-        assert sizes[1] > 0
 
         ref = SessionRef(str(root.parent), "s1", 1)
         journal = EventJournal(root, "s1", read_only=True)
         try:
             window = TranscriptWindow(
-                journal, page_events=3, max_cached_pages=2,
-                page_max_bytes=budget)
-            tail = window.tail()
-            assert _record_ids(tail.records) == (
-                _unit_ids(units[2]) + _unit_ids(units[3]))
-            snap = snapshot_from_window(window, ref)
-            hist = history_page_from_window(window, ref)
+                journal, page_events=3, max_cached_pages=2)
+            tail = window.tail(2)
             expected = _unit_ids(units[2]) + _unit_ids(units[3])
-            assert _dict_ids(snap.state["transcript"]) == expected
-            assert _dict_ids(hist.records) == expected
+            assert _record_ids(tail.records) == expected
+            snap = snapshot_from_window(window, ref, unit_limit=2)
+            hist = interaction_window_page_from_window(window, unit_limit=2)
+            assert _record_ids(snap.state["transcript"].records) == expected
+            assert _record_ids(hist.records) == expected
             assert snap.cursor == seq[units[3].end_event_id]
-            assert hist.cursor == snap.cursor
+            assert hist.end_seq == snap.cursor
             assert snap.before_cursor == seq[units[2].start_event_id]
             assert hist.before_cursor == snap.before_cursor
             assert snap.has_more is True and hist.has_more is True
             assert hist.after_cursor is None
             assert snap.latest_seq == int(events[-1]["seq"])
-            for record in snap.state["transcript"]:
-                assert "truncated" not in record
-                assert "truncated_fields" not in record
+            for record in snap.state["transcript"].records:
+                assert "truncated" not in record.to_dict()
             assert _unit_has_text(units[3], "r-t3")
             assert _unit_has_text(units[3], "tc-t3")
 
-            older = window.before(snap.before_cursor)
+            older = window.before(snap.before_cursor, 2)
             assert older is not None
             combined = _record_ids(older.records) + expected
             full = [record.event_id
@@ -238,11 +227,11 @@ def test_public_page_budget_max_units_and_cursor():
             assert combined == full, "公共分页出现重复/漏页"
         finally:
             journal.close()
-    print("✅ Snapshot/HistoryPage：预算内最多；候选整对退出；cursor 边界")
+    print("✅ Snapshot/交互页：unit 数最多 limit；cursor 边界")
 
 
 def test_public_session_show_default_budget_and_cli_footer():
-    """SessionService.show + CLI：默认 8 MiB；候选整对退出；无裁切标记。"""
+    """SessionService.show + CLI：默认 20 个 unit；候选整 unit 留页。"""
     from deeparche.product.orch.actions import cmd_sessions
     from deeparche.tests.test_commands_side_effects import make_ctx
 
@@ -254,6 +243,10 @@ def test_public_session_show_default_budget_and_cli_footer():
         try:
             ctx.attach_event_journal(journal)
             ctx.ensure_epoch("SYS", [])
+            for i in range(19):
+                ctx.add_user(f"small-q{i}")
+                ctx.add_assistant(Turn(role="assistant", parts=[
+                    Part(type="text", text=f"small-a{i}")]))
             old_text = "O" * 4_300_000
             new_result = "R" * 4_300_000
             ctx.add_user("q-old")
@@ -270,35 +263,38 @@ def test_public_session_show_default_budget_and_cli_footer():
         store.save_index(
             "big-t3", system_prompt="SYS",
             system_spec=prompt_spec_dict("SYS"), cost_data={},
-            checkpoint={"agent": "code"}, message_count=4,
+            checkpoint={"agent": "code"}, message_count=42,
             count_is_estimate=False)
 
         _events, units = _project(work / "sessions", "big-t3")
-        assert len(units) == 2, [len(unit.records) for unit in units]
-        assert display_unit_size_bytes(units[0]) + display_unit_size_bytes(
-            units[1]) > DISPLAY_PAGE_MAX_BYTES
+        assert len(units) == 21, [len(unit.records) for unit in units]
 
         with scoped_user_config(prefix="t3_public_show_"):
             service = SessionService(store, work_dir=str(work))
             page = service.show("big-t3", limit=20)
             assert not page.error, page
-            assert _dict_ids(page.records) == _unit_ids(units[1])
-            assert page.has_more is True
-            assert page.before_cursor is not None
-            for record in page.records:
-                assert "truncated" not in record
-                assert "truncated_fields" not in record
-            encoded = json.dumps(page.records, ensure_ascii=False)
+            expected = [event_id
+                        for unit in units[1:] for event_id in _unit_ids(unit)]
+            assert _record_ids(page.page.records) == expected
+            assert page.page.has_more is True
+            assert page.page.before_cursor is not None
+            rows = [display_record(record)
+                    for record in page.page.records]
+            assert not any("truncated" in row for row in rows)
+            encoded = json.dumps(rows, ensure_ascii=False)
             assert new_result in encoded
             assert "tc-big" in encoded
+            assert old_text in encoded
 
             older = service.show(
-                "big-t3", before_cursor=page.before_cursor, limit=20)
+                "big-t3", cursor=page.page.before_cursor, limit=20)
             assert not older.error, older
-            assert _dict_ids(older.records) == _unit_ids(units[0])
-            assert older.has_more is False
-            assert older.before_cursor is None
-            assert old_text in json.dumps(older.records, ensure_ascii=False)
+            assert _record_ids(older.page.records) == _unit_ids(units[0])
+            assert older.page.has_more is False
+            assert older.page.before_cursor is None
+            assert "small-q0" in json.dumps(
+                [display_record(record) for record in older.page.records],
+                ensure_ascii=False)
 
         cli_ctx = make_ctx(str(work), store=store)
         cli_ctx.work_dir = str(work)
@@ -316,12 +312,12 @@ def test_public_session_show_default_budget_and_cli_footer():
         assert result.ok, (result, lines)
         out = "\n".join(lines)
         assert "只读显示最近一页" in out, out
-        assert "8 MiB" in out and "完整问答对页预算" in out, out
+        assert "20 个完整问答对 unit" in out, out
         assert "记录已裁剪" not in out, out
         assert "[user] q-new" in out, out
         assert "[assistant]" in out, out
         store.close()
-    print("✅ session.show/CLI：默认 8 MiB；候选整对退出；无裁切标记")
+    print("✅ session.show/CLI：默认 20 个 unit；候选整 unit 留页；无裁切")
 
 
 def test_public_media_ref_and_event_detail():
@@ -334,7 +330,8 @@ def test_public_media_ref_and_event_detail():
             service = SessionService(store, work_dir=str(root))
             page = service.show("media-t3", limit=50)
         assert not page.error, page
-        media = next(record for record in page.records
+        rows = [display_record(record) for record in page.page.records]
+        media = next(record for record in rows
                      if record["event_id"] == info["event_ids"]["media"])
         part = media["payload"]["turn"]["parts"][0]
         assert "media_base64" not in part and "media_url" not in part
@@ -363,14 +360,8 @@ def test_cursor_contract_doc_semantics():
     fixture 把 cursor 写成候选起点/终点必须失败。
     """
     from deeparche.product.api.runtime import ProductRuntime
-    from deeparche.product.orch.transcript_view import select_units_by_budget
 
     package = code_dir / "deeparche"
-    contract = (package / "CONTRACT.md").read_text(encoding="utf-8")
-    start = contract.index("### 3. 候选超预算（冻结）")
-    end = contract.index("### 5. media_ref 与 event.detail", start)
-    contract_section = contract[start:end]
-
     extending = (package / "docs" / "extending.md").read_text(
         encoding="utf-8")
     start = extending.index("`Snapshot.transcript` 是**尾页**")
@@ -394,14 +385,10 @@ def test_cursor_contract_doc_semantics():
         "TranscriptWindow.after": TranscriptWindow.after.__doc__ or "",
     }
     full_docs = {
-        "display.HistoryPage": HistoryPage.__doc__ or "",
-        "display.history_page_from_window":
-            history_page_from_window.__doc__ or "",
+        "display.interaction_window_page_from_window":
+            interaction_window_page_from_window.__doc__ or "",
         "ProductRuntime.history_page":
             ProductRuntime.history_page.__doc__ or "",
-        "transcript_view.select_units_by_budget":
-            select_units_by_budget.__doc__ or "",
-        "CONTRACT §3/§4": contract_section,
         "docs/extending.md": extending_section,
         "docs/integration.md": integration_section,
     }

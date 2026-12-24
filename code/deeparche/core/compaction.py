@@ -1,12 +1,14 @@
 """
 上下文压缩模块，支持基于 LLM 的摘要
 
-本模块提供上下文压缩功能，通过 LLM 摘要减少 Token 使用量；摘要失败时 fail-closed。
+本模块提供上下文压缩功能，通过 LLM 摘要减少 Token 使用量；hard invalid 时
+fail-closed，结构偏差按 soft_fallback 保留原文接受（DEC-000150）。
 
 设计原理：
 - 智能压缩策略：保留系统消息、小用户消息、最近尾部
 - LLM 摘要：使用 LLM 生成结构化摘要
-- fail-closed：LLM 摘要失败/输出不可用时本次不压缩、不改上下文
+- hard invalid：摘要失败/输出不可用时本次不压缩、不改上下文
+- soft 结构：缺段/额外段/顺序/标题偏差保留原文，不自动补段
 - 缓存诊断：分析缓存命中/未命中原因
 
 核心组件：
@@ -18,7 +20,7 @@
 压缩触发级别：
 - 50% 软压缩：置软压缩标志（防重复）——不执行压缩（无对外报告事件——
     2026-08-19 注释修正）
-- 80% 硬压缩：执行 LLM 摘要，失败时本次不压缩（fail-closed）
+- 80% 硬压缩：执行 LLM 摘要，hard invalid 时本次不压缩（fail-closed）
 - 90% 强制压缩：跳过经济性检查
 
 保留策略（参考 Reasonix pinnedPrefixLen）：
@@ -37,7 +39,7 @@
 注意事项：
 - 压缩策略会修改上下文，可能影响 Agent 行为
 - LLM 摘要可能失败，需要回退方案
-- 摘要失败由用户手动重试，不静默降级
+- hard 失败由用户手动重试；soft 结构保留原文，不伪装 exact
 """
 
 from __future__ import annotations
@@ -46,6 +48,7 @@ import copy
 import dataclasses
 import hashlib
 import json
+import re
 import time
 import uuid
 import warnings
@@ -269,6 +272,7 @@ COMPACT_SKIP_REASONS = (
     "nothing_older",     # 没有更早的内容可折叠（尾部覆盖全部）
     "nothing_foldable",  # 可折叠内容为空（余下都是固定保留）
     "below_economy",     # 可折叠内容过少（仅自动路径的经济性判断）
+    "unclosed_batch",    # 未闭合/损坏工具批次——请求摘要前结构拒绝
     "summary_failed",    # 摘要器失败/输出不可用（fail-closed，不改上下文）
 )
 
@@ -283,6 +287,7 @@ COMPACT_SKIP_TEXT = {
     "nothing_older": "没有更早的内容可折叠（最后两条始终逐字保留）",
     "nothing_foldable": "可折叠内容为空（余下的都是固定保留——小用户消息/既有摘要）",
     "below_economy": "可折叠内容过少（仅自动路径的经济性判断；本命令不适用）",
+    "unclosed_batch": "存在未闭合/损坏的工具批次——无法建立压缩窗口，本次未压缩，上下文未改动",
     "summary_failed": "摘要生成失败（模型未启用/异常/输出不可用）——本次未压缩，上下文未改动；可手动重试",
 }
 
@@ -317,7 +322,8 @@ SUMMARY_BUDGET_MARKER = "（中间内容因上下文预算省略：{count} 条�
 SUMMARY_OUTPUT_SAFETY_TOKENS = 1024
 
 #: checkpoint 摘要的 8 段 heading（顺序固定；PLAN-000428 C2/C3）。
-#: 输出验证按**行首二级标题**逐项比对：缺一段/多一段/顺序错误都 fail-closed。
+#: exact 8 段是首选结构；非 exact 由 `validate_summary_output` 归为
+#: `soft_fallback` 接受（DEC-000150），不再 fail-closed。
 SUMMARY_HEADINGS: tuple[str, ...] = (
     "## Goal",
     "## Constraints & Preferences",
@@ -329,6 +335,49 @@ SUMMARY_HEADINGS: tuple[str, ...] = (
     "## Critical Context & Files",
 )
 
+#: 摘要结构状态（C1 分类结果；C2 写入 CompactionEvent / 下一上下文）。
+SCHEMA_STATUS_EXACT = "exact"
+SCHEMA_STATUS_SOFT_FALLBACK = "soft_fallback"
+
+
+def _summary_heading_key(title: str) -> str:
+    """heading 比较键：折叠空白 + casefold（只用于已知标题匹配）。"""
+    return " ".join(str(title or "").split()).casefold()
+
+
+#: 已知 heading 的固定本地化别名（单源；只归一标题，不改正文）。
+_SUMMARY_HEADING_ALIASES: dict[str, str] = {
+    "目标": "## Goal",
+    "约束与偏好": "## Constraints & Preferences",
+    "约束和偏好": "## Constraints & Preferences",
+    "约束": "## Constraints & Preferences",
+    "已完成工作": "## Completed Work",
+    "已完成": "## Completed Work",
+    "当前状态": "## Current State",
+    "现状": "## Current State",
+    "阻塞": "## Blockers",
+    "阻塞项": "## Blockers",
+    "关键决策": "## Key Decisions",
+    "重要决策": "## Key Decisions",
+    "待处理的用户请求": "## Pending User Asks",
+    "待处理用户请求": "## Pending User Asks",
+    "待办用户请求": "## Pending User Asks",
+    "待处理的用户询问": "## Pending User Asks",
+    "关键上下文与文件": "## Critical Context & Files",
+    "关键上下文和文件": "## Critical Context & Files",
+}
+
+_SUMMARY_HEADING_BY_KEY: dict[str, str] = {
+    _summary_heading_key(heading[3:]): heading for heading in SUMMARY_HEADINGS
+}
+_SUMMARY_HEADING_BY_KEY.update({
+    _summary_heading_key(alias): heading
+    for alias, heading in _SUMMARY_HEADING_ALIASES.items()
+})
+
+#: Markdown ATX heading（只认行首；标题至少一个非空字符）。
+_SUMMARY_HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*$")
+
 #: text 模式摘要输出中不允许出现的 tool-call 标记（模型把工具调用
 #: 误写成文本时 fail-closed；正常摘要不会以这些标记开头）。
 _SUMMARY_TOOLCALL_MARKERS: tuple[str, ...] = (
@@ -336,11 +385,11 @@ _SUMMARY_TOOLCALL_MARKERS: tuple[str, ...] = (
     "<function_call", "</function_call>",
 )
 
-#: finish_reason 的**非完整结束**集合（PLAN-000428 C3）：命中即 fail-closed，
-#: 不把截断/过滤输出当成完整摘要。`length`/`max_tokens` 是三种协议的截断值；
-#: `content_filter` 输出被过滤；`tool_calls` 说明模型尝试调用工具。
-_SUMMARY_INCOMPLETE_REASONS = frozenset({
-    "length", "max_tokens", "content_filter", "tool_calls",
+#: 允许的**正常终止**（按协议归一）：compatible=stop/length；
+#: claude=end_turn/stop_sequence/max_tokens。其它终止（tool_calls/
+#: content_filter/未知）为 hard invalid（DEC-000150）。
+_SUMMARY_VALID_FINISH_REASONS = frozenset({
+    "stop", "length", "max_tokens", "end_turn", "stop_sequence",
 })
 
 #: `_compact` 传给摘要器的旧摘要标记（previous summary 采用 A：旧摘要进入
@@ -659,6 +708,7 @@ class CompactionMark:
     index: int          # 第 N 次压缩（缺失 → 0）
     source: str         # "model" | "unknown"
     body: str           # 纯摘要正文
+    schema_status: str = ""   # exact / soft_fallback（缺失/历史 → ""）
 
 
 def compaction_mark(field: dict | None) -> CompactionMark | None:
@@ -676,7 +726,8 @@ def compaction_mark(field: dict | None) -> CompactionMark | None:
     return CompactionMark(
         index=idx,
         source=normalize_compaction_source(field.get("source")),
-        body=str(field.get("summary") or ""))
+        body=str(field.get("summary") or ""),
+        schema_status=str(field.get("schema_status") or ""))
 
 
 def max_compaction_index(messages: list[dict]) -> int:
@@ -705,6 +756,18 @@ def _is_compaction_turn(turn: Turn) -> bool:
     下标定位"的逻辑都必须排除它（见 `_rounds_start` 与 `_compact` 的分区）。
     """
     return turn.role == "user" and turn.kind == COMPACTION_KIND
+
+
+def _has_non_closed_batch(turns: list[Turn]) -> bool:
+    """是否存在未闭合/损坏工具批次（`apply_compaction` 窗口守卫的请求前预检）。
+
+    单一扫描器 = `core.context.scan_tool_batches`（不在本模块复制第二份批次
+    语义）。局部 import：`core.context` 模块级依赖本模块（`inflight_start`），
+    函数内导入避免模块级循环。
+    """
+    from deeparche.core.context import scan_tool_batches
+
+    return any(view.state != "closed" for view in scan_tool_batches(turns))
 
 
 def _rounds_start(turns: list[Turn], rounds: int) -> int:
@@ -760,6 +823,7 @@ SUMMARY_SYSTEM_PROMPT = """你在压缩一个编程 Agent 的早期对话，以�
 ## Key Decisions
 ## Pending User Asks
 ## Critical Context & Files
+- 上述 8 个标题必须逐字使用英文原文（不得翻译、改大小写、改层级或添加序号）；
 - 8 个 section 是骨架；下列 [TAG] 是 section 内条目的语义标记，不是一级标题；
 - 只输出有内容的标签；空标签省略；
 - 标签放在行首，格式严格为 [TAG]；同一 section 内可有多条；
@@ -769,7 +833,7 @@ SUMMARY_SYSTEM_PROMPT = """你在压缩一个编程 Agent 的早期对话，以�
 - 不得虚构对话中没有出现的动作、文件、命令、测试或结果；
 - [执行失败]/[错误] 优先放 Blockers；已解决的放 Completed Work 并标 [已执行]；
 - [TODO] 只表示对话中尚未完成的工作（放 Current State），不是 todo 工具状态；
-- 摘要语言与对话主要语言一致；
+- 除 8 个标题外，正文语言与对话主要语言一致；
 - 输入若含 [Previous summary]，必须把旧摘要与新内容合并为一份新摘要，
   保留旧 Goal/约束/决策/未完成项，不得丢弃。
 
@@ -805,42 +869,214 @@ SUMMARY_SYSTEM_PROMPT = """你在压缩一个编程 Agent 的早期对话，以�
 """
 
 
+@dataclasses.dataclass(frozen=True)
+class SummaryResult:
+    """可接受的摘要结果（C2 单源：正文 + 结构状态）。
+
+    hard invalid 不构造本对象（摘要器返回 None）；`schema_status` 只允许
+    `exact` / `soft_fallback`。exact 时 `text` 是无损归一后的文本，
+    soft_fallback 时 `text` 是**保留的原文**（不自动补 section/内容）。
+    """
+
+    text: str
+    schema_status: str
+    missing_sections: tuple[str, ...] = ()
+    extra_sections: tuple[str, ...] = ()
+    empty_sections: tuple[str, ...] = ()
+    canonicalized: bool = False
+    preamble: bool = False
+    headings: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.schema_status not in (
+                SCHEMA_STATUS_EXACT, SCHEMA_STATUS_SOFT_FALLBACK):
+            raise ValueError(
+                f"schema_status 非法: {self.schema_status!r}"
+                f"（只允许 {SCHEMA_STATUS_EXACT}/"
+                f"{SCHEMA_STATUS_SOFT_FALLBACK}）")
+        if not isinstance(self.text, str) or not self.text.strip():
+            raise ValueError("摘要结果正文必须是非空字符串")
+
+
+@dataclasses.dataclass(frozen=True)
+class SummaryCheck:
+    """摘要输出分类结果（C1；C2 消费 `schema_status`/诊断字段）。
+
+    `text is None` ⇔ hard invalid（调用方 fail-closed），包括
+    `hard_error="non_summary"`：输出没有任何二级 heading/section。否则
+    `text` 为可接受摘要——exact 时是归一后的文本，soft_fallback 时是
+    **保留的原文**。
+    """
+
+    text: str | None
+    schema_status: str | None = None
+    missing_sections: tuple[str, ...] = ()
+    extra_sections: tuple[str, ...] = ()
+    empty_sections: tuple[str, ...] = ()
+    canonicalized: bool = False
+    preamble: bool = False
+    headings: tuple[str, ...] = ()
+    hard_error: str = ""
+
+    def accepted_result(self) -> SummaryResult | None:
+        """hard invalid → None；否则生成摘要器结果（C2 单源转换）。"""
+        if self.text is None:
+            return None
+        return SummaryResult(
+            text=self.text,
+            schema_status=str(self.schema_status),
+            missing_sections=self.missing_sections,
+            extra_sections=self.extra_sections,
+            empty_sections=self.empty_sections,
+            canonicalized=self.canonicalized,
+            preamble=self.preamble,
+            headings=self.headings,
+        )
+
+
+def _heading_candidates(lines: list[str]) -> dict[int, tuple[int, str]]:
+    """行号 → (heading 级别, 标题)；跳过 fenced code block。"""
+    candidates: dict[int, tuple[int, str]] = {}
+    fence = ""
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if fence:
+            if stripped.startswith(fence):
+                fence = ""
+            continue
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            fence = stripped[:3]
+            continue
+        if not line.startswith("#"):
+            continue
+        match = _SUMMARY_HEADING_RE.match(line)
+        if match is None:
+            continue
+        title = match.group(2).strip()
+        if title:
+            candidates[index] = (len(match.group(1)), title)
+    return candidates
+
+
+def canonicalize_summary_headings(text: str) -> str:
+    """只归一已知 heading 的层级/大小写/空白/固定本地化别名（C1）。
+
+    - 已知二级 heading 一律写成规范英文标题；
+    - 文档完全没有二级 heading 时，已知三级 heading 提升为二级；
+    - 存在二级骨架时，正文内部 ``###`` 不提升；
+    - 未知标题不升级、不改写。
+    """
+    lines = text.splitlines()
+    candidates = _heading_candidates(lines)
+    has_level2 = any(level == 2 for level, _ in candidates.values())
+    for index, (level, title) in candidates.items():
+        canonical = _SUMMARY_HEADING_BY_KEY.get(_summary_heading_key(title))
+        if canonical is None:
+            continue
+        if level == 2 or (level == 3 and not has_level2):
+            lines[index] = canonical
+    return "\n".join(lines)
+
+
+def _summary_sections(text: str) -> tuple[list[str], list[str]]:
+    """解析二级标题与各自正文（跳过 fenced code block）。"""
+    lines = text.splitlines()
+    candidates = _heading_candidates(lines)
+    items: list[tuple[int, str]] = []
+    for index, (level, title) in sorted(candidates.items()):
+        if level != 2:
+            continue
+        canonical = _SUMMARY_HEADING_BY_KEY.get(_summary_heading_key(title))
+        items.append((index, canonical or f"## {' '.join(title.split())}"))
+    headings = [heading for _, heading in items]
+    bodies: list[str] = []
+    for pos, (index, _) in enumerate(items):
+        end = items[pos + 1][0] if pos + 1 < len(items) else len(lines)
+        bodies.append("\n".join(lines[index + 1:end]))
+    return headings, bodies
+
+
+def _starts_with_goal(text: str) -> bool:
+    stripped = text.lstrip()
+    if not stripped:
+        return False
+    return stripped.splitlines()[0].strip() == SUMMARY_HEADINGS[0]
+
+
 def validate_summary_output(text: Any, *, finish_reason: str = "",
-                            tool_calls: Any = None) -> str | None:
-    """校验 checkpoint 摘要输出（PLAN-000428 C3；单源）。
+                            tool_calls: Any = None,
+                            output_tokens: int | None = None,
+                            max_output_tokens: int | None = None) -> SummaryCheck:
+    """校验并分类 checkpoint 摘要输出（C1；单源）。
 
-    校验项（任一不满足 → `None`，调用方 fail-closed）：
+    hard invalid（`text is None`）：非 stop/length 终止、toolCall/unknown
+    文本、非字符串、空/纯空白、输出 token 超出上限，以及**完全没有任何
+    二级 heading/section**（`non_summary`——普通回答/agents 编排文本通常
+    0 个 section，不属于摘要协议输出）。其余输出一律接受：
 
-    - 输出为非空字符串（纯空白/只有 reasoning → 空文本）；
-    - finish_reason 不是截断/过滤/工具调用（`length` / `max_tokens` /
-      `content_filter` / `tool_calls`）；
-    - 流中未出现 toolCall；
-    - 8 段 `SUMMARY_HEADINGS` 按固定顺序各出现一次（行首二级标题）；
-    - 正文不含 `<tool_call>` / `<tool_use>` / `<function_call>` 标记。
+    - exact：8 段规范标题、顺序正确、全部非空、无 preamble；
+    - soft_fallback：至少 1 个二级 heading/section（1–7 个均可，不要求
+      官方标题）——缺失/额外/顺序/层级/大小写/空白/本地化别名/
+      preamble/空 section——保留原文，不自动补 section/内容。
 
-    本函数**不截断、不重试、不做 JSON fallback**：验证失败 = 语义失败，
-    由调用方按 fail-closed 处理；已生成文本原样返回（仅 strip 首尾空白）。
+    结构判定只区分“0 个 section”与“非 0 个 section”，**不**设置段数质量
+    评分（无 6 段/4 段+标签门槛）。已知 heading 的无损格式归一
+    （`canonicalize_summary_headings`）先于 exact 判定；归一后仍非 exact
+    ⇒ soft，不拒绝。本函数**不截断、不重试、不做 JSON fallback**。
     """
     reason = str(finish_reason or "").strip().lower()
-    if reason in _SUMMARY_INCOMPLETE_REASONS:
-        return None
+    if reason not in _SUMMARY_VALID_FINISH_REASONS:
+        return SummaryCheck(text=None, hard_error="finish_reason")
     if tool_calls:
-        return None
+        return SummaryCheck(text=None, hard_error="tool_call")
+    if (isinstance(output_tokens, int) and isinstance(max_output_tokens, int)
+            and max_output_tokens > 0 and output_tokens > max_output_tokens):
+        return SummaryCheck(text=None, hard_error="over_output")
     if not isinstance(text, str):
-        return None
+        return SummaryCheck(text=None, hard_error="non_string")
     body = text.strip()
     if not body:
-        return None
-    headings = [
-        line.strip() for line in body.splitlines()
-        if line.strip().startswith("## ")
-    ]
-    if headings != list(SUMMARY_HEADINGS):
-        return None
-    lowered = body.lower()
-    if any(marker in lowered for marker in _SUMMARY_TOOLCALL_MARKERS):
-        return None
-    return body
+        return SummaryCheck(text=None, hard_error="empty")
+    if any(marker in body.lower() for marker in _SUMMARY_TOOLCALL_MARKERS):
+        return SummaryCheck(text=None, hard_error="tool_call")
+
+    canonical = canonicalize_summary_headings(body)
+    headings, bodies = _summary_sections(canonical)
+    if not headings:
+        # 0 个二级 heading/section：输出根本没有进入摘要协议（普通回答/
+        # agents 编排文本/自定义 agent 自然语言）。fail-closed，不写事件、
+        # 不改上下文、不显示“压缩完成”。
+        return SummaryCheck(text=None, hard_error="non_summary")
+    expected = list(SUMMARY_HEADINGS)
+    missing = tuple(heading for heading in expected
+                    if heading not in headings)
+    extra: list[str] = []
+    for heading in headings:
+        if (heading not in expected or headings.count(heading) > 1) \
+                and heading not in extra:
+            extra.append(heading)
+    empty_sections = tuple(
+        heading for heading, section_body in zip(headings, bodies)
+        if not section_body.strip())
+    preamble = not _starts_with_goal(canonical)
+    exact = headings == expected and not empty_sections and not preamble
+    if exact:
+        return SummaryCheck(
+            text=canonical,
+            schema_status=SCHEMA_STATUS_EXACT,
+            canonicalized=canonical != body,
+            headings=tuple(headings),
+        )
+    return SummaryCheck(
+        text=body,
+        schema_status=SCHEMA_STATUS_SOFT_FALLBACK,
+        missing_sections=missing,
+        extra_sections=tuple(extra),
+        empty_sections=empty_sections,
+        canonicalized=canonical != body,
+        preamble=preamble,
+        headings=tuple(headings),
+    )
 
 
 def summary_output_budget(*, context_window: int, output_cap: int | None,
@@ -899,11 +1135,13 @@ class Summarizer:
     - 使用协议定义接口，支持自定义摘要策略
     - 用户可以子类化实现自定义摘要逻辑
     - 失败时返回 None，调用方 fail-closed
+    - 成功时返回 `SummaryResult`（正文 + `schema_status`——C2 单源）
 
     使用示例：
         >>> class MySummarizer(Summarizer):
-        ...     def summarize(self, messages, instructions="") -> str | None:
-        ...         return "custom summary"
+        ...     def summarize(self, messages, instructions="") -> SummaryResult | None:
+        ...         return SummaryResult(
+        ...             "custom summary", SCHEMA_STATUS_SOFT_FALLBACK)
 
     Capability flags（0.43.1）：
     - `supports_session_prefix`：实现是否**实际消费** `session` 前缀。
@@ -918,7 +1156,7 @@ class Summarizer:
 
     def summarize(self, messages: list[dict], instructions: str = "",
                   *, session: dict | None = None,
-                  event_context: Any = None) -> str | None:
+                  event_context: Any = None) -> SummaryResult | None:
         """生成摘要。
 
         Args:
@@ -931,8 +1169,9 @@ class Summarizer:
                 + codex `compact.rs`（"preserve cache"）。自定义实现可忽略。
 
         Returns:
-            摘要文本；返回 None/空/非字符串即视为失败，_compact fail-closed，
-            不修改上下文。
+            `SummaryResult`（摘要文本 + exact/soft_fallback 结构状态）；
+            返回 None/空/非字符串/非法结构状态即视为失败，_compact
+            fail-closed，不修改上下文。
         """
         return None
 
@@ -999,7 +1238,7 @@ class LLMSummarizer(Summarizer):
 
     def summarize(self, messages: list[dict], instructions: str = "",
                   *, session: dict | None = None,
-                  event_context: Any = None) -> str | None:
+                  event_context: Any = None) -> SummaryResult | None:
         """调用 LLM 生成摘要。
 
         设计原理：
@@ -1018,7 +1257,7 @@ class LLMSummarizer(Summarizer):
                 产品通道 C 使用自己的 service 接线，不传本参数）
 
         Returns:
-            摘要文本，失败时返回 None
+            `SummaryResult`（正文 + exact/soft_fallback）；失败时返回 None
         """
         try:
             # 构建摘要请求：system（checkpoint 提示词）+ 单条 user（待折叠
@@ -1055,16 +1294,20 @@ class LLMSummarizer(Summarizer):
                     model=str(getattr(getattr(self._llm, "adapter", None),
                                       "model", "") or ""),
                     usage=usage)
-            summary = validate_summary_output(
-                content, finish_reason=_finish, tool_calls=_tool_calls)
-            if summary is None:
+            check = validate_summary_output(
+                content, finish_reason=_finish, tool_calls=_tool_calls,
+                output_tokens=getattr(usage, "output_tokens", None),
+                max_output_tokens=getattr(
+                    getattr(self._llm, "adapter", None),
+                    "max_output_tokens", None))
+            if check.text is None:
                 warnings.warn(
-                    "[压缩] 摘要输出不符合 checkpoint 契约"
-                    "（空/缺 8 段 heading/顺序错误/toolCall/未知内容/截断）"
-                    f"——finish_reason={_finish!r}；本次压缩 fail-closed",
+                    "[压缩] 摘要输出不符合 checkpoint 硬契约"
+                    f"（{check.hard_error}；finish_reason={_finish!r}）"
+                    "——本次压缩 fail-closed",
                     RuntimeWarning)
                 return None
-            return summary
+            return check.accepted_result()
         except NoResponseTimeout as exc:
             # 无响应/挂起：请求已中止；不写 result、不更新 ledger、不改上下文
             warnings.warn(
@@ -1142,18 +1385,30 @@ DEFAULT_MAX_CONSECUTIVE_COMPACTIONS = 0
 
 
 def inflight_start(turns: list[Turn]) -> int:
-    """当前在途回合起点（最后一个已完成 assistant 之后的后缀）。
+    """当前在途回合起点（最后一个完成边界之后的连续后缀）。
 
-    “已完成”= assistant 且没有 tool_calls。当前 user、未闭合的
-    assistant.tool_calls/tool 批次、以及其后的通知都留在 S；
-    普通 assistant 最终文本之后没有 S（空闲压缩 = summary-only 候选）。
-    单源：压缩策略与模型窗口活动回合保护共用。
+    完成边界（任一）：
+    - 已完成 assistant（无 tool_calls）；
+    - compaction marker（`Turn.kind == COMPACTION_KIND`）——系统在压缩点
+      写入的已完成边界，**不是**用户发言、也**不是**在途回合的起点。
+
+    活动起点 = max(最后 completed assistant, 最后 compaction marker) 之后。
+    只“跳过 marker 文本”不够：若 marker 落在最后 completed assistant 之后
+    （marker 之后的 user 尚无回答），不把 marker 当边界会把已经完成的
+    压缩点误算进在途后缀，`apply_compaction` 的 tail 覆盖检查随之误判
+    （真实缺陷：已压缩会话 + 在途回合的 `/compact` 抛 ContextWindowError）。
+
+    当前 user、未闭合的 assistant.tool_calls/tool 批次、以及其后的通知都
+    留在 S；普通 assistant 最终文本之后没有 S（空闲压缩 = summary-only
+    候选）。单源：压缩策略与模型窗口活动回合保护共用。
     """
-    for i in range(len(turns) - 1, -1, -1):
-        turn = turns[i]
+    boundary = 0
+    for i, turn in enumerate(turns):
         if turn.role == "assistant" and not turn.has_tool_calls:
-            return i + 1
-    return 0
+            boundary = i + 1
+        elif _is_compaction_turn(turn):
+            boundary = i + 1
+    return boundary
 
 
 class CompactionPolicy:
@@ -1164,7 +1419,7 @@ class CompactionPolicy:
     触发级别：
     - 50% 软压缩：置软压缩标志（防重复）——不执行压缩（无对外报告事件——
     2026-08-19 注释修正）
-    - 80% 硬压缩：执行 LLM 摘要，失败时本次不压缩（fail-closed）
+    - 80% 硬压缩：执行 LLM 摘要，hard invalid 时本次不压缩（fail-closed）
     - 90% 强制压缩：跳过经济性检查
 
     保留策略（参考 Reasonix pinnedPrefixLen）：
@@ -1535,9 +1790,11 @@ class CompactionPolicy:
 
         设计原理：
         - T>0：R=最近 T 回合（T 为硬下界；不足 T 回合 ⇒ nothing_older）；
-          tail_tokens 只向前扩完整回合；S=[]
-        - T=0：R=[]；S=当前在途回合（末个完成 assistant 之后的后缀）
+          tail_tokens 只向前扩完整回合；**R 向前延伸到覆盖整个在途回合 S**
+          （S 起点 = `inflight_start(turns)`，marker 视为已完成边界）
+        - T=0：R=[]；S=当前在途回合（最后完成边界之后的后缀）
         - PinnedUser 只从 F（R/S 之前）按 policy 选择，不参与摘要输入
+        - 存在未闭合/损坏工具批次 ⇒ 结构拒绝（unclosed_batch），不发摘要请求
         - 尝试 LLM 摘要，失败时 fail-closed（不机械折叠）
 
         Args:
@@ -1567,20 +1824,36 @@ class CompactionPolicy:
         if len(other_turns) < 2:
             return None, "no_turns"
 
+        # 结构拒绝（必须在摘要请求之前）：未闭合/损坏工具批次无法建立
+        # 压缩窗口（`apply_compaction` 同样 fail-closed）——不得先发摘要
+        # 再在 apply 阶段失败。
+        if _has_non_closed_batch(turns):
+            return None, "unclosed_batch"
+
+        # 活动回合起点（与 `apply_compaction` 同一基准）：marker 是已完成
+        # 边界；system/marker 不参与分区 ⇒ 把完整 turns 坐标里的活动起点
+        # 换算到 `other_turns` 坐标（同序过滤，等价于计数）。
+        active_start = sum(
+            1 for turn in turns[:inflight_start(turns)]
+            if turn.role != "system" and not _is_compaction_turn(turn))
+
         # 分区（自动/手动统一）：
         # - T>0：R = 最近 T 个完整回合；tail_tokens>0 时只向前追加完整回合，
-        #   不削减 R_base；S=[]。
-        # - T=0：R=[]；S = 最后一个已完成 assistant 回复之后的后缀（当前 user /
+        #   不削减 R_base。**tail 必须完整覆盖在途回合 S**——T 是额外保留
+        #   的下界，不是把 S 前半折进摘要的依据（否则 S 被部分折叠，apply
+        #   的 tail 覆盖守卫必然拒绝）。
+        # - T=0：R=[]；S = 最后一个完成边界之后的后缀（当前 user /
         #   在途 tool 批次）；tail_tokens 不生效；空闲时 S=[]。
         # - F = R/S 之前的历史；PinnedUser 只从 F 选，摘要输入 = F - PinnedUser。
         if self.tail_turns > 0:
             tail_start = self._tail_start(other_turns)
+            if active_start < tail_start:
+                tail_start = active_start
             region = other_turns[:tail_start]
             retained = other_turns[tail_start:]
         else:
-            s_start = self._inflight_start(other_turns)
-            region = other_turns[:s_start]
-            retained = other_turns[s_start:]
+            region = other_turns[:active_start]
+            retained = other_turns[active_start:]
 
         if len(region) < 2:
             return None, "nothing_older"
@@ -1610,7 +1883,7 @@ class CompactionPolicy:
             return None, "summary_failed"
 
         # 尝试 LLM 摘要（**摘要本身就是模型响应**——2026-10-16 用户裁定）
-        summary = None
+        summary_result: SummaryResult | None = None
         source = "model"
         # summary-only cleanup（PLAN-000429 T3）：只在 foldable 的内存副本上
         # 清 reasoning，复用 core cleanup 的纯 plan/overlay；不写事件/不改
@@ -1655,19 +1928,19 @@ class CompactionPolicy:
         try:
             if _session is not None and _supports_prefix:
                 try:
-                    summary = self.summarizer.summarize(
+                    summary_result = self.summarizer.summarize(
                         fold_dicts, session=_session, **_summary_kwargs)
                     _injected = True
                 except TypeError:
                     try:
-                        summary = self.summarizer.summarize(
+                        summary_result = self.summarizer.summarize(
                             fold_dicts, **_summary_kwargs)
                     except NoResponseTimeout:
                         return _fail_summary("summary_timeout")
                     except Exception:                             # noqa: BLE001
                         return _fail_summary("summary_error")
             else:
-                summary = self.summarizer.summarize(
+                summary_result = self.summarizer.summarize(
                     fold_dicts, **_summary_kwargs)
         except NoResponseTimeout:
             return _fail_summary("summary_timeout")
@@ -1675,11 +1948,11 @@ class CompactionPolicy:
             # 摘要异常 = 本次压缩失败；不机械降级、不改上下文。
             return _fail_summary("summary_error")
 
-        if not isinstance(summary, str) or not summary.strip():
-            # None/空/非字符串都属于不可用输出；fail-closed。
+        if not isinstance(summary_result, SummaryResult):
+            # None/旧协议返回值/空正文都属于不可用输出；fail-closed。
             return _fail_summary("summary_error")
         # CMP-2A：摘要正文 = 纯文本（不包 XML、不加英文引导句）。
-        summary = summary.strip()
+        summary = summary_result.text.strip()
 
         # D7 摘要可见（2026-10-16）：把**模型返回的摘要正文**记在实例上，
         # 命令层（/compact）据此展示。
@@ -1692,6 +1965,9 @@ class CompactionPolicy:
             "index": self._compaction_count + 1,
             # CMP-2A：typed 事件正文 = 纯摘要；source 只表达来源（不伪造 auto）。
             "summary": summary,
+            #: C2：结构状态（exact / soft_fallback）——摘要结果、事件与
+            #: 下一上下文共用；soft 只标记，不补段、不伪装 exact。
+            "schema_status": summary_result.schema_status,
             #: **视图锚点 = 标记自身在消息流里的位置 + 本回数**（2026-10-19）。
             #: 不再有 `tail_start` / `view_len` 字段：它们是**视图坐标**，而消费方
             #: （展示层 marker）在**消息流坐标**里切片，两者只在
@@ -1725,6 +2001,7 @@ class CompactionPolicy:
         summary_turn = Turn(
             role="user", kind=COMPACTION_KIND,
             parts=[Part(type="text", text=summary)],
+            schema_status=summary_result.schema_status,
         )
 
         # D2（2026-10-16）：**pinned 放在摘要之后**——与落盘形态同序
@@ -1780,16 +2057,6 @@ class CompactionPolicy:
             used += weight
             start = j
         return start
-
-    @staticmethod
-    def _inflight_start(turns: list[Turn]) -> int:
-        """S 的起点（T=0）：最后一个已完成 assistant 回复之后的后缀。
-
-        “已完成”= assistant 且没有 tool_calls。当前 user、未闭合的
-        assistant.tool_calls/tool 批次、以及其后的通知都留在 S；
-        普通 assistant 最终文本之后没有 S（空闲压缩 = summary-only 候选）。
-        """
-        return inflight_start(turns)
 
     def _pinnable_user_tokens(self) -> int:
         """计算小用户消息的保留上限（参考 Reasonix pinnableUserTurn）。

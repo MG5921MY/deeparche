@@ -304,9 +304,23 @@ def visible_event_rows(
     return visible_event_page(events, limit=limit)["rows"]
 
 
+@dataclass(frozen=True)
+class CompletionContext:
+    """补全 provider 的只读上下文（产品补全语义；core 不感知）。
+
+    `state` 是只读状态访问器（duck typing，由产品 API 构造，只暴露属性读取、
+    不暴露写操作）：provider 经 `context.state` 取当前 provider/model/agent/
+    thinking/sandbox/verbose/cost_display/approval/work_dir 等投影。无上下文
+    （纯本地/离线补全）= 无 active 数据。
+    """
+    state: Any = None
+
+
 @dataclass
 class CompletionView:
     data_for: Callable[[str, str], dict] | None = None
+    #: active provider 的只读上下文（由调用方构造；provider 自取所需投影）。
+    context: CompletionContext | None = None
     #: 直接注入的静态数据（测试/独立使用）；优先于 data_for 中的同名键。
     data: dict[str, Any] = field(default_factory=dict)
 
@@ -383,5 +397,6 @@ class CompletionView:
         return self.source_rows("reload_sources", text)
 
 
-__all__ = ["CompletionView", "session_view_for_text", "visible_event_page",
-           "visible_event_page_indexed", "visible_event_rows"]
+__all__ = ["CompletionContext", "CompletionView", "session_view_for_text",
+           "visible_event_page", "visible_event_page_indexed",
+           "visible_event_rows"]

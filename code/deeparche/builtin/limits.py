@@ -66,10 +66,13 @@ class ToolLimits:
     shell_default_timeout_s: float = 600.0
     shell_error_detail_chars: int = 2000
 
-    # recall：命中条数（0=不限）/ 片段字符
+    # recall：命中条数（0=不限）/ 片段字符 / 单文件字节上限（0=不限）/
+    # 页脚预算余量（保证页脚不被内核截断吃掉）
     # 2026-10-19（用户裁定）：10→50 / 300→1000
     recall_max_hits: int = 50
     recall_snippet_chars: int = 1000
+    recall_file_max_bytes: int = 2 * 1024 * 1024
+    recall_footer_reserve: int = 512
 
     # web_search（0.44.0）：provider 请求/结果归一化预算
     websearch_timeout_s: float = 15.0
@@ -116,6 +119,10 @@ class ToolLimits:
     model_info_page_size: int = 200
     # todo：list 默认页大小（0 = 不限；[tools.todo].list_limit）
     todo_list_limit: int = 200
+    # memory（会话记忆）：search 默认条数（0 = 不限）/
+    # 命中片段字符上限（[tools.memory] search_limit / snippet_chars）
+    memory_search_limit: int = 10
+    memory_snippet_chars: int = 400
 
     # persistent：persistent_add 内容校验阈值（tokens——超限拒绝并提示
     # 锚点化；2026-09-16 F12 收归：此前默认 2048 散落 5 处声明）

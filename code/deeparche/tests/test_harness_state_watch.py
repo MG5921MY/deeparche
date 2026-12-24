@@ -1612,7 +1612,7 @@ def test_watch_session_move_fails_visible_no_rebind():
             target_store.write("todo", {"v": 2})
             _expect_stopped(watch)
             assert [r.namespace for r in service.state.list(
-                SessionRef(target, sid, 0)).namespaces] == ["todo"]
+                SessionRef(target, sid, 0)).items] == ["todo"]
 
             # 调用方显式重新订阅目标位置才可见。
             new_watch = service.state.watch(SessionRef(target, sid, 0))

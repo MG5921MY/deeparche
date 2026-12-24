@@ -45,21 +45,18 @@ from deeparche.product.api.display import (
     AttachmentError,
     AttachConflict,
     CostReportInfo,
-    CostStepsPage,
-    CostTurnsPage,
-    EventBatch,
     EventEnvelope,
     EVENTS_SINCE_DEFAULT_LIMIT,
     EVENTS_SINCE_MAX_LIMIT,
-    HistoryPage,
     PermissionDenied,
     SessionNotOpen,
     SessionRef,
     Snapshot,
     StaleGeneration,
+    TurnCostInfo,
     event_detail_from_journal,
     events_since_from_journal,
-    history_page_from_window,
+    interaction_window_page_from_window,
     snapshot_from_window,
 )
 from deeparche.product.orch.approval_api import (
@@ -79,6 +76,11 @@ from deeparche.product.orch.input_queue import (
 )
 
 if TYPE_CHECKING:  # 注解用（运行期经函数内导入——保持模块导入轻量）
+    from deeparche.product.harness.page import (
+        CostPageMeta,
+        EventPageMeta,
+        PageResult,
+    )
     from deeparche.product.orch.config import SessionOverrides
     from deeparche.product.orch.session_branch import (
         BranchInfo,
@@ -87,6 +89,7 @@ if TYPE_CHECKING:  # 注解用（运行期经函数内导入——保持模块�
         RevertResult,
         UndoResult,
     )
+    from deeparche.product.orch.transcript_view import InteractionWindowPage
 
 __all__ = [
     "ProductRuntime", "EVENTS_SINCE_DEFAULT_LIMIT", "EVENTS_SINCE_MAX_LIMIT",
@@ -322,6 +325,66 @@ def live_thinking_state(components: Any) -> tuple[bool, str] | None:
         return None
     return (bool(getattr(cfg, "enabled", True)),
             str(getattr(cfg, "effort", "") or ""))
+
+
+class _CompletionState:
+    """`CompletionContext.state` 的只读投影（产品 API 层）。
+
+    只暴露属性读取、不提供任何写方法；命令自己的 active provider 经此读取
+    当前运行态。属性如实反映运行态，读取失败由 resolver 的异常边界转空
+    active（候选面不得阻断输入）。
+    """
+    __slots__ = ("_rt",)
+
+    def __init__(self, runtime: Any) -> None:
+        self._rt = runtime
+
+    @property
+    def provider(self) -> str:
+        return str(getattr(self._rt, "_active_provider", "") or "")
+
+    @property
+    def model(self) -> str:
+        return str(getattr(self._rt, "_active_model", "") or "")
+
+    @property
+    def agent(self) -> str:
+        return str(getattr(self._rt, "_active_agent", "") or "")
+
+    @property
+    def thinking(self) -> tuple[bool, str] | None:
+        return live_thinking_state(getattr(self._rt, "components", None))
+
+    @property
+    def sandbox_mode(self) -> str:
+        return str(getattr(self._rt, "sandbox_mode", "") or "")
+
+    @property
+    def verbose(self) -> bool:
+        return bool(getattr(
+            self._rt, "_verbose",
+            getattr(getattr(self._rt, "args", None), "verbose", False)))
+
+    @property
+    def cost_display(self) -> bool:
+        return bool(getattr(self._rt, "_cost_display", True))
+
+    @property
+    def work_dir(self) -> str:
+        return str(getattr(self._rt, "work_dir", "") or "")
+
+    @property
+    def approval_mode(self) -> str:
+        from deeparche.product.orch import approval_modes
+        status = approval_modes.status(
+            self.work_dir, provider=self.provider or None)
+        return str(status.get("mode") or "")
+
+    @property
+    def approval_presenter(self) -> str:
+        from deeparche.product.orch import approval_presenters
+        plan = approval_presenters.resolve(self.work_dir)
+        return str(plan.declared or "")
 
 
 class WorkspaceAssembler:
@@ -1095,6 +1158,11 @@ class WorkspaceAssembler:
         """
         return self._input_history.input_history(limit=limit)
 
+    @property
+    def input_history_bound(self) -> int:
+        """输入历史硬上限（条数；`BoundedView.bound` 的单源）。"""
+        return self._input_history.max_entries
+
     def record_input_history(self, text: str) -> None:
         """记录一条输入历史（空输入忽略；不写 EventLog/session）。"""
         self._input_history.record_input_history(text)
@@ -1431,13 +1499,15 @@ class WorkspaceAssembler:
             return attachment
 
     def events_since(self, attachment_id: str, after_seq: int,
-                     limit: int = EVENTS_SINCE_DEFAULT_LIMIT) -> EventBatch:
-        """从 EventLog 派生 EventEnvelope 增量；必须携带有效 attachment。
+                     limit: int = EVENTS_SINCE_DEFAULT_LIMIT,
+                     ) -> PageResult[EventEnvelope, EventPageMeta]:
+        """从 EventLog 派生事件页 `PageResult[EventEnvelope, EventPageMeta]`。
 
-        只读取 `(after_seq, after_seq+limit]`（`EventJournal.page_after`），
-        不加载全量事件；`truncated` 是**游标越界信号**（旧游标早于日志最早
-        seq），与展示字段裁切无关。`limit` 是 API 批量语义（默认/上限见模块
-        常量），**不读取** `[display]`。
+        必须携带有效 attachment；只读取 `(after_seq, after_seq+limit]`
+        （`EventJournal.page_after`），不加载全量事件；`page.truncated` 是
+        **游标越界信号**（旧游标早于日志最早 seq），与展示字段裁切无关。
+        `limit` 是原始事件数（默认/上限见模块常量），**不读取** `[display]`；
+        `page.next_cursor` 只在 `has_more=True` 时给出最后一条事件 seq。
         """
         attachment = self._require_attachment(attachment_id)
         return events_since_from_journal(
@@ -1459,22 +1529,22 @@ class WorkspaceAssembler:
             self._display_journal(), attachment.session_ref, event_id)
 
     def session_snapshot(self, attachment_id: str) -> Snapshot:
-        """当前展示快照：state.transcript 为**尾页**记录。
+        """当前展示快照：state.transcript 为**尾页**交互页。
 
         由 `TranscriptWindow.tail()` 派生（`[display].event_page_size` 只是
-        内部事件扫描页大小；响应按完整问答对 `DISPLAY_PAGE_MAX_BYTES`
-        （8 MiB）预算选择）；页基线只按索引控制事件+目标 seq 构建；不加载
-        全量事件、不调用 load_events；旧页经 `history_page(cursor=before_cursor)`
-        读取。
+        内部事件扫描页大小；尾页最多 20 个完整 unit，单 unit 无论多大都
+        完整返回；没有 max_bytes/8 MiB 页预算）；页基线只按索引控制事件+
+        目标 seq 构建；不加载全量事件、不调用 load_events；旧页经
+        `history_page(cursor=before_cursor)` 读取。
         `cursor` 是尾页最新选中完整 unit 的 end_seq；`before_cursor` 是
         当前页最旧选中完整 unit 的 start_seq（仍有更旧 unit 时；否则
         None）；下一次 `before(before_cursor)` 会进入候选 unit（候选更旧）；
-        `has_more` 表示仍有更旧完整 unit；`view_epoch` 对齐 HistoryPage。`latest_seq`
-        是当前日志最新 seq（`event.since` 坐标），可与 `cursor` 不同，二者
-        不得互相替代。只有一个当前契约；不提供全量 transcript 兼容层。
-        记录经完整展示投影：正常语义字段不裁切；大 `media_base64` 以
-        `media_ref`（`retrieval="event.detail"`）表示；原始事件不变，完整
-        内容用 `event_detail`。
+        `has_more` 表示仍有更旧完整 unit；`view_epoch` 与交互页同源。
+        `latest_seq` 是当前日志最新 seq（`event.since` 坐标），可与 `cursor`
+        不同，二者不得互相替代。只有一个当前契约；不提供全量 transcript
+        兼容层。记录经完整展示投影：正常语义字段不裁切；大 `media_base64`
+        以 `media_ref`（`retrieval="event.detail"`）表示；原始事件不变，
+        完整内容用 `event_detail`。
         """
         attachment = self._require_attachment(attachment_id)
         return snapshot_from_window(
@@ -1513,8 +1583,8 @@ class WorkspaceAssembler:
         """当前 session 的展示页读取器（按 session/work_dir 缓存；派生视图）。
 
         `[display].event_page_size` / `event_page_cache_pages` 只控制内部
-        事件扫描页大小/缓存页数（`_assemble_workspace` 保存）；响应页预算
-        固定为 `DISPLAY_PAGE_MAX_BYTES`（8 MiB，完整问答对 unit）。
+        事件扫描页大小/缓存页数（`_assemble_workspace` 保存）；交互页预算
+        是 InteractionUnit 数（默认 20，最大 100），没有字节页预算。
         装配前/裸测试宿主按契约默认值回落（100/3）。
         """
         from deeparche.product.orch.transcript_view import (
@@ -1544,29 +1614,26 @@ class WorkspaceAssembler:
 
     def history_page(self, attachment_id: str, *,
                      cursor: int | None = None,
-                     direction: str = "before",
-                     limit: int | None = None) -> HistoryPage:
-        """读取一页历史展示记录（EventLog 派生；不加载全量事件）。
+                     direction: str = "backward",
+                     limit: int | None = None) -> InteractionWindowPage:
+        """读取一页交互展示结果（EventLog 派生；不加载全量事件）。
 
-        - `cursor=None` ⇒ 初始尾页；
-        - `cursor=<seq>` + `direction="before"|"after"` ⇒ 相邻页；
-        - `limit=None` ⇒ 使用 `[display].event_page_size` 配置默认；
-          显式 `limit` 覆盖（只影响本次内部事件扫描页大小，不是返回 unit
-          数）；响应按 `DISPLAY_PAGE_MAX_BYTES`（8 MiB）完整 unit 预算选择；
-        - `before` 页：`before_cursor` 是本页最旧选中完整 unit 的
+        - `cursor=None` ⇒ 初始尾页（仅 backward）；
+        - `cursor=<seq>` + `direction="backward"|"forward"` ⇒ 相邻页；
+        - `limit` 是 InteractionUnit 数（默认 20，范围 1..100），不是事件
+          扫描页；响应没有 max_bytes/8 MiB 页预算；
+        - backward 页：`before_cursor` 是本页最旧选中完整 unit 的
           start_seq，下一次 `before(before_cursor)` 会进入候选 unit
-          （候选更旧）；
-        - `after` 页：`after_cursor` 是本页最新选中完整 unit 的 end_seq，
+          （候选更旧）；`has_more` 表示仍有更旧完整 unit；
+        - forward 页：`after_cursor` 是本页最新选中完整 unit 的 end_seq，
           下一次 `after(after_cursor)` 会进入候选 unit（候选更新）；
-          after 页 `has_more` 仍表示仍有更旧历史，不是有更新候选；
+          `has_more` 按 forward 方向表示仍有更新 unit；
         - 页缓存有界；旧页失败不影响当前尾页（调用方保留自己的尾页）。
         """
-        attachment = self._require_attachment(attachment_id)
-        return history_page_from_window(
-            self._display_window(), attachment.session_ref,
-            cursor=cursor, direction=direction, limit=limit,
-            default_page_size=int(getattr(
-                self, "_display_page_size", DEFAULT_PAGE_LIMIT)),
+        self._require_attachment(attachment_id)
+        return interaction_window_page_from_window(
+            self._display_window(), cursor=cursor, direction=direction,
+            unit_limit=limit,
             command_visibility=getattr(self, "_command_visibility", None))
 
     def _page_cursor_scope(self) -> str:
@@ -3160,13 +3227,16 @@ class CommandRuntime:
 
             {"mode": "command" | "args" | "",
              "command": "/model", "position": 0, "prefix": "gp",
-             "candidates": [{"value", "label", "detail"}],
+             "candidates": [{"value", "label", "detail", "active"?}],
              "unknown_command": False}
 
         - 命令名候选来自运行时命令注册表（不含 CLI 展示层专属命令——
           它们不在注册表）；
         - 参数候选由 `CommandDef.grammar` 声明，经
           `command_completion.resolve_completion` 解析（与 CLI 同一 resolver）；
+        - 候选的 `active` 是可选语义字段：仅当前生效候选输出
+          `"active": true`；未命中/无 active 数据时省略该键（不输出
+          `active: false`，不改变 value/label/detail 与顺序）；
         - 只读：不写盘、不改状态；未知命令 `unknown_command=True` 但不抛错。
         """
         self._require_attachment(attachment_id)
@@ -3187,12 +3257,16 @@ class CommandRuntime:
         registry = self._command_registry()
         result = resolve_completion(
             raw, cursor_at, registry,
-            CompletionView(data_for=self._candidate_arg_data))
-        candidates = [
-            {"value": quote_token(str(value)), "label": str(label),
-             "detail": str(footer or "")}
-            for value, label, footer in result.rows
-        ]
+            CompletionView(data_for=self._candidate_arg_data,
+                           context=self._completion_context()))
+        active_values = set(result.active)
+        candidates = []
+        for value, label, footer in result.rows:
+            row = {"value": quote_token(str(value)), "label": str(label),
+                   "detail": str(footer or "")}
+            if value in active_values:
+                row["active"] = True
+            candidates.append(row)
         return self._candidate_result(
             result.mode, result.command, result.position, result.prefix,
             candidates, result.unknown_command,
@@ -3209,6 +3283,11 @@ class CommandRuntime:
                 "unknown_command": bool(unknown_command),
                 "token_start": token_start, "token_end": token_end,
                 "raw_prefix": raw_prefix}
+
+    def _completion_context(self) -> Any:
+        """补全 provider 的只读上下文（产品 API 层构造；core 不感知）。"""
+        from deeparche.product.orch.completion_view import CompletionContext
+        return CompletionContext(state=_CompletionState(self))
 
     @staticmethod
     def _safe_candidates(fn: Any) -> list:
@@ -3640,10 +3719,13 @@ class CostRuntime:
         )
 
     def cost_turns(self, limit: int = 50, before_turn_id: str | None = None,
-                   owner: str = "main") -> CostTurnsPage:
+                   owner: str = "main",
+                   ) -> PageResult[TurnCostInfo, CostPageMeta]:
         from deeparche.llm.pricing import TurnCost
         from deeparche.product.api import cost_dto
-        from deeparche.product.api.display import CostTurnsPage, TurnCostInfo
+        from deeparche.product.api.display import TurnCostInfo
+        from deeparche.product.harness.page import (
+            CostPageMeta, PageCursor, PageResult)
         from deeparche.product.orch.cost_presenter import (
             present_turn_cost_info,
         )
@@ -3725,13 +3807,19 @@ class CostRuntime:
             idx = next((i for i, row in enumerate(rows)
                         if row.turn_id == before_turn_id), None)
             if idx is None:
-                return CostTurnsPage(
-                    session_id=session_id, owner=owner, turns=(),
-                    diagnostics=ledger_diags + ({
-                        "kind": "before_turn_id_unknown",
-                        "before_turn_id": before_turn_id,
-                        "message": "分页游标不在当前 owner 账本中——返回空页",
-                    },),
+                return PageResult(
+                    items=(),
+                    page=CostPageMeta(
+                        kind="entity", has_more=False, next_cursor=None,
+                        schema=None, session_id=session_id, owner=owner,
+                        source="derived",
+                        diagnostics=ledger_diags + ({
+                            "kind": "before_turn_id_unknown",
+                            "before_turn_id": before_turn_id,
+                            "message": "分页游标不在当前 owner 账本中——返回空页",
+                        },),
+                        partial=None,
+                    ),
                 )
             candidates = rows[:idx]
         else:
@@ -3741,13 +3829,23 @@ class CostRuntime:
         has_more = start > 0
         next_before = (page_rows[0].turn_id
                        if has_more and page_rows else None)
-        return CostTurnsPage(
-            session_id=session_id,
-            owner=owner,
-            turns=page_rows,
-            next_before_turn_id=next_before,
-            has_more=bool(has_more),
-            diagnostics=ledger_diags,
+        next_cursor = (
+            PageCursor(kind="keyset", value=str(next_before),
+                       direction="backward")
+            if has_more and next_before else None)
+        return PageResult(
+            items=page_rows,
+            page=CostPageMeta(
+                kind="entity",
+                has_more=bool(has_more),
+                next_cursor=next_cursor,
+                schema=None,
+                session_id=session_id,
+                owner=owner,
+                source="derived",
+                diagnostics=ledger_diags,
+                partial=None,
+            ),
         )
 
     def _iter_cost_event_batches_backward(self, *, before_seq=None):
@@ -4107,8 +4205,9 @@ class CostRuntime:
     def cost_steps(self, limit: int = 50, turn_id: str | None = None,
                    before_step_id: str | None = None,
                    owner: str = "main", event_id: str | None = None,
-                   step_id: str | None = None) -> CostStepsPage:
-        """只读 step 成本投影（公开 DTO 页；不写盘、不修改账本）。"""
+                   step_id: str | None = None,
+                   ) -> PageResult[TurnCostInfo, CostPageMeta]:
+        """只读 step 成本投影（`PageResult` entity 页；不写盘/不改账本）。"""
         from deeparche.product.api import cost_dto
         from deeparche.product.orch.cost_view import build_step_cost_view
         from deeparche.product.orch.cost_view import build_hot_step_cost_view
@@ -4362,7 +4461,10 @@ class SessionLifecycle:
             plan, components=self.components, providers=self._providers,
             toml_config=self._toml_config, cost_presets=self._cost_presets,
             provider=self._provider, model=self._model,
-            media_exts=self._media_exts)
+            media_exts=self._media_exts,
+            # H8（OUT-000826）：子代理供应商基准跟随 checkpoint 模型——
+            # 显式传本 runtime 的 manager（components 不持有统一字段）。
+            subagent_mgr=self._subagent_mgr)
         self._provider = _st.provider or self._provider
         self._model = _st.model
         # T2（PLAN-000418）：resume 后 active 三源同步——startup/capabilities/

@@ -2430,6 +2430,7 @@ def test_agent_candidates_live_from_harness():
     from types import SimpleNamespace
 
     from deeparche.product.cli import repl as repl_mod
+    from deeparche.product.harness import CompletionView
 
     calls: list[tuple[str, dict | None]] = []
 
@@ -2437,8 +2438,10 @@ def test_agent_candidates_live_from_harness():
         @staticmethod
         def options(*, work_dir: str = "", toml_config=None):
             calls.append((str(work_dir), toml_config))
-            return (SimpleNamespace(name="probe", description="探针"),
-                    SimpleNamespace(name="reviewer", description="审阅"))
+            return CompletionView(
+                items=(SimpleNamespace(name="probe", description="探针"),
+                       SimpleNamespace(name="reviewer", description="审阅")),
+                mode="complete")
 
     class _Service:
         agents = _Agents()

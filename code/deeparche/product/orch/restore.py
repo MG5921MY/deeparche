@@ -132,7 +132,8 @@ def _saved_model_available(saved_model: str, spec: Any,
 def restore_llm_settings(*, components: Any, providers: dict, toml_config: dict,
                          cost_presets: Any, checkpoint: dict,
                          provider: str = "", model: str = "",
-                         media_exts: Any = None) -> Any:
+                         media_exts: Any = None,
+                         subagent_mgr: Any = None) -> Any:
     """会话级 LLM 设置恢复（/sessions resume 与 --task 有状态续接**单源**——2026-09-14）。
 
     **不接受任何"模型参数覆盖"**（2026-10-20 装配链审计 F1）：恢复的目标模型由
@@ -147,6 +148,11 @@ def restore_llm_settings(*, components: Any, providers: dict, toml_config: dict,
     `checkpoint["thinking_effort"]`（只有 `/thinking` 会写它）。
     未保存 provider/model 时按当前启动模型兜底解析——同一解析路径、返回同样完整。
 
+    `subagent_mgr`（OUT-000826 H8）：显式传入时，恢复后同步其
+    `active_spec`（子代理白黑名单/模型列表校验/继承父模型定价的基准）。
+    该管理器不在 `components` 统一字段中，故由 CLI/API 各自传自己的 manager；
+    `components.model_ref`（H7）由 `apply_to_components` 单点同步。
+
     Returns:
         `ModelState`（`product/orch/model_state`）——六项派生状态 + `restored`
         标记 + `fallback_reason`（快照存在但 provider/key/model 不可用时的
@@ -156,7 +162,7 @@ def restore_llm_settings(*, components: Any, providers: dict, toml_config: dict,
     from deeparche.llm.adapter import ThinkingConfig
     from deeparche.orch.providers import resolve_api_key
     from deeparche.product.orch.model_state import (
-        apply_to_components, resolve_model_state)
+        apply_to_components, resolve_model_state, sync_model_anchors)
 
     saved_provider = checkpoint.get("provider")
     saved_model = checkpoint.get("model")
@@ -201,6 +207,12 @@ def restore_llm_settings(*, components: Any, providers: dict, toml_config: dict,
         adapter = getattr(components, "adapter", None)
         if adapter is not None:
             adapter.thinking = ThinkingConfig(enabled=st.thinking, effort=st.effort)
+    # H7/H8（OUT-000826）：系统调用继承源锚 + 子代理供应商基准跟随目标模型。
+    # restored 分支已由 apply_to_components 同步 model_ref；本调用幂等复用同一
+    # 单点并把显式 manager 的 active_spec 一并同步（API/WebUI resume 此前漏了
+    # 这两项 ⇒ summarize/title/reviewer 实际请求继承启动模型）。
+    # 未恢复分支 `st.spec is None` ⇒ 单点内跳过，不污染锚。
+    sync_model_anchors(components, st, subagent_mgr=subagent_mgr)
     return st
 
 
@@ -283,16 +295,19 @@ def build_restore_plan(loaded: dict, *, session_id: str = "",
 def apply_llm_settings(plan: RestorePlan, *, components: Any, providers: dict,
                        toml_config: dict, cost_presets: Any,
                        provider: str = "", model: str = "",
-                       media_exts: Any = None) -> Any:
+                       media_exts: Any = None,
+                       subagent_mgr: Any = None) -> Any:
     """应用会话级 LLM 设置（build 纯数据 / apply 有副作用的拆分点）。
 
     与 `restore_llm_settings` **同签名**——恢复不接受模型参数覆盖（语义唯一，
-    见该函数 docstring）；返回 `ModelState`。
+    见该函数 docstring）；返回 `ModelState`。`subagent_mgr` 为显式 H8 同步源
+    （CLI/API 各传自己的 manager）。
     """
     return restore_llm_settings(
         components=components, providers=providers, toml_config=toml_config,
         cost_presets=cost_presets, checkpoint=plan.checkpoint,
-        provider=provider, model=model, media_exts=media_exts)
+        provider=provider, model=model, media_exts=media_exts,
+        subagent_mgr=subagent_mgr)
 
 
 def apply_agent_identity(plan: RestorePlan, *, loop: Any, components: Any,

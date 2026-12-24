@@ -122,7 +122,11 @@ def test_cli_registration_face():
         make(child_reg)                                  # 平台侧会先拷入父视图全量
         assemble_child(child_reg, session_id="sub-x1",
                        context=ContextManager(system_message="子"))
-        assert "已添加任务" in child_reg.get("todo").fn("add", description="子任务")
+        _todo_out = child_reg.get("todo").fn("add", description="子任务")
+        assert "已添加任务" in _todo_out, _todo_out
+        # 任务 ID 与中文括号之间有一个空格（token 两侧可双击）
+        assert _todo_out.startswith("已添加任务: todo-"), _todo_out
+        assert _todo_out.endswith(" （子任务）"), _todo_out
         child_state = (session_state_dir(Path(wd) / _paths.SESSIONS_DIR, "sub-x1")
                        / "todo.json")
         assert child_state.is_file(), f"子实例装配未按子会话绑定：{child_state}"

@@ -164,7 +164,9 @@ def render_memory_note(memory_dir: Path, template: str | None = None) -> str:
         f"- project/ 项目全局记忆：跨会话稳定的项目事实与约定（用户偏好、项目约定、架构决策）\n"
         f"- timeline/YYYY-MM-DD/ 时间流记忆：当日工作记录（任务进展、结论），按日期检索\n"
         "维护方式：用 write 创建文件、edit 更新、read 读取、"
-        "shell ls 列出目录；记忆文件变更时会收到提醒（内容不自动注入）。"
+        "shell ls 列出目录；记忆文件变更时会收到提醒（内容不自动注入）。\n"
+        "会话结构化记忆：用 memory 工具主动 search/read/save/forget"
+        "（scope=session；内容不自动注入）。"
     )
 
 

@@ -124,6 +124,30 @@ def _config_files(root: Path) -> list[str]:
             if p.is_file() and p.name in CONFIG_NAMES]
 
 
+def _seed_user_level_at(layer: Path) -> None:
+    """把可用假供应商配置写入指定用户级 `.deeparche/`（不触真实 HOME）。"""
+    layer.mkdir(parents=True, exist_ok=True)
+    (layer / "deeparche.toml").write_text(_USER_TOML, encoding="utf-8")
+
+
+def _workspace_table(layer: Path) -> dict:
+    import tomllib
+    target = layer / "deeparche.toml"
+    if not target.is_file():
+        return {}
+    return tomllib.loads(target.read_text(encoding="utf-8")).get(
+        "workspace") or {}
+
+
+def _workspace_trust_audit_lines(proj: Path) -> list[str]:
+    from deeparche.product.orch.approval import audit_path
+    target = audit_path(str(proj))
+    if not target.is_file():
+        return []
+    return [line for line in target.read_text(encoding="utf-8").splitlines()
+            if "workspace-trust" in line]
+
+
 def _make_session(proj: Path, sid: str = "sess-fixed",
                   checkpoint: dict | None = None) -> Path:
     """写一个最小可恢复会话（Phase 2：产品默认 SQLite 后端）。"""
@@ -159,17 +183,46 @@ def _run_cli(proj: Path, command: str) -> tuple[int, str]:
     return _run_argv(proj, ["--exec", command])
 
 
-def _run_argv(proj: Path, argv: list[str]) -> tuple[int, str]:
-    """跑一次真实 CLI（显式 argv）——bootstrap 分支会 sys.exit。"""
+class _FakeTty:
+    """最小 TTY stdin（仅满足 `isatty()`；输入统一走 patched `input`）。"""
+
+    def isatty(self) -> bool:
+        return True
+
+
+def _run_argv(proj: Path, argv: list[str], *,
+              allow_workdir: bool = True,
+              tty_inputs: list[str] | None = None,
+              input_log: list[str] | None = None) -> tuple[int, str]:
+    """跑一次真实 CLI（显式 argv）——bootstrap 分支会 sys.exit。
+
+    `allow_workdir=False` 提供显式 no-allow 启动路径（不得让所有 CLI 用例
+    都被 `--allow-workdir` 绕过启动交互）。`tty_inputs` 给定时模拟 TTY：
+    `input()` 按序消费并记录 prompt（`input_log`），耗尽即 EOF。
+    """
     import builtins
     from deeparche.product.cli.main import main as cli_main
 
     old_argv, old_cwd, old_input = sys.argv, os.getcwd(), builtins.input
     old_stdin = sys.stdin
-    prefix = [] if argv[:1] == ["config"] else ["--allow-workdir", str(proj)]
+    prefix = (["--allow-workdir", str(proj)]
+              if allow_workdir and argv[:1] != ["config"] else [])
     sys.argv = ["deeparche", *prefix, *argv]
-    builtins.input = lambda prompt="": (_ for _ in ()).throw(EOFError())
-    sys.stdin = io.StringIO("")          # 非交互：bootstrap 不经 TTY 询问
+    if tty_inputs is None:
+        builtins.input = lambda prompt="": (_ for _ in ()).throw(EOFError())
+        sys.stdin = io.StringIO("")      # 非交互：bootstrap 不经 TTY 询问
+    else:
+        pending = list(tty_inputs)
+        log = input_log if input_log is not None else []
+
+        def _fake_input(prompt: str = "") -> str:
+            log.append(str(prompt))
+            if not pending:
+                raise EOFError()
+            return pending.pop(0)
+
+        builtins.input = _fake_input
+        sys.stdin = _FakeTty()
     buf = io.StringIO()
     os.chdir(str(proj))
     rc = 0
@@ -892,6 +945,122 @@ def test_cli_allow_workdir_audit_keeps_long_path_tail():
     print("✅ --allow-workdir 长路径：审计摘要保留路径尾部")
 
 
+def test_cli_startup_confirm_joins_and_second_start_is_trusted():
+    """真实 CLI 启动 y ⇒ joined 落用户级；第二次启动 trusted 不再询问。"""
+    from unittest import mock
+
+    with _fresh_home("cli_startup_trust_home_") as user_dir:
+        _seed_user_level_at(user_dir)
+        proj = Path(tempfile.mkdtemp(prefix="cli_startup_trust_proj_"))
+        os.environ["CLI_CFG_KEY"] = "k"
+        try:
+            prompts: list[str] = []
+            with mock.patch(
+                    "deeparche.product.cli.repl.HAS_PROMPT_TOOLKIT", False):
+                rc, out = _run_argv(
+                    proj, [], allow_workdir=False,
+                    tty_inputs=["y", "/quit"], input_log=prompts)
+            assert rc == 0, out[-800:]
+            assert any("加入工作区" in p for p in prompts), prompts
+            assert "未登记工作区，拒绝启动" not in out, out[-800:]
+
+            key = os.path.realpath(proj).replace("\\", "/")
+            table = _workspace_table(user_dir)
+            assert key in table, (key, table)
+            from deeparche.product.orch.workspaces import is_trusted_workspace
+            assert is_trusted_workspace(proj), "y 后必须精确命中信任"
+            assert _workspace_trust_audit_lines(proj) == [], "joined 不新增审计"
+
+            second: list[str] = []
+            with mock.patch(
+                    "deeparche.product.cli.repl.HAS_PROMPT_TOOLKIT", False):
+                rc2, out2 = _run_argv(
+                    proj, [], allow_workdir=False,
+                    tty_inputs=["/quit"], input_log=second)
+            assert rc2 == 0, out2[-800:]
+            assert not any("加入工作区" in p for p in second), second
+            assert "未登记工作区" not in out2, out2[-800:]
+            assert _workspace_table(user_dir) == table, "trusted 不得改写配置"
+        finally:
+            os.environ.pop("CLI_CFG_KEY", None)
+    print("✅ 真实 CLI 启动 y ⇒ joined；第二次 trusted 不再询问")
+
+
+def test_cli_startup_refuse_writes_nothing_and_exits_3():
+    """真实 CLI 启动 n ⇒ refused：不写配置、退出码 3、无新增审计。"""
+    from unittest import mock
+
+    with _fresh_home("cli_startup_refuse_home_") as user_dir:
+        _seed_user_level_at(user_dir)
+        proj = Path(tempfile.mkdtemp(prefix="cli_startup_refuse_proj_"))
+        os.environ["CLI_CFG_KEY"] = "k"
+        try:
+            prompts: list[str] = []
+            with mock.patch(
+                    "deeparche.product.cli.repl.HAS_PROMPT_TOOLKIT", False):
+                rc, out = _run_argv(
+                    proj, [], allow_workdir=False,
+                    tty_inputs=["n"], input_log=prompts)
+            assert rc == 3, (rc, out[-800:])
+            assert any("加入工作区" in p for p in prompts), prompts
+            assert "未登记工作区，拒绝启动" in out, out[-800:]
+            assert _workspace_table(user_dir) == {}, "n 不得写用户声明"
+            assert _workspace_trust_audit_lines(proj) == [], "refused 不新增审计"
+        finally:
+            os.environ.pop("CLI_CFG_KEY", None)
+    print("✅ 真实 CLI 启动 n ⇒ refused：不写、退出码 3、无新增审计")
+
+
+def test_cli_allow_workdir_is_one_shot_and_audited_once():
+    """--allow-workdir ⇒ 放行但不写用户声明；allow-flag 审计恰好一条。"""
+    with _fresh_home("cli_allow_flag_home_") as user_dir:
+        _seed_user_level_at(user_dir)
+        proj = Path(tempfile.mkdtemp(prefix="cli_allow_flag_proj_"))
+        os.environ["CLI_CFG_KEY"] = "k"
+        try:
+            rc, out = _run_argv(proj, ["--exec", "/help"])
+            assert rc == 0, out[-800:]
+            assert _workspace_table(user_dir) == {}, "allow-flag 不得写声明"
+            from deeparche.product.orch.workspaces import is_trusted_workspace
+            assert not is_trusted_workspace(proj), "allow-flag 不得持久登记"
+            lines = _workspace_trust_audit_lines(proj)
+            assert len(lines) == 1, lines
+            assert "allow-flag" in lines[0], lines
+        finally:
+            os.environ.pop("CLI_CFG_KEY", None)
+    print("✅ --allow-workdir 一次性放行、不写声明、allow-flag 审计恰好一条")
+
+
+def test_cli_startup_gate_uses_canonical_entry_without_confirmed():
+    """CLI 启动门禁必须走 canonical DTO；`mode="confirmed"` 必须消失。"""
+    from types import SimpleNamespace as NS
+    from deeparche.product.cli import main as cli_main
+
+    src = (Path(__file__).parent.parent / "product" / "cli"
+           / "main.py").read_text(encoding="utf-8")
+    assert 'mode = "confirmed"' not in src, "confirmed 第二套放行语义必须删除"
+    assert "control.startup_trust(" in src, "启动门禁必须走 canonical 决策入口"
+    assert "info.trusted" not in src, "启动门禁不得复用只读状态做放行判定"
+
+    # show=True 的 work_dir 回执：路径与中文括号之间有一个空格（token 两侧可双击）
+    class _Ctl:
+        def trust(self, path):
+            assert path == "D:/demo", path
+
+        def startup_trust(self, path, *, interactive, allow_flag=False,
+                          confirm=None):
+            return NS(allowed=True, mode="trusted", fix_hint="", paths=())
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        gate = cli_main._startup_trust_gate(
+            NS(allow_workdir=None, invocation_plan=cli_main.InvocationPlan()),
+            "D:/demo", _Ctl(), show=True)
+    assert gate.allowed, gate
+    assert "工作区: D:/demo （trusted）" in buf.getvalue(), buf.getvalue()
+    print("✅ 启动门禁走 canonical startup_trust；confirmed 分支已删除")
+
+
 def test_cli_supervise_tuning_flags_fail_visible():
     """F25C：四个 supervisor 调参 flag 全部 unknown fail-visible。"""
     proj = Path(tempfile.mkdtemp(prefix="cli_sup_flags_removed_"))
@@ -935,6 +1104,10 @@ if __name__ == "__main__":
         test_cli_removed_config_override_flags_fail_visible,
         test_cli_removed_model_flags_unknown_not_invalid_choice,
         test_cli_allow_workdir_audit_keeps_long_path_tail,
+        test_cli_startup_confirm_joins_and_second_start_is_trusted,
+        test_cli_startup_refuse_writes_nothing_and_exits_3,
+        test_cli_allow_workdir_is_one_shot_and_audited_once,
+        test_cli_startup_gate_uses_canonical_entry_without_confirmed,
         test_cli_plan_internal_error_stops,
         test_cli_supervise_tuning_flags_fail_visible,
         test_cli_config_auth_requires_existing_layer,

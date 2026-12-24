@@ -36,7 +36,8 @@ from deeparche.core.call_lease import (
 )
 from deeparche.core.tool_host import ToolHost, ToolHostResult
 from deeparche.core.command_grammar import CommandResult
-from deeparche.core.compaction import CompactionPolicy, LLMSummarizer, Summarizer
+from deeparche.core.compaction import (CompactionPolicy, LLMSummarizer,
+                                       Summarizer, SummaryResult)
 from deeparche.core.context import (
     BackgroundOperationToken,
     ContextManager,
@@ -115,7 +116,7 @@ __all__ = [
     "CommandResult",
     "DEFAULT_RESULT_TRUNCATE_CHARS", "truncate_result", "TRUNCATE_SUFFIX",
     "Rule", "Resource",
-    "CompactionPolicy", "LLMSummarizer", "Summarizer",
+    "CompactionPolicy", "LLMSummarizer", "Summarizer", "SummaryResult",
     "Part", "Turn", "Usage", "StreamEvent", "CANCELLED_MARKER",
     "EnvDetailsFilter",
     "SandboxRunner", "SubprocessSandbox", "CapabilitySandboxRunner",

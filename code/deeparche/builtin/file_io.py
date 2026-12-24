@@ -105,10 +105,20 @@ class TextFile:
     size: int            # 原始字节数
 
     @property
+    def fidelity(self) -> str:
+        """保真事实短标签（编码/BOM/换行——**不含 size**）。
+
+        读取快照的 `size` 是**操作前**的事实；写入成功后文件已是新大小，
+        成功回执若继续用 `label` 会显示旧大小 ⇒ 回执必须用 `fidelity` +
+        写入结果（`write_text` 的返回字节数）拼"原 → 新"。
+        """
+        bom = "+BOM" if self.bom else ""
+        return f"{self.encoding}{bom} · {self.newline!r}"
+
+    @property
     def label(self) -> str:
         """元信息短标签（工具页脚展示——模型据此判断编码/换行事实）。"""
-        bom = "+BOM" if self.bom else ""
-        return f"{self.encoding}{bom} · {self.newline!r} · {self.size}B"
+        return f"{self.fidelity} · {self.size}B"
 
 
 @dataclass(frozen=True)
@@ -393,7 +403,13 @@ def encode_text(text: str, *, encoding: str, newline: str, bom: bool = False) ->
 
 
 def write_text(path: str | os.PathLike[str], text: str, *,
-               encoding: str, newline: str, bom: bool = False) -> None:
-    """保真写（按给定编码/换行/BOM 原子落盘）——参数取自 `TextFile` 事实。"""
-    atomic_write_bytes(path, encode_text(text, encoding=encoding,
-                                         newline=newline, bom=bom))
+               encoding: str, newline: str, bom: bool = False) -> int:
+    """保真写（按给定编码/换行/BOM 原子落盘）——参数取自 `TextFile` 事实。
+
+    Returns:
+        实际写入的字节数（encoded 后的长度——成功回执据此报告新大小，
+        不得再用读取快照的 `size`）。
+    """
+    data = encode_text(text, encoding=encoding, newline=newline, bom=bom)
+    atomic_write_bytes(path, data)
+    return len(data)

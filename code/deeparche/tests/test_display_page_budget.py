@@ -1,14 +1,14 @@
-"""T2 展示页预算（PLAN-000458 / DEC-000143 / CONTRACT「展示问答对预算契约」）。
+"""交互页 unit 数预算（PLAN-000476 P3 / DEC-000147 D2）。
 
 锁定：
-- DISPLAY_PAGE_MAX_BYTES=8 MiB（默认）；预算单位 = unit 展示记录 JSON
-  紧凑序列化 UTF-8 字节（`display_unit_size_bytes` 生产单源）；
-- tail/before/after 只选完整 unit：至少 1 个、预算内最多、单 unit 超预算
-  整对返回；
-- 已选 >=1 后候选超预算：候选整对退出当前页，不裁切、不跳过；
-  has_more/cursor 停在完整 unit 边界；
-- before/after 分页连续（无重复/无 gap）；cursor 只落 unit 边界；
-- 单 unit 可跨多个事件页；读取不重扫全量（不调用 iter_events/get_event）。
+- `TranscriptWindow.tail/before/after` 的 `limit` = InteractionUnit 数
+  （默认 20，范围 1..100）；`page_events` 只是内部事件扫描 chunk；
+- 不按字节裁切/跳过 unit；单 unit 无论多大都完整返回；
+- tail/before 的 has_more 表示仍有更旧 unit；after 表示仍有更新 unit；
+- cursor 只落完整 unit 边界；before/after 分页连续（无重复/无 gap）；
+- 缓存键包含 direction/cursor/unit_limit/base.last_seq/view_epoch：
+  不同 limit 交替、写后读都不会命中旧页；
+- 没有 max_bytes / PageBudget / 8 MiB 页选择。
 
 运行：python tests/test_display_page_budget.py
 """
@@ -30,8 +30,9 @@ from deeparche.orch.transcript import DisplayProjector  # noqa: E402
 from deeparche.product.api import SessionRef  # noqa: E402
 from deeparche.product.api.display import snapshot_from_window  # noqa: E402
 from deeparche.product.orch.transcript_view import (  # noqa: E402
-    DISPLAY_FIELD_MAX_BYTES, DISPLAY_PAGE_MAX_BYTES,
-    TranscriptWindow, display_unit_size_bytes, split_display_units)
+    INTERACTION_PAGE_DEFAULT_LIMIT, INTERACTION_PAGE_MAX_LIMIT,
+    INTERACTION_PAGE_MIN_LIMIT, TranscriptWindow, split_display_units,
+    validate_interaction_unit_limit)
 
 
 def _build_session(root: Path, sid: str, pairs) -> None:
@@ -67,56 +68,37 @@ def _ids(records) -> list[str]:
     return [record.event_id for record in records]
 
 
-def _window(*, page_events: int, page_max_bytes: int, journal,
-            max_cached_pages: int = 3) -> TranscriptWindow:
-    return TranscriptWindow(
-        journal, page_events=page_events,
-        max_cached_pages=max_cached_pages,
-        page_max_bytes=page_max_bytes)
-
-
-def test_tail_budget_candidate_stop_and_before_continuity() -> None:
-    """多 unit 预算：预算内最多；候选超预算整对退出；before 连续无重复。"""
+def test_tail_limit_and_before_continuity() -> None:
+    """tail(2) = 最新 2 个完整 unit；before 连续、无重复/漏页。"""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         _build_session(root, "s1", [
-            ("q1", "a1" + "x" * 1000),
-            ("q2", "a2" + "x" * 1000),
-            ("q3", "a3"),
-            ("q4", "a4"),
-        ])
+            (f"q{i}", f"a{i}") for i in range(1, 7)])
         _events, units, seq = _units_state(root, "s1")
-        assert len(units) == 4
-        sizes = [display_unit_size_bytes(unit) for unit in units]
-        budget = sizes[2] + sizes[3]
-        assert sizes[1] > budget, "U2 应单 unit 超预算"
-
+        assert len(units) == 6
         journal = EventJournal(root, "s1", read_only=True)
         try:
-            window = _window(
-                page_events=3, page_max_bytes=budget, journal=journal)
-            tail = window.tail()
+            window = TranscriptWindow(
+                journal, page_events=3, max_cached_pages=3)
+            tail = window.tail(2)
             assert _ids(tail.records) == (
-                _unit_ids(units[2]) + _unit_ids(units[3]))
-            assert tail.start_seq == seq[units[2].start_event_id]
-            assert tail.end_seq == seq[units[3].end_event_id]
-            assert tail.before_cursor == seq[units[2].start_event_id]
+                _unit_ids(units[4]) + _unit_ids(units[5]))
+            assert tail.start_seq == seq[units[4].start_event_id]
+            assert tail.end_seq == seq[units[5].end_event_id]
+            assert tail.before_cursor == seq[units[4].start_event_id]
             assert tail.has_more is True
 
-            page2 = window.before(tail.before_cursor, 3)
+            page2 = window.before(tail.before_cursor, 2)
             assert page2 is not None
-            assert _ids(page2.records) == _unit_ids(units[1]), (
-                "中间超大 unit 被跳过/裁切")
-            assert page2.start_seq == seq[units[1].start_event_id]
-            assert page2.end_seq == seq[units[1].end_event_id]
-            assert page2.before_cursor == seq[units[1].start_event_id]
+            assert _ids(page2.records) == (
+                _unit_ids(units[2]) + _unit_ids(units[3]))
+            assert page2.before_cursor == seq[units[2].start_event_id]
             assert page2.has_more is True
 
-            page3 = window.before(page2.before_cursor, 3)
+            page3 = window.before(page2.before_cursor, 2)
             assert page3 is not None
-            assert _ids(page3.records) == _unit_ids(units[0])
-            assert page3.start_seq == seq[units[0].start_event_id]
-            assert page3.end_seq == seq[units[0].end_event_id]
+            assert _ids(page3.records) == (
+                _unit_ids(units[0]) + _unit_ids(units[1]))
             assert page3.before_cursor is None
             assert page3.has_more is False
 
@@ -127,86 +109,135 @@ def test_tail_budget_candidate_stop_and_before_continuity() -> None:
             assert combined == expected, "分页出现漏页/重复"
         finally:
             journal.close()
-    print("✅ tail/before：预算内最多；候选停止；无重复/漏页")
+    print("✅ tail/before：unit 数选择；无重复/漏页")
+
+
+def test_user_only_partial_and_control_only_units() -> None:
+    """user-only / partial assistant / control-only 都是合法 InteractionUnit。"""
+    from deeparche.orch.transcript import (
+        ROLE_ASSISTANT, ROLE_CONTROL, ROLE_USER, TranscriptRecord)
+    from deeparche.product.harness.page import InteractionUnit
+
+    def rec(eid: str, kind: str, role: str, payload: dict) -> TranscriptRecord:
+        return TranscriptRecord(
+            event_id=eid, ts="t", kind=kind, role=role,
+            payload=payload, visible=True)
+
+    user_only = split_display_units([rec(
+        "u1", "turn", ROLE_USER,
+        {"turn": {"role": "user", "parts": [{"type": "text",
+                                             "text": "q"}]}})])
+    partial = split_display_units([
+        rec("u2", "turn", ROLE_USER,
+            {"turn": {"role": "user", "parts": []}}),
+        rec("a2", "turn", ROLE_ASSISTANT,
+            {"turn": {"role": "assistant", "parts": []}}),
+    ])
+    control_only = split_display_units([rec(
+        "c1", "notice", ROLE_CONTROL, {"text": "n"})])
+    assert [len(unit.records) for unit in user_only] == [1]
+    assert [len(unit.records) for unit in partial] == [2]
+    assert [len(unit.records) for unit in control_only] == [1]
+    for index, groups in enumerate((user_only, partial, control_only)):
+        unit = InteractionUnit(
+            start_event_id=groups[0].records[0].event_id,
+            end_event_id=groups[0].records[-1].event_id,
+            start_seq=index + 1, end_seq=index + 1,
+            records=tuple({"event_id": r.event_id}
+                          for r in groups[0].records))
+        assert unit.records
+    print("✅ user-only/partial/control-only 均为合法 unit")
+
+
+def test_limit_one_twenty_hundred() -> None:
+    """limit=1/20/100 都按 unit 数返回；默认 20；超量才 has_more。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _build_session(root, "s1", [
+            (f"q{i}", f"a{i}") for i in range(120)])
+        journal = EventJournal(root, "s1", read_only=True)
+        try:
+            window = TranscriptWindow(
+                journal, page_events=9, max_cached_pages=2)
+            assert len(window.tail(1).units) == 1
+            assert window.tail(1).has_more is True
+            assert len(window.tail(20).units) == 20
+            assert window.tail(20).has_more is True
+            full = window.tail(100)
+            assert len(full.units) == 100
+            assert full.has_more is True
+            assert len(window.tail().units) == INTERACTION_PAGE_DEFAULT_LIMIT
+            everything = window.tail(100)
+            older = window.before(everything.before_cursor, 100)
+            assert older is not None and len(older.units) == 20
+            assert older.has_more is False
+        finally:
+            journal.close()
+    print("✅ limit=1/20/100 按 unit 数返回；默认 20")
 
 
 def test_single_oversized_unit_returned_whole() -> None:
-    """0 个已选时单 unit 超预算：整对返回，不裁切；候选留给下一页。"""
+    """单 unit 超大仍完整返回：不按字节裁切、不跳过。"""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        _build_session(root, "s1", [
-            ("q1", "a1"),
-            ("q2", "a2" + "y" * 2000),
-        ])
-        _events, units, seq = _units_state(root, "s1")
-        sizes = [display_unit_size_bytes(unit) for unit in units]
-        budget = sizes[1] - 1
-        assert budget > 0
-
+        huge = "X" * (2 * 1024 * 1024)
+        _build_session(root, "s1", [("q1", huge), ("q2", "a2")])
+        _events, units, _seq = _units_state(root, "s1")
         journal = EventJournal(root, "s1", read_only=True)
         try:
-            window = _window(
-                page_events=2, page_max_bytes=budget, journal=journal)
-            tail = window.tail()
+            window = TranscriptWindow(
+                journal, page_events=2, max_cached_pages=2)
+            tail = window.tail(1)
             assert _ids(tail.records) == _unit_ids(units[1])
-            assert tail.start_seq == seq[units[1].start_event_id]
-            assert tail.end_seq == seq[units[1].end_event_id]
-            assert tail.before_cursor == seq[units[1].start_event_id]
-            assert tail.has_more is True
-
-            older = window.before(tail.before_cursor, 2)
-            assert older is not None
-            assert _ids(older.records) == _unit_ids(units[0])
-            assert older.has_more is False
-            assert older.before_cursor is None
+            full = window.tail(10)
+            big_unit = next(unit for unit in full.units
+                            if unit.start_event_id == units[0].start_event_id)
+            encoded = "".join(str(record.payload) for record in big_unit.records)
+            assert huge in encoded, "超大 unit 被裁切"
         finally:
             journal.close()
-    print("✅ 单 unit 超预算：整对返回；更旧 unit 下一页续读")
+    print("✅ 单 unit 超大：完整返回，不按字节裁切")
 
 
-def test_after_budget_pagination_contiguous() -> None:
-    """after：候选边界续读；无重复/无 gap；cursor 只落 unit 边界。"""
+def test_after_forward_pagination_contiguous() -> None:
+    """after(forward)：unit 边界续读；has_more 表示仍有更新 unit。"""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         _build_session(root, "s1", [
-            ("q1", "a1"), ("q2", "a2"), ("q3", "a3"), ("q4", "a4")])
+            (f"q{i}", f"a{i}") for i in range(1, 7)])
         _events, units, seq = _units_state(root, "s1")
-        sizes = [display_unit_size_bytes(unit) for unit in units]
-        assert len(set(sizes)) == 1, sizes
-        budget = sizes[0] + sizes[1]
-
         journal = EventJournal(root, "s1", read_only=True)
         try:
-            window = _window(
-                page_events=2, page_max_bytes=budget, journal=journal)
-            page1 = window.after(0)
+            window = TranscriptWindow(
+                journal, page_events=2, max_cached_pages=2)
+            page1 = window.after(0, 2)
             assert page1 is not None
             assert _ids(page1.records) == (
                 _unit_ids(units[0]) + _unit_ids(units[1]))
-            assert page1.start_seq == seq[units[0].start_event_id]
-            assert page1.end_seq == seq[units[1].end_event_id]
             assert page1.after_cursor == seq[units[1].end_event_id]
-            assert page1.before_cursor is None
-            assert page1.has_more is False
+            assert page1.has_more is True
 
-            page2 = window.after(page1.after_cursor)
+            page2 = window.after(page1.after_cursor, 2)
             assert page2 is not None
             assert _ids(page2.records) == (
                 _unit_ids(units[2]) + _unit_ids(units[3]))
-            assert page2.start_seq == seq[units[2].start_event_id]
-            assert page2.end_seq == seq[units[3].end_event_id]
-            assert page2.before_cursor == seq[units[2].start_event_id]
-            assert page2.after_cursor is None
-            # after.has_more 保持“仍有更旧历史”的既有语义（cursor>0）。
             assert page2.has_more is True
 
-            combined = _ids(page1.records) + _ids(page2.records)
+            page3 = window.after(page2.after_cursor, 2)
+            assert page3 is not None
+            assert _ids(page3.records) == (
+                _unit_ids(units[4]) + _unit_ids(units[5]))
+            assert page3.after_cursor is None
+            assert page3.has_more is False, "forward 尾页仍有更新 unit"
+
+            combined = (_ids(page1.records) + _ids(page2.records)
+                        + _ids(page3.records))
             expected = [record.event_id
                         for unit in units for record in unit.records]
             assert combined == expected, "after 分页出现重复/漏页"
         finally:
             journal.close()
-    print("✅ after：候选边界续读；无重复/无 gap")
+    print("✅ after/forward：unit 边界续读；has_more 方向正确")
 
 
 def test_unit_spans_multiple_event_pages() -> None:
@@ -235,13 +266,13 @@ def test_unit_spans_multiple_event_pages() -> None:
         ctx.flush_event_journal()
         journal.close()
 
-        _events, units, seq = _units_state(root, "s1")
+        _events, units, _seq = _units_state(root, "s1")
         assert len(units) == 2
         journal = EventJournal(root, "s1", read_only=True)
         try:
-            window = _window(
-                page_events=1, page_max_bytes=1, journal=journal)
-            tail = window.tail()
+            window = TranscriptWindow(
+                journal, page_events=1, max_cached_pages=2)
+            tail = window.tail(1)
             tail_ids = set(_ids(tail.records))
             assert tail.records and tail.records[0].event_id == u2
             assert call.event_id in tail_ids, "tool_call 被切出 unit"
@@ -251,7 +282,6 @@ def test_unit_spans_multiple_event_pages() -> None:
                             if record.role == "tool"]
             assert tool_results and tool_results[0].payload[
                 "turn"]["parts"][0]["tool_result"] == "r-page"
-            assert tail.start_seq == seq[u2]
             assert tail.has_more is True
             assert window.before(tail.before_cursor) is not None
         finally:
@@ -259,15 +289,13 @@ def test_unit_spans_multiple_event_pages() -> None:
     print("✅ 单 unit 跨多事件页：tool/notice/compaction 不拆页")
 
 
-def test_budget_page_does_not_full_scan() -> None:
-    """预算页读取只走 page_before/page_after；不 iter_events/get_event。"""
+def test_page_reads_do_not_full_scan() -> None:
+    """页读取只走 page_before/page_after；不 iter_events/get_event。"""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         _build_session(root, "s1", [
             (f"q{i}", f"a{i}") for i in range(60)])
-        _events, units, _seq = _units_state(root, "s1")
-        sizes = [display_unit_size_bytes(unit) for unit in units]
-        budget = sizes[-1] + sizes[-2]
+        _events, _units, _seq = _units_state(root, "s1")
 
         inner = EventJournal(root, "s1", read_only=True)
 
@@ -286,10 +314,10 @@ def test_budget_page_does_not_full_scan() -> None:
                 return self._journal.page_after(seq, limit)
 
             def iter_events(self, *args, **kwargs):
-                raise AssertionError("预算页读取不得调用 iter_events")
+                raise AssertionError("页读取不得调用 iter_events")
 
             def get_event(self, *args, **kwargs):
-                raise AssertionError("预算页读取不得逐事件 get_event")
+                raise AssertionError("页读取不得逐事件 get_event")
 
             def __getattr__(self, name):
                 return getattr(self._journal, name)
@@ -297,46 +325,105 @@ def test_budget_page_does_not_full_scan() -> None:
         guarded = _Guarded(inner)
         try:
             window = TranscriptWindow(
-                guarded, page_events=10, max_cached_pages=2,
-                page_max_bytes=budget)
-            tail = window.tail()
-            assert tail.records
-            page = window.before(tail.before_cursor)
-            assert page is not None and page.records
-            # 60 个 unit / 每页 10 事件 ≈ 12+ 事件页；预算只需要少数页。
+                guarded, page_events=10, max_cached_pages=2)
+            tail = window.tail(2)
+            assert len(tail.units) == 2
+            page = window.before(tail.before_cursor, 2)
+            assert page is not None and len(page.units) == 2
             assert guarded.before_calls < 10, guarded.before_calls
             assert window.cached_pages <= 2
         finally:
             inner.close()
-    print("✅ 预算页不重扫全量；页缓存有界")
+    print("✅ 页读取不重扫全量；缓存有界")
 
 
-def test_page_max_bytes_validation_and_frozen_limits() -> None:
-    """page_max_bytes 非法值 fail-visible；默认/字段常量冻结。"""
-    assert DISPLAY_PAGE_MAX_BYTES == 8 * 1024 * 1024
-    assert DISPLAY_FIELD_MAX_BYTES == 4 * 1024 * 1024
-    assert DISPLAY_FIELD_MAX_BYTES < DISPLAY_PAGE_MAX_BYTES
+def test_limit_validation_and_defaults() -> None:
+    """unit limit 冻结值；0/-1/101/bool/None 等 fail-visible。"""
+    assert INTERACTION_PAGE_MIN_LIMIT == 1
+    assert INTERACTION_PAGE_DEFAULT_LIMIT == 20
+    assert INTERACTION_PAGE_MAX_LIMIT == 100
+    for good in (1, 20, 100):
+        assert validate_interaction_unit_limit(good) == good
+    for bad in (0, -1, 101, True, False, None, 1.5, "20"):
+        try:
+            validate_interaction_unit_limit(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"非法 unit limit 未拒绝: {bad!r}")
+
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         journal = EventJournal(root, "empty")
         try:
             window = TranscriptWindow(journal)
-            assert window._page_max_bytes == DISPLAY_PAGE_MAX_BYTES
-            for bad in (0, -1, True, "8", 2.5, None):
+            assert len(window.tail().units) == 0
+            for bad in (0, -1, 101, True, False, 1.5, "20"):
                 try:
-                    TranscriptWindow(journal, page_max_bytes=bad)
+                    window.tail(bad)
                 except ValueError:
                     pass
                 else:
                     raise AssertionError(
-                        f"非法 page_max_bytes 未拒绝: {bad!r}")
+                        f"window.tail 非法 limit 未拒绝: {bad!r}")
         finally:
             journal.close()
-    print("✅ page_max_bytes 校验；8 MiB/4 MiB 冻结值")
+    print("✅ unit limit 1..100（默认 20）；非法值 fail-visible")
 
 
-def test_snapshot_cursor_and_latest_seq_coordinate() -> None:
-    """snapshot.cursor = unit end；latest_seq = journal 最新 seq（可不同）。"""
+def test_cache_keys_include_limit_and_write_after_read() -> None:
+    """不同 limit 交替无污染；写后读不命中旧页（base.last_seq/view_epoch）。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _build_session(root, "s1", [
+            (f"q{i}", f"a{i}") for i in range(5)])
+        _events, units, _seq = _units_state(root, "s1")
+        journal = EventJournal(root, "s1", read_only=True)
+        try:
+            window = TranscriptWindow(
+                journal, page_events=2, max_cached_pages=4)
+            one = window.tail(1)
+            twenty = window.tail(20)
+            one_again = window.tail(1)
+            assert len(one.units) == 1
+            assert len(twenty.units) == 5
+            assert len(one_again.units) == 1
+            assert one_again.units == one.units
+            assert window.cached_pages <= 4
+
+            from deeparche.core.context import ConversationEvent
+
+            latest = int(journal.latest_seq() or 0)
+            incremental = [
+                {"event_id": "evt-wr-1", "seq": latest + 1, "kind": "turn",
+                 "payload": {"turn": {
+                     "role": "user", "event_id": "evt-wr-1",
+                     "parts": [{"type": "text", "text": "q-new"}]}},
+                 "ts": "t"},
+                {"event_id": "evt-wr-2", "seq": latest + 2, "kind": "turn",
+                 "payload": {"turn": {
+                     "role": "assistant", "event_id": "evt-wr-2",
+                     "parts": [{"type": "text", "text": "a-new"}]}},
+                 "ts": "t"},
+            ]
+            writer = EventJournal(root, "s1")
+            writer.append_many(
+                [ConversationEvent.from_dict(ev) for ev in incremental],
+                critical=True)
+            writer.close()
+
+            fresh = window.tail(1)
+            assert len(fresh.units) == 1
+            assert "q-new" in str(fresh.units[0].records[0].payload), (
+                "写后读命中了旧页（缓存键缺少 base.last_seq）")
+            assert fresh.end_seq > one.end_seq
+        finally:
+            journal.close()
+    print("✅ 缓存键含 limit/last_seq/view_epoch；交替与写后读正确")
+
+
+def test_snapshot_tail_page_metadata() -> None:
+    """Snapshot 复合 envelope：cursor/latest_seq/before/has_more/transcript 页。"""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         ctx = ContextManager("SYS")
@@ -361,31 +448,35 @@ def test_snapshot_cursor_and_latest_seq_coordinate() -> None:
         ref = SessionRef(str(root.parent), "s1", 1)
         journal = EventJournal(root, "s1", read_only=True)
         try:
-            window = _window(
-                page_events=4,
-                page_max_bytes=DISPLAY_PAGE_MAX_BYTES, journal=journal)
-            tail = window.tail()
-            assert tail.end_seq == seq[last_record.event_id]
-            assert window.latest_seq == latest
-            snap = snapshot_from_window(window, ref)
+            window = TranscriptWindow(
+                journal, page_events=4, max_cached_pages=2)
+            snap = snapshot_from_window(window, ref, unit_limit=20)
             assert snap.cursor == seq[last_record.event_id]
             assert snap.latest_seq == latest
             assert snap.cursor != snap.latest_seq
+            assert snap.has_more is False
+            transcript = snap.state["transcript"]
+            assert len(transcript.units) == 1
+            assert transcript.units[0].start_seq == seq[units[0].start_event_id]
+            assert snap.view_epoch == transcript.view_epoch
         finally:
             journal.close()
-    print("✅ snapshot.cursor(unit end) 与 latest_seq(journal) 坐标分离")
+    print("✅ Snapshot cursor(unit end) 与 latest_seq(journal) 分离；transcript 页")
 
 
 def main() -> int:
     setup_stdout()
     tests = [
-        test_tail_budget_candidate_stop_and_before_continuity,
+        test_tail_limit_and_before_continuity,
+        test_user_only_partial_and_control_only_units,
+        test_limit_one_twenty_hundred,
         test_single_oversized_unit_returned_whole,
-        test_after_budget_pagination_contiguous,
+        test_after_forward_pagination_contiguous,
         test_unit_spans_multiple_event_pages,
-        test_budget_page_does_not_full_scan,
-        test_page_max_bytes_validation_and_frozen_limits,
-        test_snapshot_cursor_and_latest_seq_coordinate,
+        test_page_reads_do_not_full_scan,
+        test_limit_validation_and_defaults,
+        test_cache_keys_include_limit_and_write_after_read,
+        test_snapshot_tail_page_metadata,
     ]
     failed = 0
     for fn in tests:
@@ -397,10 +488,10 @@ def main() -> int:
             print(f"❌ {fn.__name__}: {exc}")
             traceback.print_exc()
     if failed:
-        print(f"\n展示页预算: {len(tests) - failed}/{len(tests)} 通过，"
+        print(f"\n交互页 unit 预算: {len(tests) - failed}/{len(tests)} 通过，"
               f"{failed} 失败")
         return 1
-    print(f"\n展示页预算全部通过 ✅（{len(tests)} 项）")
+    print(f"\n交互页 unit 预算全部通过 ✅（{len(tests)} 项）")
     return 0
 
 

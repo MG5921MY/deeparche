@@ -1,8 +1,8 @@
-"""T1 完整展示单元（PLAN-000458 / DEC-000143）。
+"""T1 完整展示单元（PLAN-000476 / DEC-000147）。
 
 锁定：
 - 语义字段（text/tool_result/tool_arguments/compaction.summary）完整；
-  超过 DISPLAY_FIELD_MAX_BYTES 也不裁切，不附加 truncated 标记；
+  超过旧 4 MiB 阈值也不裁切，不附加 truncated 标记；
 - media_base64/data URL 不内联，part 上返回 media_ref（event.detail）；
 - reset/revert/branch 边界、leading control、control-only 的完整 unit
   分组由生产单源 `split_display_units` 提供；
@@ -29,8 +29,12 @@ from deeparche.orch.event_journal import EventJournal  # noqa: E402
 from deeparche.orch.transcript import (  # noqa: E402
     ROLE_ASSISTANT, ROLE_CONTROL, ROLE_TOOL, ROLE_USER, TranscriptRecord)
 from deeparche.product.orch.transcript_view import (  # noqa: E402
-    DISPLAY_FIELD_MAX_BYTES, MEDIA_REF_RETRIEVAL, DisplayUnit,
+    MEDIA_REF_RETRIEVAL, DisplayUnit,
     display_record, split_display_units, TranscriptWindow)
+
+#: 测试用的旧安全阈值（4 MiB；仅作“超大字段仍完整”的输入尺寸，
+#: 生产侧已删除该常量——它不是裁切策略，也不参与页选择）。
+_LARGE_FIELD_BYTES = 4 * 1024 * 1024
 
 _MEDIA_REF_FIELDS = frozenset({
     "event_id", "part_index", "kind", "media_type", "mime_type",
@@ -89,9 +93,9 @@ def _ids(unit: DisplayUnit) -> list[str]:
 
 
 def test_complete_fields_above_safety_threshold() -> None:
-    """超过 4 MiB 的语义字段仍完整返回；不裁切/不附加标记。"""
-    huge = "X" * (DISPLAY_FIELD_MAX_BYTES + 1)
-    over_old_limit = "中" * ((DISPLAY_FIELD_MAX_BYTES // 4) + 1)
+    """超过旧 4 MiB 阈值的语义字段仍完整返回；不裁切/不附加标记。"""
+    huge = "X" * (_LARGE_FIELD_BYTES + 1)
+    over_old_limit = "中" * ((_LARGE_FIELD_BYTES // 4) + 1)
     args = {
         "path": "src/small.py",
         "content": over_old_limit,
@@ -249,17 +253,16 @@ def test_display_pages_start_at_unit_boundary() -> None:
 
         window = TranscriptWindow(
             EventJournal(root, "s-page", read_only=True),
-            page_events=1, max_cached_pages=2, page_max_bytes=1)
-        tail = window.tail()
+            page_events=1, max_cached_pages=2)
+        tail = window.tail(1)
         tail_ids = {record.event_id for record in tail.records}
         assert tail.records, "尾页为空"
         assert tail.records[0].event_id == u2, tail.records[0].event_id
         assert call.event_id in tail_ids
         assert mid_notice in tail_ids, "notice 被切出 unit"
         assert comp in tail_ids, "compaction 被切出 unit"
-        for record in tail.to_dict()["records"]:
-            assert "truncated" not in record
-            assert "truncated_fields" not in record
+        for record in tail.records:
+            assert record.to_dict().get("truncated") is None
 
         older = window.before(tail.before_cursor)
         assert older is not None and older.records

@@ -148,7 +148,7 @@ from deeparche.product.harness import HarnessError, bootstrap
 from deeparche.product.cli.control import CliControl
 
 # ANSI 颜色（单源——cli/colors.py）
-from deeparche.product.cli.colors import DIM, BOLD, CYAN, GREEN, YELLOW, RED, RESET
+from deeparche.product.cli.colors import DIM, BOLD, CYAN, GREEN, RED, RESET
 
 DEFAULT_HISTORY_MAX = 50
 
@@ -421,8 +421,15 @@ class _TrustGate:
 
 def _startup_trust_gate(args, work_dir: str, control: CliControl, *,
                         show: bool = True) -> _TrustGate:
-    """启动信任门禁（Harness `workspace.trust` 单源；授权仍是显式动作）。"""
-    info = control.trust(work_dir)
+    """启动信任门禁（Harness `workspace.startup_trust` canonical 单源）。
+
+    CLI 只保留 `--allow-workdir` 路径一致性、交互判定与 DTO 展示映射；
+    “交互确认 = 加入工作区”的决策与用户级落盘由 canonical 决策入口负责，
+    不存在 `confirmed` 第二套放行语义。
+    """
+    # 路径可用性预检（Harness 单源错误：文件/缺失目录 ⇒ workspace_not_found）。
+    # 信任判定本身仍由下方 canonical `startup_trust` 单源完成。
+    control.trust(work_dir)
     allow_val = getattr(args, "allow_workdir", None)
     allow_flag = False
     if str(allow_val or "").strip():
@@ -439,27 +446,26 @@ def _startup_trust_gate(args, work_dir: str, control: CliControl, *,
     plan = getattr(args, "invocation_plan", InvocationPlan())
     interactive = (not plan.has_steps
                    and bool(getattr(sys.stdin, "isatty", lambda: False)()))
-    mode = "trusted" if info.trusted else ""
-    if not info.trusted and allow_flag:
-        mode = "allow-flag"
-    elif not info.trusted and interactive:
+
+    def _confirm(prompt: str) -> bool:
         try:
-            answer = input(f"{YELLOW}未登记工作区：{work_dir}\n"
-                           f"确认允许本次启动操作该目录？[y/N] {RESET}")
+            return input(prompt).strip().lower() in ("", "y", "yes")
         except (EOFError, KeyboardInterrupt):
-            answer = ""
-        if answer.strip().lower() in ("y", "yes"):
-            mode = "confirmed"
-    if not mode:
+            return False
+
+    decision = control.startup_trust(
+        work_dir, interactive=interactive, allow_flag=allow_flag,
+        confirm=_confirm if interactive else None)
+    if show and decision.allowed:
+        label = "已加入工作区" if decision.mode == "joined" else decision.mode
+        print(f"{DIM}  工作区: {work_dir} （{label}）{RESET}")
+    if not decision.allowed:
         print(f"{RED}Error: 未登记工作区，拒绝启动：{work_dir}{RESET}")
-        print(f"  首次使用请显式授权：--allow-workdir \"{work_dir}\""
-              f"（或在交互式启动确认）")
-        return _TrustGate(False, "refused",
-                          fix_hint=f'--allow-workdir "{work_dir}"')
-    if show:
-        label = "trusted" if mode == "trusted" else mode
-        print(f"{DIM}  工作区: {work_dir}（{label}）{RESET}")
-    return _TrustGate(True, mode)
+        if decision.fix_hint:
+            print(f"  {decision.fix_hint}")
+    return _TrustGate(
+        bool(decision.allowed), str(decision.mode),
+        str(decision.fix_hint), tuple(decision.paths))
 
 
 def _build_providers_map(toml_config: dict) -> dict:

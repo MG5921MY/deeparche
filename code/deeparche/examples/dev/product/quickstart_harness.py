@@ -119,7 +119,8 @@ def run_turn(service: HarnessService, handle: SessionHandle,
     print(f"  {label} 最终内容: {result.final_content}")
     print(f"  {label} DisplayEvent 序列: {events}")
     status = service.turn.status(handle)
-    print(f"  {label} 队列状态: depth={status.depth} "
+    depth = status.pending.page.depth if status.pending is not None else 0
+    print(f"  {label} 队列状态: depth={depth} "
           f"in_flight={status.in_flight} driver={status.driver}")
 
 

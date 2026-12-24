@@ -20,7 +20,9 @@ JSON、不做 JSON fallback。**不是工具**：不进 ToolRegistry / `list_sch
     api_key = "${DEEPSEEK_API_KEY}"   # 缺省 = 该供应商 api_key
     fallback = ["mimo"]            # 备用**供应商** id 列表（旧语义保留——注意
                                    #   与 Spec.fallback（失败返回值）同名不同域）
-    prompt / prompt_file           # 提示词覆盖（二选一；占位符 = Spec.input_map 键）
+    prompt_system / prompt_system_file   # system 层覆盖（二选一；静态策略/契约，
+                                         #   禁止数据占位符）
+    prompt_user / prompt_user_file       # user 层覆盖（二选一；占位符 = input_map 键）
     no_response_timeout_s = 180 / max_tokens = 256
     # no_response_timeout_s = 供应商无响应/挂起 **inactivity** 秒
     #   （每收到任意 token/数据块重置；不累计总时长；默认 180）
@@ -35,6 +37,7 @@ JSON、不做 JSON fallback。**不是工具**：不进 ToolRegistry / `list_sch
 from __future__ import annotations
 
 import os
+import re
 import string
 import warnings
 from dataclasses import dataclass, field
@@ -57,6 +60,7 @@ from deeparche.product.orch.model_calls.parsers import (
     parse_json_output,
 )
 from deeparche.product.orch.model_calls.spec import (
+    DATA_PLACEHOLDER_NAMES,
     ModelCallSpec,
     SpecError,
     default_specs,
@@ -68,6 +72,15 @@ from deeparche.core.compaction import (  # noqa: E402
     DEFAULT_NO_RESPONSE_TIMEOUT_S,
     collect_stream,
     summary_output_budget,
+)
+
+#: system 模板的数据占位符扫描（**不通** `string.Formatter`——system 不执行
+#: `.format()`，JSON/代码/文档花括号及未知静态 `{foo}` 都是合法静态文本）。
+#: 只识别已知数据占位符：`{tool}`、`{ tool }`、`{tool.x}`、`{turns:>10}` 等；
+#: 未配对/未知花括号不命中（按静态文本接受）。
+_DATA_PLACEHOLDER_RE = re.compile(
+    r"\{\s*(" + "|".join(sorted(DATA_PLACEHOLDER_NAMES))
+    + r")(?:\s*[.:!\[]|\s*\})"
 )
 
 
@@ -259,7 +272,18 @@ class SystemModelCallService:
                 raise SpecError(
                     "[approval.reviewer]（permissions.toml）已删除——"
                     "请迁移到 [model_calls.reviewer]（deeparche.toml）")
-        return {**primary, **(self._overrides.get(spec.name) or {})}
+        merged = {**primary, **(self._overrides.get(spec.name) or {})}
+        # 旧 prompt 键已删除（DEC-000153/PLAN-000480，0 兼容）：不 alias、不双读、
+        # 不自动迁移——出现即装配期 fail-visible，并给出新键。
+        for old, new in (("prompt", "prompt_user"),
+                         ("prompt_file", "prompt_user_file")):
+            if old in merged:
+                raise SpecError(
+                    f"model_calls.{spec.name}.{old} 已删除（0 兼容）——请改用 "
+                    f"model_calls.{spec.name}.{new}；system/user 分层键："
+                    f"prompt_system / prompt_user / prompt_system_file / "
+                    f"prompt_user_file（见 deeparche.example.toml）")
+        return merged
 
     def _warn_once(self, spec_name: str, key: str, message: str) -> None:
         token = (spec_name, key)
@@ -296,8 +320,15 @@ class SystemModelCallService:
 
         `session`（D1 2026-10-16）：**会话真前缀**——仅 `session_prefixed`
         的 Spec 使用。提供时请求 = `session["messages"]`（逐字节不变）
-        + 本 Spec 的 prompt（追加为最后一条 user）+ `session["tools"]`
+        + 本 Spec 的 user 层（追加为最后一条 user）+ `session["tools"]`
         ⇒ 折叠内容落在**已缓存前缀**里（修 B1 的隔离请求零命中）。
+
+        prompt 分层（DEC-000153/PLAN-000480）：隔离请求构造为
+        `[system?, user]`——system = Spec 内置 `prompt_system`（配置
+        `prompt_system` / `prompt_system_file` 可覆盖；禁止数据占位符），
+        user = `prompt_user` 模板按 `input_map` 渲染（配置
+        `prompt_user` / `prompt_user_file` 可覆盖）。两层都不配置 = 内置
+        system + user；未配置的层各自用内置默认，不互相推断。
 
         `background_token`（PLAN-000455 T2）：sidecall 的 sys_request /
         sys_model_result 携带同一 token；fence 使其失效时 title 按 D2
@@ -313,8 +344,8 @@ class SystemModelCallService:
             return InvokeResult(name=spec.name, value=fallback, ok=False,
                                 fallback_used=True, error=reason)
 
-        # D1：注入式（有会话前缀）用 `prompt`（追加指令）；回退到隔离式时
-        # 用 `prompt_isolated`（含 {turns} 的完整模板）。
+        # D1：注入式（有会话前缀）只追加 user 层；隔离式回退可用
+        # `prompt_isolated`（含 {turns} 的完整 user 模板）。
         # 2026-10-21：affinity 必须按**实际** `_inject` 决定，故先判定再建
         # 客户端——否则 summarize 无前缀回退时会被错绑到主会话。
         _inject = bool(spec.session_prefixed and session
@@ -322,9 +353,12 @@ class SystemModelCallService:
         affinity_key = self._affinity_key(spec, _inject)
 
         try:
-            prompt = self._render_prompt(spec, cfg, fields, isolated=not _inject)
+            system_text, user_text = self._render_layers(
+                spec, cfg, fields, isolated=not _inject)
         except SpecError as exc:
             return _fail(str(exc))
+        input_text = (f"{system_text}\n\n{user_text}" if system_text
+                      else user_text)
         # 传输层重试（PLAN-000428 C1）：仅 `retry_transport=True` 的 Spec 把
         # 有效 `max_retries` 下发给本次流式请求。既有调用（title/reviewer）
         # 保持"带 inactivity timeout ⇒ SDK 请求级重试 0"的原语义。
@@ -335,13 +369,14 @@ class SystemModelCallService:
         # 目标模型 context_window 推导（core 单源，product 不自算 token）；
         # json 契约不改变。
         runtime = self._runtime_for(
-            spec, cfg, affinity_key=affinity_key, input_text=prompt)
+            spec, cfg, affinity_key=affinity_key, input_text=input_text)
         if runtime.unavailable:
             return _fail(runtime.unavailable)
         if _inject:
-            # D1：注入式——复用会话真前缀（**不得**把历史渲染成单块文本）
+            # D1：注入式——复用会话真前缀（**不得**把历史渲染成单块文本）；
+            # 会话前缀本身已是 system，本 Spec 只追加 user 层。
             messages = list(session["messages"]) + [
-                {"role": "user", "content": prompt}]
+                {"role": "user", "content": user_text}]
             tools = session.get("tools") or None
         else:
             # 无会话前缀 ⇒ **回退隔离式**（不 `_fail`）：`session_prefixed`
@@ -351,7 +386,14 @@ class SystemModelCallService:
                 self._warn_once(spec.name, "no-session",
                                 f"[model_calls.{spec.name}] 未提供会话前缀"
                                 "——回退隔离式请求（前缀缓存不命中）")
-            messages = [{"role": "user", "content": prompt}]
+            # DEC-000153/PLAN-000480：统一 [system?, user] 分层——
+            # system = 身份/策略/输出契约（静态，无数据占位符）；
+            # user = 数据模板渲染。未配置的层各自使用 Spec 内置默认。
+            messages: list[dict] = []
+            if system_text:
+                messages.append(
+                    {"role": "system", "content": system_text})
+            messages.append({"role": "user", "content": user_text})
             # 隔离请求**不暴露任何工具**（PLAN-000428 C1）：显式 `[]` 与
             # `None` 在协议层等价（`if tools:`），但 `[]` 让"无工具"成为
             # 可断言契约（摘要器不得看到主会话工具面）。
@@ -481,8 +523,10 @@ class SystemModelCallService:
                     return _fail(
                         f"输出包含 toolCall（text 契约不接受；{target['id']}）")
                 reason = str(_finish or "").strip().lower()
-                if reason in ("length", "max_tokens", "content_filter",
-                              "tool_calls"):
+                # PLAN-000478 C1：length/max_tokens 是正常长度终止
+                # （DEC-000150）——结构质量由 core 的 exact/soft 分类决定；
+                # content_filter/toolCall 仍是 text 契约的 hard invalid。
+                if reason in ("content_filter", "tool_calls", "tool_use"):
                     return _fail(
                         f"输出未完整结束（finish_reason={reason!r}；"
                         f"{target['id']}）——不截断冒充成功")
@@ -770,42 +814,96 @@ class SystemModelCallService:
         cfg = self.call_config(name)
         self._resolve_targets(spec, cfg)          # provider/fallback 校验
         self._resolve_limits(spec, cfg)          # timeout/max_tokens
-        self._render_prompt(spec, cfg,            # 占位符/prompt_file 校验
+        self._render_layers(spec, cfg,            # 分层/占位符校验
                             {k: "" for k in spec.input_fields()})
 
-    def _render_prompt(self, spec: ModelCallSpec, cfg: dict,
-                       fields: dict, *, isolated: bool = False) -> str:
-        inline = cfg.get("prompt")
-        file_rel = cfg.get("prompt_file")
+    def _layer_template(self, spec: ModelCallSpec, cfg: dict, *,
+                        inline_key: str, file_key: str,
+                        default: str) -> str:
+        """一层模板的解析（inline/file 二选一；缺省 = 内置默认）。
+
+        每层独立：system 与 user 各自 inline/file 二选一，互不影响。
+        """
+        inline = cfg.get(inline_key)
+        file_rel = cfg.get(file_key)
         if inline and file_rel:
             raise SpecError(
-                f"model_calls.{spec.name}.prompt / prompt_file 只能二选一"
+                f"model_calls.{spec.name}.{inline_key} / {file_key} 只能二选一"
                 f"（配置节 [model_calls.{spec.name}]）")
         if file_rel:
             path = Path(str(file_rel)).expanduser()
             if not path.is_absolute():
                 path = Path(self.work_dir) / path
             try:
-                template = path.read_text(encoding="utf-8")
+                return path.read_text(encoding="utf-8")
             except OSError as exc:
                 raise SpecError(
-                    f"model_calls.{spec.name}.prompt_file 读取失败: "
+                    f"model_calls.{spec.name}.{file_key} 读取失败: "
                     f"{path}: {exc}")
-        elif inline:
-            template = str(inline)          # 用户显式配置恒优先（无论模式）
-        elif isolated and spec.prompt_isolated:
-            template = spec.prompt_isolated  # 隔离式回退模板
-        else:
-            template = spec.prompt
+        if inline:
+            return str(inline)              # 用户显式配置恒优先（无论模式）
+        return default
+
+    @staticmethod
+    def _template_fields(template: str, *, where: str) -> set[str]:
+        """**user** 模板占位符集合（花括号不合法 → SpecError，带完整键路径）。
+
+        system 不执行 `.format()`，不走本解析——只由 `_DATA_PLACEHOLDER_RE`
+        扫描已知数据占位符（静态 JSON/代码花括号必须合法）。
+        """
+        try:
+            return {fname for _, fname, _, _ in string.Formatter().parse(template)
+                    if fname}
+        except ValueError as exc:
+            raise SpecError(f"{where} 模板花括号不合法: {exc}")
+
+    def _render_layers(self, spec: ModelCallSpec, cfg: dict, fields: dict,
+                       *, isolated: bool = False) -> tuple[str, str]:
+        """解析 system/user 两层并渲染 user（内部 selector——不对外暴露）。
+
+        存在性规则（DEC-000153/PLAN-000480）：
+        - 两层都配置 → 同时替换 system + user；
+        - 只配置一层 → 只替换该层，另一层用 Spec 内置默认；
+        - 都不配置 → 内置 system + user。
+
+        `system` 只允许静态策略/输出契约——只扫描已知数据占位符
+        （`DATA_PLACEHOLDER_NAMES`），不做格式化模板解析；出现即 fail-visible。
+        `user` 只允许该 Spec `input_map` 键，且必须包含 `required_user_fields`。
+        """
+        user_default = (spec.prompt_isolated if isolated and spec.prompt_isolated
+                        else spec.prompt_user)
+        system_template = self._layer_template(
+            spec, cfg, inline_key="prompt_system",
+            file_key="prompt_system_file", default=spec.prompt_system)
+        user_template = self._layer_template(
+            spec, cfg, inline_key="prompt_user",
+            file_key="prompt_user_file", default=user_default)
+        # system 不执行 .format()：只扫描已知数据占位符。JSON 花括号、未知
+        # 静态 `{foo}`、未配对 `{` 都是合法静态文本（不得按 Formatter 解析）。
+        bad_system = {
+            match.group(1)
+            for match in _DATA_PLACEHOLDER_RE.finditer(system_template)}
+        if bad_system:
+            raise SpecError(
+                f"model_calls.{spec.name}.prompt_system 不得包含数据占位符 "
+                f"{sorted(bad_system)}——system 只承载静态策略/输出契约；"
+                f"数据放 prompt_user（允许: {sorted(spec.input_fields())}）")
         allowed = set(spec.input_fields())
-        names = {fname for _, fname, _, _ in string.Formatter().parse(template)
-                 if fname}
+        names = self._template_fields(
+            user_template, where=f"model_calls.{spec.name}.prompt_user")
         bad = names - allowed
         if bad:
             raise SpecError(
-                f"model_calls.{spec.name}.prompt 含未知占位符 {sorted(bad)}"
+                f"model_calls.{spec.name}.prompt_user 含未知占位符 {sorted(bad)}"
                 f"（允许: {sorted(allowed)}）")
-        return template.format(**spec.map_inputs(fields))
+        missing = [name for name in spec.required_user_fields
+                   if name not in names]
+        if missing:
+            raise SpecError(
+                f"model_calls.{spec.name}.prompt_user 缺少必需占位符 "
+                f"{sorted(missing)}——摘要 user 模板必须包含 {{turns}}"
+                f"（见 deeparche.example.toml）")
+        return system_template, user_template.format(**spec.map_inputs(fields))
 
     # ------------------------------------------------------------------
     # 审计 / 成本

@@ -38,19 +38,15 @@ from deeparche.product.harness.contracts import (
     AgentInfo,
     ApprovalDecisionInfo,
     ApprovalInfo,
-    ApprovalPage,
     ApprovalRequestSpec,
     ApprovalTicketInfo,
     Attachment,
-    BackupsPage,
     CapabilitiesInfo,
     CleanupInfo,
     CommandInfo,
     CompactionInfo,
     ConfigPathInfo,
     CostReportInfo,
-    CostStepsPage,
-    CostTurnsPage,
     HarnessError,
     InputAttachmentRef,
     InputStorageInfo,
@@ -63,14 +59,11 @@ from deeparche.product.harness.contracts import (
     QueueAccepted,
     QueueItemInfo,
     QueueItemResult,
-    QueuePage,
     SessionCopyInfo,
     SessionDeleteInfo,
     SessionDetail,
     SessionHandle,
-    SessionHistoryPage,
     SessionInfo,
-    SessionPage,
     SessionReadHandle,
     SessionRef,
     SessionRestoreInfo,
@@ -79,15 +72,30 @@ from deeparche.product.harness.contracts import (
     SessionState,
     SkillCapability,
     StartupInfo,
+    TargetRow,
     TurnAccepted,
+    TurnCostInfo,
     TurnInput,
     TurnResultInfo,
     TurnStatus,
     WorkspaceBinding,
     WorkspaceCreateInfo,
     WorkspaceInfo,
-    WorkspacePage,
+    WorkspaceStartupTrust,
     WorkspaceTrustInfo,
+)
+from deeparche.product.harness.page import (
+    BoundedView,
+    CompletionView,
+    CostPageMeta,
+    EntityPageMeta,
+    EventPageMeta,
+    InteractionPageMeta,
+    InteractionUnit,
+    PageCursor,
+    PageResult,
+    QueuePageMeta,
+    SessionPageMeta,
 )
 from deeparche.product.harness.state_access import StateAccessService
 from deeparche.product.api.display import (
@@ -97,15 +105,15 @@ from deeparche.product.api.display import (
     EventEnvelope,
     PermissionDenied,
     SessionNotOpen,
+    Snapshot,
     StaleGeneration,
     event_detail_from_journal,
     events_since_from_journal,
-    history_page_from_window,
+    interaction_window_page_from_window,
     is_event_not_found_error,
     snapshot_from_window,
     validate_events_since_limit,
     validate_history_cursor,
-    validate_history_limit,
 )
 from deeparche.product.host.harness_host import HarnessHost
 from deeparche.product.orch.completion_view import EVENT_TARGETS_MAX_LIMIT
@@ -358,17 +366,114 @@ def _skip_info(skip: Any) -> SessionSkipInfo:
         detail=str(getattr(skip, "detail", "") or ""))
 
 
-def _session_page(page: Any) -> SessionPage:
-    """`SessionListPage` → 公共 SessionPage（session.list/workspace.sessions 单源）。"""
-    return SessionPage(
-        view=str(page.view),
-        sessions=tuple(_session_info(meta) for meta in page.sessions),
-        total_known=int(page.total_known),
-        skipped=tuple(_skip_info(item) for item in page.skipped),
-        legacy_ids=tuple(str(sid) for sid in page.legacy_ids),
-        errors=tuple(str(item) for item in page.errors),
-        next_cursor=page.next_cursor,
-        has_more=bool(page.has_more),
+def _keyset_cursor(cursor: Any, direction: str) -> PageCursor | None:
+    """不透明 keyset 游标 → typed PageCursor（None 保持 None）。"""
+    if cursor is None:
+        return None
+    return PageCursor(kind="keyset", value=str(cursor), direction=direction)
+
+
+def _seq_cursor(seq: Any) -> PageCursor | None:
+    """事件 seq 边界 → typed PageCursor（before_seq 的下一页更旧）。"""
+    if seq is None:
+        return None
+    return PageCursor(kind="seq", value=int(seq), direction="backward")
+
+
+def _entity_page(items: Any, *, has_more: Any,
+                 next_cursor: PageCursor | None,
+                 total: int | None = None,
+                 ) -> PageResult[Any, EntityPageMeta]:
+    """实体页统一 envelope（无字节预算；total 未知保持 None）。"""
+    return PageResult(
+        items=tuple(items),
+        page=EntityPageMeta(
+            kind="entity", has_more=bool(has_more),
+            next_cursor=next_cursor, total=total))
+
+
+def _interaction_page(
+        page: Any, *, direction: str,
+) -> PageResult[InteractionUnit, InteractionPageMeta]:
+    """窗口交互页 → 公共 `PageResult[InteractionUnit, InteractionPageMeta]`。
+
+    items 是完整 unit（records 为展示 dict；不按字节裁切）；`next_cursor`
+    只在 has_more 时给出：backward = 本页最旧 unit start_seq，forward =
+    本页最新 unit end_seq。没有 max_bytes/字节预算。
+    """
+    from deeparche.product.api.display import compaction_operation_view
+    from deeparche.product.orch.transcript_view import display_record
+
+    units: list[InteractionUnit] = []
+    for unit in getattr(page, "units", ()) or ():
+        units.append(InteractionUnit(
+            start_event_id=unit.start_event_id,
+            end_event_id=unit.end_event_id,
+            start_seq=int(unit.start_seq),
+            end_seq=int(unit.end_seq),
+            records=tuple(display_record(record)
+                          for record in unit.records)))
+    has_more = bool(getattr(page, "has_more", False))
+    next_cursor = None
+    if has_more:
+        if direction == "backward":
+            value = units[0].start_seq if units else int(page.start_seq)
+        else:
+            value = units[-1].end_seq if units else int(page.end_seq)
+        next_cursor = PageCursor(
+            kind="unit", value=value, direction=direction)
+    return PageResult(
+        items=tuple(units),
+        page=InteractionPageMeta(
+            kind="interaction",
+            has_more=has_more,
+            next_cursor=next_cursor,
+            direction=direction,
+            view_epoch=int(getattr(page, "view_epoch", 0) or 0),
+            tool_timings=tuple(
+                dict(row) for row in getattr(page, "tool_timings", ()) or ()),
+            compaction_operations=tuple(
+                compaction_operation_view(op)
+                for op in getattr(page, "compaction_operations", ()) or ()),
+        ),
+    )
+
+
+def _snapshot_with_interaction_page(snapshot: Any) -> Snapshot:
+    """Snapshot 复合 envelope 保留；只把 state.transcript 改为交互页。"""
+    page = snapshot.state.get("transcript")
+    if page is None:
+        return snapshot
+    state = dict(snapshot.state)
+    state["transcript"] = _interaction_page(page, direction="backward")
+    return Snapshot(
+        session_ref=snapshot.session_ref,
+        cursor=snapshot.cursor,
+        state=state,
+        ts=snapshot.ts,
+        before_cursor=snapshot.before_cursor,
+        has_more=snapshot.has_more,
+        view_epoch=snapshot.view_epoch,
+        latest_seq=snapshot.latest_seq,
+    )
+
+
+def _session_page(page: Any) -> PageResult[SessionInfo, SessionPageMeta]:
+    """`SessionListPage` → 公共实体页（session.list/workspace.sessions 单源）。"""
+    total_known = int(page.total_known)
+    return PageResult(
+        items=tuple(_session_info(meta) for meta in page.sessions),
+        page=SessionPageMeta(
+            kind="entity",
+            has_more=bool(page.has_more),
+            next_cursor=_keyset_cursor(page.next_cursor, "backward"),
+            total=total_known,
+            view=str(page.view),
+            total_known=total_known,
+            skipped=tuple(_skip_info(item) for item in page.skipped),
+            legacy_ids=tuple(str(sid) for sid in page.legacy_ids),
+            errors=tuple(str(item) for item in page.errors),
+        ),
     )
 
 
@@ -1201,14 +1306,7 @@ class HarnessService:
         subagent_policy = dict(
             getattr(assembly, "subagent_policy", None) or {})
         trust_paths = tuple(
-            ConfigPathInfo(
-                tier=str(cp.tier),
-                label=str(cp.label),
-                name=str(cp.name),
-                path=(str(cp.path) if cp.path is not None else None),
-                exists=bool(cp.exists),
-                root=str(cp.root),
-            )
+            _config_path_info(cp)
             for cp in config_paths(work_dir)
         ) if work_dir else ()
         return StartupInfo(
@@ -1361,6 +1459,18 @@ class HarnessService:
 # Workspace API
 # ============================================================
 
+def _config_path_info(cp: Any) -> ConfigPathInfo:
+    """`workspaces.ConfigPath` → 公共 `ConfigPathInfo`（展示数据投影单源）。"""
+    return ConfigPathInfo(
+        tier=str(cp.tier),
+        label=str(cp.label),
+        name=str(cp.name),
+        path=(str(cp.path) if cp.path is not None else None),
+        exists=bool(cp.exists),
+        root=str(cp.root),
+    )
+
+
 class _WorkspaceAPI:
     """T1 WorkspaceService 的稳定投影（登记/解析/树/信任）。"""
 
@@ -1369,7 +1479,8 @@ class _WorkspaceAPI:
 
     def list(self, *, limit: int = WORKSPACE_LIST_DEFAULT_LIMIT,
              cursor: str | None = None,
-             include_session_count: bool = False) -> WorkspacePage:
+             include_session_count: bool = False,
+             ) -> PageResult[WorkspaceInfo, EntityPageMeta]:
         """已登记工作区分页（置顶优先 + 路径 tie-break；默认不统计会话数）。
 
         `limit` 正整数（默认 50、上限 500）；`cursor` 不透明、服务端校验；
@@ -1388,10 +1499,10 @@ class _WorkspaceAPI:
                     entry.path, entry=entry,
                     include_session_count=include_session_count)
                 for entry in page.entries)
-            return WorkspacePage(
-                items=items,
-                next_cursor=page.next_cursor,
-                has_more=bool(page.has_more))
+            return _entity_page(
+                items,
+                has_more=page.has_more,
+                next_cursor=_keyset_cursor(page.next_cursor, "forward"))
 
     def get(self, ref: str) -> WorkspaceInfo:
         """按引用取工作区（现有目录或已登记；不存在 ⇒ workspace_not_found）。"""
@@ -1446,8 +1557,9 @@ class _WorkspaceAPI:
 
     def sessions(self, ref: str, *, view: str = "main",
                  limit: int = SESSION_LIST_DEFAULT_LIMIT,
-                 cursor: str | None = None) -> SessionPage:
-        """工作区会话页（与 `session.list` 统一 SessionPage/分页/诊断单源）。"""
+                 cursor: str | None = None,
+                 ) -> PageResult[SessionInfo, SessionPageMeta]:
+        """工作区会话页（与 `session.list` 统一 PageResult/分页/诊断单源）。"""
         with _mapped():
             view = _validate_view(view)
             root = self._service._resolve_workspace(
@@ -1468,6 +1580,38 @@ class _WorkspaceAPI:
                 exact=bool(status.exact),
                 active=self._service._same_path(
                     str(status.path), self._service.work_dir))
+
+    def startup_trust(
+            self, path: str | None = None, *,
+            interactive: bool,
+            allow_flag: bool = False,
+            confirm: Any = None,
+    ) -> WorkspaceStartupTrust:
+        """启动信任决策（canonical `WorkspaceService.startup_trust` 单源）。
+
+        `y` ⇒ `joined`（写用户级声明）；`--allow-workdir` ⇒ `allow-flag`
+        （一次性放行、不写）；`n`/非交互 ⇒ `refused`。内部 `TrustDecision`
+        只在本层映射为公共 DTO，CLI 不接触 orch 私有面。
+        """
+        with _mapped():
+            ws = self._service._workspace_service
+            target = ws.path_candidate(path or self._service.work_dir)
+            decision = ws.startup_trust(
+                target, interactive=interactive,
+                allow_flag=allow_flag, confirm=confirm)
+            entry = None
+            if decision.entry is not None:
+                entry = self._service._workspace_info(
+                    decision.entry.path, entry=decision.entry,
+                    include_session_count=False)
+            return WorkspaceStartupTrust(
+                allowed=bool(decision.allowed),
+                mode=str(decision.mode),
+                path=str(target),
+                entry=entry,
+                fix_hint=str(decision.fix_hint),
+                paths=tuple(_config_path_info(cp) for cp in decision.paths),
+            )
 
     def use(self, ref: str, *,
             handle: SessionHandle | None = None) -> WorkspaceBinding:
@@ -1569,7 +1713,8 @@ class _SessionAPI:
 
     def list(self, workspace_ref: str, *, view: str = "main",
              limit: int = SESSION_LIST_DEFAULT_LIMIT,
-             cursor: str | None = None) -> SessionPage:
+             cursor: str | None = None,
+             ) -> PageResult[SessionInfo, SessionPageMeta]:
         """会话列表页（持久化目录；keyset 游标 + 诊断；不打开 runtime）。
 
         `limit` 必须为 1..500 正整数（默认 50；`limit=0`/负数/超限失败）；
@@ -1641,9 +1786,15 @@ class _SessionAPI:
                 live=False, runtime_attached=False)
 
     def show(self, session_ref: SessionRef | SessionReadHandle, *,
+             cursor: int | None = None,
              limit: int = 20,
-             before_cursor: int | None = None) -> SessionHistoryPage:
-        """会话只读历史页（与 event.history 同形；不打开 runtime）。"""
+             ) -> PageResult[InteractionUnit, InteractionPageMeta]:
+        """会话只读交互页（`limit` = InteractionUnit 数；不打开 runtime）。
+
+        `cursor=None` 读尾页；否则读 cursor（不含）之前的一页。`limit`
+        默认 20、范围 1..100；单 unit 多大都完整返回，没有 max_bytes/
+        8 MiB 页预算。`has_more` 按 backward 方向表示仍有更旧 unit。
+        """
         with _mapped():
             read_handle = isinstance(session_ref, SessionReadHandle)
             if read_handle:
@@ -1658,19 +1809,13 @@ class _SessionAPI:
                 ref = session_ref
             root, sid = self._ref_parts(ref)
             view = self._service._catalog(root).show(
-                sid, limit=limit, before_cursor=before_cursor)
+                sid, limit=limit, cursor=cursor)
             self._raise_view_error(view, sid=sid)
-            return SessionHistoryPage(
-                session_ref=SessionRef(
-                    root, sid, int(ref.generation or 0)),
-                cursor=int(view.cursor),
-                before_cursor=view.before_cursor,
-                after_cursor=view.after_cursor,
-                has_more=bool(view.has_more),
-                records=[dict(row) for row in view.records],
-                tool_timings=[dict(row) for row in view.tool_timings],
-                view_epoch=int(view.view_epoch),
-            )
+            if view.page is None:
+                raise HarnessError(
+                    "internal_error", "session.show 缺少交互页",
+                    details={"session_id": sid})
+            return _interaction_page(view.page, direction="backward")
 
     def state(self, session_ref: SessionRef | SessionReadHandle) -> SessionState:
         """轻量最新状态（durable 索引投影 + 可选已打开 runtime 的 live 投影）。"""
@@ -2773,19 +2918,13 @@ class _TurnAPI:
         with _mapped():
             runtime, attachment = self._service._resolve_handle(
                 handle, method="turn.status")
-            page = runtime.queue_page(
-                attachment.attachment_id, limit=limit, cursor=cursor)
-            pending = tuple(
-                _QueueAPI._item_info(row, in_flight=False)
-                for row in (page.get("items") or ()))
+            pending = self._service.queue._page(
+                runtime, attachment, limit=limit, cursor=cursor)
             queue = getattr(runtime, "input_queue", None)
             in_flight = (queue.in_flight_item
                          if queue is not None else None)
             return TurnStatus(
                 in_flight=in_flight, pending=pending,
-                pending_next_cursor=page.get("next_cursor"),
-                pending_has_more=bool(page.get("has_more")),
-                depth=int(page.get("depth") or 0),
                 driver=self._service._driver_status(runtime))
 
     def user_activity(self, handle: SessionHandle, *,
@@ -2831,8 +2970,9 @@ class _QueueAPI:
 
     读取面统一为 canonical typed 游标页（CONTRACT 同源）：
 
-    - `list` / `list_items`：同一 `QueuePage`（`items: tuple[QueueItemInfo]`、
-      `next_cursor`、`has_more`、精确 `depth`）；`limit` 默认 50、上限 500，
+    - `list` / `list_items`：同一
+      `PageResult[QueueItemInfo, QueuePageMeta]`（`items`、`page.next_cursor`、
+      `page.has_more`、`page.depth`）；`limit` 默认 50、上限 500，
       稳定 keyset 入队序 `(seq, item_id)`，非法 cursor/limit fail-visible；
     - `get`：typed read（与页内条目同一 `QueueItemInfo` 形状，额外覆盖
       in_flight 条目）。
@@ -2951,22 +3091,31 @@ class _QueueAPI:
                 row, in_flight=(queue_obj.in_flight == needle))
 
     def _page(self, runtime: Any, attachment: Any, *,
-              limit: int, cursor: str | None) -> QueuePage:
+              limit: int, cursor: str | None,
+              ) -> PageResult[QueueItemInfo, QueuePageMeta]:
         page = runtime.queue_page(
             attachment.attachment_id, limit=limit, cursor=cursor)
         items = tuple(
             self._item_info(row, in_flight=False)
             for row in (page.get("items") or ()))
-        return QueuePage(
+        depth = int(page.get("depth") or 0)
+        return PageResult(
             items=items,
-            next_cursor=page.get("next_cursor"),
-            has_more=bool(page.get("has_more")),
-            depth=int(page.get("depth") or 0))
+            page=QueuePageMeta(
+                kind="entity",
+                has_more=bool(page.get("has_more")),
+                next_cursor=_keyset_cursor(
+                    page.get("next_cursor"), "forward"),
+                total=depth,
+                depth=depth,
+            ),
+        )
 
     def list(self, handle: SessionHandle | SessionReadHandle, *,
              limit: int = QUEUE_LIST_DEFAULT_LIMIT,
-             cursor: str | None = None) -> QueuePage:
-        """pending 队列的有界 typed 游标页（canonical `QueuePage`）。"""
+             cursor: str | None = None,
+             ) -> PageResult[QueueItemInfo, QueuePageMeta]:
+        """pending 队列的有界 typed 游标页（`PageResult` + `QueuePageMeta`）。"""
         with _mapped():
             runtime, attachment = self._service._resolve_handle(
                 handle, method="queue.list")
@@ -2974,8 +3123,9 @@ class _QueueAPI:
 
     def list_items(self, handle: SessionHandle | SessionReadHandle, *,
                    limit: int = QUEUE_LIST_DEFAULT_LIMIT,
-                   cursor: str | None = None) -> QueuePage:
-        """与 `list` 同形同源（canonical typed 分页 `QueuePage`）。"""
+                   cursor: str | None = None,
+                   ) -> PageResult[QueueItemInfo, QueuePageMeta]:
+        """与 `list` 同形同源（`PageResult` + `QueuePageMeta`）。"""
         with _mapped():
             runtime, attachment = self._service._resolve_handle(
                 handle, method="queue.list_items")
@@ -3122,13 +3272,20 @@ class _EventAPI:
             details={"session_id": sid,
                      "detail": f"{type(exc).__name__}: {exc}"})
 
-    def snapshot(self, handle: SessionHandle | SessionReadHandle) -> Any:
+    def snapshot(self, handle: SessionHandle | SessionReadHandle) -> Snapshot:
+        """展示快照（复合 envelope；state.transcript 为交互页 PageResult）。
+
+        Snapshot 保留 session_ref/cursor/before_cursor/has_more/latest_seq/
+        view_epoch；transcript 默认最多 20 个完整 unit（单 unit 多大都完整
+        返回；没有 max_bytes/8 MiB 页预算）。
+        """
         with _mapped():
             if isinstance(handle, SessionReadHandle):
                 if self._service._read_handle_claims_live(handle):
                     runtime, attachment = self._service._resolve_handle(
                         handle, method="event.snapshot")
-                    return runtime.session_snapshot(attachment.attachment_id)
+                    return _snapshot_with_interaction_page(
+                        runtime.session_snapshot(attachment.attachment_id))
                 ref, root, sid = self._durable_parts(handle, "event.snapshot")
                 catalog, access = self._open_durable(root, sid)
                 try:
@@ -3141,8 +3298,9 @@ class _EventAPI:
                             page_events=int(config.display_event_page_size),
                             max_cached_pages=int(
                                 config.display_event_page_cache_pages))
-                        return snapshot_from_window(
-                            window, ref, config.command_visibility)
+                        return _snapshot_with_interaction_page(
+                            snapshot_from_window(
+                                window, ref, config.command_visibility))
                     except HarnessError:
                         raise
                     except Exception as exc:  # noqa: BLE001 —— 只读 fail-visible
@@ -3150,7 +3308,8 @@ class _EventAPI:
                 finally:
                     access.close()
             runtime, attachment = self._service._resolve_handle(handle)
-            return runtime.session_snapshot(attachment.attachment_id)
+            return _snapshot_with_interaction_page(
+                runtime.session_snapshot(attachment.attachment_id))
 
     def detail(self, handle: SessionHandle | SessionReadHandle, *,
                event_id: str) -> EventEnvelope:
@@ -3190,7 +3349,15 @@ class _EventAPI:
                 attachment.attachment_id, event_id)
 
     def since(self, handle: SessionHandle | SessionReadHandle, cursor: int,
-              limit: int | None = None) -> Any:
+              limit: int | None = None,
+              ) -> PageResult[EventEnvelope, EventPageMeta]:
+        """单页原始事件（`PageResult`；`limit` 是原始事件数）。
+
+        `items` 为 `(cursor, cursor+limit]` 的完整原始事件（payload 不裁切）；
+        `page.next_cursor` 只在 `has_more=True` 时给出最后一条事件 seq；
+        `truncated`/`snapshot_required` 保留游标越界信号。无 `max_bytes`/
+        字节预算，event.detail 仍是单事件完整读取。
+        """
         with _mapped():
             if isinstance(cursor, bool) or not isinstance(cursor, int) \
                     or cursor < 0:
@@ -3202,42 +3369,59 @@ class _EventAPI:
                 if self._service._read_handle_claims_live(handle):
                     runtime, attachment = self._service._resolve_handle(
                         handle, method="event.since")
-                    return runtime.events_since(
+                    batch = runtime.events_since(
                         attachment.attachment_id, cursor, limit=wanted)
+                    return batch
                 ref, root, sid = self._durable_parts(handle, "event.since")
                 _catalog, access = self._open_durable(root, sid)
                 try:
                     try:
-                        return events_since_from_journal(
+                        batch = events_since_from_journal(
                             access.journal, ref, cursor, wanted)
                     except Exception as exc:  # noqa: BLE001
                         raise self._durable_corrupt(sid, exc) from exc
+                    return batch
                 finally:
                     access.close()
             runtime, attachment = self._service._resolve_handle(handle)
-            return runtime.events_since(
+            batch = runtime.events_since(
                 attachment.attachment_id, cursor, limit=wanted)
+            return batch
 
     def history(self, handle: SessionHandle | SessionReadHandle, *,
                 cursor: int | None = None,
-                direction: str = "before",
-                limit: int | None = None) -> Any:
+                direction: str = "backward",
+                limit: int = 20,
+                ) -> PageResult[InteractionUnit, InteractionPageMeta]:
+        """交互页（`limit` = InteractionUnit 数，默认 20，范围 1..100）。
+
+        `direction="backward"`：cursor=None 读尾页，否则读更旧一页；
+        `direction="forward"`：必须给 cursor，读更新一页。items 是完整
+        unit（不按字节裁切/跳过）；`page.has_more` 按 direction 表示是否
+        还有下一页；`page.next_cursor` 只在 has_more 时给出。没有
+        max_bytes/PageBudget/8 MiB 页预算。
+        """
         with _mapped():
+            from deeparche.product.orch.transcript_view import (
+                validate_interaction_unit_limit)
+
+            if direction not in ("backward", "forward"):
+                raise ValueError(
+                    f"非法 interaction direction={direction!r}（只允许 "
+                    "backward/forward）")
+            size = validate_interaction_unit_limit(limit)
+            cursor_seq = validate_history_cursor(cursor)
+            if direction == "forward" and cursor_seq is None:
+                raise ValueError("direction='forward' 需要 cursor")
             if isinstance(handle, SessionReadHandle):
                 if self._service._read_handle_claims_live(handle):
                     runtime, attachment = self._service._resolve_handle(
                         handle, method="event.history")
-                    return runtime.history_page(
-                        attachment.attachment_id, cursor=cursor,
-                        direction=str(direction), limit=limit)
+                    page = runtime.history_page(
+                        attachment.attachment_id, cursor=cursor_seq,
+                        direction=direction, limit=size)
+                    return _interaction_page(page, direction=direction)
                 ref, root, sid = self._durable_parts(handle, "event.history")
-                direction_text = str(direction)
-                if direction_text not in ("before", "after"):
-                    raise ValueError(
-                        f"非法 history direction={direction!r}")
-                size = (None if limit is None
-                        else validate_history_limit(limit))
-                cursor_seq = validate_history_cursor(cursor)
                 catalog, access = self._open_durable(root, sid)
                 try:
                     config = catalog.display_config()
@@ -3249,12 +3433,11 @@ class _EventAPI:
                             page_events=int(config.display_event_page_size),
                             max_cached_pages=int(
                                 config.display_event_page_cache_pages))
-                        return history_page_from_window(
-                            window, ref, cursor=cursor_seq,
-                            direction=direction_text, limit=size,
-                            default_page_size=int(
-                                config.display_event_page_size),
+                        page = interaction_window_page_from_window(
+                            window, cursor=cursor_seq, direction=direction,
+                            unit_limit=size,
                             command_visibility=config.command_visibility)
+                        return _interaction_page(page, direction=direction)
                     except HarnessError:
                         raise
                     except Exception as exc:  # noqa: BLE001
@@ -3262,13 +3445,15 @@ class _EventAPI:
                 finally:
                     access.close()
             runtime, attachment = self._service._resolve_handle(handle)
-            return runtime.history_page(
-                attachment.attachment_id, cursor=cursor,
-                direction=str(direction), limit=limit)
+            page = runtime.history_page(
+                attachment.attachment_id, cursor=cursor_seq,
+                direction=direction, limit=size)
+            return _interaction_page(page, direction=direction)
 
     def targets(self, handle: SessionHandle | SessionReadHandle, *,
                 limit: int = 100,
-                before_seq: int | None = None) -> dict:
+                before_seq: int | None = None,
+                ) -> PageResult[TargetRow, EntityPageMeta]:
         """fork/revert event 目标分页（完整事件时间线；纯只读）。
 
         `limit` 必须为 1..EVENT_TARGETS_MAX_LIMIT（默认 100/上限 500）；
@@ -3288,17 +3473,28 @@ class _EventAPI:
                 before_seq = _nonneg_int(before_seq, "before_seq")
             runtime, _attachment = self._service._resolve_handle(
                 handle, method="event.targets")
-            return runtime.event_targets(
+            page = runtime.event_targets(
                 limit=limit, before_seq=before_seq)
+            items = tuple(
+                TargetRow(event_id=str(row[0]), label=str(row[1]),
+                          footer=str(row[2]))
+                for row in (page.get("rows") or ()))
+            return _entity_page(
+                items,
+                has_more=page.get("has_more"),
+                next_cursor=_seq_cursor(page.get("next_before_seq")))
 
     def stream(self, handle: SessionHandle | SessionReadHandle, cursor: int = 0,
                *, limit: int | None = None,
                max_batches: int | None = None,
                idle_timeout: float = 0.0,
-               poll_interval: float = 0.2) -> Iterator[Any]:
+               poll_interval: float = 0.2,
+               ) -> Iterator[PageResult[EventEnvelope, EventPageMeta]]:
         """增量事件迭代（EventLog/`events_since` 单源；无第二事件总线）。
 
-        - 每个元素是 `EventBatch`（与 `since` 同一契约），cursor 单调前进；
+        - 每个 yield 是事件页 `PageResult[EventEnvelope, EventPageMeta]`
+          （与 `since` 同一契约；`limit` 是每批原始事件数），cursor 单调
+          前进；空批不 yield；
         - `limit` 是每批上限（沿用 `events_since` 的 1..2000 校验）；
         - 默认**有限**：取完当前可用事件即停；`idle_timeout>0` 时在空批后
           最多等待该秒数再结束（轻量轮询，不是网络长连接）；
@@ -3332,7 +3528,8 @@ class _EventAPI:
     def _stream(self, handle: SessionHandle | SessionReadHandle, cursor: int,
                 limit: int | None, max_batches: int | None,
                 idle_timeout: float,
-                poll_interval: float) -> Iterator[Any]:
+                poll_interval: float,
+                ) -> Iterator[PageResult[EventEnvelope, EventPageMeta]]:
         current = int(cursor)
         batches = 0
         idle_deadline: float | None = None
@@ -3348,10 +3545,11 @@ class _EventAPI:
                          runtime.events_since(
                              attachment.attachment_id, current,
                              limit=int(limit)))
-            if batch.events:
-                yield batch
+                page = batch
+            if page.items:
+                yield page
                 batches += 1
-                current = int(batch.next_cursor)
+                current = int(page.items[-1].seq)
                 idle_deadline = None
                 continue
             if idle_timeout <= 0:
@@ -3642,17 +3840,19 @@ class _ApprovalAPI:
 
     def list(self, handle: SessionHandle | SessionReadHandle, *,
              limit: int = APPROVAL_LIST_DEFAULT_LIMIT,
-             cursor: str | None = None) -> ApprovalPage:
+             cursor: str | None = None,
+             ) -> PageResult[dict, EntityPageMeta]:
         """待决审批有界游标页（local+bus 合并；同一 DTO 行形状）。"""
         with _mapped():
             runtime, attachment = self._service._resolve_handle(
                 handle, method="approval.list")
             page = runtime.approvals(
                 attachment.attachment_id, limit=limit, cursor=cursor)
-            return ApprovalPage(
-                items=tuple(dict(row) for row in (page.get("items") or ())),
-                next_cursor=page.get("next_cursor"),
-                has_more=bool(page.get("has_more")))
+            return _entity_page(
+                (dict(row) for row in (page.get("items") or ())),
+                has_more=page.get("has_more"),
+                next_cursor=_keyset_cursor(
+                    page.get("next_cursor"), "forward"))
 
     def get(self, handle: SessionHandle | SessionReadHandle,
             request_id: str) -> dict:
@@ -3700,15 +3900,21 @@ class _AgentsAPI:
         self._service = service
 
     def options(self, *, work_dir: str | None = None,
-                toml_config: dict | None = None) -> tuple[AgentInfo, ...]:
-        """agent 候选 `(name, description)` 的稳定 DTO 投影（live 重扫）。"""
+                toml_config: dict | None = None,
+                ) -> CompletionView[AgentInfo]:
+        """agent 候选 `(name, description)` 的稳定 DTO 投影（live 重扫）。
+
+        不是 Page：返回 `CompletionView[AgentInfo]`（mode="complete"，
+        无 cursor/limit；每次调用重扫完整候选集合）。
+        """
         with _mapped():
             from deeparche.product.orch.agents import discover_agent_options
             root = str(work_dir or self._service.work_dir)
-            return tuple(
+            rows = tuple(
                 AgentInfo(name=str(name), description=str(desc or ""))
                 for name, desc in discover_agent_options(
                     root, toml_config or {}))
+            return CompletionView(items=rows, mode="complete")
 
 
 class _ConfigAPI:
@@ -3738,18 +3944,22 @@ class _ConfigAPI:
                 str(section), target=str(target)))
 
     def sections(self, handle: SessionHandle | SessionReadHandle, *,
-                 target: str = "deeparche") -> tuple[str, ...]:
+                 target: str = "deeparche") -> CompletionView[str]:
+        """配置节候选（`CompletionView[str]`；完整集合，无 cursor/limit）。"""
         with _mapped():
-            return tuple(self._service._runtime(
+            rows = tuple(self._service._runtime(
                 handle, method="config.sections").config_sections(
                 target=str(target)))
+            return CompletionView(items=rows, mode="complete")
 
     def keys(self, handle: SessionHandle | SessionReadHandle, *,
-             target: str = "deeparche") -> tuple[str, ...]:
+             target: str = "deeparche") -> CompletionView[str]:
+        """配置键候选（`CompletionView[str]`；完整集合，无 cursor/limit）。"""
         with _mapped():
-            return tuple(self._service._runtime(
+            rows = tuple(self._service._runtime(
                 handle, method="config.keys").config_keys(
                 target=str(target)))
+            return CompletionView(items=rows, mode="complete")
 
     def set(self, handle: SessionHandle, key: str, value: Any, *,
             target: str = "deeparche") -> dict:
@@ -3768,16 +3978,17 @@ class _ConfigAPI:
     def backups(self, handle: SessionHandle | SessionReadHandle, *,
                 limit: int = CONFIG_BACKUPS_DEFAULT_LIMIT,
                 cursor: str | None = None,
-                target: str = "deeparche") -> BackupsPage:
+                target: str = "deeparche",
+                ) -> PageResult[dict, EntityPageMeta]:
         with _mapped():
             page = self._service._runtime(
                 handle, method="config.backups").config_backups(
                 target=str(target), limit=limit, cursor=cursor)
-            return BackupsPage(
-                items=tuple(dict(row) for row in (page.get("items") or ())),
-                next_cursor=page.get("next_cursor"),
-                has_more=bool(page.get("has_more")),
-            )
+            return _entity_page(
+                (dict(row) for row in (page.get("items") or ())),
+                has_more=page.get("has_more"),
+                next_cursor=_keyset_cursor(
+                    page.get("next_cursor"), "backward"))
 
     def restore(self, handle: SessionHandle, name: str, *,
                 target: str = "deeparche") -> dict:
@@ -3818,7 +4029,9 @@ class _CostAPI:
     def turns(self, handle: SessionHandle | SessionReadHandle, *,
               limit: int = 50,
               before_turn_id: str | None = None,
-              owner: str = "main") -> CostTurnsPage:
+              owner: str = "main",
+              ) -> PageResult[TurnCostInfo, CostPageMeta]:
+        """派生账本轮次页（`PageResult` + `CostPageMeta`；不建第二账本）。"""
         with _mapped():
             return self._service._runtime(
                 handle, method="cost.turns").cost_turns(
@@ -3829,7 +4042,8 @@ class _CostAPI:
               before_step_id: str | None = None,
               limit: int = 50, owner: str = "main",
               event_id: str | None = None,
-              step_id: str | None = None) -> CostStepsPage:
+              step_id: str | None = None,
+              ) -> PageResult[TurnCostInfo, CostPageMeta]:
         """step 成本只读投影（与 `ProductRuntime.cost_steps` 同源同结果）。
 
         `event_id`/`step_id` 走当前 Context 热窗口单事件查询；`turn_id`/
@@ -3855,11 +4069,32 @@ class _InputHistoryAPI:
         self._service = service
 
     def list(self, handle: SessionHandle | SessionReadHandle, *,
-             limit: int | None = None) -> tuple[str, ...]:
+             limit: int | None = None) -> BoundedView[str]:
+        """工作区输入历史（`BoundedView[str]`；硬上限内完整集合，不分页）。
+
+        `bound` = `[display].input_history_max`（默认 200 条）单源；`limit`
+        只取最近 N 条（`complete=False`），不引入 cursor/PageResult。
+        """
         with _mapped():
-            return tuple(self._service._runtime(
-                handle, method="input_history.list").input_history(
-                limit=limit))
+            runtime = self._service._runtime(
+                handle, method="input_history.list")
+            full = tuple(runtime.input_history())
+            bound = int(runtime.input_history_bound)
+            if limit is None:
+                items = full
+            else:
+                if isinstance(limit, bool) or not isinstance(limit, int) \
+                        or limit < 0:
+                    raise HarnessError(
+                        "invalid_argument",
+                        "limit 必须是 >= 0 的整数或 None，"
+                        f"收到 {limit!r}")
+                items = full[-limit:] if limit else ()
+            return BoundedView(
+                items=tuple(items),
+                total=len(full),
+                complete=len(items) == len(full),
+                bound=bound)
 
     def record(self, handle: SessionHandle, text: str) -> None:
         with _mapped():

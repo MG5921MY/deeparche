@@ -168,11 +168,12 @@ Harness `cost.steps(handle, ...)`（产品层 `product/orch/cost_view.py` 的同
 **cost.steps 查询边界（2026-12-13 / U3 2026-12-15）**：实时 step 用
 `rt.cost_steps(event_id=...)` / `step_id="<event_id>:<step_index>"`
 查询当前 Context 热窗口——只投影该 assistant 事件，不触发 EventLog 全量
-重建（`source="hot_context"`）；event 不在热窗口时返回 `steps=[]` +
-`diagnostics[{kind: "not_in_hot_context"}]`，不自动全量扫描。历史/resume
-仍用 `turn_id`/无 event 参数的事件页（`source="history"`），U3 起按事件
-分页增量读取，不构造全量事件列表；返回公开冻结 `CostStepsPage` /
-`TurnCostInfo`（step 行）DTO。回合结束对账直接使用 `done.cost.entries`
+重建（`page.source="hot_context"`）；event 不在热窗口时返回 `items=()` +
+`page.diagnostics[{kind: "not_in_hot_context"}]`，不自动全量扫描。历史/resume
+仍用 `turn_id`/无 event 参数的事件页（`page.source="history"`），U3 起按事件
+分页增量读取，不构造全量事件列表；返回公开冻结
+`PageResult[TurnCostInfo, CostPageMeta]`（`items` 为 step 行 DTO）。
+回合结束对账直接使用 `done.cost.entries`
 （当前轮 step entries），不要调用 `cost.steps(turn_id)` 重复全量投影。
 
 **cost.report / cost.turns（U3 2026-12-15）**：`cost.report(handle, *,
@@ -181,7 +182,8 @@ include_turn_rows=False, verify=False) -> CostReportInfo` 默认读取派生成�
 只返回有界 turn rows（游标在 `turn_rows_next_before_turn_id`）；`verify=True`
 显式重放完整事件校验并以事件为真源（不一致写 `cost_data_mismatch` diagnostics，
 `partial=True`）。`cost.turns(handle, *, limit=50, before_turn_id=None,
-owner="main") -> CostTurnsPage` 按派生账本轮次游标分页，无重复/漏项。
+owner="main") -> PageResult[TurnCostInfo, CostPageMeta]` 按派生账本轮次
+游标分页，无重复/漏项。
 
 消费方式两种：`rt.run(on_event=回调)`（推）或 `rt.stream()` 迭代（拉）。
 审批回调 `on_approval(info: ApprovalInfo)` 返回值：`"approve"` / `"deny"` /
@@ -215,16 +217,17 @@ owner="main") -> CostTurnsPage` 按派生账本轮次游标分页，无重复/�
   `media_url` 原样保留。完整原始事件用
   `event.detail(handle, *, event_id)`（`rt.event_detail`）按 event_id 单源
   读取；`event.since` / `event.stream` 仍是完整原始 payload。
-  展示页以**完整问答对 unit** 为单位：`DISPLAY_PAGE_MAX_BYTES`（8 MiB）
-  预算内最多，至少 1 个；候选超预算整对留到下一页；cursor 只落完整
-  unit 边界。tail/before 页 `before_cursor` 是最旧选中完整 unit 的
-  start_seq，下一次 `before(before_cursor)` 会进入候选 unit（候选更旧）；
-  after 页 `after_cursor` 是最新选中完整 unit 的 end_seq，下一次
+  展示页以**完整 InteractionUnit** 为单位：`limit` = unit 数（默认 20，
+  范围 1..100）；单 unit 无论多大都完整返回；没有 8 MiB/max_bytes 字节
+  预算。候选超 limit 留在下一页；cursor 只落完整 unit 边界。tail/before
+  页 `before_cursor` 是最旧选中完整 unit 的 start_seq，下一次
+  `before(before_cursor)` 会进入候选 unit（候选更旧）；after 页
+  `after_cursor` 是最新选中完整 unit 的 end_seq，下一次
   `after(after_cursor)` 会进入候选 unit（候选更新）；after 页 `has_more`
   仍表示仍有更旧历史，不是有更新候选。
 - **展示分页 scope**：`[display].event_page_size` / `event_page_cache_pages`
   只控制 `ProductRuntime` 的内部事件扫描页大小/缓存页数，不是响应预算；
-  响应页按上述 8 MiB 完整问答对单位选择。只作用于
+  响应页按 InteractionUnit 数选择。只作用于
   Snapshot/history_page/session.show/TranscriptWindow；
   `FileSessionStore.load_window()
   .transcript` 是 orch 内部中性窗口，不是公共完整历史，也不读取 display
@@ -369,7 +372,7 @@ finally:
 
 ### 工具状态只读访问（`service.state`）
 
-WebUI/渠道要展示工具自持状态（如 todo）时，用 `service.state`，不要与
+WebUI/渠道要展示工具自持状态（如 todo/memory）时，用 `service.state`，不要与
 `service.session.state` 混淆：后者是会话运行态/索引投影，前者只读
 `<sessions>/<sid>/.state/` 的工具 JSON。
 
@@ -379,7 +382,7 @@ from deeparche.product.harness import HarnessService, SessionRef
 service = HarnessService(work_dir)
 reader = service.session.read(SessionRef(work_dir, session_id, 0))
 
-page = service.state.list(reader)           # StateNamespacePage（元数据）
+page = service.state.list(reader)           # MetadataView（元数据）
 todo = service.state.read(reader, "todo")   # StateRecord（完整 data）
 
 with service.state.watch(reader) as watch:  # 首项 snapshot，随后 updated/deleted

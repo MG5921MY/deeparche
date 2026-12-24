@@ -8,9 +8,9 @@
   start/end 只保留首个（其余进入 duplicate_event_ids）；孤立 start =>
   interrupted；缺字段/非法状态 => unknown（不推断成功、不补 0）；
 - `product/api/display.py` 暴露 timing/operation 只读视图（Snapshot.state /
-  HistoryPage / turn_timing_view / record_turn_timing）；
+  event.history / turn_timing_view / record_turn_timing）；
 - CLI resume/replay（`_replay_history` → `to_messages(operations=...)`）与
-  非 CLI（Snapshot/HistoryPage/`messages_from_page`）消费同一投影；
+  非 CLI（Snapshot/event.history/`messages_from_page`）消费同一投影；
 - 恢复读取不改 durable 事件（start 仍是 phase=start/status=running），
   只替换展示文案；timing/生命周期不进模型字节。
 
@@ -42,7 +42,7 @@ from deeparche.product.api import SessionRef  # noqa: E402
 from deeparche.product.api.display import (  # noqa: E402
     compaction_operation_view,
     compaction_operations_from_events,
-    history_page_from_window,
+    interaction_window_page_from_window,
     record_turn_timing,
     snapshot_from_window,
     turn_timing_view,
@@ -314,8 +314,8 @@ def test_real_journal_resume_orphan_start_snapshot_history():
         ops = snap.state["compaction_operations"]
         assert len(ops) == 1 and ops[0]["status"] == "interrupted", ops
         assert "已中断" in ops[0]["text"], ops[0]
-        history = history_page_from_window(window, ref)
-        assert [op["status"] for op in history.compaction_operations] == [
+        history = interaction_window_page_from_window(window)
+        assert [op.status for op in history.compaction_operations] == [
             "interrupted"], history.compaction_operations
         # durable 原事件仍为 start/running；读路径不写盘。
         raw = [ev for ev in journal.iter_events()
@@ -383,7 +383,7 @@ def test_cli_replay_history_uses_same_projection():
     items = _compaction_messages(renders[0])
     assert len(items) == 1 and "已中断" in items[0]["content"], items
     assert items[0]["status"] == "interrupted", items[0]
-    print("✅ CLI replay：与 Snapshot/HistoryPage 同投影（孤立 start 中断）")
+    print("✅ CLI replay：与 Snapshot/event.history 同投影（孤立 start 中断）")
 
 
 def test_public_views_json_and_text_single_source():

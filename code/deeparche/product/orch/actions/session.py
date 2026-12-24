@@ -10,7 +10,11 @@ import os
 from typing import Any
 
 from deeparche.core.command_grammar import CommandResult
-from deeparche.core.compaction import COMPACT_SKIP_TEXT
+from deeparche.core.compaction import (
+    COMPACT_SKIP_TEXT,
+    SCHEMA_STATUS_EXACT,
+    SCHEMA_STATUS_SOFT_FALLBACK,
+)
 from deeparche.orch.scope import SessionScope
 from deeparche.product.orch.actions.base import (
     L_DIM,
@@ -157,7 +161,7 @@ def _sessions_rename(ctx: CommandContext, rest: list[str]) -> CommandResult:
     if not result.renamed:
         ctx.emit(f"  命名失败（会话不存在或不可写）: {target}", L_ERR)
         return CommandResult.user_error("write_failed", "")
-    tail = "" if target == ctx.current_session_id else f"（{target[:8]}）"
+    tail = "" if target == ctx.current_session_id else f" （{target[:8]}）"
     ctx.emit(f"  会话已命名为: {name}{tail}", L_OK)
     return CommandResult.ok_result()
 
@@ -454,10 +458,10 @@ def _sessions_resume(ctx: CommandContext, rest: list[str]) -> CommandResult:
 
 
 def _sessions_show(ctx: CommandContext, rest: list[str]) -> CommandResult:
-    """`/sessions show <完整id> [--limit N]`——只读尾页（完整问答对预算）。
+    """`/sessions show <完整id> [--limit N]`——只读尾页（unit 数预算）。
 
-    `--limit` 只控制内部事件扫描页大小（1..MAX_PAGE_LIMIT），不是响应
-    unit 数；响应按 `DISPLAY_PAGE_MAX_BYTES`（8 MiB）完整 unit 预算选择。
+    `--limit` 是本页 InteractionUnit 数（默认 20，范围 1..100）；
+    单 unit 无论多大都完整返回，没有 8 MiB 字节页预算。
     """
     positionals: list[str] = []
     limit = _SHOW_DEFAULT_LIMIT
@@ -537,9 +541,12 @@ def _sessions_show(ctx: CommandContext, rest: list[str]) -> CommandResult:
                  f" | from {_fork_from or '-'}"
                  f" @ seq {int(getattr(meta, 'forked_at_seq', 0) or 0)}", L_DIM)
     from deeparche.orch.transcript import turn_from_payload
+    from deeparche.product.orch.transcript_view import display_record
 
+    page = view.page
     dialogue: list[tuple[dict, Any]] = []
-    for rec in view.records:
+    for raw in getattr(page, "records", ()) or ():
+        rec = display_record(raw)
         if not rec.get("visible"):
             continue
         if rec.get("role") == "control" or rec.get("kind") == "notice":
@@ -560,11 +567,8 @@ def _sessions_show(ctx: CommandContext, rest: list[str]) -> CommandResult:
                 for part in turn.parts if part.type == "tool_call")
         line = f"[{role}] {content[:300]}"
         ctx.emit(line, L_DIM)
-    if view.has_more:
-        from deeparche.product.orch.transcript_view import (
-            DISPLAY_PAGE_MAX_BYTES)
-        budget_mib = DISPLAY_PAGE_MAX_BYTES // (1024 * 1024)
-        ctx.emit(f"…（只读显示最近一页（{budget_mib} MiB 完整问答对页预算）；"
+    if getattr(page, "has_more", False):
+        ctx.emit(f"…（只读显示最近一页（{limit} 个完整问答对 unit）；"
                  f"共 {count_text} 条——不改会话）", L_DIM)
     return CommandResult.ok_result()
 
@@ -685,7 +689,7 @@ def _sessions_delete(ctx: CommandContext, rest: str) -> CommandResult:
 
     cur = ctx.current_session_id
     if sid == cur:
-        ctx.emit(f"  拒绝删除当前会话 {cur}（仍在内存中——下一轮会重新落盘）；"
+        ctx.emit(f"  拒绝删除当前会话 {cur} （仍在内存中——下一轮会重新落盘）；"
                  f"先 `/new` 或 `/sessions fork` 切换后再删", L_ERR)
         return CommandResult.user_error("current_session", "")
     if not ctx.confirm(f"删除会话 {sid} 及其全部产物（不可恢复）：{sid}，继续？"):
@@ -697,7 +701,7 @@ def _sessions_delete(ctx: CommandContext, rest: str) -> CommandResult:
     # （双路径清同一批 + 后者恒 0 ⇒ "旁路产物 N 份"是死分支）。
     removed = service.delete(sid)
     if removed:
-        ctx.emit(f"  已删除会话 {sid}（含全部产物）", L_OK)
+        ctx.emit(f"  已删除会话 {sid} （含全部产物）", L_OK)
         return CommandResult.ok_result()
     ctx.emit(f"  删除 {sid} 失败（会话不存在或不可写）", L_ERR)
     return CommandResult.user_error("delete_failed", "")
@@ -859,6 +863,17 @@ def _compact_hint(ctx: CommandContext) -> str:
     return ""
 
 
+def _reset_compaction_attempt_state(compaction: Any) -> None:
+    """清理**尝试级**摘要展示状态（PLAN-000479 D4）。
+
+    每次压缩尝试开始/失败时调用：上一次成功的摘要正文/元信息不得在
+    本次失败（结构拒绝/摘要失败/apply 失败）后继续残留，否则命令层会
+    显示过期摘要或误报“压缩完成”。
+    """
+    compaction.last_summary = None
+    compaction.last_compaction = {}
+
+
 def cmd_compact(ctx: CommandContext, arg: str) -> CommandResult:
     """/compact —— **直接触发压缩**（用户显式要求）。
 
@@ -868,6 +883,10 @@ def cmd_compact(ctx: CommandContext, arg: str) -> CommandResult:
 
     压不动时**如实归因**（`no_turns` / `nothing_older` / `nothing_foldable`）——
     此前一律报"无需压缩（消息太少）"，既替用户下了"无需"的判断，又归因不准。
+
+    状态真值（PLAN-000479 D4）：只有 `compact_now` 成功 + 结构判定通过 +
+    `apply_compaction` 成功才显示“压缩完成”；尝试开始/失败清理
+    `last_summary`/`last_compaction`，失败路径不写事件、不改上下文。
     """
     if hasattr(ctx.context, "turns") and ctx.components.compaction is not None:
         before = len(ctx.context.turns)
@@ -877,22 +896,39 @@ def cmd_compact(ctx: CommandContext, arg: str) -> CommandResult:
         # （对照 kilo 曾发生的"压缩失败损坏上下文"事故；此前异常会直接
         #  冒泡到命令层——上下文虽未变，但失败**不可见**且命令中断。）
         # **直接触发**：只跳阈值/经济性；tail_turns/tail_tokens/pinned 配置仍生效
+        _compaction = ctx.components.compaction
+        # 尝试开始：清理上一次成功摘要（失败时不得残留/误报成功）。
+        _reset_compaction_attempt_state(_compaction)
         try:
-            result, reason = ctx.components.compaction.compact_now(
-                ctx.context.turns)
+            result, reason = _compaction.compact_now(ctx.context.turns)
         except Exception as exc:                                  # noqa: BLE001
+            _reset_compaction_attempt_state(_compaction)
             ctx.emit(f"  压缩失败（{type(exc).__name__}: {exc}）——"
                      "上下文未改动", L_ERR)
             return CommandResult.internal_error("compaction_failed", str(exc))
         if result is None:
+            _reset_compaction_attempt_state(_compaction)
             ctx.emit("  未压缩：" + COMPACT_SKIP_TEXT.get(
                 reason, reason or "原因未知"), L_DIM)
             _hint = _compact_hint(ctx)
             if _hint:
                 ctx.emit(f"  {_hint}", L_DIM)
             return CommandResult.ok_result()
-        _lc = getattr(ctx.components.compaction, "last_compaction", None) or {}
-        ctx.context.apply_compaction(_lc)
+        _lc = getattr(_compaction, "last_compaction", None) or {}
+        if not _lc.get("summary"):
+            # compact_now 报成功但无摘要元信息：不得 apply 空信息后伪报成功。
+            _reset_compaction_attempt_state(_compaction)
+            ctx.emit("  压缩失败（摘要元信息缺失）——上下文未改动", L_ERR)
+            return CommandResult.internal_error(
+                "compaction_failed", "missing_compaction_meta")
+        try:
+            ctx.context.apply_compaction(_lc)
+        except Exception as exc:                                  # noqa: BLE001
+            # apply 失败：不落盘摘要标记、不改 messages_log；清理尝试级摘要。
+            _reset_compaction_attempt_state(_compaction)
+            ctx.emit(f"  压缩失败（{type(exc).__name__}: {exc}）——"
+                     "上下文未改动", L_ERR)
+            return CommandResult.internal_error("compaction_failed", str(exc))
         # PLAN-000466：apply 成功后旧 usage 不再是新窗口的压缩种子；
         # 失败路径不 reset（apply 抛错时不会走到这里）。
         _reset_compaction = getattr(
@@ -920,6 +956,12 @@ def cmd_compact(ctx: CommandContext, arg: str) -> CommandResult:
             ctx.emit("  摘要正文:", L_DIM)
             for _line in str(_body).splitlines() or [""]:
                 ctx.emit(f"    {_line}", L_INFO)
+        _schema_status = str(_lc.get("schema_status") or "")
+        if _schema_status == SCHEMA_STATUS_EXACT:
+            ctx.emit("  摘要结构: exact（8 段完整）", L_DIM)
+        elif _schema_status == SCHEMA_STATUS_SOFT_FALLBACK:
+            ctx.emit("  摘要结构: soft_fallback（结构降级；原文保留，未补段）",
+                     L_DIM)
         ctx.emit(f"  压缩完成: {before} → {after} 消息", L_OK)
         # 视图构成（**结构事实**——条数，无口径争议）。
         # ⚠ 本命令**不得**自算 token：上下文规模**只有一个口径**——真实 usage，
@@ -1167,7 +1209,7 @@ def cmd_config(ctx: CommandContext, arg: str) -> CommandResult:
              f"force={_eff('force_ratio', ctx.compact_force)} "
              f"tail={_eff('tail_tokens', ctx.compact_tail)}", L_INFO)
     ctx.emit(f"    history_max:     {ctx.history_max}", L_INFO)
-    ctx.emit(f"    agent:           {ctx.start_preset.name}（{(ctx.start_preset.description or '')[:30]}）", L_INFO)
+    ctx.emit(f"    agent:           {ctx.start_preset.name} （{(ctx.start_preset.description or '')[:30]}）", L_INFO)
     if ctx.subagent_configs:
         ctx.emit(f"    subagents:       {', '.join(sorted(ctx.subagent_configs))}"
                  f"（并发≤{ctx.subagent_policy['max_concurrent'] or '∞'} "
@@ -1319,7 +1361,7 @@ def cmd_sessions_fork(ctx: CommandContext, rest: list[str]) -> CommandResult:
         detail = f"完整复制 {count} 条消息"
     ctx._needs_post_cost = True
     ctx.emit(f"  已分叉新会话: {result.new_session_id}"
-             f"（{detail}，原会话保留{extra}）",
+             f" （{detail}，原会话保留{extra}）",
              L_OK)
     return CommandResult.ok_result()
 
@@ -1478,7 +1520,7 @@ def cmd_new(ctx: CommandContext, arg: str) -> CommandResult:
         release_old = getattr(ctx.session_mgr, "release_writer", None)
         if callable(release_old):
             release_old(old_sid)
-    ctx.emit(f"  已开始新对话: {new_sid}（原会话 {old_sid} 已收口——"
+    ctx.emit(f"  已开始新对话: {new_sid} （原会话 {old_sid} 已收口——"
              f"如有内容已保存，/sessions resume main {old_sid} 可回）", L_OK)
     return CommandResult.ok_result()
 

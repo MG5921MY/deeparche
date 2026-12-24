@@ -34,7 +34,7 @@ _STEER_TOOL = "subagent_steer"
 _PARTIAL = "R3-PARTIAL-MARKER"
 _PREFIX = "[已取消——以下为部分产出]"
 _CANCEL_REASON = "已由用户取消"
-_NO_FLUSH_TEXT = "已取消后台子代理任务: {tid}（软取消——结果丢弃）"
+_NO_FLUSH_TEXT = "已取消后台子代理任务: {tid} （软取消——结果丢弃）"
 
 
 class PartialLLM:

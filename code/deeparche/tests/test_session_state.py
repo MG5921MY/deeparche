@@ -133,11 +133,12 @@ def test_subkeys_and_atomic_no_leftover():
 def test_register_product_tools_wires_session_state():
     """**接线契约**（2026-10-13 真实 CLI 抓出的缺陷的回归锁）。
 
-    `register_product_tools(session_id_getter=...)` **一个入参**必须让两个家族同时
-    落到会话级落点：`todo`（builtin——注册函数参数注入）与 `goal`（pack——工具状态
-    注册表）。此前装配层从**错误对象**取会话 id（`ctx_ref["ctx"]` 实为 ContextManager）
-    ⇒ 两者**都静默退回内存**：工具调用成功、状态却从不落盘（真实 CLI 实测）。
-    服务面更是**完全没接线**（`default_register_tools` 不传该参数）。
+    `register_product_tools(session_id_getter=...)` **一个入参**必须让会话级家族
+    同时落到会话级落点：`todo` / `memory`（builtin——注册函数参数注入）与
+    `goal`（pack——工具状态注册表）。此前装配层从**错误对象**取会话 id
+    （`ctx_ref["ctx"]` 实为 ContextManager）⇒ 两者**都静默退回内存**：工具调用
+    成功、状态却从不落盘（真实 CLI 实测）。服务面更是**完全没接线**
+    （`default_register_tools` 不传该参数）。
     """
     from pathlib import Path
 
@@ -155,19 +156,25 @@ def test_register_product_tools_wires_session_state():
     assert "已建立本会话目标" in reg.get("goal_set").fn("接线验证目标")
     assert (session_state_dir(sessions_dir, sid) / "goal.json").is_file(), \
         "goal（pack——按注册表实例取）未落到会话级落点"
+    assert "已保存记忆" in reg.get("memory").fn(
+        action="save", body="接线验证记忆")
+    assert (session_state_dir(sessions_dir, sid) / "memory.json").is_file(), \
+        "memory（builtin——参数注入）未落到会话级落点"
 
     # 未就绪（getter 返回 None）⇒ 退回内存（**默认不落盘**——底座语义）
     wd2 = _tmp("wire2")
     reg2 = ToolRegistry()
     register_product_tools(reg2, work_dir=wd2, session_id_getter=lambda: None)
     reg2.get("todo").fn("add", description="未就绪")
+    reg2.get("memory").fn(action="save", body="未就绪记忆")
     assert not (Path(wd2) / P.SESSIONS_DIR / "None" / ".state").exists()
     assert not (Path(wd2) / P.SESSIONS_DIR / "None.state").exists()
     assert list((Path(wd2) / P.SESSIONS_DIR).glob("*.state")) == [], \
         "会话未就绪不得造旧 sibling 状态目录"
     assert list((Path(wd2) / P.SESSIONS_DIR).rglob(".state")) == [], \
         "会话未就绪不得造状态目录"
-    print("✅ register_product_tools 一个入参接线两家族（todo+goal）+ 未就绪退回内存")
+    print("✅ register_product_tools 一个入参接线会话家族"
+          "（todo+memory+goal）+ 未就绪退回内存")
 
 
 def test_tool_state_getter_is_per_registry():

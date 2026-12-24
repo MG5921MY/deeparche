@@ -42,4 +42,4 @@ Windows GBK 控制台注意：运行器/套件统一经 `tests/_test_bootstrap.p
 | orch | test_subagent / test_subagent_persistence / test_assembly / test_revert / test_config_* / test_providers / test_agents / test_session / test_hot_reload / test_hooks_loader / test_tools_loader / test_instructions |
 | api | test_api / test_approval / test_commands_side_effects |
 | cli | test_cli_integration / test_completer |
-| builtin | test_file_tools / test_mcp / test_shell_manual / test_shell_dump / test_skills_resume / test_webfetch_recall / test_plan_writer |
+| builtin | test_file_tools / test_mcp / test_shell_manual / test_shell_dump / test_skills_resume / test_webfetch_recall / test_memory_tool / test_plan_writer |

@@ -67,6 +67,7 @@ def test_gbk_edit_keeps_chinese_bytes():
         out = _call(reg, "edit", {"path": "gbk.txt", "old_string": "ascii_line",
                                        "new_string": "ASCII_LINE"})
         assert "Replaced" in out["text"], out
+        assert "原 27B → 新 27B" in out["text"], out["text"]   # 新 size = 实际 encoded bytes
         got = p.read_bytes()
         assert got.decode("gbk") == "ASCII_LINE\n中文内容\n第三行\n", got
         assert b"\xef\xbf\xbd" not in got, "不得出现替换字符（旧实现即此损坏）"
@@ -224,6 +225,35 @@ def test_new_file_is_utf8_lf():
         got = (Path(t) / "new.txt").read_bytes()
         assert got == "中文\n第二行\n".encode("utf-8"), got
         print("✅ 新建：UTF-8 + LF（无平台换行翻译）")
+
+
+def test_write_receipt_reports_actual_encoded_bytes():
+    """覆盖 write 回执的新 size = **实际 encoded bytes**（GBK/CRLF/BOM 都计入）。
+
+    根因守卫：`TextFile.size` 是操作前快照；回执必须用 `write_text` 返回的
+    真实字节数。字符数、UTF-8 口径、去掉 BOM/CRLF 的口径都不得冒充新 size。
+    """
+    with tempfile.TemporaryDirectory() as t:
+        reg = _reg(t, text_encodings=["gbk"])
+
+        gbk = Path(t) / "gbk.txt"
+        gbk.write_bytes("中文".encode("gbk"))           # 4B（2 汉字 × 2）
+        out = _call(reg, "write", {"path": "gbk.txt", "content": "汉字测试"})
+        assert "原 4B → 新 8B" in out["text"], out["text"]   # 4 字符 = 8 bytes（非 4/12）
+        assert gbk.read_bytes() == "汉字测试".encode("gbk"), gbk.read_bytes()
+
+        crlf = Path(t) / "crlf.txt"
+        crlf.write_bytes(b"a\r\n")                       # 3B
+        out = _call(reg, "write", {"path": "crlf.txt", "content": "one\ntwo"})
+        assert "原 3B → 新 8B" in out["text"], out["text"]   # CRLF 渲染计入（3+2+3）
+        assert crlf.read_bytes() == b"one\r\ntwo", crlf.read_bytes()
+
+        bom = Path(t) / "bom.txt"
+        bom.write_bytes(b"\xef\xbb\xbfa")                # 4B（BOM 3 + 'a'）
+        out = _call(reg, "write", {"path": "bom.txt", "content": "hi"})
+        assert "原 4B → 新 5B" in out["text"], out["text"]   # BOM 计入
+        assert bom.read_bytes() == b"\xef\xbb\xbfhi", bom.read_bytes()
+        print("✅ write 回执：GBK/CRLF/BOM 新 size 均按实际 encoded bytes")
 
 
 def test_ignore_file_uses_text_encodings():
@@ -449,6 +479,7 @@ if __name__ == "__main__":
         test_bom_and_utf16_roundtrip,
         test_binary_refused_on_all_write_paths,
         test_new_file_is_utf8_lf,
+        test_write_receipt_reports_actual_encoded_bytes,
         test_ignore_file_uses_text_encodings,
         test_glob_survives_skip_named_ancestor,
         test_read_clips_oversized_first_line,
