@@ -20,7 +20,7 @@ from deeparche.core.permission import Resource  # noqa: E402
 from deeparche.product.orch.approval import make_checker  # noqa: E402
 
 MEM = ".deeparche/memory/notes.md"
-BASE = "[approval]\nenabled = true\n"
+BASE = "[approval]\ntool_confirmation = true\n"
 
 
 def _work(root: Path, body: str = BASE) -> Path:

@@ -235,6 +235,26 @@ service.session.delete(session_ref) # 仍被 Host 打开的会话 → session_bu
 派生定制（二次开发零改代码）：`DACH_CONFIG_FILE`（toml 文件名）/
 `DACH_LOCAL_DIR`（本地级目录名）环境变量覆盖。
 
+**默认工作区启动偏好**：当前生效配置源可写 `[workspace] default = "<绝对路径>"`。
+统一走 `load_config(cwd, env=effective, missing="ignore")`：`effective` = 当前
+source `.env` 覆盖 `os.environ`（纯读取，不写 `os.environ`、不调用 `load_env`）；
+default 支持 `${VAR}`（解析后仍须为绝对路径）；local 存在时遮蔽 user（local
+无 default ⇒ 保持 cwd，不偷读 user default）；无关字段缺失变量不告警，无关配置
+错误 fail-visible。优先级：显式 `--work-dir` > 当前 source 的 default > cwd。
+`default` 是绝对路径指针，不授予 trust（目标仍须
+`[workspace."<绝对路径>"]` 登记或 `--allow-workdir`）；无效/不存在/未登记
+fail-visible。`config init|auth`、`--help`、`--version` 与
+`resolve_work_dir(None)` / `ProductRuntime(work_dir=None)` 不使用 default（仍为 cwd）。
+
+**环境变量解析**：`load_config(work_dir, *, env=None, missing="warn")` 默认
+`missing="warn"`（告警并保留原样；`error`/`ignore` 可选）；`env=None` 用
+`os.environ`，传入 Mapping 时只读该映射。`read_env_values` 纯读取来源层 `.env`
+（不写 `os.environ`），`load_env` 复用同一解析器。`headers` 子树延迟模板；
+typed env 仅对 schema-aware 已知字段且 env-origin 字符串按 int/float/bool 解析
+（字面量不做类型转换，字面类型错误仍 fail-visible）。`ResolvedConfig.provenance`
+sidecar 记录 literal/env/mixed/missing/template/default（只记变量名，不返回值），
+不进入 data/写盘/缓存。
+
 **1 分钟快速配置**（auth 向导）：
 
 ```bash
@@ -313,4 +333,4 @@ python -m deeparche.product.migrations.session_storage \
 
 本文件面向安装用户，不包含仓库级开发流程。源码检出、测试矩阵、静态检查、
 架构说明与发行流程见仓库根 `README.md` 与 `ARCHITECTURE.md`；仓库级全量回归为
-233 个测试套件 + 21 个检查脚本 = 254 项。
+236 个测试套件 + 21 个检查脚本 = 257 项。

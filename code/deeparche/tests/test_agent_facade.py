@@ -22,7 +22,7 @@ import deeparche.orch.providers as _providers_mod  # noqa: E402  # R1 打桩点�
 
 _TOML = """\
 [approval]
-enabled = true
+tool_confirmation = true
 
 # Wave2：门面测试不测 git 快照；关闭 baseline 子进程成本。
 [snapshot]

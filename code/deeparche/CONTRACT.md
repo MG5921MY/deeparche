@@ -758,6 +758,13 @@ pending 空会话 → `SessionNotOpen`。
   S4 移除独立 `/resume` 命令（由 `/sessions resume` 取代）；
   2026-12-06 PLAN-000399：会话分支统一为
   `/sessions fork`、`/sessions revert`（无 alias/旧位置参数/双语法）。
+- **命令确认（`[approval].command_confirmation`）**：破坏性命令 handler 的确认
+  一律经 `CommandContext.confirm`（唯一门禁）；`permissions.toml`
+  `[approval].command_confirmation`（缺省 `true`）为 `false` 时 `confirm`
+  直接返回 `True`（不调用展示实现、不发布审批总线、不等待）——TTY / 非 TTY /
+  `--exec` / `--task` / 服务面 / 渠道一致。`true` 时由展示实现决定怎么问；
+  渠道只提供展示，不读取该配置。该开关与工具权限审批
+  （`[approval].tool_confirmation`）正交。
 - **命令错误与默认值（D 系列）**：`/config restore` 备份不存在/非法、
   `/sessions revert` 0 轮/目标不存在、`/sessions revert undo` 非数字/负数/0
   均为 `user_error`（exit 2），不中止 `--exec` batch；
@@ -1578,7 +1585,7 @@ session catalog 校验的 `SessionRef`。
   `product.orch.config` / `product.orch.env` / `orch.actions.config` 单源，
   **不新增第二配置源**，也不复制解析或写入实现。
 - `auth.py`：auth 管理面——provider 状态识别、凭证/TOML 写入事务、失败
-  回滚与审计（`ConfigManager` / 原子写 / `orch.env.write_env_text` /
+  回滚与审计（`ConfigManager.set_env_ref` / 原子写 / `orch.env.write_env_value` /
   `orch.approval.log_auth` 单源）；CLI（`product.cli.auth`）只负责交互、
   输入、提示与确认。
 - `launch_host.py`：非 CLI 渠道宿主生命周期单源（`--channel` 走本层）。
@@ -1652,8 +1659,17 @@ SessionScope/service，绑定 new context/loop；`/sessions fork` 用新 session
   <context|both|files> turn <n> | <context|both|files> checkpoint <label>`：
   scope 必须显式且在最前；旧顺序（目标在 scope 前）不再解析。
   `event` 为 user turn start 的 cut-before，`turn` 按用户轮次，
-  `checkpoint` 沿用独立保存点语义；文件恢复沿用
-  `SnapshotRepo`/`revert_stack`。目标解析顺序 =
+  `checkpoint` 沿用独立保存点语义；文件恢复默认 **turn delta**：
+  `turns` 条目 = `{seq, start, end, files, status}`（每轮开始/结束各记录
+  一次完整树；文件回退只用该轮 `start→end` diff 的文件组，不默认完整树
+  checkout、不跨 gap/轮合并）；`checkpoint` 用其 `hash` + 段内 complete
+  turns 文件并集。gap/空 hash/旧 turns（缺 start/end/status）= 文件回退
+  **可见失败**；禁止 nearest/事件派生 fallback（0 兼容）。
+  `revert_stack` 条目 schema=2（旧条目缺 schema ⇒ undo fail-visible，
+  不做 legacy）。文件变更前先持久化 `revert_journal`（prepared/committed/
+  recovery_required）；resume/open 与下一次 revert 先恢复或标记；
+  `sys_branch` 已落盘但栈未保存时由 journal 补齐（F5b）。
+  目标解析顺序 =
   会话激活→存在→可见→user turn start；event target 稳定 code =
   `target_not_found` / `target_not_visible` / `target_not_user_turn`。
   empty undo stack = no-op / `performed=False`（不新增 not_undoable）。

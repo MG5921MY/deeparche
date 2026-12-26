@@ -202,7 +202,7 @@ def _make_parent():
         path_args=("path",),
     )
     wd = scratch_path("golden_wd_")
-    write_config(wd, "permissions.toml", "[approval]\nenabled = true\n")
+    write_config(wd, "permissions.toml", "[approval]\ntool_confirmation = true\n")
     safety = make_checker(wd, require_approval=True, include_user=False,
                           extra_rules=[Rule("subagent", None, "allow")])
     context = ContextManager(system_message="父系统消息（缓存红线锚点）")

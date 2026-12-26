@@ -110,7 +110,8 @@ def finalize_turn(*, messages_log: list[dict], user_input: str, content: str,
                   user_ts: str | None = None,
                   user_extra: dict | None = None,
                   insert_at: int | None = None,
-                  user_stored: bool = False) -> bool:
+                  user_stored: bool = False,
+                  snapshot_seq: int | None = None) -> bool:
     """回合收尾：消息入库 + 自动轮次快照 + 自动标题 + 会话保存。
 
     顺序（对齐 CLI 现状语义）：
@@ -140,12 +141,14 @@ def finalize_turn(*, messages_log: list[dict], user_input: str, content: str,
             配置覆盖；None = 内置默认）
         context: 上下文（2026-08-17 取消数据保存——取消轮从 context.turns
             取 loop 已入库的中间产物；None = 旧行为兼容）
-        snapshot: 轮次快照回调 (checkpoint, last_seq) -> None
+        snapshot: 轮次快照回调 (checkpoint, seq) -> None
             （装配方注入——产品传 product.orch.revert.snapshot_recorder；
             None = 无快照）
         duration_ms: 回合耗时（S1c——落盘 assistant 消息）
         user_ts: user 消息 ts（0.26.1——发送/入队时刻；None = stamp_message
             现场补（直接调用 finalize 的旧路径））
+        snapshot_seq: 本轮 user 事件 seq（轮次快照区间坐标；None = 末事件
+            seq 兜底——直接调用 finalize 的旧路径）
 
     Returns:
         True = 取消轮次（调用方提示并 continue）
@@ -156,7 +159,9 @@ def finalize_turn(*, messages_log: list[dict], user_input: str, content: str,
     _message_count = None
     # 窗口化 Context 的可见数只是当前窗口/尾页，必须显式标记 estimate。
     _count_is_estimate = False
-    # T4：轮次快照坐标 = 本轮最后事件 seq（**不是**消息条数）。
+    # T4：轮次快照坐标 = 本轮 user 事件 seq（不是消息条数；也不是回合末
+    # 含 sys_turn_meta 等控制事件的 seq——区间 `(target_seq, head]` 以
+    # 用户前可见边界为 target_seq，必须命中本轮 user 事件）。
     _last_seq = None
     if context is not None:
         from deeparche.orch.transcript import TranscriptCache, conversation_count
@@ -170,6 +175,8 @@ def finalize_turn(*, messages_log: list[dict], user_input: str, content: str,
         _events = getattr(context, "events", ()) or ()
         if _events:
             _last_seq = int(getattr(_events[-1], "seq", 0) or 0)
+    _snapshot_seq = (int(snapshot_seq) if snapshot_seq is not None
+                     else _last_seq)
 
     # 1. user/tool/assistant 消息已由 loop 写入 EventLog（Phase B）；
     # messages_log 由 transcript 派生，本函数不再写第二内容源。
@@ -207,7 +214,7 @@ def finalize_turn(*, messages_log: list[dict], user_input: str, content: str,
             snapshot=snapshot,
             message_count=_message_count,
             count_is_estimate=_count_is_estimate,
-            event_seq=_last_seq,
+            event_seq=_snapshot_seq,
         )
         # 部分落盘对"取消"与"错误终止"同语义；返回值 = 是否**用户取消**
         # （错误终止由 TurnResult.abort_reason 承载——语义分离 2026-09-14）
@@ -246,7 +253,7 @@ def finalize_turn(*, messages_log: list[dict], user_input: str, content: str,
         snapshot=snapshot,
         message_count=_message_count,
         count_is_estimate=_count_is_estimate,
-        event_seq=_last_seq,
+        event_seq=_snapshot_seq,
     )
     return False
 
@@ -521,6 +528,7 @@ def _run_turn_impl(*, loop: Any, user_input: str,
              checkpoint: dict | None = None,
              subagent_mgr: Any = None,
              snapshot: Callable[[dict, int], None] | None = None,
+             snapshot_begin: Callable[[dict, int], None] | None = None,
              revert_finalize: Callable[[list[dict], dict], list[dict]] | None = None,
              user_ts: str | None = None,
              user_extra: dict | None = None,
@@ -589,6 +597,15 @@ def _run_turn_impl(*, loop: Any, user_input: str,
     # 会收缩，列表下标不再稳定；seq 单调且与 EventLog 同坐标。
     _turn_start_seq = (int(context.events[-1].seq)
                        if context is not None and context.events else 0)
+    # PLAN-000500 G1：回合开始快照（文件变更前）——失败只降级本轮为 gap，
+    # 不阻断对话；主会话经 SessionRuntime / run_agent_once 注入。
+    if snapshot_begin is not None:
+        try:
+            snapshot_begin(checkpoint, _turn_start_seq)
+        except Exception as exc:                    # noqa: BLE001
+            warnings.warn(
+                f"[轮次快照] 开始快照失败（本轮记为 gap）: {exc}",
+                RuntimeWarning, stacklevel=2)
     # T1（2026-12-10）：成本条目绑定真实 assistant 事件——记录本轮开始前的
     # structured_turns 长度，回合末只绑定**本轮新建**的 TurnCost。
     _cost_turns_before = len(getattr(cost_tracker, "structured_turns", ()) or ())
@@ -610,6 +627,7 @@ def _run_turn_impl(*, loop: Any, user_input: str,
     display_meta = consume_result[3] if len(consume_result) > 3 else {}
     # B4/C6：user UI 元数据（ts/extra）走 sys_turn_meta，不塞 Turn 字段。
     _user_eid = None
+    _turn_seq: int | None = None
     if context is not None:
         for _ev in context.events:
             if int(_ev.seq) <= _turn_start_seq:
@@ -617,6 +635,7 @@ def _run_turn_impl(*, loop: Any, user_input: str,
             _turn = (_ev.payload.get("turn") or {}) if _ev.kind == "turn" else {}
             if _turn.get("role") == "user":
                 _user_eid = _ev.event_id
+                _turn_seq = int(_ev.seq)
                 break
         if _user_eid:
             try:
@@ -671,7 +690,8 @@ def _run_turn_impl(*, loop: Any, user_input: str,
         user_ts=user_ts,
         user_extra=user_extra,
         insert_at=None,
-        user_stored=True)
+        user_stored=True,
+        snapshot_seq=_turn_seq)
     # B4/C6：assistant UI 元数据（stopped/duration）走 sys_turn_meta。
     # TG1（PLAN-000423）：generation_ms = assistant usage.elapsed（生成耗时，
     # 仅模型生成阶段）；duration_ms 保持 wall 语义（回合总耗时）——不混用。

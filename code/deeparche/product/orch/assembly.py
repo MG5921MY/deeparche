@@ -47,7 +47,7 @@ from deeparche.product.orch.config import (
     resolve_effective_session,
 )
 from deeparche.product.orch.hooks_loader import load_hooks
-from deeparche.product.orch.revert import snapshot_recorder
+from deeparche.product.orch.revert import snapshot_begin, snapshot_recorder
 from deeparche.orch.bootstrap import AgentComponents, build_agent
 from deeparche.orch.providers import resolve_headers, resolve_request_extensions
 from deeparche.product.orch.template import (
@@ -1586,6 +1586,7 @@ def _assemble_session_impl(cfg: AssemblyConfig,
                 # 子代理轮次快照（完整实例语义：工作区级共享快照仓库——
                 # 回调注入——平台 persist/子代理零产品依赖；S3 2026-09-12）
                 snapshot_recorder=snapshot_recorder(components),
+                snapshot_begin=snapshot_begin(components),
                 work_dir=cfg.work_dir,
                 # T3-P1（2026-10-10）：子代理审批**超时**审计回调——平台层
                 # `_wait_approval` 超时返回 "timeout"，被 loop 三值契约降级为

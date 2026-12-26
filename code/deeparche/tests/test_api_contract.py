@@ -819,7 +819,7 @@ def test_runtime_config_read_write_backups():
         "[display]\nverbose = false\n"
         "[providers.demo]\napi_key = \"sk-old\"\nmodels = [\"m1\"]\n"
         "[other]\ntoken = \"tok-old\"\n"))
-    write_config(work, "permissions.toml", "[approval]\nenabled = true\n")
+    write_config(work, "permissions.toml", "[approval]\ntool_confirmation = true\n")
     rt = object.__new__(ProductRuntime)
     rt.work_dir = work
     try:
@@ -844,7 +844,8 @@ def test_runtime_config_read_write_backups():
         removed = rt.config_unset("display.verbose")
         assert removed["removed"] is True and removed["backup"], removed
 
-        p = rt.config_set("approval.enabled", False, target="permissions")
+        p = rt.config_set("approval.tool_confirmation", False,
+                          target="permissions")
         assert p["target"] == "permissions" and p["verified"] is True, p
         assert "approval" in (Path(work) / ".deeparche" /
                               "permissions.toml").read_text(encoding="utf-8")

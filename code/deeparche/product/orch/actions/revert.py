@@ -28,7 +28,7 @@ from deeparche.product.orch.actions.base import (
     L_WARN,
 )
 from deeparche.product.orch.actions.helpers import _replay_history
-from deeparche.product.orch.revert import restorable_snapshot
+from deeparche.product.orch.revert import file_restore_status, undo_entry_error
 from deeparche.product.orch.session_branch import (
     BRANCH_SCOPES,
     BranchPlanStale,
@@ -83,7 +83,9 @@ def _emit_status(ctx: CommandContext) -> None:
         files = len(entry.get("files") or [])
         _messages = entry.get("messages")
         messages = str(int(_messages)) if isinstance(_messages, int) else "?"
-        undoable = "是" if scope in _SCOPE_UI else "否（scope 非法）"
+        _entry_error = undo_entry_error(entry)
+        undoable = ("是" if scope in _SCOPE_UI and not _entry_error
+                    else ("否（旧 schema）" if _entry_error else "否（scope 非法）"))
         ctx.emit(f"  #{index} scope={scope or '?'} target={target} "
                  f"files={files} messages={messages} undoable={undoable}",
                  L_INFO)
@@ -119,11 +121,17 @@ def _pending_revert(ctx: CommandContext, mode: str, target: str) -> CommandResul
 
 
 def _emit_preview(ctx: CommandContext, plan, scope: str,
-                  depth: int) -> bool:
-    """如实预览；返回 False = 无需执行（files-only 无文件）。"""
+                  depth: int) -> tuple[bool, bool]:
+    """如实预览；返回 `(可执行, 文件恢复被阻止)`。
+
+    - files-only：无文件且无快照覆盖 → 阻止并返回 user_error（0 兼容）；
+    - files-only：完整轮次快照但 files 为空 → 无变更（不阻止）。
+    """
     cut = plan.cut
-    has_hash = bool(restorable_snapshot(
-        ctx.session.checkpoint, cut.boundary_seq, cut.restore_hash))
+    restore_hash = cut.restore_hash if cut.mode == "checkpoint" else None
+    available, reason = file_restore_status(
+        ctx.session.checkpoint, target_seq=int(cut.boundary_seq),
+        head_seq=int(cut.branch_head_seq), restore_hash=restore_hash)
     blocked = scope == "files" and not cut.files
     ctx.emit(f"{'[预览]' if blocked else '[确认]'} 回退到 {cut.target_desc}"
              f"（scope={scope}：{_SCOPE_LABEL[scope]}）", L_WARN)
@@ -131,6 +139,11 @@ def _emit_preview(ctx: CommandContext, plan, scope: str,
         ctx.emit(f"  上下文：保持现状（不回退 {cut.messages} 条可见消息）", L_INFO)
     else:
         ctx.emit(f"  上下文：回退 {cut.messages} 条可见消息", L_INFO)
+    if scope == "files" and not available and reason:
+        ctx.emit("  文件：无法回滚（目标点无可用文件快照）", L_ERR)
+        if reason:
+            ctx.emit(f"    原因：{reason}", L_DIM)
+        return False, True
     if not cut.files:
         ctx.emit("  文件：无变更" +
                  ("（工作区保持现状）" if scope == "context"
@@ -138,7 +151,7 @@ def _emit_preview(ctx: CommandContext, plan, scope: str,
     elif scope == "context":
         ctx.emit(f"  文件：**不回滚** {len(cut.files)} 个"
                  "（工作区保持现状）", L_INFO)
-    elif has_hash:
+    elif available:
         ctx.emit(f"  文件：恢复 {len(cut.files)} 个", L_INFO)
     elif scope == "files":
         ctx.emit("  文件：无法回滚（目标点无可用文件快照）", L_ERR)
@@ -151,10 +164,7 @@ def _emit_preview(ctx: CommandContext, plan, scope: str,
         ctx.emit(f"  ... 等 {len(cut.files)} 个文件", L_INFO)
     if scope == "files" and not cut.files:
         ctx.emit("  无文件变更，上下文保持现状", L_DIM)
-        return False
-    if scope == "files" and not has_hash:
-        ctx.emit("  未做任何改动（不压栈、不生成空 undo 条目）", L_DIM)
-        return False
+        return False, False
     ctx.emit(f"  可撤销：执行后栈 {depth} 条；"
              "发新消息前可 /sessions revert undo 撤销", L_DIM)
     if scope == "files":
@@ -166,7 +176,7 @@ def _emit_preview(ctx: CommandContext, plan, scope: str,
     else:
         ctx.emit("  ⚠ 发新消息后本次回退永久（/sessions revert undo 失效）",
                  L_WARN)
-    return True
+    return True, False
 
 
 def _plan_depth(ctx: CommandContext, plan) -> int:
@@ -262,14 +272,14 @@ def cmd_sessions_revert(ctx: CommandContext, arg: str) -> CommandResult:
     # 执行后栈深度（计算口径与 plan 同源）。
     try:
         depth = _plan_depth(ctx, plan)
-        preview_ok = _emit_preview(ctx, plan, scope, depth)
+        preview_ok, blocked_error = _emit_preview(ctx, plan, scope, depth)
     except BaseException:
         abort_branch_plan(plan)
         raise
     if not preview_ok:
         # PLAN-000455 T3：预览取消/不执行路径必须 abort（释放 reservation）。
         abort_branch_plan(plan)
-        if scope == "files" and plan.cut.files:
+        if blocked_error:
             return CommandResult.user_error(
                 "revert_failed", "目标点无可用文件快照，无法回滚文件")
         return CommandResult.ok_result()
@@ -367,6 +377,10 @@ def _cmd_undo(ctx: CommandContext, rest: list[str]) -> CommandResult:
         if scope not in _SCOPE_UI:
             ctx.emit(f"  撤销失败：回退栈条目 scope 非法: {scope!r}", L_ERR)
             return CommandResult.internal_error("undo_failed", "invalid_scope")
+        _entry_error = undo_entry_error(entry)
+        if _entry_error:
+            ctx.emit(f"  撤销失败：{_entry_error}", L_ERR)
+            return CommandResult.internal_error("undo_failed", _entry_error)
         scopes.add(scope)
     context_changing = any(s in ("both", "context-only") for s in scopes)
     file_entries = [e for e in popped

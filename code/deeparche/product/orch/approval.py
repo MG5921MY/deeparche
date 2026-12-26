@@ -61,6 +61,79 @@ def audit_path(work_dir: str | Path) -> Path:
     return paths.local_path(work_dir, paths.AUDIT_FILENAME)
 
 
+def _effective_env(work_dir: str | Path, include_user: bool) -> dict[str, str]:
+    """有效 env = 当前来源层 `.env` 覆盖 `os.environ`（纯读取）。"""
+    from deeparche.product.orch.env import effective_env
+    return effective_env(str(work_dir or "."), include_user=include_user)
+
+
+def tool_confirmation_enabled(work_dir: str | Path, *,
+                              include_user: bool = True) -> bool:
+    """`[approval].tool_confirmation` 的**唯一读取点**（缺省 False）。
+
+    - 缺省 false：工具权限未命中规则 → allow；显式 deny 仍拒绝；
+    - true：未命中规则 → ask；
+    - 旧键 `[approval].enabled` 已移除：作为未知键忽略——不读取、不警告、
+      不报错、不 alias/双读/映射；
+    - 非法值（非布尔）/ `[approval]` 非表 → ValueError（fail-visible）。
+
+    `approval.py` / `approval_modes.py` / `reviewer.py` 共用本函数；
+    不得各自解析 permissions.toml。
+    """
+    from deeparche.orch.approval import load_permission_config
+    from deeparche.product.orch.config import PERMISSION_FIELD_TYPES
+    cfg = load_permission_config(
+        permission_sources(str(work_dir or "."), include_user=include_user),
+        env=_effective_env(work_dir, include_user),
+        typed=PERMISSION_FIELD_TYPES)
+    approval_cfg = cfg.get("approval") or {}
+    if not isinstance(approval_cfg, dict):
+        raise ValueError("[权限] [approval] 必须是表（table）")
+    raw = approval_cfg.get("tool_confirmation", False)
+    if not isinstance(raw, bool):
+        raise ValueError(
+            "[权限] [approval].tool_confirmation 期望 true/false，"
+            f"实际 {raw!r}")
+    return raw
+
+
+def command_confirmation_enabled(work_dir: str | Path, *,
+                                 include_user: bool = True) -> bool:
+    """`[approval].command_confirmation` 的**唯一读取点**（缺省 True）。
+
+    - 缺省 true：命令确认照常（`CommandContext.confirm` → 展示实现）；
+    - false：命令确认全局关闭——`CommandContext.confirm` 直接放行，
+      不调用展示实现、不发布审批总线、不等待（TTY / 非 TTY / `--exec` /
+      `--task` / 服务面 / 渠道一致）；
+    - 非法值（非布尔）/ `[approval]` 非表 → **可见告警**并保持 true
+      （配置写错不得静默关闭命令确认）；
+    - 只控制命令确认；工具权限审批仍按 `[approval].tool_confirmation`。
+
+    `actions/base.py::CommandContext.confirm` 是唯一门禁调用点；渠道只提供
+    展示实现，不得各自读取本配置。
+    """
+    from deeparche.orch.approval import load_permission_config
+    from deeparche.product.orch.config import PERMISSION_FIELD_TYPES
+    cfg = load_permission_config(
+        permission_sources(str(work_dir or "."), include_user=include_user),
+        env=_effective_env(work_dir, include_user),
+        typed=PERMISSION_FIELD_TYPES)
+    approval_cfg = cfg.get("approval") or {}
+    if not isinstance(approval_cfg, dict):
+        warnings.warn(
+            "[权限] [approval] 必须是表（table）——命令确认按默认 true 处理",
+            RuntimeWarning, stacklevel=2)
+        return True
+    raw = approval_cfg.get("command_confirmation", True)
+    if not isinstance(raw, bool):
+        warnings.warn(
+            "[权限] [approval].command_confirmation 期望 true/false，"
+            f"实际 {raw!r}——按默认 true 处理（命令确认保持开启）",
+            RuntimeWarning, stacklevel=2)
+        return True
+    return raw
+
+
 def build_rules(work_dir: str, *,
                 require_approval: bool | None = None,
                 extra_rules: list[Rule] | None = None,
@@ -72,10 +145,15 @@ def build_rules(work_dir: str, *,
         include_user: 是否加载用户级（默认 True——生产语义全局兜底；
             False = 测试/沙箱隔离——不受本机用户配置影响）
     """
+    from deeparche.product.orch.config import PERMISSION_FIELD_TYPES
+    need = (require_approval if require_approval is not None
+            else tool_confirmation_enabled(work_dir, include_user=include_user))
     return _platform_build_rules(
-        work_dir, require_approval=require_approval,
+        work_dir, require_approval=need,
         extra_rules=extra_rules,
-        permission_paths=permission_sources(work_dir, include_user=include_user))
+        permission_paths=permission_sources(work_dir, include_user=include_user),
+        env=_effective_env(work_dir, include_user),
+        typed=PERMISSION_FIELD_TYPES)
 
 
 def make_checker(work_dir: str, *,
@@ -127,38 +205,28 @@ def make_checker(work_dir: str, *,
     from deeparche.builtin.command_surface import evaluate_command_surface
     from deeparche.core.environment import detect_shell_name
     from deeparche.core.permission import CommandVerdict
+    from deeparche.product.orch.config import PERMISSION_FIELD_TYPES
+    _env = _effective_env(work_dir, include_user)
+    _initial_need = (require_approval if require_approval is not None
+                     else tool_confirmation_enabled(
+                         work_dir, include_user=include_user))
     _rules_cfg = _platform_build_rules(
-        work_dir, require_approval=require_approval,
+        work_dir, require_approval=_initial_need,
         extra_rules=extra_rules,
         permission_paths=permission_sources(work_dir, include_user=include_user),
-        workspace_roots=roots)
+        workspace_roots=roots, env=_env, typed=PERMISSION_FIELD_TYPES)
     _rules = tuple(_rules_cfg["rules"])
 
     def _configured_need() -> bool:
         """无覆盖时的当前配置值（B1：不能使用装配期快照）。
 
         `/approval mode reset` 会删除会话覆盖并回到配置文件语义；若这里继续读
-        `_rules_cfg`，就会把启动时的 `enabled=false` 当成永久事实。配置文件
-        本身是来源层唯一真源，决策时读取才能让 config 清除覆盖立即生效。
+        `_rules_cfg`，就会把启动时的 `tool_confirmation=false` 当成永久事实。
+        配置文件本身是来源层唯一真源，决策时读取才能让 config 清除覆盖立即生效。
         """
         if require_approval is not None:
             return bool(require_approval)
-        from deeparche.orch.approval import load_permission_config
-        cfg = load_permission_config(
-            permission_sources(work_dir, include_user=include_user))
-        approval_cfg = cfg.get("approval") or {}
-        if not isinstance(approval_cfg, dict):
-            warnings.warn(
-                "[权限] [approval] 必须是表——按 false", RuntimeWarning,
-                stacklevel=2)
-            return False
-        raw = approval_cfg.get("enabled", False)
-        if not isinstance(raw, bool):
-            warnings.warn(
-                "[权限] [approval] enabled 期望 true/false，"
-                f"实际 {raw!r}——按 false", RuntimeWarning, stacklevel=2)
-            return False
-        return raw
+        return tool_confirmation_enabled(work_dir, include_user=include_user)
 
     def _command_evaluator(action: str, command: str) -> CommandVerdict:
         try:
@@ -266,7 +334,8 @@ def make_checker(work_dir: str, *,
                 permission_paths=permission_sources(
                     work_dir, include_user=include_user),
                 workspace_roots=roots, command_evaluator=_command_evaluator,
-                rules=_rules, require_approval_value=key)
+                rules=_rules, require_approval_value=key,
+                env=_env, typed=PERMISSION_FIELD_TYPES)
         return _base_cache[key]
 
     def _reviewer_forced() -> ApprovalReviewer | None:
@@ -396,7 +465,7 @@ def default_safety_checker(work_dir: str | None = None,
     """产品级默认安全决策回调（product 装配注入）。
 
     - 来源层 permissions.toml 规则 + 内置高危拒绝
-    - 审批开关缺省来自 [approval] enabled（缺省 False——最小语义）
+    - 审批开关缺省来自 [approval] tool_confirmation（缺省 False——最小语义）
 
     Args:
         work_dir: 工作目录（permissions 发现 + fs 越界判定基准）

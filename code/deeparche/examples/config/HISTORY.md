@@ -12,6 +12,29 @@
 - 不复制当前模板，不提供当前可粘贴配置片段。
 - 当前行为、当前默认值、当前安全警告只留在 `*.example.toml`。
 
+## 2026-12-25 — 新增 [approval].command_confirmation
+
+- 类型：added
+- 新增命令确认全局开关：`[approval].command_confirmation`（permissions.toml）。
+- 语义：`true`（默认）= 命令确认按 presenter 路由；`false` = 全局关闭
+  （TTY / 非 TTY / `--exec` / `--task` / 服务面 / 渠道一致，不发布总线、
+  不等待）。
+- 边界：只控制命令确认；工具权限审批仍由 `[approval].tool_confirmation`
+  决定。非法值告警并保持 `true`（不静默关闭）。
+- 单点：`CommandContext.confirm` 是唯一门禁；渠道只提供展示实现。
+
+## 2026-12-25 — [approval].enabled 重命名为 tool_confirmation
+
+- 类型：renamed
+- `[approval].enabled` → `[approval].tool_confirmation`
+- 语义不变：`true` = 工具权限未命中规则 → ask；`false`（默认）→ allow；
+  显式 `deny` 规则始终拒绝。
+- 旧键零兼容：`enabled` 不再读取（作为未知键忽略，不警告、不报错、
+  不迁移）；不保留 alias、不双读、不映射到新语义。
+- `/approval mode full|reviewer|manual` 写回 `[approval].tool_confirmation`；
+  `/approval status` 显示工具权限审批开关。
+- 边界不变：本开关只控制工具权限审批，不控制命令确认。
+
 ## 2026-12-19 — 文件工具模型名改为裸动作名
 
 - 类型：renamed

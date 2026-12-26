@@ -90,7 +90,7 @@ def default_safety_checker(work_dir: str | None = None,
 
     安全模型（用户定稿——最小语义）：
     - 审批开关缺省关（require_approval=None → 配置（若传入）[approval]
-      enabled——缺省 False——直接调用内核工具都能转）
+      tool_confirmation——缺省 False——直接调用内核工具都能转）
     - 开启后：未匹配 → ask（用户审批）
     - 规则：单一 [permissions].rules（DEC-000080）；未命中 → 开关 ? ask : allow
     - fs 越界：开关开 → ask（reason 标注工作区外）——开关关 → allow

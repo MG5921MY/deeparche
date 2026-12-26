@@ -3,7 +3,7 @@
 
 覆盖（用户定稿语义）：
 1. rules allow/deny 不进 reviewer（仅未命中进入）；
-2. `[approval].enabled=false` / `[model_calls.reviewer].enabled=false` → 链不变；
+2. `[approval].tool_confirmation=false` / `[model_calls.reviewer].enabled=false` → 链不变；
 3. reviewer 开 + Mock 模型：allow/deny/ask 三决策（**强制 JSON**——围栏容忍）
    + 非 JSON/非法取值/乱码 → ask（fallback）；
 4. 调用失败/超时 → ask + 可见警告（禁止默认 allow）；
@@ -46,7 +46,7 @@ default_model = "fake-model"
 
 PERMS_RULES_ONLY = """\
 [approval]
-enabled = true
+tool_confirmation = true
 
 [permissions]
 rules = [
@@ -57,12 +57,12 @@ rules = [
 
 PERMS_REVIEWER_OFF = """\
 [approval]
-enabled = true
+tool_confirmation = true
 """
 
 PERMS_APPROVAL_ON = """\
 [approval]
-enabled = true
+tool_confirmation = true
 """
 
 MODEL_CALLS_REVIEWER_ON = """\
@@ -307,7 +307,7 @@ def test_reviewer_config_invalid_fail_visible():
 
 def test_legacy_approval_reviewer_rejected():
     """旧 `[approval.reviewer]` 已删除 → fail-visible（含迁移路径）。"""
-    perms = ('[approval]\nenabled = true\n[approval.reviewer]\n'
+    perms = ('[approval]\ntool_confirmation = true\n[approval.reviewer]\n'
              'enabled = true\nprovider = "fake"\n')
     work = _workdir(perms, MODEL_CALLS_REVIEWER_ON)
     with _isolated_user_config():
@@ -333,7 +333,7 @@ def test_reviewer_provider_inherited_from_session():
     write_config(work, "deeparche.toml",
                  PROVIDERS_TOML + "\n[model_calls.reviewer]\nenabled = true\n")
     # 注意：`[model_calls.reviewer]` **故意不写 provider**（要继承会话供应商）
-    write_config(work, "permissions.toml", "[approval]\nenabled = true\n")
+    write_config(work, "permissions.toml", "[approval]\ntool_confirmation = true\n")
 
     with _isolated_user_config(), _fake_adapter('{"decision": "allow"}'):
         checker = make_checker(str(work), include_user=False,
@@ -361,7 +361,7 @@ def test_reviewer_receives_tool_risk_and_policy():
     work = Path(tempfile.mkdtemp(prefix="rev_risk_")).resolve()
     write_config(work, "deeparche.toml",
                  PROVIDERS_TOML + "\n[model_calls.reviewer]\nenabled = true\n")
-    write_config(work, "permissions.toml", "[approval]\nenabled = true\n")
+    write_config(work, "permissions.toml", "[approval]\ntool_confirmation = true\n")
 
     seen: list[str] = []
 

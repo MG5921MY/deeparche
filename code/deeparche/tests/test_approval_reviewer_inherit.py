@@ -115,7 +115,7 @@ def test_r5_persist_under_inheritance():
         # 无会话供应商 → 回读为 manual（reviewer 不可解析，fail-visible）
         assert modes.config_mode(str(d)) == "manual"
         perm = (d / ".deeparche" / "permissions.toml").read_text(encoding="utf-8")
-        assert "enabled = true" in perm, perm
+        assert "tool_confirmation = true" in perm, perm
         print("✅ R5 继承语义下 reviewer 落盘成功（回读一致）")
     finally:
         shutil.rmtree(d, ignore_errors=True)
@@ -189,7 +189,7 @@ def test_r6_assembly_delivers_tool_risk_to_reviewer():
         base_cfg = make_config(str(work))
         write_config(work, "deeparche.toml", _PROVIDER_TOML +
                      '\n[model_calls.reviewer]\nenabled = true\n')
-        write_config(work, "permissions.toml", "[approval]\nenabled = true\n")
+        write_config(work, "permissions.toml", "[approval]\ntool_confirmation = true\n")
         providers = load_providers(toml_config)
         cfg = dataclasses.replace(
             base_cfg, toml_config=toml_config, active_spec=providers["fake"],
@@ -275,7 +275,7 @@ def test_r7_agent_model_calls_reaches_reviewer():
                      _PROVIDER_TOML +
                      '\n[model_calls.reviewer]\nenabled = true\n'
                      'provider = "fake"\nprompt_user = "GLOBAL {tool}"\n')
-        write_config(work, "permissions.toml", "[approval]\nenabled = true\n")
+        write_config(work, "permissions.toml", "[approval]\ntool_confirmation = true\n")
         providers = load_providers(toml_config)
         agent_preset = dataclasses.replace(
             base_cfg.start_preset,

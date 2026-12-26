@@ -376,6 +376,164 @@ def test_corrupt_state_fail_visible_without_paths():
 
 
 # ============================================================
+# 5b. 只读路径：占用类错误有界重试；非占用错误立即传播
+# ============================================================
+
+def test_read_paths_retry_transient_permission_errors():
+    """只读路径（read/read_record/list_records）遇占用类错误有界重试。"""
+    with scoped_user_config(prefix="harness_state_home_"):
+        service = _service("harness_state_read_retry_")
+        work = service.work_dir
+        sid = _write_session(work)
+        store = _state_store(work, sid)
+        data = {"tasks": [{"id": "t1", "text": "买牛奶"}], "next": 1}
+        path = store.write("todo", data)
+        raw = path.read_bytes()
+        expected_revision = hashlib.sha256(raw).hexdigest()
+
+        original_read_bytes = Path.read_bytes
+        calls = {"n": 0}
+
+        def flaky_read_bytes(self):
+            if self == path:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise PermissionError(13, "Permission denied", str(self))
+                if calls["n"] == 2:
+                    busy = OSError("sharing violation")
+                    busy.winerror = 32
+                    raise busy
+            return original_read_bytes(self)
+
+        with mock.patch.object(Path, "read_bytes", flaky_read_bytes):
+            assert store.read("todo") == data
+            assert calls["n"] == 3, calls["n"]
+
+            calls["n"] = 0
+            record = store.read_record("todo")
+            assert record is not None
+            assert record["data"] == data
+            assert record["schema"] == "todo/v1"
+            assert record["size_bytes"] == len(raw)
+            assert record["revision"] == expected_revision
+            assert calls["n"] == 3, calls["n"]
+
+            calls["n"] = 0
+            rows = store.list_records()
+            assert [row["key"] for row in rows] == ["todo"]
+            assert rows[0]["data"] == data
+            assert rows[0]["revision"] == expected_revision
+            assert calls["n"] == 3, calls["n"]
+
+            calls["n"] = 0
+            meta_rows = store.list_records(include_data=False)
+            assert "data" not in meta_rows[0]
+            assert meta_rows[0]["schema"] == "todo/v1"
+            assert meta_rows[0]["size_bytes"] == len(raw)
+            assert meta_rows[0]["revision"] == expected_revision
+            assert calls["n"] == 3, calls["n"]
+
+    print("✅ 只读路径占用类错误有界重试（第 3 次成功），语义不变")
+
+
+def test_read_non_transient_errors_propagate_and_corrupt_visible():
+    """非占用类错误/FileNotFound 按既有语义；损坏仍 StateStoreError；耗尽原样抛。"""
+    with scoped_user_config(prefix="harness_state_home_"):
+        service = _service("harness_state_read_noretry_")
+        work = service.work_dir
+        sid = _write_session(work)
+        store = _state_store(work, sid)
+        path = store.write("todo", {"ok": True})
+
+        original_read_bytes = Path.read_bytes
+        calls = {"n": 0}
+
+        def broken_read_bytes(self):
+            if self == path:
+                calls["n"] += 1
+                raise OSError("io failure")
+            return original_read_bytes(self)
+
+        with mock.patch.object(Path, "read_bytes", broken_read_bytes):
+            for label, fn in (
+                ("read", lambda: store.read("todo")),
+                ("read_record", lambda: store.read_record("todo")),
+                ("list_records", lambda: store.list_records()),
+            ):
+                calls["n"] = 0
+                try:
+                    fn()
+                except OSError as exc:
+                    assert not isinstance(exc, PermissionError), (label, exc)
+                else:
+                    raise AssertionError(f"{label}：非占用类 OSError 应原样传播")
+                assert calls["n"] == 1, (label, calls["n"])
+
+        def missing_read_bytes(self):
+            if self == path:
+                calls["n"] += 1
+                raise FileNotFoundError(2, "No such file", str(self))
+            return original_read_bytes(self)
+
+        with mock.patch.object(Path, "read_bytes", missing_read_bytes):
+            calls["n"] = 0
+            assert store.read("todo") is None
+            assert calls["n"] == 1, calls["n"]
+            calls["n"] = 0
+            assert store.read_record("todo") is None
+            assert calls["n"] == 1, calls["n"]
+            calls["n"] = 0
+            assert store.list_records() == []
+            assert calls["n"] == 1, calls["n"]
+
+        def always_busy(self):
+            if self == path:
+                calls["n"] += 1
+                raise PermissionError(13, "Permission denied", str(self))
+            return original_read_bytes(self)
+
+        sleeps: list[float] = []
+        with mock.patch.object(Path, "read_bytes", always_busy), \
+                mock.patch("deeparche.product.tools._state.time.sleep",
+                           lambda seconds: sleeps.append(seconds)):
+            for label, fn in (
+                ("read", lambda: store.read("todo")),
+                ("read_record", lambda: store.read_record("todo")),
+            ):
+                calls["n"] = 0
+                sleeps.clear()
+                try:
+                    fn()
+                except PermissionError:
+                    pass
+                except Exception as exc:                        # noqa: BLE001
+                    raise AssertionError(
+                        f"{label}：耗尽后应原样抛 PermissionError，实际 {exc!r}")
+                else:
+                    raise AssertionError(f"{label}：耗尽后应抛 PermissionError")
+                assert calls["n"] == 5, (label, calls["n"])
+                assert len(sleeps) == 5 and all(s > 0 for s in sleeps), \
+                    (label, sleeps)
+
+        state_dir = state_dir_for(work, sid)
+        bad = state_dir / "bad.json"
+        bad.write_text("{not json", encoding="utf-8")
+        for label, fn in (
+            ("read", lambda: store.read("bad")),
+            ("read_record", lambda: store.read_record("bad")),
+            ("list_records", lambda: store.list_records()),
+        ):
+            try:
+                fn()
+            except StateStoreError:
+                pass
+            else:
+                raise AssertionError(f"{label}：损坏文件仍应抛 StateStoreError")
+
+    print("✅ 非占用错误/缺文件立即按既有语义；耗尽原样抛；损坏仍 StateStoreError")
+
+
+# ============================================================
 # 6. 跨会话 namespace 隔离
 # ============================================================
 
@@ -777,6 +935,8 @@ def main() -> int:
         test_read_record_rejects_symlink_and_list_skips_it,
         test_empty_state_and_illegal_namespace,
         test_corrupt_state_fail_visible_without_paths,
+        test_read_paths_retry_transient_permission_errors,
+        test_read_non_transient_errors_propagate_and_corrupt_visible,
         test_namespace_isolation_between_sessions,
         test_live_observer_handle_does_not_add_runtime,
         test_live_handle_closed_or_forged_fail_visible,

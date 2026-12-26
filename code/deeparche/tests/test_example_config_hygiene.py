@@ -280,6 +280,55 @@ RETIRED_COMMENT_RE = re.compile(
     r"|\bgoal_done\b"
 )
 
+#: 旧审批键静态守卫（T3 2026-12-25）：只扫活跃模板，不进入运行时。
+#: 旧键 `[approval].enabled` 运行时作为未知键忽略（不读取/不告警/不报错）；
+#: 本守卫只防“旧键回流活跃模板”，不承诺任何运行时拒绝行为。
+SECTION_HEADER_RE = re.compile(r"^\s*#*\s*\[([^\]]+)\]\s*$")
+LEGACY_APPROVAL_KEY_RE = re.compile(r"^\s*#*\s*enabled\s*=")
+LEGACY_APPROVAL_GUARD_MSG = (
+    "发现旧审批键 [approval].enabled：{path}:{line}\n"
+    "当前唯一键是 [approval].tool_confirmation；运行时不会读取旧键"
+    "（作为未知键忽略，不警告、不报错）。\n"
+    "守卫原因：T1/T2 重命名迁移——防止旧键回流入活跃模板。\n"
+    "该旧键当前未被赋予新语义：请删除或移入 HISTORY.md。\n"
+    "若未来旧键被赋予新语义，应关闭本守卫并记录决策。"
+)
+
+
+def _legacy_approval_key_hits(text: str) -> list[tuple[int, str]]:
+    """返回 `[approval]` 节内 `enabled` 旧键的 (行号, 原文)——含注释示例。"""
+    hits: list[tuple[int, str]] = []
+    section = ""
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        header = SECTION_HEADER_RE.match(raw)
+        if header:
+            section = header.group(1).strip().casefold()
+            continue
+        if section == "approval" and LEGACY_APPROVAL_KEY_RE.match(raw):
+            hits.append((lineno, raw.strip()))
+    return hits
+
+
+def test_active_templates_have_no_legacy_approval_key():
+    """静态守卫：活跃配置模板不得回流 [approval].enabled（不扫 HISTORY）。"""
+    assert _legacy_approval_key_hits("[approval]\nenabled = true\n"), \
+        "守卫未命中旧键样例"
+    assert not _legacy_approval_key_hits(
+        "[model_calls.reviewer]\nenabled = true\n"), \
+        "守卫不得越界到其他节的 enabled"
+    assert not _legacy_approval_key_hits(
+        "#   [approval]\n#   tool_confirmation = true\n"), \
+        "守卫不得误报当前键"
+    history = CONFIG_DIR / "HISTORY.md"
+    assert history.is_file() and history.suffix == ".md", history
+    for p in sorted(CONFIG_DIR.glob("*.toml")):
+        hits = _legacy_approval_key_hits(p.read_text(encoding="utf-8"))
+        assert not hits, "\n".join(
+            LEGACY_APPROVAL_GUARD_MSG.format(
+                path=p.relative_to(code_dir), line=lineno)
+            for lineno, _raw in hits)
+    print("✅ 活跃模板旧审批键守卫（只扫 examples/config/*.toml；HISTORY 不扫描）")
+
 
 def _retired_comment_hits(text: str) -> list[str]:
     return RETIRED_COMMENT_RE.findall(text)
@@ -400,6 +449,7 @@ if __name__ == "__main__":
     test_history_is_not_asset_and_not_copied()
     test_history_entries_and_public_boundary()
     test_comment_level_current_template_guard()
+    test_active_templates_have_no_legacy_approval_key()
     test_runtime_command_comment_matches_registry()
     test_examples_no_old_user_config_path_and_key_gates()
     test_config_info_current_has_no_history()

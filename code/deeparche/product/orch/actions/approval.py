@@ -9,12 +9,14 @@
 - `full`   完全权限（不审批——未命中规则直接放行；**显式 deny 仍拒绝**）
 - `reviewer` 模型自动审批（仅"未命中规则的 ask"交 reviewer；未配置 → 可见告警 + 退回 ask）
 - `manual` 人工审批（未命中规则的 ask 交用户确认）
-- `status` 显示当前模式与来源（无参默认）
+- `status` 显示当前模式与来源（无参默认），并展示两个正交开关：
+  工具权限审批（`[approval] tool_confirmation`）与命令确认
+  （`[approval] command_confirmation`）；两个开关互不影响
 - `config` 清除会话覆盖，回到配置文件语义
 
 范围与持久化（2026-09-30 变更——用户反馈"切换审批模式配置文件不同步"）：
 - `/approval <模式>` **会写盘**到**配置来源层**的两个域真源（读写同址；2026-10-03
-  来源统一）：`permissions.toml` 的 `[approval] enabled` +
+  来源统一）：`permissions.toml` 的 `[approval] tool_confirmation` +
   `deeparche.toml` 的 `[model_calls.reviewer] enabled`——来源层是项目本地级
   `./.deeparche/` 或用户全局级 `~/.deeparche/`（首个"有配置"的层；无配置时创建点
   为用户级）。命令输出会逐条打印实际写入的文件路径；**不跨层、不另建文件**。
@@ -37,6 +39,16 @@ from deeparche.product.orch.actions.base import (
     L_OK,
     CommandContext,
 )
+
+
+def _command_confirmation_line(work_dir: str) -> str:
+    """命令确认开关状态行（单源读取；`/approval status` 展示）。"""
+    from deeparche.product.orch.approval import command_confirmation_enabled
+
+    enabled = command_confirmation_enabled(work_dir)
+    return (f"命令确认：{'开启' if enabled else '关闭'}"
+            f"（[approval] command_confirmation="
+            f"{'true' if enabled else 'false'}）")
 
 
 def cmd_approval(ctx: CommandContext, arg: str) -> CommandResult:
@@ -85,6 +97,7 @@ def cmd_approval(ctx: CommandContext, arg: str) -> CommandResult:
 
     if not sub or sub == "status":
         ctx.emit(modes.describe(work_dir), L_INFO)
+        ctx.emit(_command_confirmation_line(work_dir), L_INFO)
         ctx.emit(pres.describe(work_dir), L_INFO)
         return CommandResult.ok_result()
 

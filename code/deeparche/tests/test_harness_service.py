@@ -2266,7 +2266,7 @@ def test_startup_capabilities_projection():
 
 _TOML = """\
 [approval]
-enabled = false
+tool_confirmation = false
 
 [snapshot]
 enabled = false
@@ -2302,7 +2302,7 @@ class _FakeAdapter:
 
 _SNAPSHOT_TOML = """\
 [approval]
-enabled = false
+tool_confirmation = false
 
 [snapshot]
 enabled = false
@@ -3340,7 +3340,7 @@ def test_session_restore_info_active_sync_and_model_fallback():
     saved model 不在供应商模型集 -> 可见 fallback（不冒充 restored）。"""
     toml = """\
 [approval]
-enabled = false
+tool_confirmation = false
 
 [snapshot]
 enabled = false
@@ -3471,7 +3471,7 @@ def test_thinking_projection_single_source():
     """F0（PLAN-000422 T1）：/thinking 后 adapter/命令面/startup/restore 同源。"""
     toml = """\
 [approval]
-enabled = false
+tool_confirmation = false
 
 [snapshot]
 enabled = false
@@ -3658,7 +3658,7 @@ def test_agent_active_sync_on_model_switch():
     """PLAN-000419：/agent plan 后 /model /provider 不得重置 active_agent。"""
     toml = """\
 [approval]
-enabled = false
+tool_confirmation = false
 
 [snapshot]
 enabled = false

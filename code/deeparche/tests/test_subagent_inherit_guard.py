@@ -46,7 +46,8 @@ from deeparche.orch.subagent import (  # noqa: E402
 # Deps —— 必须继承（嵌套同值）
 DEPS_INHERITED: set[str] = {
     "session_mgr", "providers", "toml_config",
-    "cost_presets", "active_spec", "snapshot_recorder", "hooks_loader",
+    "cost_presets", "active_spec", "snapshot_recorder", "snapshot_begin",
+    "hooks_loader",
     "tool_register", "work_dir",
     # W0-2（2026-10-06）：智能体级实例装载器——产品装载器在**每一层**都适用
     # （孙代理同样要能装载自己类型的 skills/tools/mcp/summary_prompt）

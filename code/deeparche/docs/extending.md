@@ -99,7 +99,8 @@ UTF-8/BOM；非 UTF-8 必须显式声明，不读 locale、不自动猜；不得
 **配置写入纪律（2026-11-05）**：
 
 - 新增配置写路径必须走 `product/orch/config_write.py`、
-  `ConfigManager` 或 `env.write_env_text`；不得在展示层/工具内直接
+  `ConfigManager`（env-ref 写用 `ConfigManager.set_env_ref`）或
+  `env.write_env_text` / `env.write_env_value`；不得在展示层/工具内直接
   `write_text` / `write_bytes` / `open(..., "w"/"a")` 写 `deeparche.toml`、
   `permissions.toml`、`.env` 或 `agent.toml`；
 - 改已有配置前必须 `ConfigManager.backup()`；新建 `.env` / `deeparche.toml`
@@ -604,7 +605,7 @@ Agent、Tool、Channel；`mode = "all"`，不声明 agent 级 `[tools.policy]`�
 
 ```toml
 [approval]
-enabled = true                         # 审批开关（缺省 false = 未命中全放行）
+tool_confirmation = true                # 工具权限审批开关（缺省 false = 未命中全放行）
 
 [permissions]
 rules_mode = "extend"                  # extend（默认包 + rules）| replace（仅 rules）
@@ -639,12 +640,12 @@ fs 资源，`rules_mode=replace` 才会移除默认包。parser 只做观察，�
 `examples/config/permissions.example.toml` 顶部注释（= `config_info` 说明书的唯一来源）。
 
 **审批 reviewer（批2 2026-09-21——可选自动决策器）**：仅"未命中规则（及 fs
-越界），且 `[approval] enabled=true` 的 **ask**"进入 reviewer（deny/allow
+越界），且 `[approval] tool_confirmation=true` 的 **ask**"进入 reviewer（deny/allow
 **永不进入**）；reviewer 独立调用（无状态、不带主会话历史、非工具——
 不进 tools schema），输出 `allow`/`deny`/`ask`：
 
 ```
-未命中 → [approval].enabled ?  ── false → allow（现语义）
+未命中 → [approval].tool_confirmation ?  ── false → allow（现语义）
                               └─ true  → [model_calls.reviewer].enabled ?
                                           false → ask（现语义）
                                           true  → reviewer → allow|deny|ask
@@ -653,7 +654,7 @@ fs 资源，`rules_mode=replace` 才会移除默认包。parser 只做观察，�
 
 ```toml
 [model_calls.reviewer]              # 唯一真源
-enabled = true                    # 默认 false——完全不介入；需 [approval].enabled=true
+enabled = true                    # 默认 false——完全不介入；需 [approval].tool_confirmation=true
 provider = "deepseek"             # 缺省 = 当前会话供应商（与 model 成对；可显式指定）
 model = "deepseek-v4.1-flash"          # 缺省 = 当前会话模型（与 provider 成对）
 api_key = "${DEEPSEEK_API_KEY}"  # 缺省 = 供应商 api_key（凭证只从环境读）
@@ -884,9 +885,13 @@ S2（2026-11-30）：嵌套能力不再由父授予（无 `allow_nested`）—�
   - ⚠ `context` 后发新消息会**永久丢弃**那段对话（软回退转物理截断），
     而文件保持已改 ⇒ 那批变更**再也无法经 undo 撤销**（只能 git/手动）；
 - **语义**：软回退——`/sessions revert` 只隐藏消息（发新消息才永久化）；文件
-  **只恢复 agent 改过的**（用户自己的修改不受影响）；`/sessions revert undo`
+  按**turn delta** 恢复（每轮开始/结束完整树 diff 的 `files`；不 checkout
+  完整树、不跨 gap）；`/sessions revert undo`
   逐轮恢复**实际做过的那一边**（`context-only` 的条目只恢复对话、
-  `files-only` 的条目只恢复文件——栈条目自证，无需版本区分）；
+  `files-only` 的条目只恢复文件——栈条目自证 schema/scope）；
+  回退事务先持久化 `revert_journal`，文件/上下文/save 失败按 journal
+  补偿或标记 recovery required；旧 turns/旧 stack（缺 schema）= 可见失败，
+  不做 nearest/事件派生 fallback；
 - **事件（B3）**：回滚与 durable 分支是**同一个逻辑操作**，只写一条
   `sys_branch`（必填 `branch_id/target_event_id/target_seq/source_window_id/
   branch_head_event_id/reason`，可选 `target_user_event_id/target_user_seq`），
@@ -966,7 +971,7 @@ Tier2 支持策略（OUT-000168）：`ProductSessionAssembler` 是受支持 Tier
 - **工具层不做工作区边界拒绝**：文件工具声明 `path_args`（如 `("path",)`），
   把"是否越界 / 是否放行"交给**审批链**（core/safety + 权限规则
   `external_path_default`）——单源决策；工具内重复校验会形成第二决策源。
-- **因此**：审批关闭时（`[approval] enabled` 缺省 False——最小语义），
+- **因此**：审批关闭时（`[approval] tool_confirmation` 缺省 False——最小语义），
   文件工具**没有工作区边界**（进程权限即边界）。需要边界时显式开启审批，
   或用 `[sandbox] mode = "docker"` 获得执行隔离（文件写入仍受进程权限约束）。
 - **shell 同理**：危险命令黑名单是弱启发（子串匹配，易绕过），安全依赖
@@ -1053,6 +1058,27 @@ default = "both"            # both | input | output | none
   非法级别在配置解析期 fail-visible。
 - 渠道（Channel）只消费 ProductRuntime 给出的产品视图，不解析本策略；
   `/t`/`OutputHistory` 不接入（它不存 command input/output）。
+
+### 默认工作区启动偏好（`[workspace].default`）
+
+- 当前生效配置源的 `[workspace] default = "<绝对路径>"` 只在 CLI 启动解析使用：
+  显式 `--work-dir` > 当前 source default > cwd；显式空/空白 `--work-dir` 报错，
+  不 fallthrough。
+- **来源唯一**：default 只从 `resolve_config_source(cwd)` 命中的当前 source
+  读取，统一走 `load_config(cwd, env=effective, missing="ignore")`：`effective`
+  = 当前 source `.env` 覆盖 `os.environ`（纯读取，不写 `os.environ`、不调用
+  `load_env`）；不 raw TOML、不直接 `find_user_config`——local 存在时遮蔽 user
+  （local 无 default ⇒ 保持 cwd，不读 user default）；不做 local/user 双读或
+  跨层兜底。无关字段缺失变量不告警，无关配置错误 fail-visible。
+- **绝对路径**：default 支持 `${VAR}`（env 解析后仍须为绝对路径字符串，非绝对
+  路径 fail-visible）；缺省 = 无 default；`default = ""` / 空白是非法值
+  （fail-visible）。
+- **保留键**：`default` 不是工作区条目，不进入 `entries_for` / trust / alias /
+  pinned；它是绝对路径指针（无 alias/相对路径），且不授予信任——目标目录仍须
+  `[workspace."<绝对路径>"]` 登记或显式 `--allow-workdir`；不存在/未登记
+  fail-visible，不自动 add/trust。
+- `config init|auth`、`--help`、`--version` 不使用 default；
+  `resolve_work_dir(None)` 与 `ProductRuntime(work_dir=None)` 保持 cwd 契约。
 
 ### 工作目录信任档（`trust_policy`）
 

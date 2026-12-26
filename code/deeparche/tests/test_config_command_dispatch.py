@@ -3,8 +3,8 @@
 
 背景（实测缺陷，且是历史复发）
 ------------------------------
-`/config --file permissions show approval.enabled` 打印的是**整份配置摘要**
-（protocol/model/max_turns/pricing…），不是 `approval.enabled` 的值；退出码
+`/config --file permissions show approval.tool_confirmation` 打印的是**整份配置摘要**
+（protocol/model/max_turns/pricing…），不是 `approval.tool_confirmation` 的值；退出码
 仍是 0 —— 用户以为查到了键值。
 
 根因是**同一概念两套判定**：
@@ -73,7 +73,7 @@ def _seed_permissions(wd: str) -> None:
     d = os.path.join(wd, ".deeparche")
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, "permissions.toml"), "w", encoding="utf-8") as fh:
-        fh.write('[approval]\nenabled = true\n')
+        fh.write('[approval]\ntool_confirmation = true\n')
 
 
 def test_file_option_before_subcommand_reads_key() -> None:
@@ -81,11 +81,11 @@ def test_file_option_before_subcommand_reads_key() -> None:
     ctx, sink, wd = _fresh()
     _seed_permissions(wd)
 
-    handled = run_config(ctx, "--file permissions show approval.enabled")
+    handled = run_config(ctx, "--file permissions show approval.tool_confirmation")
 
     out = "\n".join(sink)
     assert handled is not None and handled.status == "ok", "带管理子命令必须已处理且 ok"
-    assert "approval.enabled" in out, f"没读到键：{out!r}"
+    assert "approval.tool_confirmation" in out, f"没读到键：{out!r}"
     assert "当前配置" not in out, f"不应显示配置摘要：{out!r}"
 
 

@@ -40,7 +40,8 @@ import weakref
 from pathlib import Path
 from typing import Any, Callable
 
-from deeparche.core.atomic import replace_with_retry
+from deeparche.core.atomic import (REPLACE_ATTEMPTS, REPLACE_DELAY,
+                                   replace_with_retry)
 from deeparche.core.state import StateStore  # noqa: F401  （实现内核协议）
 
 __all__ = [
@@ -100,6 +101,38 @@ def _json_encode(data: Any) -> bytes:
 
 def _json_decode(raw: bytes) -> Any:
     return json.loads(raw.decode("utf-8"))
+
+
+#: 视为"瞬时占用"的 Windows 错误码（与写侧 `core.atomic` 同源判定）。
+_TRANSIENT_READ_WINERRORS = (5, 32)
+
+
+def _is_transient_read_error(exc: OSError) -> bool:
+    """占用类错误判定（`PermissionError` 或 winerror 5/32）。"""
+    return (isinstance(exc, PermissionError)
+            or getattr(exc, "winerror", None) in _TRANSIENT_READ_WINERRORS)
+
+
+def _read_bytes_with_retry(path: Path) -> bytes:
+    """只读 `path.read_bytes()`：占用类错误有界重试（与写侧 replace 同源）。
+
+    Windows 原子替换并发下，读取可能瞬时撞上 `PermissionError`
+    （`[WinError 5]`/`[WinError 32]`）：只对占用类错误按
+    `REPLACE_ATTEMPTS`/`REPLACE_DELAY` 线性退避重试；非占用类错误立即抛；
+    耗尽后**原样抛**（不吞错、不把错误当缺失）。
+    """
+    last: OSError | None = None
+    for i in range(max(1, int(REPLACE_ATTEMPTS))):
+        try:
+            return path.read_bytes()
+        except OSError as exc:
+            if not _is_transient_read_error(exc):
+                raise
+            last = exc
+            time.sleep(REPLACE_DELAY * (i + 1))
+    if last is None:                                            # pragma: no cover
+        raise RuntimeError("读取重试未执行（REPLACE_ATTEMPTS 非法）")
+    raise last
 
 
 class ToolStateStore:
@@ -170,7 +203,11 @@ class ToolStateStore:
         if not path.is_file():
             return None
         try:
-            raw = self._decode(path.read_bytes())
+            body = _read_bytes_with_retry(path)
+        except FileNotFoundError:
+            return None
+        try:
+            raw = self._decode(body)
         except Exception as exc:                                    # noqa: BLE001
             raise StateStoreError(f"状态文件无法解析：{path}（{exc}）") from exc
         if not isinstance(raw, dict) or "data" not in raw:
@@ -291,7 +328,7 @@ class ToolStateStore:
     def _read_record_file(
         self, path: Path, *, include_data: bool = True
     ) -> dict[str, Any]:
-        raw = path.read_bytes()
+        raw = _read_bytes_with_retry(path)
         try:
             envelope = self._decode(raw)
         except Exception as exc:                                    # noqa: BLE001

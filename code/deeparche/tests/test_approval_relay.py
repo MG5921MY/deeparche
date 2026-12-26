@@ -61,14 +61,29 @@ def _req(wd: str, rid: str = "apr-t3p2-1", *, requester: str = "main",
 def _answer_when_published(wd: str, *, word: str, agent_id: str,
                            deadline_s: float = 10.0) -> None:
     """扮演**另一个 agent**：看到待批即以自身身份作答（跨进程语义在单进程内
-    等价模拟——双方只经**文件总线**通信，不共享内存对象）。"""
+    等价模拟——双方只经**文件总线**通信，不共享内存对象）。
+
+    Windows 并发读/替换下 `list_pending()` / `decide_as_agent()` 可能瞬时
+    失败（返回 `(False, reason)` 或抛异常）：在 deadline 内重试直到受理，
+    不得因一次瞬时失败静默退出；超时抛出可见失败（测试有有限等待兜底）。
+    """
     end = time.time() + deadline_s
+    last_reason = "未发现待批请求"
     while time.time() < end:
-        pend = FileApprovalBus(wd).list_pending()
-        if pend:
-            decide_as_agent(wd, pend[0].request_id, word, agent_id=agent_id)
-            return
+        try:
+            pend = FileApprovalBus(wd).list_pending()
+            if pend:
+                ok, reason = decide_as_agent(
+                    wd, pend[0].request_id, word, agent_id=agent_id)
+                if ok:
+                    return
+                last_reason = reason
+        except Exception as exc:                                # noqa: BLE001
+            last_reason = f"{type(exc).__name__}: {exc}"
         time.sleep(0.02)
+    raise AssertionError(
+        f"应答线程在 {deadline_s}s 内未受理（word={word!r}, "
+        f"agent_id={agent_id!r}）：{last_reason}")
 
 
 class _Ctx:
@@ -283,6 +298,10 @@ def test_cli_bus_approve_audits_decider_identity():
     buf = io.StringIO()
     orig = sys.stdout
     sys.stdout = buf
+    timeout_key = "DACH_APPROVAL_TIMEOUT_S"
+    had_timeout = timeout_key in os.environ
+    prev_timeout = os.environ.get(timeout_key)
+    os.environ[timeout_key] = "5"
     try:
         dec = aui._bus_approve(kind=KIND_TOOL, tool_name="shell_execute",
                                args_display='{"command": "echo hi"}',
@@ -295,6 +314,10 @@ def test_cli_bus_approve_audits_decider_identity():
                                    "shell_execute", {"command": "echo hi"}))
     finally:
         sys.stdout = orig
+        if had_timeout:
+            os.environ[timeout_key] = prev_timeout or ""
+        else:
+            os.environ.pop(timeout_key, None)
         th.join(timeout=10)
     assert dec == "approve", (dec, buf.getvalue())
     text = audit_path(wd).read_text(encoding="utf-8", errors="replace")

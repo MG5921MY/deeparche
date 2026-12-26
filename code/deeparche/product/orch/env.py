@@ -35,23 +35,14 @@ def write_env_text(path, text: str, *, newline: str | None = None) -> None:
                       new_mode=0o600, preserve_mode=True)
 
 
-def load_env(work_dir: str = ".", *, include_user: bool = True) -> None:
-    """加载**来源层**的 `.env` 到进程环境（精确 > 模糊）。
+def parse_env_entries(text: str) -> list[tuple[str, str]]:
+    """`.env` 文本 → 有序 `(key, value)` 列表（**唯一解析器**）。
 
-    Args:
-        work_dir: 工作目录（来源判定的锚定目录；Agent 门面传其 work_dir
-            ——服务场景配置随项目走）
-        include_user: 是否允许来源落在用户全局级（False = 测试/沙箱隔离）
+    规则：逐行 strip；跳过空行/注释/无 `=` 行；`key=value` 按首个 `=` 切分；
+    key/value 均 strip；空 key 跳过。重复 key 保留全部条目（由调用方决定
+    覆盖或冲突——`read_env_file` 后行覆盖前行，写事务拒绝重复）。
     """
-    from deeparche.product.orch.config import env_write_target
-    path = Path(env_write_target(work_dir, include_user=include_user))
-    if not path.is_file():
-        return
-
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return  # 有意静默：无法读取 ⇒ 与"没有该文件"同效（系统环境不受影响）
+    entries: list[tuple[str, str]] = []
     for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -60,5 +51,87 @@ def load_env(work_dir: str = ".", *, include_user: bool = True) -> None:
         key = key.strip()
         if not key:
             continue
+        entries.append((key, value.strip()))
+    return entries
+
+
+def read_env_file(path) -> dict[str, str]:
+    """纯读取单个 `.env` 文件（不写 os.environ；缺失/不可读 → {}）。"""
+    p = Path(path)
+    if not p.is_file():
+        return {}
+    try:
+        text = p.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return {}
+    values: dict[str, str] = {}
+    for key, value in parse_env_entries(text):
+        values[key] = value
+    return values
+
+
+def read_env_values(work_dir: str = ".", *,
+                    include_user: bool = True) -> dict[str, str]:
+    """纯读取**当前来源层**的 `.env`（不写 os.environ、不跨层合并/不向上扫描）。"""
+    from deeparche.product.orch.config import env_write_target
+    return read_env_file(Path(env_write_target(work_dir, include_user=include_user)))
+
+
+def effective_env(work_dir: str = ".", *,
+                  include_user: bool = True) -> dict[str, str]:
+    """有效 env = 来源层 `.env` 覆盖 `os.environ`（不修改 os.environ）。"""
+    env = dict(os.environ)
+    env.update(read_env_values(work_dir, include_user=include_user))
+    return env
+
+
+def effective_env_for_source_dir(directory) -> dict[str, str]:
+    """指定配置目录的 `.env` 覆盖 `os.environ`（user-only 配置面用）。"""
+    from deeparche.product.orch.config import ENV_FILENAME
+    env = dict(os.environ)
+    env.update(read_env_file(Path(directory) / ENV_FILENAME))
+    return env
+
+
+def load_env(work_dir: str = ".", *, include_user: bool = True) -> None:
+    """加载**来源层**的 `.env` 到进程环境（精确 > 模糊）。
+
+    与 `read_env_values` 复用同一解析器；只写 os.environ，不跨层合并。
+    """
+    for key, value in read_env_values(
+            work_dir, include_user=include_user).items():
         # **覆盖**（精确 > 模糊）——不是"仅当系统环境没有该键时"
-        os.environ[key] = value.strip()
+        os.environ[key] = value
+
+
+def write_env_value(path, key: str, value: str) -> None:
+    """`.env` 幂等写入：同名变量替换为单行；不存在则追加（唯一写实现）。"""
+    p = Path(path)
+    lines = p.read_text(encoding="utf-8").splitlines() if p.exists() else []
+    prefix = key + "="
+    out: list[str] = []
+    replaced = False
+    for line in lines:
+        if line.strip().startswith(prefix):
+            if not replaced:
+                out.append(f"{prefix}{value}")
+                replaced = True
+            continue
+        out.append(line)
+    if not replaced:
+        out.append(f"{prefix}{value}")
+    write_env_text(p, "\n".join(out) + "\n")
+
+
+def remove_env_value(path, key: str) -> bool:
+    """删除 `.env` 中同名变量行（返回是否删除；原子写保留 mode）。"""
+    p = Path(path)
+    if not p.is_file():
+        return False
+    lines = p.read_text(encoding="utf-8").splitlines()
+    prefix = key + "="
+    kept = [line for line in lines if not line.strip().startswith(prefix)]
+    removed = len(kept) != len(lines)
+    if removed:
+        write_env_text(p, "\n".join(kept) + ("\n" if kept else ""))
+    return removed

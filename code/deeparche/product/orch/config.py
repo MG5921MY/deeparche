@@ -254,6 +254,334 @@ DEFAULTS = {
 
 
 # ============================================================
+# 字段类型规格（typed env 单源）与解析结果 sidecar
+# ============================================================
+#: 主配置已知 typed 字段（点路径；`*` 优先匹配单段动态键，含点号动态键
+#: 回退到多段匹配；`[]` 匹配列表下标）。
+#: 仅用于 **env-origin** 字符串按目标类型解析（int/float/bool）；字面量不做
+#: 类型转换（字面类型错误仍由下游 fail-visible）。loader 与 typed getter 共用。
+CONFIG_FIELD_TYPES: dict[str, str] = {
+    # [agent]
+    "agent.max_turns": "int",
+    "agent.max_parallel_tools": "int",
+    "agent.doom_loop_warn_threshold": "int",
+    "agent.doom_loop_force_end_threshold": "int",
+    "agent.turn_notice_every": "int",
+    "agent.max_turns_warn_ahead": "int",
+    "agent.recycle_max_per_turn": "int",
+    # [supervisor]
+    "supervisor.timeout_s": "float",
+    "supervisor.startup_grace_s": "float",
+    "supervisor.max_restarts": "int",
+    "supervisor.backoff_base_s": "float",
+    # [subagent]
+    "subagent.enabled": "bool",
+    "subagent.max_depth": "int",
+    "subagent.allow_model_change": "bool",
+    "subagent.max_concurrent": "int",
+    "subagent.max_total": "int",
+    "subagent.wait_timeout": "float",
+    "subagent.wait_timeout_ms": "int",
+    "subagent.max_turns_max": "int",
+    # [sandbox]
+    "sandbox.timeout_s": "int",
+    "sandbox.pids_limit": "int",
+    # [skills]
+    "skills.scan_depth": "int",
+    # [compaction]
+    "compaction.soft_ratio": "float",
+    "compaction.hard_ratio": "float",
+    "compaction.force_ratio": "float",
+    "compaction.tail_tokens": "int",
+    "compaction.tail_turns": "int",
+    "compaction.pinned_user_recent": "int",
+    "compaction.economy_min_tokens": "int",
+    "compaction.pinned_user_tokens": "int",
+    "compaction.pinned_window_frac": "float",
+    "compaction.tail_window_frac": "float",
+    "compaction.max_consecutive_compactions": "int",
+    "compaction.no_response_timeout_s": "float",
+    # [display]
+    "display.verbose": "bool",
+    "display.history_max": "int",
+    "display.input_history_max": "int",
+    "display.input_history_max_bytes": "int",
+    "display.input_history_lock_timeout": "float",
+    "display.event_page_size": "int",
+    "display.event_page_cache_pages": "int",
+    # [input.attachments]
+    "input.attachments.enabled": "bool",
+    "input.attachments.auto_cleanup": "bool",
+    "input.attachments.max_bytes_per_file": "int",
+    "input.attachments.max_files_per_turn": "int",
+    "input.attachments.max_bytes_per_session": "int",
+    "input.attachments.orphan_ttl_seconds": "int",
+    # [context.cleanup]
+    "context.cleanup.enabled": "bool",
+    "context.cleanup.auto_older_than_turns": "int",
+    # [state_watch]
+    "state_watch.max_subscriptions": "int",
+    "state_watch.max_sessions": "int",
+    "state_watch.poll_interval_s": "float",
+    # [goal] / [tools.goal]
+    "goal.max_rounds": "int",
+    "goal.max_cost": "float",
+    "goal.max_no_progress": "int",
+    "goal.inject": "bool",
+    "goal.auto_continue": "bool",
+    "goal.continue_interval_s": "int",
+    "goal.inject_text_max": "int",
+    "tools.goal.max_rounds": "int",
+    "tools.goal.max_cost": "float",
+    "tools.goal.max_no_progress": "int",
+    "tools.goal.inject": "bool",
+    "tools.goal.auto_continue": "bool",
+    "tools.goal.continue_interval_s": "int",
+    "tools.goal.inject_text_max": "int",
+    "tools.goal.audit_page_size": "int",
+    # [snapshot]
+    "snapshot.enabled": "bool",
+    "snapshot.max_file_size": "int",
+    "snapshot.max_files": "int",
+    "snapshot.max_total_bytes": "int",
+    "snapshot.stage_timeout_s": "int",
+    "snapshot.gitignore": "bool",
+    # [models.*]
+    "models.*.thinking": "bool",
+    "models.*.max_output_tokens": "int",
+    "models.*.context_window": "int",
+    "models.*.video_fps": "float",
+    "models.*.temperature": "float",
+    "models.*.top_p": "float",
+    "models.*.frequency_penalty": "float",
+    "models.*.presence_penalty": "float",
+    # [model_calls.*]
+    "model_calls.*.enabled": "bool",
+    "model_calls.*.no_response_timeout_s": "float",
+    "model_calls.*.max_tokens": "int",
+    "model_calls.*.max_retries": "int",
+    "model_calls.*.thinking": "bool",
+    "model_calls.*.uncertain_band[]": "float",
+    # [providers.*]
+    "providers.*.timeout": "float",
+    "providers.*.max_retries": "int",
+    "providers.*.append_suffix": "bool",
+    "providers.*.prompt_cache.breakpoints.system": "bool",
+    # [providers.*.cache]
+    "providers.*.cache.ttl_s": "float",
+    "providers.*.cache.interval_s": "float",
+    "providers.*.cache.interval_ratio": "float",
+    "providers.*.cache.window_s": "float",
+    "providers.*.cache.budget_ratio": "float",
+    "providers.*.cache.min_recompute_savings": "float",
+    "providers.*.cache.min_hit_ratio": "float",
+    "providers.*.cache.max_pings": "int",
+    "providers.*.cache.max_ping_output_tokens": "int",
+    "providers.*.cache.min_interval_s": "float",
+    # [cache]
+    "cache.ttl_s": "float",
+    "cache.interval_s": "float",
+    "cache.interval_ratio": "float",
+    "cache.window_s": "float",
+    "cache.budget_ratio": "float",
+    "cache.min_recompute_savings": "float",
+    "cache.min_hit_ratio": "float",
+    "cache.max_pings": "int",
+    "cache.max_ping_output_tokens": "int",
+    "cache.min_interval_s": "float",
+    # [cost.presets.*]
+    "cost.presets.*.input_price": "float",
+    "cost.presets.*.output_price": "float",
+    "cost.presets.*.reasoning_price": "float",
+    "cost.presets.*.cache_read_price": "float",
+    "cost.presets.*.cache_write_price": "float",
+    "cost.presets.*.overrides[].input_price": "float",
+    "cost.presets.*.overrides[].output_price": "float",
+    "cost.presets.*.overrides[].reasoning_price": "float",
+    "cost.presets.*.overrides[].cache_read_price": "float",
+    "cost.presets.*.overrides[].cache_write_price": "float",
+    "cost.presets.*.overrides[].when.ctx_over": "int",
+    "cost.presets.*.overrides[].when.days[]": "int",
+    # [mcp]
+    "mcp.auto_reconnect": "bool",
+    "mcp.reconnect_backoff_max": "float",
+    "mcp.lazy_threshold": "int",
+    # [tools]
+    "tools.default_async": "bool",
+    "tools.result_truncate_limit": "int",
+    "tools.change_log_max": "int",
+    "tools.product_packs": "bool",
+    "tools.hot_reload_interval": "float",
+    # [tools.file]
+    "tools.file.read_default_lines": "int",
+    "tools.file.read_footer_reserve": "int",
+    "tools.file.grep_max_results": "int",
+    "tools.file.grep_file_max_bytes": "int",
+    "tools.file.grep_line_max_chars": "int",
+    "tools.file.glob_max_results": "int",
+    # [tools.webfetch]
+    "tools.webfetch.timeout_s": "float",
+    "tools.webfetch.max_bytes": "int",
+    "tools.webfetch.hard_max_bytes": "int",
+    "tools.webfetch.max_chars": "int",
+    "tools.webfetch.max_redirects": "int",
+    "tools.webfetch.max_body_bytes": "int",
+    # [tools.websearch]
+    "tools.websearch.timeout_s": "float",
+    "tools.websearch.max_bytes": "int",
+    "tools.websearch.max_results": "int",
+    "tools.websearch.max_chars": "int",
+    "tools.websearch.snippet_chars": "int",
+    # [tools.shell]
+    "tools.shell.default_timeout_s": "float",
+    "tools.shell.error_detail_chars": "int",
+    # [tools.recall]
+    "tools.recall.max_hits": "int",
+    "tools.recall.snippet_chars": "int",
+    "tools.recall.file_max_bytes": "int",
+    "tools.recall.footer_reserve": "int",
+    # [tools.media]
+    "tools.media.media_max_base64_mb": "int",
+    # [tools.repo_map]
+    "tools.repo_map.no_ignore": "bool",
+    "tools.repo_map.token_budget": "int",
+    "tools.repo_map.max_files": "int",
+    "tools.repo_map.max_file_bytes": "int",
+    # [tools.skill]
+    "tools.skill.file_list_max": "int",
+    "tools.skill.name_list_max": "int",
+    # [tools.mcp]
+    "tools.mcp.list_page_size": "int",
+    "tools.mcp.lazy_threshold": "int",
+    # [tools.persistent]
+    "tools.persistent.max_tokens": "int",
+    "tools.persistent.total_max_tokens": "int",
+    # [tools.subagent]
+    "tools.subagent.session_limit": "int",
+    "tools.subagent.list_limit": "int",
+    # [tools.model_info]
+    "tools.model_info.page_size": "int",
+    # [tools.todo]
+    "tools.todo.list_limit": "int",
+    # [tools.memory]
+    "tools.memory.search_limit": "int",
+    "tools.memory.snippet_chars": "int",
+    # [tools.code_index]
+    "tools.code_index.top_k": "int",
+    "tools.code_index.batch": "int",
+    "tools.code_index.chunk_lines": "int",
+    "tools.code_index.chunk_overlap": "int",
+    "tools.code_index.max_file_bytes": "int",
+    "tools.code_index.max_chunks": "int",
+    "tools.code_index.dimension": "int",
+    "tools.code_index.timeout_s": "float",
+    "tools.code_index.lock_timeout_s": "float",
+    "tools.code_index.min_score": "float",
+    # [tools.feishu_notify]
+    "tools.feishu_notify.timeout_s": "float",
+    "tools.feishu_notify.max_chars": "int",
+    "tools.feishu_notify.max_file_bytes": "int",
+    "tools.feishu_notify.max_image_bytes": "int",
+    "tools.feishu_notify.max_opus_bytes": "int",
+    "tools.feishu_notify.max_video_bytes": "int",
+    "tools.feishu_notify.targets.*.enabled": "bool",
+    # [[mcp.servers]]
+    "mcp.servers[].timeout": "float",
+    "mcp.servers[].tool_timeout": "float",
+}
+
+#: 各配置面 typed 规格（同一单源；由对应 loader 传入 resolve_env_tree）。
+PERMISSION_FIELD_TYPES: dict[str, str] = {
+    "approval.tool_confirmation": "bool",
+    "approval.command_confirmation": "bool",
+}
+WORKSPACE_FIELD_TYPES: dict[str, str] = {"pinned": "bool"}
+STATE_WATCH_FIELD_TYPES: dict[str, str] = {
+    "state_watch.max_subscriptions": "int",
+    "state_watch.max_sessions": "int",
+    "state_watch.poll_interval_s": "float",
+}
+MANIFEST_FIELD_TYPES: dict[str, str] = {
+    "tool.enabled": "bool",
+    "tool.prefix": "bool",
+    "agent.enabled": "bool",
+    "channel.enabled": "bool",
+    "agent.max_turns": "int",
+    "agent.persistent": "bool",
+    "agent.temperature": "float",
+    "agent.top_p": "float",
+    "agent.frequency_penalty": "float",
+    "agent.presence_penalty": "float",
+    "channel.capabilities.text": "bool",
+    "channel.capabilities.image": "bool",
+    "channel.capabilities.stream": "bool",
+    "channel.capabilities.approval_modal": "bool",
+    "channel.capabilities.queue_edit": "bool",
+    "channel.capabilities.tool_select": "bool",
+    "channel.capabilities.session_switch": "bool",
+    "model_calls.*.enabled": "bool",
+    "model_calls.*.no_response_timeout_s": "float",
+    "model_calls.*.max_tokens": "int",
+    "model_calls.*.max_retries": "int",
+    "model_calls.*.thinking": "bool",
+    "model_calls.*.uncertain_band[]": "float",
+    "mcp.servers[].timeout": "float",
+    "mcp.servers[].tool_timeout": "float",
+}
+
+
+class ResolvedConfig(dict):
+    """解析后的配置（dict 兼容 + provenance sidecar）。
+
+    `provenance` 只挂在属性上，**不进入 data 的键/值**；`dict(cfg)` / `copy()`
+    会丢弃 provenance（写回/序列化边界显式丢弃）。`source_layer` 为
+    local/user/none。
+    """
+
+    def __init__(self, data: dict, *,
+                 provenance: dict | None = None,
+                 source_layer: str = "none") -> None:
+        super().__init__(data)
+        self.provenance: dict = dict(provenance or {})
+        self.source_layer = str(source_layer)
+
+
+def _leaf_paths(node: object, path: str = "") -> set[str]:
+    """收集配置树叶子/空容器路径（与 resolve_env_tree 的 path 约定一致）。"""
+    out: set[str] = set()
+    if isinstance(node, dict):
+        if not node:
+            out.add(path)
+        for key, val in node.items():
+            child = f"{path}.{key}" if path else str(key)
+            out |= _leaf_paths(val, child)
+    elif isinstance(node, list):
+        if not node:
+            out.add(path)
+        for i, val in enumerate(node):
+            out |= _leaf_paths(val, f"{path}[{i}]")
+    else:
+        out.add(path)
+    return out
+
+
+def resolve_config_data(raw: dict, *, env=None, missing: str = "warn",
+                        source_layer: str = "none", where: str = "配置",
+                        typed: dict[str, str] | None = None,
+                        skip_keys: frozenset[str] = frozenset({"headers"})
+                        ) -> ResolvedConfig:
+    """统一 runtime 配置解析 helper（所有配置面共用同一 env resolver）。"""
+    from deeparche.orch.providers import resolve_env_tree
+    provenance: dict = {}
+    resolved = resolve_env_tree(
+        raw, where=where, env=env, missing=missing, provenance=provenance,
+        typed=typed, skip_keys=skip_keys)
+    data = resolved if isinstance(resolved, dict) else dict(raw)
+    return ResolvedConfig(data, provenance=provenance,
+                          source_layer=source_layer)
+
+
+# ============================================================
 # 会话级配置：解析（toml 层）与合并（智能体预设 / 显式覆盖）
 # ============================================================
 #
@@ -940,6 +1268,103 @@ def resolve_work_dir(specified: str | os.PathLike[str] | None = None) -> str:
     return str(Path(str(specified)).expanduser().resolve())
 
 
+class StartupWorkDirError(ValueError):
+    """启动工作目录解析失败（CLI 可见拒绝；不静默回退）。"""
+
+
+@dataclass(frozen=True)
+class StartupWorkDir:
+    """启动工作目录解析结果（`work_dir` + 来源诊断）。
+
+    `source` 取值：`cli`（显式 --work-dir）/ `default-local` / `default-user`
+    （当前生效配置源中的 `[workspace].default`）/ `cwd`（无 default，保持 cwd）。
+    """
+
+    work_dir: str
+    source: str
+
+
+def _resolve_configured_default(cwd: str) -> tuple[str, str] | None:
+    """读取当前生效配置源的 `[workspace].default`（无则返回 None）。
+
+    统一走 `load_config(cwd, env=effective, missing="ignore")`：
+    - 只用 `resolve_config_source(cwd)` 定位当前 source（local 遮蔽 user，
+      不跨层双读、不直接 `find_user_config`、不 raw TOML 旁路）；
+    - `effective` = 当前 source `.env` 覆盖 `os.environ`（纯读取，不写
+      `os.environ`、不调用 `load_env`）；
+    - `missing="ignore"`：无关字段的缺失变量不告警、不阻断 default 解析；
+    - default 支持 `${VAR}`（env 解析后仍须是绝对路径字符串）。
+    """
+    from deeparche.product.orch.env import effective_env
+    from deeparche.product.orch.workspaces import WORKSPACE_DEFAULT_KEY
+
+    src = resolve_config_source(cwd)
+    if src.layer not in ("local", "user"):
+        return None
+    config_path = src.config_path
+    if config_path is None or not config_path.is_file():
+        return None
+    env = effective_env(cwd)
+    cfg = load_config(cwd, env=env, missing="ignore")
+    workspace = _section(cfg, "workspace")
+    raw = workspace.get(WORKSPACE_DEFAULT_KEY)
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise StartupWorkDirError(
+            "[workspace].default 必须是非空绝对路径字符串，"
+            f"实际 {type(raw).__name__}: {raw!r}")
+    if "\x00" in raw:
+        raise StartupWorkDirError("[workspace].default 含非法 NUL 字符")
+    if not Path(raw).is_absolute():
+        raise StartupWorkDirError(
+            f"[workspace].default 必须是绝对路径（不是 alias/相对路径）：{raw!r}")
+    try:
+        normalized = resolve_work_dir(raw)
+    except (OSError, ValueError) as exc:
+        raise StartupWorkDirError(
+            f"[workspace].default 路径无效：{raw!r}（{exc}）") from exc
+    target = Path(normalized)
+    if not target.exists():
+        raise StartupWorkDirError(
+            f"[workspace].default 指向的目录不存在：{raw}")
+    if not target.is_dir():
+        raise StartupWorkDirError(
+            f"[workspace].default 不是目录：{raw}")
+    return normalized, f"default-{src.layer}"
+
+
+def resolve_startup_work_dir(
+        explicit: str | os.PathLike[str] | None = None) -> StartupWorkDir:
+    """CLI 启动工作目录解析（**唯一启动优先级入口**）。
+
+    优先级：显式 `--work-dir` > 当前 source 的 `[workspace].default` > cwd。
+    - `explicit is not None`：显式存在即走 `cli`，**不读取** cwd default 配置；
+      显式空/空白是错误（不 fallthrough）；
+    - `explicit is None`：读当前 source 的 default（绝对路径、存在且为目录，
+      无效/缺失 fail-visible）；无 default 时返回 `resolve_work_dir(None)`
+      原样 cwd（与历史逐字节一致）。
+    - `resolve_work_dir(None)` / `ProductRuntime(work_dir=None)` 的 cwd 契约
+      不受本函数影响：本函数只在 CLI 启动层被显式调用。
+    """
+    if explicit is not None:
+        try:
+            raw = os.fspath(explicit)
+        except TypeError as exc:
+            raise StartupWorkDirError(
+                "--work-dir 必须是路径字符串，"
+                f"实际 {type(explicit).__name__}") from exc
+        if not isinstance(raw, str) or not raw.strip():
+            raise StartupWorkDirError(
+                "--work-dir 不能为空（显式空值不回落默认工作区）")
+        return StartupWorkDir(resolve_work_dir(raw), "cli")
+    cwd = resolve_work_dir(None)
+    configured = _resolve_configured_default(cwd)
+    if configured is not None:
+        return StartupWorkDir(configured[0], configured[1])
+    return StartupWorkDir(cwd, "cwd")
+
+
 def find_user_config() -> Path | None:
     """查找用户级配置文件（唯一位置：~/.deeparche/deeparche.toml）。
 
@@ -961,12 +1386,17 @@ def load_state_watch_config() -> "StateWatchConfig":
     各自写出不同上限。因此 `[state_watch]` 只认用户级
     `~/.deeparche/deeparche.toml`；本地级同名节不生效。
 
-    显式注入（测试/嵌入宿主）直接构造 `StateWatchConfig` 传给 Hub，不经过
-    本函数；解析/校验仍走 `resolve_state_watch_config` 单点。
+    统一 env resolver：用户级配置目录 `.env` 覆盖 `os.environ`（纯读取，
+    不写 os.environ），typed 字段按 `STATE_WATCH_FIELD_TYPES` 解析。
     """
+    from deeparche.product.orch.env import effective_env_for_source_dir
     path = find_user_config()
     toml_config = load_toml(path) if path is not None else {}
-    return resolve_state_watch_config(toml_config)
+    env = effective_env_for_source_dir(user_config_dir())
+    resolved = resolve_config_data(
+        toml_config, env=env, missing="warn", source_layer="user",
+        where="配置", typed=STATE_WATCH_FIELD_TYPES)
+    return resolve_state_watch_config(resolved)
 
 
 @dataclass(frozen=True)
@@ -1359,7 +1789,8 @@ def describe_config_sources(work_dir: str = ".") -> list[str]:
     return out
 
 
-def load_config(work_dir: str = ".") -> dict:
+def load_config(work_dir: str = ".", *, env=None, missing: str = "warn",
+                validate: bool = True) -> ResolvedConfig:
     """加载配置——**只读来源层的那一个 `deeparche.toml`**（不合并、不跨层拼接）。
 
     语义（2026-10-03 用户裁决，来源唯一）：
@@ -1372,46 +1803,53 @@ def load_config(work_dir: str = ".") -> dict:
     - 更不是"三层合并"：来源唯一意味着"我读的就是我写的那份文件"。
 
     `DEFAULTS` 仍作代码基线（空容器脚手架 + 注释清单）——来源文件里没出现的节，
-    取基线值。
+    取基线值（provenance 标 `default`）。
 
     v2 显式原则不变：**无向上扫描**（两级全部锚定，所见即所得）。
     CLI 参数与运行时命令覆盖由 main.py 处理（优先级高于本函数）。
 
     参数：
         work_dir: 工作目录
+        env: 环境映射（None = os.environ；传入 Mapping 时只读该映射）
+        missing: 缺失变量策略（warn 默认保留原样 / error / ignore）
+        validate: 是否校验 `[agents]` 节（默认 True）
 
     返回：
-        生效配置字典（基线 + 来源文件全量）
+        `ResolvedConfig`（dict 兼容；`.provenance` sidecar 不进入 data；
+        `.source_layer` = local/user/none）
     """
     config = dict(DEFAULTS)
     src = resolve_config_source(work_dir)
     path = src.config_path
+    file_data: dict = {}
     if path is not None and path.is_file():
         # 同源内部 map_merge：映射键级覆盖、数组整体替换（不递归拼接）。
         from deeparche.product.orch.config_compose import map_merge
-        config = map_merge(config, load_toml(path))
+        file_data = load_toml(path)
+        config = map_merge(config, file_data)
     # scoped schema（0.50.0 Phase 2）：`[agents]` 只接受 directories/
     # directories_mode——内联 `[agents.<name>]` 在**任何**配置读取入口
     # fail-visible（不静默忽略）。
-    if "agents" in config:
+    if validate and "agents" in config:
         from deeparche.product.orch.agent_config import validate_agents_section
         validate_agents_section(config.get("agents"))
     # ── `${VAR}` 统一解析（**唯一应用点**——2026-10-15 用户裁定）──────────────
     # 语义：任何字段写 `${VAR}` 都生效（整串 = 环境加载语句；串内 = 插值），
-    # 消除"某字段忘了解析"的多路实现（此前 `code_index` 只解析 `api_key`，
-    # 其 `base_url`/`model` 被原样发出 ⇒ `APIConnectionError`）。
-    #
-    # **环境就绪由调用方保证**：CLI（`main.py`）与 Agent 门面各自按契约先加载
-    # 来源层 `.env`（门面可用 `load_env=False` 关闭以隔离测试）。本函数**只解析、
-    # 不自行加载** `.env`——否则会绕过 `load_env=False` 契约（实测回归：
-    # `test_agent_facade::test_facade_loads_env_default`）。
-    #
-    # `strict=False`：变量缺失 ⇒ 告警（`RuntimeWarning`，含键路径）+ **保留原样**
-    # ——不置空、不阻塞启动（置空会让必填校验失败而拒绝装配）。`headers` 子树
-    # 自动跳过（模板契约——见 `resolve_env_tree`）。
-    from deeparche.orch.providers import resolve_env_tree
-    resolved = resolve_env_tree(config, where="配置", strict=False)
-    return resolved if isinstance(resolved, dict) else config
+    # 消除"某字段忘了解析"的多路实现。**环境就绪由调用方保证**：本函数只解析、
+    # 不自行加载 `.env`（不调用 load_env、不写 os.environ）。`missing` 默认
+    # warn（告警 + 保留原样）；`headers` 子树跳过（模板契约）。
+    from deeparche.orch.providers import ValueProvenance, resolve_env_tree
+    provenance: dict = {}
+    resolved = resolve_env_tree(
+        config, where="配置", env=env, missing=missing,
+        provenance=provenance, typed=CONFIG_FIELD_TYPES)
+    data = resolved if isinstance(resolved, dict) else config
+    file_paths = _leaf_paths(file_data)
+    for leaf in _leaf_paths(data):
+        if leaf not in file_paths:
+            provenance[leaf] = ValueProvenance("default", (), True)
+    return ResolvedConfig(data, provenance=provenance,
+                          source_layer=src.layer)
 
 
 # ============================================================

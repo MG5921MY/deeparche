@@ -555,7 +555,7 @@ def test_f2_completion_contract_edges():
             WorkspaceEntry(path=r"C:\A B", alias="AB"),
             WorkspaceEntry(path=r"C:\A", alias="A")],
         config_getter=lambda kind="deeparche": {
-            "config_keys": [f"{kind}.approval.enabled"],
+            "config_keys": [f"{kind}.approval.tool_confirmation"],
             "config_sections": [kind], "config_backups": []})
 
     text = '/workspace use "C:\\A B"'
@@ -577,7 +577,7 @@ def test_f2_completion_contract_edges():
     for text in ("/config --file permissions show ",
                  "/config show --file permissions "):
         vals = [it.text for it in c.get_completions(Document(text), None)]
-        assert "permissions.approval.enabled" in vals, (text, vals)
+        assert "permissions.approval.tool_confirmation" in vals, (text, vals)
 
     # recent:N 批量选择已移除；会话候选只给完整 id。
     sessions = [it.text for it in c.get_completions(

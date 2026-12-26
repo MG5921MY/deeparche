@@ -608,19 +608,33 @@ def _run_plan(env: Any, plan: InvocationPlan, *,
     return 2 if failures else 0
 
 
-def _early_work_dir_arg() -> str:
-    argv = list(sys.argv[1:])
-    for i, item in enumerate(argv):
-        if item == "--work-dir" and i + 1 < len(argv):
-            return argv[i + 1]
+def _early_work_dir_option(argv: list[str]) -> tuple[bool, str | None]:
+    """argv 中 `--work-dir` 是否存在（区分未传与显式空值）。
+
+    Returns: `(present, raw_value)`；`present=False` 表示未传；
+    显式 `--work-dir` 无值或空串由调用方报错（不 fallthrough）。
+    """
+    args = list(argv[1:])
+    i = 0
+    while i < len(args):
+        item = args[i]
+        if item in ("--exec", "--task"):
+            i += 2
+            continue
+        if item.startswith(("--exec=", "--task=")):
+            i += 1
+            continue
+        if item == "--work-dir":
+            return True, args[i + 1] if i + 1 < len(args) else None
         if item.startswith("--work-dir="):
-            return item.split("=", 1)[1]
-    return ""
+            return True, item.split("=", 1)[1]
+        i += 1
+    return False, None
 
 
 _CONFIG_WORK_DIR_HELP = (
-    "工作目录（缺省 = 当前目录）。与运行时 /cd 同源"
-    "（resolve_work_dir 单源，见 product/orch/config.py）")
+    "工作目录（缺省 = 当前配置源 [workspace].default；无 default 则当前目录）。"
+    "与运行时 /cd 同源（resolve_work_dir 单源，见 product/orch/config.py）")
 _CONFIG_TARGET_HELP = (
     "config init/auth 的写入层：local=.deeparche / user=~/.deeparche；"
     "auth 要求所选层已存在（先 config init）；init --target local 可在 "
@@ -921,17 +935,38 @@ def _main_impl() -> None:
         sys.exit(_run_config_command(sys.argv))
     _reject_removed_config_flags(sys.argv)
 
-    work_dir = resolve_work_dir(_early_work_dir_arg())
+    work_dir_explicit, work_dir_raw = _early_work_dir_option(sys.argv)
+    if work_dir_explicit and (
+            work_dir_raw is None or not str(work_dir_raw).strip()):
+        print("Error: --work-dir 不能为空（显式空值不回落默认工作区）",
+              file=sys.stderr)
+        sys.exit(2)
+
+    # I1：help/version 必须在 default 解析前短路（不触发 cwd default 配置）。
+    if _help_or_version_requested(sys.argv):
+        help_work_dir = resolve_work_dir(
+            work_dir_raw if work_dir_explicit else None)
+        help_source = config_env.resolve_config_dir(help_work_dir)
+        if help_source.directory is None:
+            _early_help_or_version(sys.argv)
+        else:
+            _early_help_or_version_with_config(help_work_dir)
+        sys.exit(0)
+
+    try:
+        resolved_work_dir = config_env.resolve_startup_work_dir(
+            work_dir_raw if work_dir_explicit else None)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(2)
+    work_dir = resolved_work_dir.work_dir
+    work_dir_source = resolved_work_dir.source
     _source = config_env.resolve_config_dir(work_dir)
 
     if _source.directory is None:
-        _early_help_or_version(sys.argv)
-
-    if _source.directory is not None and _help_or_version_requested(sys.argv):
-        _early_help_or_version_with_config(work_dir)
-
-    if _source.directory is None:
         _boot_args = _validate_no_config_args()
+        _boot_args.work_dir = work_dir
+        _boot_args.work_dir_source = work_dir_source
         _boot_plan = getattr(_boot_args, "invocation_plan", InvocationPlan())
         _rc = _run_bootstrap_command(
             work_dir, do_init=True, do_auth=True, target=None,
@@ -954,6 +989,9 @@ def _main_impl() -> None:
         d.name for d in channel_registry.enabled_channels())
     args = _build_arg_parser(
         session_defaults, channel_names=channel_names).parse_args()
+    # 解析结果统一回填 args.work_dir（单源）——app/assembly 消费者不得退回 cwd。
+    args.work_dir = work_dir
+    args.work_dir_source = work_dir_source
     if getattr(args, "config_command", None):
         print("Error: config 子命令必须作为第一个参数；不得与运行参数组合",
               file=sys.stderr)

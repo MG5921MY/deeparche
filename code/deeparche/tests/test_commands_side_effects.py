@@ -1618,7 +1618,9 @@ def test_revert_hierarchy_modes():
         print("  [跳过] git 不可用")
         return
     from deeparche.product.orch.actions.revert import cmd_sessions_revert
-    from deeparche.product.orch.revert import record_turn_snapshot
+    from deeparche.product.orch.revert import (
+        begin_turn_snapshot, record_turn_snapshot,
+    )
 
     def scenario():
         work = tempfile.mkdtemp(prefix="revhier_")
@@ -1635,6 +1637,8 @@ def test_revert_hierarchy_modes():
         ctx.context.add_tool_result("c1", "write", "ok")
         ctx.messages_log = turn_dicts(DisplayProjector.project(ctx.context.events))
         ctx.session.checkpoint = {"baseline": base}
+        begin_turn_snapshot(ctx.session.checkpoint, ctx.components,
+                            ctx.context.events[-1].seq)
         _w(work, "out1.txt", "v1")
         record_turn_snapshot(ctx.session.checkpoint, ctx.components,
                              ctx.context.events[-1].seq)
@@ -2238,7 +2242,9 @@ def test_revert_no_file_change_messages():
         print("  [跳过] git 不可用")
         return
     from deeparche.product.orch.actions.revert import cmd_sessions_revert
-    from deeparche.product.orch.revert import record_turn_snapshot
+    from deeparche.product.orch.revert import (
+        begin_turn_snapshot, record_turn_snapshot,
+    )
     from deeparche.core.types import Part, Turn
     from deeparche.orch.transcript import DisplayProjector, turn_dicts
 
@@ -2252,6 +2258,8 @@ def test_revert_no_file_change_messages():
         ctx.messages_log = turn_dicts(
             DisplayProjector.project(ctx.context.events))
         ctx.session.checkpoint = {"baseline": base}
+        begin_turn_snapshot(ctx.session.checkpoint, ctx.components,
+                            ctx.context.events[-1].seq)
         record_turn_snapshot(ctx.session.checkpoint, ctx.components,
                              ctx.context.events[-1].seq)
         out: list[str] = []
@@ -2415,7 +2423,9 @@ def test_revert_no_hash_preflight_and_both_context_semantics():
         print("  [跳过] git 不可用")
         return
     from deeparche.product.orch.actions.revert import cmd_sessions_revert
-    from deeparche.product.orch.revert import record_turn_snapshot
+    from deeparche.product.orch.revert import (
+        begin_turn_snapshot, record_turn_snapshot,
+    )
     from deeparche.core.types import Part, Turn
     from deeparche.orch.transcript import DisplayProjector, turn_dicts
 
@@ -2447,16 +2457,16 @@ def test_revert_no_hash_preflight_and_both_context_semantics():
     res = cmd_sessions_revert(ctx, "both turn 1")
     text = "\n".join(out)
     assert res.ok, res
-    assert "文件：无法恢复 1 个（目标点无可用文件快照）——仅回退上下文" in text, text
+    assert "文件：无变更" in text, text
     assert "上下文：回退" in text, text
-    assert "仅回退对话" in text, text
+    assert "只回退对话" in text, text
     assert "已回滚文件" not in text, text
     assert read(work) == "keep", "both no-hash 不得改文件"
     assert len(ctx.context.turns) == 0, "both 仍应回退上下文"
     stack = ctx.session.checkpoint.get("revert_stack") or []
     assert len(stack) == 1, stack
     entry = stack[0]
-    assert entry["hash"] is None and entry["files"] == ["out1.txt"], entry
+    assert entry["hash"] is None and entry["files"] == [], entry
     assert entry["messages"] > 0, "both 条目有对话回退 ⇒ 不是空 undo 条目"
     out.clear()
     undone = cmd_sessions_revert(ctx, "undo")
@@ -2472,8 +2482,7 @@ def test_revert_no_hash_preflight_and_both_context_semantics():
     res = cmd_sessions_revert(ctx, "context turn 1")
     text = "\n".join(out)
     assert res.ok, res
-    assert "文件：**不回滚** 1 个（工作区保持现状）" in text, text
-    assert "未回滚 1 个文件" in text, text
+    assert "文件：无变更（工作区保持现状）" in text, text
     assert read(work) == "keep", "context-only 不得改文件"
     assert len(ctx.context.turns) == 0, "context-only 应回退上下文"
     stack = ctx.session.checkpoint.get("revert_stack") or []
@@ -2517,6 +2526,8 @@ def test_revert_no_hash_preflight_and_both_context_semantics():
     work, ctx, out = scenario(with_snapshot=True)
     repo = ctx.components.checkpoint
     ctx.session.checkpoint = {"baseline": repo.baseline()}
+    begin_turn_snapshot(ctx.session.checkpoint, ctx.components,
+                        ctx.context.events[-1].seq)
     write(work, "v1")
     record_turn_snapshot(ctx.session.checkpoint, ctx.components,
                          ctx.context.events[-1].seq)

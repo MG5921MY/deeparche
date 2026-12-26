@@ -13,7 +13,7 @@
 能力：
 - SnapshotRepo：快照仓库（baseline / checkpoint / revert / diff_files / list_checkpoints）
 - extract_changed_files()：从会话消息提取 agent 变更的文件
-  （对齐 Kilo files()：只恢复 agent 改过的文件，不碰用户自己的修改）
+  （对齐 Kilo files()：只恢复指定文件组，不 checkout 完整树）
 
 比 Kilo 更通用的点：用户项目【不需要是 git 仓库】——快照仓库自带 git
 （Kilo 要求项目 vcs=git；我们只需系统装有 git）。
@@ -775,14 +775,17 @@ class SnapshotRepo:
         if self._exclude_rules.is_ignored(clean):
             return False
         limit = self.settings.max_file_size
-        if limit > 0 and not rel.endswith("/"):
+        try:
+            st = os.stat(os.path.join(self.work_dir, clean))
+        except OSError:
+            return False              # 已删除/扫描期间消失：不得交给 git add
+        if rel.endswith("/"):
             # 目录条目（`gitignore=false` 模式下被折叠的忽略目录）不做大小判定
-            try:
-                st = os.stat(os.path.join(self.work_dir, clean))
-            except OSError:
-                return False          # 有意静默：扫描期间文件消失——跳过
-            if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
-                return False
+            return stat.S_ISDIR(st.st_mode)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if limit > 0 and st.st_size > limit:
+            return False
         return True
 
     def _git_ignored(self, paths: list[str]) -> set[str]:
@@ -1207,8 +1210,8 @@ class SnapshotRepo:
     def revert(self, snapshot_hash: str, files: list[str]) -> RevertResult:
         """回滚指定文件到快照状态（对齐 Kilo revert 语义）。
 
-        只恢复传入的文件清单（通常来自 extract_changed_files——agent 改过的文件），
-        用户自己的修改不被触碰。
+        只恢复传入的文件清单（turn delta 的 files / checkpoint 文件并集），
+        不在清单中的文件保持现状（不默认完整树 checkout）。
 
         批量实现（结果/顺序/错误语义与逐文件 git 版本一致）：
         - 路径安全校验逐条执行（工作区外/跨盘 → failed，不进入 git）；
@@ -1321,14 +1324,16 @@ class SnapshotRepo:
         返回：
             变更文件列表（相对工作目录）
         """
-        args = ["diff", "--name-only", from_hash]
+        args = ["diff", "--name-only", "-z", from_hash]
         if to_hash:
             args.append(to_hash)
         args += ["--", "."]
         code, out, _ = self._git(*args)
         if code != 0:
             return []
-        return [line.strip() for line in out.splitlines() if line.strip()]
+        # -z：NUL 分隔——中文/空格路径不被 core.quotepath 转义（否则
+        # revert/undo 会把带引号的八进制串当路径，回退失败）。
+        return [line.strip() for line in out.split("\0") if line.strip()]
 
     def untracked_files(self) -> list[str]:
         """**未入快照索引的新文件**（相对工作树，已排序）。

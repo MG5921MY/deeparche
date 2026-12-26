@@ -16,7 +16,7 @@
 语义（用户定稿——不得偏离）：
 
     single [permissions].rules allow/deny → unmatched ask
-      → 未命中 → [approval].enabled ?
+      → 未命中 → [approval].tool_confirmation ?
            false → allow（现语义）
            true  → reviewer 启用？（唯一真源 `[model_calls.reviewer].enabled`）
                 false → ask（现语义）
@@ -41,7 +41,7 @@
 
 | 键 | 说明 |
 |----|------|
-| `enabled` | 默认 false（不介入）；true 且 `[approval].enabled` 时才生效 |
+| `enabled` | 默认 false（不介入）；true 且 `[approval].tool_confirmation` 时才生效 |
 | `provider` | 缺省 = **当前会话供应商**（与 `model` **成对**——2026-10-16 裁定）；显式写则用它 |
 | `model` | 缺省 = **当前会话模型**（与 `provider` **成对**——2026-10-16 裁定；2026-10-19 补齐本通道）。二者都不写时**跟随会话**，而非落到供应商 `default_model` |
 | `api_key` | 缺省 = 该供应商 `api_key`（**凭证只从环境读**） |
@@ -120,7 +120,7 @@ class ApprovalReviewer:
                     ) -> ApprovalReviewer | None:
         """读配置并按定稿决策链判定是否安装 reviewer（None = 不介入）。
 
-        - `[approval].enabled`（或显式覆盖）为 false → None（现语义）；
+        - `[approval].tool_confirmation`（或显式覆盖）为 false → None（现语义）；
         - reviewer `enabled` 非 true → None（完全不介入；唯一真源
           `[model_calls.reviewer].enabled`；旧别名已删除）；
         - 均满足 → 构造（配置非法 → ValueError fail-visible）。
@@ -147,14 +147,11 @@ class ApprovalReviewer:
         - True：强制构造（配置未启用也构造，**可见告警**；运行期不可用 →
           决策退回 ask——沿用"永不默认放行"的既有语义）。
         """
-        from deeparche.orch.approval import load_permission_config
-        from deeparche.product.orch.approval import permission_sources
+        from deeparche.product.orch.approval import tool_confirmation_enabled
 
-        cfg_all = load_permission_config(
-            permission_sources(work_dir, include_user=include_user))
-        approval_cfg = cfg_all.get("approval") or {}
         enabled = (require_approval if require_approval is not None
-                   else bool(approval_cfg.get("enabled", False)))
+                   else tool_confirmation_enabled(
+                       work_dir, include_user=include_user))
         if enabled_override is False:
             return None
         if not enabled:

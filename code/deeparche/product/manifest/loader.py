@@ -187,19 +187,19 @@ def _resolve_entry(kind: str, section: dict, path: Path
 
 
 def load_manifest(path: str | Path, *,
-                  name_must_equal_dir: bool = False) -> ManifestPack:
+                  name_must_equal_dir: bool = False,
+                  env=None, missing: str = "warn") -> ManifestPack:
     """加载并校验清单包（唯一入口——所有 kind 同契约）。
 
     Args:
         path: 清单文件（`<包目录>/<kind>.toml`）
         name_must_equal_dir: 声明 name 时必须等于目录名（产品包策略；
             用户工具包保持 False——允许任意 id）
+        env: 环境映射（None = os.environ；传入 Mapping 时只读该映射）
+        missing: 缺失变量策略（warn 默认保留原样 / error / ignore）
 
-    Returns:
-        ManifestPack（字段见类文档）
-
-    Raises:
-        ManifestError: 文件缺失/TOML 非法/节缺失/字段非法/entry 不可解析
+    清单字符串字段统一走 env resolver（headers 子树保持模板；typed 仅
+    env-origin 已知字段）。
     """
     p = Path(path)
     if not p.exists():
@@ -217,6 +217,13 @@ def load_manifest(path: str | Path, *,
         raise ManifestError(p, "清单读取失败", str(exc)) from exc
     if not isinstance(data, dict):  # tomllib 恒 dict——防御（教学：契约不靠假设）
         raise ManifestError(p, "清单内容非法", "顶层应为 TOML 表")
+
+    from deeparche.orch.providers import resolve_env_tree
+    from deeparche.product.orch.config import MANIFEST_FIELD_TYPES
+    resolved = resolve_env_tree(
+        data, where=f"清单 {p.name}", env=env, missing=missing,
+        typed=MANIFEST_FIELD_TYPES)
+    data = resolved if isinstance(resolved, dict) else data
 
     section_raw = data.get(kind)
     if section_raw is None:

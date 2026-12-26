@@ -7,11 +7,11 @@
 - SnapshotRepo：baseline / checkpoint / revert（恢复/删除/边界）/ diff_files
 - extract_changed_files：变更文件提取（write/edit/去重/容错）
 - Context 公共投影：消息 → Turn 结构（缓存字节一致）
-- record_turn_snapshot：轮次快照（**seq** 去重 / 变更文件）
-- nearest_snapshot：turns > points > baseline 优先级（seq 坐标）
+- record_turn_snapshot：轮次 start/end 完整树 + turn delta（**seq** 去重）
+- turn delta gap/空 hash/旧 schema：文件回退可见失败（无 nearest fallback）
 - resolve_turn_targets：回退目标（event_id/seq）/ branch head / 非法轮数
 - resolve_checkpoint_target：检查点目标 / 残轮归一化 / 未找到
-- revert_turns：逐轮回退（文件恢复 + 压栈）/ 无快照降级
+- revert_turns：逐轮回退（turn delta 文件恢复 + 压栈）/ 无快照不派生文件
 - revert_checkpoint：检查点回退（文件 + 压栈）
 - undo：撤销（文件恢复 + 弹栈 → branch head）/ 空栈
 - finalize：软回退永久化（清栈 + 清理失效快照；事件是可见性权威）
@@ -38,17 +38,20 @@ from deeparche.product.orch.checkpoint import (
 )
 
 from deeparche.product.orch.revert import (
+    RevertGapError,
+    RestoreGroup,
     RevertStep,
+    begin_turn_snapshot,
+    file_restore_status,
     finalize,
-    nearest_snapshot,
     record_turn_snapshot,
     resolve_checkpoint_target,
     resolve_turn_targets,
-    restorable_snapshot,
+    restore_groups,
     revert_checkpoint,
     revert_turns,
     segment_files,
-    seq_map,
+    segment_gap,
     undo,
 )
 
@@ -332,7 +335,7 @@ def test_context_projection_turn_structure():
 # ============================================================
 
 def test_record_turn_snapshot():
-    """轮次快照：记录 hash + 变更文件；同 seq 去重；无 repo 跳过（T4 坐标=seq）。"""
+    """轮次快照：start/end turn delta + 同 seq 去重 + 无 repo 跳过。"""
     if shutil.which("git") is None:
         print("  [跳过] git 不可用")
         return
@@ -341,58 +344,71 @@ def test_record_turn_snapshot():
     base = repo.baseline()
     checkpoint = {"baseline": base}
     comp = FakeComponents(repo)
+    begin_turn_snapshot(checkpoint, comp, 4)
     write(work, "f.py", "v1")
     record_turn_snapshot(checkpoint, comp, last_seq=4)
     turns = checkpoint["turns"]
     assert len(turns) == 1 and turns[0]["seq"] == 4
+    assert turns[0]["status"] == "complete", turns[0]
+    assert turns[0]["start"] and turns[0]["end"], turns[0]
     assert "f.py" in turns[0]["files"], turns[0]["files"]
     record_turn_snapshot(checkpoint, comp, last_seq=4)      # 同轮去重
     assert len(checkpoint["turns"]) == 1
-    write(work, "f.py", "v2")
+    begin_turn_snapshot(checkpoint, comp, 7)
+    write(work, "g.py", "v2")
     record_turn_snapshot(checkpoint, comp, last_seq=7)
     assert len(checkpoint["turns"]) == 2
-    assert "f.py" in checkpoint["turns"][1]["files"]
+    assert "g.py" in checkpoint["turns"][1]["files"]
     checkpoint2 = {"baseline": ""}
     record_turn_snapshot(checkpoint2, FakeComponents(None), 3)
     assert "turns" not in checkpoint2
     shutil.rmtree(work, ignore_errors=True)
-    print("✅ record_turn_snapshot（seq 坐标/去重/变更文件/无 repo 跳过）")
+    print("✅ record_turn_snapshot（start/end turn delta/去重/无 repo 跳过）")
 
 
-def test_nearest_snapshot():
-    """最近快照：seq 最大且 <= target_seq（turns/points 合并取最近）。"""
-    checkpoint = {
-        "baseline": "B",
-        "turns": [{"seq": 4, "hash": "T4"}, {"seq": 9, "hash": "T9"}],
-        "points": [{"seq": 6, "hash": "P6"}],
-    }
-    assert nearest_snapshot(checkpoint, 5) == "T4"
-    assert nearest_snapshot(checkpoint, 7) == "P6"
-    assert nearest_snapshot(checkpoint, 10) == "T9"
-    assert nearest_snapshot(checkpoint, 1) == "B"
-    print("✅ nearest_snapshot（turns/points 合并取最近·seq 坐标）")
-
-
-def test_restorable_snapshot_target_point():
-    """RES-103/F1：目标点可用快照判定（预览与执行同源）。
-
-    no-hash = 目标点没有可用快照 hash，不代表整个会话没有任何快照：
-    `target_seq` 之后/无法覆盖目标点的快照不算；显式检查点 hash 优先。
-    """
-    checkpoint = {
-        "baseline": "",
-        "turns": [{"seq": 4, "hash": "T4"}],
-        "points": [{"seq": 6, "hash": "P6"}, {"seq": 8, "hash": ""}],
-    }
-    assert restorable_snapshot(checkpoint, 3) == "", "目标点之前无快照 ⇒ no-hash"
-    assert restorable_snapshot(checkpoint, 4) == "T4"
-    assert restorable_snapshot(checkpoint, 5) == "T4"
-    assert restorable_snapshot(checkpoint, 6) == "P6"
-    assert restorable_snapshot(checkpoint, 7) == "P6"
-    assert restorable_snapshot(checkpoint, 5, "R") == "R", "显式 hash 优先"
-    assert restorable_snapshot({"baseline": "B"}, 0) == "B", "基线可用"
-    assert restorable_snapshot({}, 0) == "", "无基线/快照 ⇒ no-hash"
-    print("✅ restorable_snapshot（目标点 no-hash / 显式 hash / 基线）")
+def test_turn_delta_gap_and_no_fallback():
+    """G4：gap/旧 schema/空 hash 可见失败；禁止 nearest/事件派生 fallback。"""
+    # 旧 schema（hash/files，无 start/end/status）⇒ gap，文件不可用。
+    old = {"turns": [{"seq": 4, "hash": "T4", "files": ["old.txt"]}]}
+    assert segment_files(old, 0, 10) == [], "旧 turns 不得提供文件清单"
+    assert "gap" in segment_gap(old, 0, 10)
+    try:
+        restore_groups(old, target_seq=0, head_seq=10)
+    except RevertGapError:
+        pass
+    else:
+        raise AssertionError("旧 turns 未被判为 gap")
+    # 完整 turn delta：文件恢复到该轮 start，不读 baseline/points。
+    cp = {"baseline": "B", "turns": [
+        {"seq": 4, "start": "S4", "end": "E4", "files": ["a.txt"],
+         "status": "complete"},
+        {"seq": 8, "start": "S8", "end": "E8", "files": ["b.txt"],
+         "status": "complete"},
+    ]}
+    assert segment_files(cp, 0, 10) == ["a.txt", "b.txt"]
+    assert segment_files(cp, 4, 10) == ["b.txt"], "目标点之前的轮次不参与"
+    assert segment_gap(cp, 0, 10) == ""
+    groups = restore_groups(cp, target_seq=0, head_seq=10)
+    assert groups == [RestoreGroup("S4", ("a.txt",)),
+                      RestoreGroup("S8", ("b.txt",))], groups
+    # 检查点模式：只用显式 hash；空 hash = 可见失败（不取 baseline）。
+    available, reason = file_restore_status(
+        cp, target_seq=0, head_seq=10, restore_hash="")
+    assert not available and "空" in reason, reason
+    available, reason = file_restore_status(
+        cp, target_seq=0, head_seq=10, restore_hash="P9")
+    assert available and reason == ""
+    groups = restore_groups(cp, target_seq=0, head_seq=10,
+                            restore_hash="P9")
+    assert groups == [RestoreGroup("P9", ("a.txt", "b.txt"))], groups
+    # 无 turns → 文件不可用，但 context-only 不依赖本判定。
+    empty = {"baseline": "B"}
+    assert segment_files(empty, 0, 10) == []
+    assert segment_gap(empty, 0, 10) == ""
+    available, reason = file_restore_status(
+        empty, target_seq=0, head_seq=10, restore_hash=None)
+    assert not available and "无轮次快照" in reason, reason
+    print("✅ turn delta gap/空 hash/旧 schema：可见失败且无 fallback")
 
 
 def test_resolve_turn_targets():
@@ -478,11 +494,11 @@ def test_timeline_index_compaction_and_undo_head():
 
     # undo_head 与 undo 的返回同源（剩余栈顶 target / 最早 branch head）。
     checkpoint = {"revert_stack": [
-        {"target_event_id": "t1", "target_seq": 10,
+        {"schema": 2, "scope": "both", "target_event_id": "t1", "target_seq": 10,
          "branch_head_event_id": "h1", "branch_head_seq": 20},
-        {"target_event_id": "t2", "target_seq": 11,
+        {"schema": 2, "scope": "both", "target_event_id": "t2", "target_seq": 11,
          "branch_head_event_id": "h2", "branch_head_seq": 21},
-        {"target_event_id": "t3", "target_seq": 12,
+        {"schema": 2, "scope": "both", "target_event_id": "t3", "target_seq": 12,
          "branch_head_event_id": "h3", "branch_head_seq": 22},
     ]}
     for n in (1, 2, 3):
@@ -503,12 +519,14 @@ def test_revert_turns_files():
     base = repo.baseline()
     ctx, events = make_session(2)
     h1, h2 = head_event(events, 1), head_event(events, 2)
-    write(work, "out1.txt", "v1")
     checkpoint = {"baseline": base}
     comp = FakeComponents(repo)
-    record_turn_snapshot(checkpoint, comp, last_seq=h1.seq)   # 轮 1 快照
+    begin_turn_snapshot(checkpoint, comp, h1.seq)
+    write(work, "out1.txt", "v1")
+    record_turn_snapshot(checkpoint, comp, last_seq=h1.seq)   # 轮 1 delta
+    begin_turn_snapshot(checkpoint, comp, h2.seq)
     write(work, "out2.txt", "v2")
-    record_turn_snapshot(checkpoint, comp, last_seq=h2.seq)   # 轮 2 快照
+    record_turn_snapshot(checkpoint, comp, last_seq=h2.seq)   # 轮 2 delta
     write(work, "out1.txt", "v1-changed")
     write(work, "out2.txt", "v2-changed")
     steps, all_files, final = revert_turns(events, checkpoint, comp, 1)
@@ -570,15 +588,15 @@ def test_revert_after_compaction_uses_window_target():
 
 
 def test_revert_turns_no_snapshot():
-    """无快照降级：components.checkpoint=None——只回退对话不恢复文件。"""
+    """0 兼容：无快照仓库 ⇒ 不做事件派生文件回退（files 为空，对话仍回退）。"""
     ctx, events = make_session(2)
     checkpoint = {}
     steps, all_files, final = revert_turns(events, checkpoint, FakeComponents(None), 1)
     assert len(steps) == 1
-    assert steps[0].files == ["out2.txt"]   # 事件派生 fallback（write 参数）
+    assert steps[0].files == [], "不得从事件消息派生文件（无第二实现）"
     assert steps[0].hash is None            # 无 pre-revert（无 repo）
     assert checkpoint["revert_stack"][0]["target_event_id"] == head_event(events, 1).event_id
-    print("✅ revert_turns 无快照降级（事件派生 fallback；坐标仍为 event_id）")
+    print("✅ revert_turns 无快照：无事件派生 fallback；坐标仍为 event_id")
 
 
 def test_snapshot_add_survives_index_lock_contention():
@@ -643,12 +661,15 @@ def test_revert_checkpoint_and_undo():
     base = repo.baseline()
     ctx, events = make_session(1)
     h1, u1 = head_event(events, 1), user_event(events, 1)
+    checkpoint = {"baseline": base}
+    comp = FakeComponents(repo)
+    begin_turn_snapshot(checkpoint, comp, h1.seq)
     write(work, "out1.txt", "v1")
-    checkpoint = {"baseline": base, "points": [
+    record_turn_snapshot(checkpoint, comp, last_seq=h1.seq)
+    checkpoint["points"] = [
         {"label": "cp1", "seq": h1.seq, "event_id": h1.event_id,
          "hash": repo.checkpoint("cp1")},
-    ]}
-    comp = FakeComponents(repo)
+    ]
     write(work, "out1.txt", "v1-changed")
     step = revert_checkpoint(events, checkpoint, comp, "cp1")
     # 残轮（检查点落在 tool 事件）⇒ 回退到该轮之前 = 空视图
@@ -1298,6 +1319,7 @@ def test_revert_scope_three_modes():
         h1 = head_event(events, 1)
         checkpoint = {"baseline": repo.baseline()}
         comp = FakeComponents(repo)
+        begin_turn_snapshot(checkpoint, comp, h1.seq)
         write(work, "out1.txt", "v1")
         record_turn_snapshot(checkpoint, comp, last_seq=h1.seq)
         write(work, "out1.txt", "changed")
@@ -1360,6 +1382,7 @@ def test_revert_undo_across_scopes():
         checkpoint = {"baseline": repo.baseline()}
         comp = FakeComponents(repo)
         for i in (1, 2, 3):
+            begin_turn_snapshot(checkpoint, comp, head_event(events, i).seq)
             write(work, f"out{i}.txt", f"v{i}")
             record_turn_snapshot(checkpoint, comp,
                                  last_seq=head_event(events, i).seq)
@@ -1735,8 +1758,7 @@ if __name__ == "__main__":
         test_extract_changed_files,
         test_context_projection_turn_structure,
         test_record_turn_snapshot,
-        test_nearest_snapshot,
-        test_restorable_snapshot_target_point,
+        test_turn_delta_gap_and_no_fallback,
         test_resolve_turn_targets,
         test_resolve_checkpoint_target,
         test_timeline_index_compaction_and_undo_head,

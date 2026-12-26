@@ -1084,6 +1084,41 @@ def test_cli_config_auth_requires_existing_layer():
         print("✅ config auth 不创建层；local/user 缺失均可见提示 config init")
 
 
+def test_cli_exec_command_confirmation_switch():
+    """`[approval].command_confirmation`：--exec 破坏性命令的全局开关（T2）。
+
+    默认 true：非 TTY `--exec` 仍发布总线确认（`DACH_APPROVAL_TIMEOUT_S`
+    到点按拒绝处理 → 会话保留）；false：同一命令直接执行（不发布确认、
+    不等待）——证明门禁在 `CommandContext.confirm` 单点，且 --exec 同源。
+    """
+    with _fresh_home("cli_cmd_confirm_home_") as user_dir:
+        _seed_user_level_at(user_dir)
+        proj = Path(tempfile.mkdtemp(prefix="cli_cmd_confirm_proj_"))
+        os.environ["CLI_CFG_KEY"] = "k"
+        os.environ["DACH_APPROVAL_TIMEOUT_S"] = "1"
+        try:
+            sessions_root = _make_session(proj, "sess-cmd-confirm")
+            # 默认 true：确认照旧（非 TTY auto -> bus；无作答 → 超时拒绝）
+            rc, out = _run_cli(proj, "/sessions delete sess-cmd-confirm")
+            assert rc == 0, out[-800:]
+            assert "需要确认" in out, out[-800:]
+            assert "sess-cmd-confirm" in _session_dirs(sessions_root), \
+                "默认 true：无人作答必须拒绝删除"
+            # false：同一命令不再发布确认/不等待，直接删除
+            (user_dir / "permissions.toml").write_text(
+                "[approval]\ncommand_confirmation = false\n",
+                encoding="utf-8")
+            rc, out = _run_cli(proj, "/sessions delete sess-cmd-confirm")
+            assert rc == 0, out[-800:]
+            assert "需要确认" not in out, out[-800:]
+            assert "已删除会话 sess-cmd-confirm" in out, out[-800:]
+            assert "sess-cmd-confirm" not in _session_dirs(sessions_root)
+        finally:
+            os.environ.pop("CLI_CFG_KEY", None)
+            os.environ.pop("DACH_APPROVAL_TIMEOUT_S", None)
+    print("✅ --exec 命令确认开关：默认 true 走总线；false 直接执行")
+
+
 if __name__ == "__main__":
     tests = [
         test_cli_sequence_writes_only_workspace,
@@ -1112,6 +1147,7 @@ if __name__ == "__main__":
         test_cli_supervise_tuning_flags_fail_visible,
         test_cli_config_auth_requires_existing_layer,
         test_cli_config_read_precedes_env_load,
+        test_cli_exec_command_confirmation_switch,
     ]
     failed = 0
     for fn in tests:

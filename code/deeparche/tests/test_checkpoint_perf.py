@@ -451,6 +451,139 @@ def test_b12_text_encodings_single_source():
     print("✅ B12 编码策略单源注入（[tools.file] → SnapshotRepo；非法 fail-visible）")
 
 
+def test_t13_turn_start_end_capture_cost_within_2x():
+    """T13（PLAN-000500 5.3）：start+end 相对旧 end-only ≤ 2x capture。
+
+    合成工作区覆盖三档规模（小 6 / 中 400 / 大 1600 seed 文件；每轮变更
+    2 文件）。每档：
+    - 每轮 start/end **各恰好一次** capture（调用计数）；
+    - 无变更回合仍两次 capture，但 B2 早退 ⇒ HEAD 不前进；
+    - wall time 取 warm-up + 2 次测量 min；比值 ≤ 2.0（不放宽断言）。
+    """
+    import time
+    from types import SimpleNamespace
+    from deeparche.product.orch.checkpoint import SnapshotRepo
+    from deeparche.product.orch.revert import (
+        begin_turn_snapshot, record_turn_snapshot)
+
+    def _bench(seed_count: int, rounds: int) -> tuple[float, float, float]:
+        with _Ws() as ws:
+            for i in range(seed_count):
+                _write(ws, f"seed{i:04d}.txt", f"seed-{i}\n")
+            repo = SnapshotRepo(
+                ws, data_dir=os.path.join(ws, ".snap-turnperf"))
+            if not repo.available:
+                print("  [跳过] git 不可用")
+                return 0.0, 0.0, 0.0
+            repo.baseline()
+            comp = SimpleNamespace(checkpoint=repo)
+            calls = {"n": 0}
+            orig = repo.checkpoint
+
+            def counting(label):
+                calls["n"] += 1
+                return orig(label)
+
+            repo.checkpoint = counting  # type: ignore[method-assign]
+            cp = {"baseline": ""}
+            begin_turn_snapshot(cp, comp, 1)
+            _write(ws, "turn-a.txt", "a1")
+            record_turn_snapshot(cp, comp, 1)
+            assert calls["n"] == 2, f"一轮应恰好两次 capture，实际 {calls['n']}"
+            assert cp["turns"][0]["status"] == "complete"
+            # 无变更回合：仍 2 次 capture，但 B2 早退（HEAD 不变）。
+            head_before = repo._git("rev-parse", "HEAD")[1].strip()
+            begin_turn_snapshot(cp, comp, 2)
+            record_turn_snapshot(cp, comp, 2)
+            head_after = repo._git("rev-parse", "HEAD")[1].strip()
+            assert calls["n"] == 4, "无变更回合也必须恰好两次 capture"
+            assert head_after == head_before, "B2 早退：无变更不得前进 HEAD"
+            assert cp["turns"][1]["status"] == "complete"
+            calls["n"] = 0
+
+            def _pair_rounds() -> float:
+                t0 = time.perf_counter()
+                for i in range(rounds):
+                    seq = 100 + i
+                    begin_turn_snapshot(cp, comp, seq)
+                    _write(ws, "turn-a.txt", f"a{i + 2}")
+                    _write(ws, "turn-b.txt", f"b{i + 2}")
+                    record_turn_snapshot(cp, comp, seq)
+                return time.perf_counter() - t0
+
+            def _end_only_rounds(prev: str) -> float:
+                t0 = time.perf_counter()
+                for i in range(rounds):
+                    _write(ws, "turn-a.txt", f"a{i + 2}")
+                    _write(ws, "turn-b.txt", f"b{i + 2}")
+                    h = repo.checkpoint(f"end-only-{i}")
+                    if prev:
+                        repo.diff_files(prev, h)
+                    prev = h
+                return time.perf_counter() - t0
+
+            prev = repo.checkpoint("end-only-base")
+            _pair_rounds()
+            _end_only_rounds(prev)  # 预热
+            pair_times: list[float] = []
+            end_times: list[float] = []
+            for _ in range(2):
+                pair_times.append(_pair_rounds())
+                end_times.append(_end_only_rounds(prev))
+            pair = min(pair_times)
+            end = min(end_times)
+            ratio = pair / end if end > 0 else float("inf")
+            assert ratio <= 2.0, (
+                f"start+end 超 2x capture（{seed_count} seed）："
+                f"pair={pair:.3f}s end={end:.3f}s ratio={ratio:.2f}")
+            return ratio, pair, end
+
+    for label, seeds, rounds in (
+            ("小", 6, 3), ("中", 400, 2), ("大", 1600, 1)):
+        ratio, pair, end = _bench(seeds, rounds)
+        print(f"✅ T13 {label}工作区（{seeds} seed）：ratio={ratio:.2f} "
+              f"≤ 2.0（pair={pair:.3f}s / end={end:.3f}s；恰 2 capture/轮）")
+
+
+def test_b13_baseline_survives_external_delete():
+    """B13：已快照文件被外部删除后 baseline 不失败（不得 git add 不存在路径）；
+    删除项从基线树收敛移除，忽略/未跟踪的现存用户文件保持不动。"""
+    with _Ws() as ws:
+        repo = _new_repo(ws)
+        _write(ws, "keep.txt", "k")
+        _write(ws, "gone.txt", "g")
+        _write(ws, "other.txt", "o")
+        _write(ws, ".gitignore", "ignored.txt\n")
+        _write(ws, "ignored.txt", "ig")
+        h1 = repo.baseline()
+        assert h1
+        tree1 = _tree(repo)
+        assert {"keep.txt", "gone.txt", "other.txt"} <= tree1, tree1
+        os.unlink(os.path.join(ws, "gone.txt"))
+        h2 = repo.baseline()
+        assert h2 and repo.last_baseline and repo.last_baseline.available \
+            and repo.last_baseline.commit == h2, \
+            f"external delete 后 baseline 必须成功: {repo.last_baseline!r}"
+        tree2 = _tree(repo)
+        assert "keep.txt" in tree2 and "other.txt" in tree2, tree2
+        assert "gone.txt" not in tree2, "已删除文件应从基线树移除"
+        assert os.path.exists(os.path.join(ws, "ignored.txt")), \
+            "忽略文件不得被 baseline 删除"
+        assert os.path.exists(os.path.join(ws, "keep.txt"))
+        # 旧基线仍可恢复被外部删除的文件（无数据丢失）。
+        rev = repo.revert(h1, ["gone.txt"])
+        assert not rev.failed, rev
+        assert os.path.exists(os.path.join(ws, "gone.txt"))
+        with open(os.path.join(ws, "gone.txt"), encoding="utf-8") as fh:
+            assert fh.read() == "g"
+        # 新 repo 实例（重启）同样收敛成功。
+        repo2 = _new_repo(ws)
+        h3 = repo2.baseline()
+        assert h3 and repo2.last_baseline \
+            and repo2.last_baseline.commit == h3, repo2.last_baseline
+    print("✅ B13 外部删除已快照文件：baseline 成功收敛（不删用户/忽略文件）")
+
+
 if __name__ == "__main__":
     setup_stdout()
     tests = [test_p1_candidates_single_git_call, test_p2_no_index_wipe,
@@ -466,7 +599,9 @@ if __name__ == "__main__":
              test_b9_tracked_under_excluded_dir_survives_baseline,
              test_b10_git_extra_ignore_is_a_floor,
              test_b11_stale_tracked_ignored_is_swept,
-             test_b12_text_encodings_single_source]
+             test_b12_text_encodings_single_source,
+             test_b13_baseline_survives_external_delete,
+             test_t13_turn_start_end_capture_cost_within_2x]
     failed = 0
     for fn in tests:
         try:

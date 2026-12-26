@@ -39,7 +39,7 @@ def _ws() -> pathlib.Path:
 
 _BASE = """# 用户注释（必须保留）
 [approval]
-enabled = true          # 行内注释
+tool_confirmation = true  # 行内注释
 
 [model_calls.reviewer]
 enabled = false
@@ -77,7 +77,7 @@ def test_c2_set_preserves_and_verifies():
         assert res["verified"] is True, res
         assert res["backup"], "改前必须备份"
         out = p.read_text(encoding="utf-8")
-        for keep in ("# 用户注释（必须保留）", "enabled = true          # 行内注释",
+        for keep in ("# 用户注释（必须保留）", "tool_confirmation = true  # 行内注释",
                      "# 手写说明", 'provider = "x"', "unknown_key = 1         # 未知键"):
             assert keep in out, f"丢失: {keep}"
         assert out.index("[approval]") < out.index("[model_calls.reviewer]") < out.index("[demo]")
@@ -136,11 +136,11 @@ def test_c5_invalid_toml_refused():
     d = _ws()
     try:
         p = d / "deeparche.toml"
-        bad = "[approval\nenabled = tru\n"
+        bad = "[approval\ntool_confirmation = tru\n"
         p.write_text(bad, encoding="utf-8")
         m = ConfigManager(p)
         try:
-            m.set("approval.enabled", False)
+            m.set("approval.tool_confirmation", False)
             raise AssertionError("非法 TOML 应拒写")
         except Exception as exc:  # noqa: BLE001 —— 期望 ConfigWriteError
             assert "TOML" in str(exc) or "非法" in str(exc), exc
@@ -222,7 +222,7 @@ def test_c12_restore_rejects_invalid_toml():
         m = ConfigManager(p)
         bp = backup_path(p)
         bp.parent.mkdir(parents=True, exist_ok=True)
-        bp.write_text("[approval\nenabled = tru\n", encoding="utf-8")
+        bp.write_text("[approval\ntool_confirmation = tru\n", encoding="utf-8")
         before = p.read_bytes()
         backup_dir = bp.parent.parent
         count_before = len(list(backup_dir.rglob("*.bak.*")))
@@ -457,7 +457,7 @@ def test_c18_backups_cursor_paging():
 
         # 其他类型/目标的 cursor 不适用于当前备份目录。
         p_perm = d / "permissions.toml"
-        p_perm.write_text("[approval]\nenabled = true\n", encoding="utf-8")
+        p_perm.write_text("[approval]\ntool_confirmation = true\n", encoding="utf-8")
         m_perm = ConfigManager(p_perm, kind="permissions")
         pdir = backup_path(p_perm, kind="permissions").parent
         pdir.mkdir(parents=True, exist_ok=True)

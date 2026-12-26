@@ -421,6 +421,19 @@ def cmd_resume(ctx: CommandContext, arg: str) -> CommandResult:
                  "0.45.8 不可恢复；请 /new 新建会话", L_ERR)
         _release_new_lease()
         return CommandResult.user_error("unsupported_schema", "")
+    # PLAN-000500 G3：CLI resume 与 ProductRuntime 同源恢复——先封口
+    # 未完成 turn pending + 补偿/清理 revert_journal，再构建恢复计划；
+    # 恢复失败 fail-visible（不继续恢复，不覆盖未决 journal）。
+    from deeparche.product.orch.revert import recover_session_revert_state
+    _recovery = recover_session_revert_state(
+        loaded.get("checkpoint"), getattr(ctx, "components", None),
+        loaded.get("events") or ())
+    if _recovery.get("error"):
+        ctx.emit(f"  回退事务恢复失败：{_recovery['error']}"
+                 "（recovery required）", L_ERR)
+        _release_new_lease()
+        return CommandResult.internal_error(
+            "recovery_required", str(_recovery.get("error") or ""))
     # 恢复计划（单源——2026-09-14 "产品级单入口"）：规范化消息/检查点/
     # 身份别名/倾向文本/注入模式/软回退视图——与 --task 有状态续接、
     # 服务面（restore_product_state）共用同一构建入口。计划/预设校验先于
@@ -566,6 +579,17 @@ def cmd_resume(ctx: CommandContext, arg: str) -> CommandResult:
     ctx.scope = _new_scope
     # resume 重建的 Context 已挂目标会话可写 journal ⇒ 不是 pending 新会话。
     ctx.pending_session = False
+    # PLAN-000500 G3：恢复结果（清 journal / 补栈 / 补偿文件 / pending
+    # 封口 gap）必须落盘——与 ProductRuntime 恢复后 save_session 同源，
+    # 否则下次 open 会重复处理或覆盖未决状态。
+    if _recovery.get("needs_save"):
+        from deeparche.product.orch.actions.base import save_session
+        try:
+            save_session(ctx)
+        except Exception as exc:  # noqa: BLE001 —— fail-visible
+            ctx.emit(f"  回退日志恢复结果持久化失败：{exc}", L_ERR)
+            return CommandResult.internal_error(
+                "recovery_save_failed", str(exc))
     # RES-089：旧会话 journal 已在 rebuild 内收口 ⇒ 释放其 writable 租约
     # （目标租约保持到会话关闭）。
     if old_sid and old_sid != sid:

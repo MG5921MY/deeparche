@@ -44,7 +44,7 @@ from deeparche.product.orch.actions.base import (  # noqa: E402
 from deeparche.product.orch.actions.revert import (  # noqa: E402
     cmd_sessions_revert)
 from deeparche.product.orch.revert import (  # noqa: E402
-    TimelineIndex, record_turn_snapshot, undo_head)
+    TimelineIndex, begin_turn_snapshot, record_turn_snapshot, undo_head)
 from deeparche.tests.support.context_fixture import prompt_spec_dict  # noqa: E402
 
 
@@ -696,6 +696,7 @@ def test_revert_file_snapshot_across_window():
         ctx_mgr.add_assistant(Turn(role="assistant", parts=[Part(
             type="text", text=f"done{i}")]))
         ctx_mgr.close_turn("test")
+        begin_turn_snapshot(checkpoint, components, ctx_mgr.events[-1].seq)
         _write(f"v{i}")
         record_turn_snapshot(checkpoint, components, ctx_mgr.events[-1].seq)
 
@@ -750,7 +751,8 @@ def test_revert_file_snapshot_across_window():
         cmd_sessions_revert(cmd_ctx, "both turn 4")
     assert open(os.path.join(work, "out.txt"), encoding="utf-8").read() == "v3"
     cmd_sessions_revert(cmd_ctx, "undo 4")
-    assert open(os.path.join(work, "out.txt"), encoding="utf-8").read() == "v7"
+    _after_undo = open(os.path.join(work, "out.txt"), encoding="utf-8").read()
+    assert _after_undo == "v7", _after_undo
 
     # files-only + undo：文件来回，**上下文/窗口/分支零改动**（scope-aware）
     branch_before = len(_branch_events(wjournal))
@@ -763,7 +765,8 @@ def test_revert_file_snapshot_across_window():
     assert _canon(wctx.build_messages(mark_sent=False)) == messages_before
     with _no_load_events():
         cmd_sessions_revert(cmd_ctx, "undo 1")
-    assert open(os.path.join(work, "out.txt"), encoding="utf-8").read() == "v7"
+    _after_undo = open(os.path.join(work, "out.txt"), encoding="utf-8").read()
+    assert _after_undo == "v7", _after_undo
     assert len(_branch_events(wjournal)) == branch_before, \
         "files-only undo 不得写 sys_branch"
     assert wctx.context_window is window_before, "files-only undo 不得换/清 window"
@@ -775,7 +778,7 @@ def test_revert_file_snapshot_across_window():
 
 
 def test_revert_no_snapshot_uses_journal_page_segment():
-    """无轮次快照时：段文件从事件页提取（不读全量 payload/Projector）。"""
+    """PLAN-000500：无 turn delta 时不得从事件页派生文件（0 兼容）。"""
     if shutil.which("git") is None:
         print("  [跳过] git 不可用")
         return
@@ -835,11 +838,14 @@ def test_revert_no_snapshot_uses_journal_page_segment():
     cmd_ctx.emit = lambda text, level="info": None
     with _no_load_events():
         cmd_sessions_revert(cmd_ctx, "both turn 1")
-    assert not os.path.exists(os.path.join(work, "out2.txt"))
+    assert os.path.exists(os.path.join(work, "out2.txt")), \
+        "无 turn delta 不得凭事件消息删除文件"
     assert os.path.exists(os.path.join(work, "out1.txt"))
+    _stack = session.checkpoint.get("revert_stack") or []
+    assert len(_stack) == 1 and _stack[0]["files"] == [], _stack
     wjournal.close()
     shutil.rmtree(work, ignore_errors=True)
-    print("✅ 无轮次快照：段文件由事件页提取（回退段语义不变）")
+    print("✅ 无轮次快照：不派生文件（gap 语义；对话照常回退）")
 
 
 def test_load_window_at_revert_outside_window_falls_back():

@@ -265,7 +265,7 @@ def test_config_true_source_and_legacy_rejected():
         assert svc.invoke("reviewer", tool="t", args="", reason="")["decision"] \
             == "allow"
     # 旧键出现 → SpecError（含迁移路径；不双读/不静默忽略）
-    perms = ('[approval]\nenabled = true\n[approval.reviewer]\n'
+    perms = ('[approval]\ntool_confirmation = true\n[approval.reviewer]\n'
              'enabled = true\nprovider = "fake"\n')
     work2 = _workdir(model_calls=_REVIEWER_ON, permissions=perms)
     with _isolated_user_config():

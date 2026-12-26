@@ -441,11 +441,19 @@ def _prune_old_runs(base: Path, keep: int = 3, protect: str = "") -> None:
 #: ⇒ 后者被报 `❌ [污染物外溢] … 新建了 1 项: residue_probe_zz`。
 #: **不是套件不稳**，是"自证探针"与"归属检测"共用一个监视面。
 #:
-#: 新增到此表的前提：该套件**必须**在监视面内造瞬时条目（否则不该独占——
-#: 独占会让它退出并行提速）。独占套件仍走 `_run_one(..., watch=...)`：
+#: 新增到此表的前提（满足其一）：
+#:   1) 该套件**必须**在监视面内造瞬时条目（否则不该独占——独占会让它退出并行提速）。
+#:   2) 临时改写共享跟踪文档（如 ARCHITECTURE.md、docs/feature_tree.html）以自证
+#:      漂移判据的自证测试（如 test_feature_tree.py）也需独占：改写窗口内若与
+#:      并行 `check_feature_tree.py` / `test_api_contract.py` 并发读取同一文档，
+#:      Windows 会报 `OSError [Errno 22]`（2026-12-27 L2 实测）。
+#: 独占套件仍走 `_run_one(..., watch=...)`：
 #: 探针在自身窗口内建→删（前后快照相同）不误伤自己，真残留照样被归属。
 EXCLUSIVE_SUITES = frozenset({
     "check_scratch_isolation.py",
+    # 临时改写共享跟踪文档（ARCHITECTURE.md / docs/feature_tree.html）自证漂移：
+    # 避免与并行 check_feature_tree.py / test_api_contract.py 并发读写竞争。
+    "test_feature_tree.py",
 })
 
 #: **前置串行套件**（Phase 0，先于并行池；2026-11-22 · OUT-418）。

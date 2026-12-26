@@ -33,7 +33,7 @@ import os
 import time
 import warnings
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from deeparche.core.permission import (
     DEFAULT_PERMISSION_RULES,
@@ -185,21 +185,20 @@ def _expand_fs_roots(rule: Rule, roots: list[str]) -> list[Rule]:
     return [rule]
 
 
-def load_permission_config(paths: Sequence[str | Path]) -> dict:
-    """permissions 配置显式路径加载 + 键级合并（平台零约定——S3 2026-09-12）。
+def load_permission_config(paths: Sequence[str | Path], *,
+                           env: Mapping[str, str] | None = None,
+                           missing: str = "warn",
+                           typed: Mapping[str, str] | None = None) -> dict:
+    """permissions 配置显式路径加载 + 键级合并 + 统一 env 解析。
 
     合并顺序（deep_merge——后者覆盖前者同名键）：按传入顺序，后者优先。
     无向上扫描（所见即所得）。数组键（rules/roots/deny）为覆盖语义
     （层级覆盖——非追加）。单层解析失败跳过（防御——不阻断）。
+    **合并后**统一走 `resolve_env_tree`（env 由产品传入有效映射；missing
+    默认 warn；typed 仅 env-origin 已知字段）。
 
     产品两级路径（用户级/本地级）由 product.orch.approval 组装
     传入——平台不发现任何默认路径。
-
-    Args:
-        paths: permissions.toml 路径序列（不存在则跳过）
-
-    Returns:
-        合并后的配置字典（无有效层时为空 dict）
     """
     merged: dict = {}
     for raw in paths or []:
@@ -213,14 +212,22 @@ def load_permission_config(paths: Sequence[str | Path]) -> dict:
         # 教训保留：permissions.toml 手写转义错误会让 [approval] 静默失效
         # （退回最小语义全放行）——所以"失败可见"这条不能丢。
         merged = deep_merge(merged, load_toml(path))
-    return merged
+    if not merged:
+        return merged
+    from deeparche.orch.providers import resolve_env_tree
+    resolved = resolve_env_tree(
+        merged, where="[permissions]", env=env, missing=missing, typed=typed)
+    return resolved if isinstance(resolved, dict) else merged
 
 
 def build_rules(work_dir: str, *,
                 require_approval: bool | None = None,
                 extra_rules: list[Rule] | None = None,
                 permission_paths: Sequence[str | Path] | None = None,
-                workspace_roots: Sequence[str] | None = None) -> dict:
+                workspace_roots: Sequence[str] | None = None,
+                env: Mapping[str, str] | None = None,
+                missing: str = "warn",
+                typed: Mapping[str, str] | None = None) -> dict:
     """构建**单一 ordered Rule 列表**（DEC-000080）。
 
     只读一个 `[permissions]`：
@@ -232,7 +239,8 @@ def build_rules(work_dir: str, *,
     只读当前 [permissions]；旧权限节不存在，不做识别/告警。
     无独立 global_deny 层；规则顺序不是安全优先级（资源级裁决见 core）。
     """
-    cfg = load_permission_config(permission_paths or [])
+    cfg = load_permission_config(permission_paths or [], env=env,
+                                 missing=missing, typed=typed)
     permissions_cfg = cfg.get("permissions") or {}
     if not isinstance(permissions_cfg, dict):
         raise ValueError("[permissions] 必须是表")
@@ -259,13 +267,14 @@ def build_rules(work_dir: str, *,
     approval_cfg = cfg.get("approval") or {}
     final_approval = require_approval
     if final_approval is None:
-        raw_enabled = approval_cfg.get("enabled", False)
-        if not isinstance(raw_enabled, bool):
-            warnings.warn(
-                "[权限] [approval] enabled 期望 true/false，"
-                f"实际 {raw_enabled!r}——按 false", RuntimeWarning)
-            raw_enabled = False
-        final_approval = raw_enabled
+        if not isinstance(approval_cfg, dict):
+            raise ValueError("[权限] [approval] 必须是表（table）")
+        raw_confirmation = approval_cfg.get("tool_confirmation", False)
+        if not isinstance(raw_confirmation, bool):
+            raise ValueError(
+                "[权限] [approval].tool_confirmation 期望 true/false，"
+                f"实际 {raw_confirmation!r}")
+        final_approval = raw_confirmation
 
     roots = _normalize_roots(work_dir, list(workspace_roots) if workspace_roots else None)
     default_rules = list(DEFAULT_PERMISSION_RULES) if mode == "extend" else []
@@ -319,7 +328,10 @@ def make_checker(work_dir: str, *,
                  workspace_roots: Sequence[str] | None = None,
                  command_evaluator: Callable[[str, str], Any] | None = None,
                  rules: Sequence[Rule] | None = None,
-                 require_approval_value: bool | None = None) -> Callable:
+                 require_approval_value: bool | None = None,
+                 env: Mapping[str, str] | None = None,
+                 missing: str = "warn",
+                 typed: Mapping[str, str] | None = None) -> Callable:
     """策略闭包（编排注入 loop.safety_checker——loop 零权限知识）。
 
     checker(tool_name, resources) -> (decision: "allow"|"deny"|"ask", reason)
@@ -339,7 +351,8 @@ def make_checker(work_dir: str, *,
                       require_approval=require_approval,
                       extra_rules=extra_rules,
                       permission_paths=permission_paths,
-                      workspace_roots=workspace_roots)
+                      workspace_roots=workspace_roots,
+                      env=env, missing=missing, typed=typed)
     rules = tuple(cfg["rules"] if rules is None else rules)
     need_approval = (cfg["require_approval"]
                      if require_approval_value is None

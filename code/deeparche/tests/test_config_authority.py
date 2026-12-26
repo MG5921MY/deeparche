@@ -63,7 +63,7 @@ def _seed_user_level() -> None:
     _USER_DIR.mkdir(parents=True, exist_ok=True)
     (_USER_DIR / "deeparche.toml").write_text(_PROVIDER_TOML, encoding="utf-8")
     (_USER_DIR / "permissions.toml").write_text(
-        "[approval]\nenabled = false\n", encoding="utf-8")
+        "[approval]\ntool_confirmation = false\n", encoding="utf-8")
     (_USER_DIR / ".env").write_text("PROBE_KEY=sk-probe\n", encoding="utf-8")
 
 

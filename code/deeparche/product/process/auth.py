@@ -148,19 +148,11 @@ def key_env(provider_id: str) -> str:
 
 def _env_value(env_path: Path, key: str) -> str:
     """读取目标层 .env 的值（不加载/不污染进程环境）；系统 env 兜底。"""
-    value = os.environ.get(key, "")
-    if env_path.is_file():
-        try:
-            for line in env_path.read_text(encoding="utf-8").splitlines():
-                text = line.strip()
-                if not text or text.startswith("#") or "=" not in text:
-                    continue
-                name, raw = text.split("=", 1)
-                if name.strip() == key:
-                    return raw.strip()
-        except OSError:
-            return value
-    return value
+    from deeparche.product.orch.env import read_env_file
+    value = read_env_file(env_path).get(key)
+    if value is not None:
+        return value
+    return os.environ.get(key, "")
 
 
 def _providers_table(data: dict, path: Path) -> dict:
@@ -237,21 +229,9 @@ def _toml_quote(v: str) -> str:
 
 
 def write_env(path: Path, key: str, value: str) -> None:
-    """.env 幂等写入：同名变量替换该行；不存在则追加。"""
-    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
-    prefix = key + "="
-    replaced = False
-    out: list[str] = []
-    for line in lines:
-        if line.strip().startswith(prefix):
-            out.append(f"{prefix}{value}")
-            replaced = True
-        else:
-            out.append(line)
-    if not replaced:
-        out.append(f"{prefix}{value}")
-    from deeparche.product.orch.env import write_env_text
-    write_env_text(path, "\n".join(out) + "\n")
+    """.env 幂等写入（薄包装——唯一实现在 `product.orch.env.write_env_value`）。"""
+    from deeparche.product.orch.env import write_env_value
+    write_env_value(path, key, value)
 
 
 def audit_auth(target: str, provider_id: str, key_env_name: str,
@@ -398,10 +378,22 @@ def _update_toml(path: Path, provider_id: str, fields: dict) -> dict:
     return result
 
 
+def _write_env_ref(toml_path: Path, provider_id: str, key_name: str,
+                   key: str, env_path: Path) -> None:
+    """auth 统一 env-ref 写入（复用 ConfigManager.set_env_ref 事务）。"""
+    mgr = ConfigManager(toml_path, kind="deeparche", new_mode=0o600)
+    res = mgr.set_env_ref(
+        f"providers.{provider_id}.api_key", key_name, key,
+        env_path=env_path, overwrite=True)
+    if not res.ok:
+        detail = res.conflict.message if res.conflict else "未知错误"
+        raise ValueError(f"auth .env 写入失败：{detail}")
+
+
 def commit_new_provider(provider_id: str, fields: dict, *, target: str,
                         env_path: Path, toml_path: Path, cfg_dir: Path,
                         note: str, emit: Emit | None = None) -> int:
-    """新 provider 事务：`.env` + TOML 节 + 审计（失败回滚）。"""
+    """新 provider 事务：TOML 节 + `.env`（set_env_ref）+ 审计（失败回滚）。"""
     key_name = fields["api_key"][2:-1]
     block = _provider_block(provider_id, fields["name"], fields["base_url"],
                             key_name, fields["models"], fields["default_model"])
@@ -409,12 +401,13 @@ def commit_new_provider(provider_id: str, fields: dict, *, target: str,
     old_toml = _snapshot(toml_path)
     try:
         cfg_dir.mkdir(parents=True, exist_ok=True)
-        # 预检必须在 .env 之前：非法 providers 形状/同名节不得留下孤儿 key。
+        # 预检必须在任何写入之前：非法 providers 形状/同名节不得留下孤儿 key。
         _preflight_toml(toml_path, provider_id)
-        write_env(env_path, key_name, fields["_key"])
         toml_result = write_toml(toml_path, provider_id, block)
         if toml_result not in ("已创建", "已追加供应商节"):
             raise ValueError(f"auth TOML 未写入：{toml_result}")
+        _write_env_ref(toml_path, provider_id, key_name, fields["_key"],
+                       env_path)
         audit_auth(target, provider_id, key_name, cfg_dir.parent, mode="new")
     except KeyboardInterrupt:
         _rollback_auth(env_path, old_env, toml_path, old_toml, emit=emit)
@@ -441,19 +434,21 @@ def commit_reauth(provider_id: str, status: ProviderStatus, key: str, *,
                   emit: Emit | None = None) -> int:
     """既有 provider reauth 事务：只写 `.env`（TOML 逐字不变）。"""
     old_env = _snapshot(env_path)
+    old_toml = _snapshot(toml_path)
     try:
         cfg_dir.mkdir(parents=True, exist_ok=True)
-        write_env(env_path, status.key_env, key)
+        if status.missing_key or status.plaintext:
+            raise ValueError(
+                "reauth 仅适用于已声明 ${VAR} 的 provider（请用 reconfigure）")
+        _write_env_ref(toml_path, provider_id, status.key_env, key, env_path)
         audit_auth(target, provider_id, status.key_env, cfg_dir.parent,
                    mode="reauth")
     except KeyboardInterrupt:
-        _rollback_auth(env_path, old_env, toml_path, _snapshot(toml_path),
-                       emit=emit)
+        _rollback_auth(env_path, old_env, toml_path, old_toml, emit=emit)
         _emit(emit, "\n已取消（Ctrl+C）——本次配置写入已回滚")
         return 130
     except Exception as exc:  # noqa: BLE001
-        _rollback_auth(env_path, old_env, toml_path, _snapshot(toml_path),
-                       emit=emit)
+        _rollback_auth(env_path, old_env, toml_path, old_toml, emit=emit)
         _emit(emit, "Error: auth 写入失败，已回滚："
                     f"{type(exc).__name__}: {redact_text(exc, key)}")
         return 1
@@ -469,14 +464,15 @@ def commit_reconfigure(provider_id: str, status: ProviderStatus,
                        fields: dict, *, target: str, env_path: Path,
                        toml_path: Path, cfg_dir: Path, note: str,
                        emit: Emit | None = None) -> int:
-    """既有 provider reconfigure 事务：`.env` + 行级 TOML 更新 + 审计。"""
+    """既有 provider reconfigure 事务：`.env`（set_env_ref）+ TOML 更新 + 审计。"""
     old_env = _snapshot(env_path)
     old_toml = _snapshot(toml_path)
     key_name = fields["api_key"][2:-1]
     tfields = {k: v for k, v in fields.items() if not k.startswith("_")}
     try:
         cfg_dir.mkdir(parents=True, exist_ok=True)
-        write_env(env_path, key_name, fields["_key"])
+        _write_env_ref(toml_path, provider_id, key_name, fields["_key"],
+                       env_path)
         result = _update_toml(toml_path, provider_id, tfields)
         audit_auth(target, provider_id, key_name, cfg_dir.parent,
                    mode="reconfigure")

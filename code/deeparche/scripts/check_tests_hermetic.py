@@ -38,7 +38,7 @@ cwd 表达式 = `os.getcwd()` / `Path.cwd()` / `os.curdir` / 字面量 `"."`。
 自造夹具值，别读仓库：
 
     wd = scratch_path("xxx_wd_")                       # 单源临时根下
-    write_config(wd, "permissions.toml", "[approval]\\nenabled = true\\n")
+    write_config(wd, "permissions.toml", "[approval]\\ntool_confirmation = true\\n")
     make_checker(wd, require_approval=True, include_user=False)
 
 `include_user=False` 表示"只认项目本地级"——配合 scratch 目录即为**空配置**

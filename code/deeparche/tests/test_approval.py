@@ -174,7 +174,7 @@ def test_confirm_reason_passthrough():
     # 每轮重复同一调用、`max_turns=0` 不限制、且被拒调用不进 doom-loop 历史
     # ⇒ 用例**挂死**（闸门里会占满 1800s 套件超时）。测试不得依赖真实配置。
     wd = scratch_path("t3aprreason_")
-    write_config(wd, "permissions.toml", "[approval]\nenabled = true\n")
+    write_config(wd, "permissions.toml", "[approval]\ntool_confirmation = true\n")
     safety = make_checker(wd, require_approval=True, include_user=False)
     ctx = ContextManager(system_message="s")
     from deeparche.product.orch.approval_pending import ScopedApprovalPending

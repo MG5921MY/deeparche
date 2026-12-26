@@ -458,7 +458,7 @@ def test_child_approval_policy_inheritance():
 
         # 子 workdir 的 deny 规则必须生效（父 full 也不拆护栏）。
         write_config(child, "permissions.toml",
-                     "[approval]\nenabled=false\n"
+                     "[approval]\ntool_confirmation=false\n"
                      "[permissions]\nrules = [\n"
                      '  { action = "tool_a", resource = "tool:tool_a", '
                      'effect = "deny" },\n]\n')
@@ -468,7 +468,7 @@ def test_child_approval_policy_inheritance():
         assert d == "deny", (d, r)
 
         # 父 manual + 子 workdir 尝试 full 覆盖：不得放宽。
-        write_config(child, "permissions.toml", "[approval]\nenabled=true\n")
+        write_config(child, "permissions.toml", "[approval]\ntool_confirmation=true\n")
         modes.set_mode(str(child), modes.MODE_FULL)
         _install_child_approval(mgr, "manual", work_dir=child)
         chk = mgr._build_child_checker()
@@ -496,7 +496,7 @@ def test_child_workdir_deny_real_manager():
     child = work / "child"
     child.mkdir()
     write_config(child, "permissions.toml",
-                 "[approval]\nenabled=false\n"
+                 "[approval]\ntool_confirmation=false\n"
                  "[permissions]\nrules = [\n"
                  '  { action = "tool_a", resource = "tool:tool_a", '
                  'effect = "deny" },\n]\n')
@@ -528,7 +528,7 @@ def test_child_approval_ask_executes_when_approved():
     work = Path(tempfile.mkdtemp(prefix="sub_child_ask_"))
     child = work / "child"
     child.mkdir()
-    write_config(child, "permissions.toml", "[approval]\nenabled=true\n")
+    write_config(child, "permissions.toml", "[approval]\ntool_confirmation=true\n")
     executed: list[str] = []
     reg = ToolRegistry()
     reg.add(name="tool_a", description="a",

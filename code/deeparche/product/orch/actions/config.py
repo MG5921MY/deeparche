@@ -53,7 +53,7 @@ _USAGE = ("用法：/config list [节] ｜ show <键路径> ｜ set <键路径> 
 #: 管理子命令集（**单源**）。2026-10-20 真实 CLI 测试：此前
 #: `session.cmd_config` 另有一份**首词白名单**做"要不要委派"的判定，而本模块
 #: 按"剥离 `--file` 后的首词"判定 ⇒ 两份判定必然漂移：
-#:   - `/config --file permissions get approval.enabled` 首词是 `--file`
+#:   - `/config --file permissions get approval.tool_confirmation` 首词是 `--file`
 #:     ⇒ 不在白名单 ⇒ **静默落到"显示当前配置"**（用户以为查了值，实为摘要）；
 #: 现判定收敛到本模块：CommandResult = 已按管理子命令处理（含可见报错）；
 #: None = 没有管理子命令（调用方显示摘要）。调用方不再自带白名单。

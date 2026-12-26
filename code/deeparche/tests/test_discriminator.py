@@ -54,7 +54,7 @@ uncertain_band = [0.30, 0.70]
 
 PERMS_APPROVAL_ON = """\
 [approval]
-enabled = true
+tool_confirmation = true
 """
 
 

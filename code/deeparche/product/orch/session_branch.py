@@ -40,15 +40,20 @@ from typing import Any, Iterable
 
 from deeparche.core.context import SessionWriteFence
 from deeparche.product.orch.revert import (
+    REVERT_JOURNAL_FIELD,
+    TURN_PENDING_FIELD,
     IndexedTimeline,
     TimelineIndex,
+    file_restore_status,
+    new_revert_journal,
+    recover_checkpoint_journal,
     resolve_checkpoint_target,
-    restorable_snapshot,
     revert_checkpoint,
     revert_target,
     revert_turns,
     segment_files,
-    undo as engine_undo,
+    segment_gap,
+    undo_entry_error,
     undo_head as engine_undo_head,
 )
 
@@ -656,9 +661,13 @@ def _cut_checkpoint(checkpoint: dict | None, boundary_seq: int) -> dict:
 
     - `turns` / `points`：只保留 `seq <= boundary`；
     - `revert_stack`：只保留 target/branch_head 都在 prefix 内的条目；
+    - **不继承**父会话 in-flight 事务状态（`revert_journal` /
+      `turn_snapshot_pending`）——fork 能力按 cut 内持久状态复制；
     - 没有可判定 seq 的条目 ⇒ fail-visible（旧/损坏坐标，不猜裁切）。
     """
     cp = copy.deepcopy(checkpoint or {})
+    cp.pop(REVERT_JOURNAL_FIELD, None)
+    cp.pop(TURN_PENDING_FIELD, None)
 
     def _seq(entry: Any, key: str) -> int:
         if not isinstance(entry, dict) or entry.get(key) is None:
@@ -1146,7 +1155,7 @@ class SessionBranchService:
             mode="checkpoint", count=1,
             target_desc=f"检查点 {label}",
             steps=(dict(resolved),),
-            restore_hash=resolved["hash"] or None,
+            restore_hash=resolved["hash"] or "",
             messages=_DeferredCount(
                 lambda seq=int(resolved["target_seq"]):
                 timeline.visible_after(seq)))
@@ -1244,6 +1253,7 @@ class SessionBranchService:
         """
         self._require_session(session_ref)
         self._require_active()
+        self._ensure_journal_settled()
         fence = self._begin_mutation("session_branch.fork")
         try:
             timeline, _journal = self._timeline_view()
@@ -1258,6 +1268,7 @@ class SessionBranchService:
                         event_id: str) -> BranchPlan:
         self._require_session(session_ref)
         self._require_active()
+        self._ensure_journal_settled()
         fence = self._begin_mutation("session_branch.fork")
         try:
             timeline, journal = self._timeline_view()
@@ -1270,6 +1281,7 @@ class SessionBranchService:
     def plan_fork_head(self, session_ref: str) -> BranchPlan:
         self._require_session(session_ref)
         self._require_active()
+        self._ensure_journal_settled()
         fence = self._begin_mutation("session_branch.fork")
         try:
             timeline, _journal = self._timeline_view()
@@ -1395,6 +1407,9 @@ class SessionBranchService:
         checkpoint = copy.deepcopy(self._checkpoint())
         if not isinstance(checkpoint, dict):
             checkpoint = {}
+        # PLAN-000500 G2：fork 只复制 cut 内持久能力；in-flight 事务状态不继承。
+        checkpoint.pop(REVERT_JOURNAL_FIELD, None)
+        checkpoint.pop(TURN_PENDING_FIELD, None)
         usage: dict = {}
         exporter = getattr(context, "export_usage", None)
         if callable(exporter):
@@ -1683,6 +1698,7 @@ class SessionBranchService:
         self._require_active()
         try:
             self._require_plan_fence(plan)
+            self._ensure_journal_settled()
             timeline = self._check_plan_fresh(plan)
             journal = self._event_journal()
             if journal is None:
@@ -2322,11 +2338,18 @@ class SessionBranchService:
                 journal.close()
 
     # -------------------------------------------------------- revert
-    def _revert_segment_files(self, cut: BranchCut, journal: Any
-                              ) -> list[str]:
+    def _revert_segment_files(self, cut: BranchCut) -> list[str]:
         return segment_files(
             self._checkpoint(), int(cut.boundary_seq),
-            int(cut.branch_head_seq), None, journal=journal)
+            int(cut.branch_head_seq))
+
+    def _revert_file_status(self, cut: BranchCut) -> tuple[bool, str]:
+        cp = self._checkpoint()
+        restore_hash = (cut.restore_hash
+                        if str(cut.mode or "") == "checkpoint" else None)
+        return file_restore_status(
+            cp, target_seq=int(cut.boundary_seq),
+            head_seq=int(cut.branch_head_seq), restore_hash=restore_hash)
 
     def _build_revert_plan(
             self, cut: BranchCut, scope: str, *, timeline: Any,
@@ -2334,16 +2357,24 @@ class SessionBranchService:
             metadata: dict | None = None) -> BranchPlan:
         boundary_seq = int(cut.boundary_seq)
         head_seq = int(cut.branch_head_seq)
-        has_hash = bool(restorable_snapshot(
-            self._checkpoint(), boundary_seq, cut.restore_hash))
+        gap = segment_gap(self._checkpoint(), boundary_seq, head_seq)
+        available, reason = self._revert_file_status(cut)
+        if scope == "both" and gap:
+            raise BranchRevertFailed(gap)
+        if (scope == "both" and str(cut.mode or "") == "checkpoint"
+                and not cut.restore_hash and files):
+            raise BranchRevertFailed("检查点无可用文件快照（hash 为空）")
         warnings: list[str] = []
         if scope == "files":
             if not files:
                 warnings.append("无文件变更（上下文保持现状）")
-            elif not has_hash:
-                warnings.append("目标点无可用文件快照，无法回滚文件")
+            elif not available:
+                warnings.append(reason or "目标点无可用文件快照，无法回滚文件")
         if scope == "context" and files:
             warnings.append(f"未回滚 {len(files)} 个文件（工作区保持现状）")
+        if scope == "both" and files and not available:
+            warnings.append(
+                f"未回滚 {len(files)} 个文件（{reason or '目标点无可用文件快照'}）")
         plan_meta = {
             "engine_scope": SCOPE_TO_ENGINE[scope],
             "boundary_seq": boundary_seq,
@@ -2369,10 +2400,11 @@ class SessionBranchService:
         if scope not in BRANCH_SCOPES:
             raise ValueError(f"非法回退范围: {scope!r}")
         self._require_active()
+        self._ensure_journal_settled()
         fence = self._begin_mutation("session_branch.revert")
         try:
-            timeline, journal = self._timeline_view()
-            files = self._revert_segment_files(cut, journal)
+            timeline, _journal = self._timeline_view()
+            files = self._revert_segment_files(cut)
             return self._build_revert_plan(
                 cut, scope, timeline=timeline, files=files, fence=fence)
         except BaseException:
@@ -2390,7 +2422,7 @@ class SessionBranchService:
         self._require_active()
         if timeline is None or journal is None:
             timeline, journal = self._timeline_view()
-        files = self._revert_segment_files(cut, journal)
+        files = self._revert_segment_files(cut)
         plan_cut = BranchCut(
             point=cut.point,
             branch_head_event_id=cut.branch_head_event_id,
@@ -2412,6 +2444,7 @@ class SessionBranchService:
     def plan_revert_event(self, session_ref: str, event_id: str,
                           scope: str) -> BranchPlan:
         self._require_active()
+        self._ensure_journal_settled()
         fence = self._begin_mutation("session_branch.revert")
         try:
             eid = str(event_id or "")
@@ -2428,6 +2461,7 @@ class SessionBranchService:
     def plan_revert_turn(self, session_ref: str, n: int,
                          scope: str) -> BranchPlan:
         self._require_active()
+        self._ensure_journal_settled()
         fence = self._begin_mutation("session_branch.revert")
         try:
             timeline, journal = self._timeline_view()
@@ -2441,6 +2475,7 @@ class SessionBranchService:
     def plan_revert_checkpoint(self, session_ref: str, label: str,
                                scope: str) -> BranchPlan:
         self._require_active()
+        self._ensure_journal_settled()
         fence = self._begin_mutation("session_branch.revert")
         try:
             timeline, journal = self._timeline_view()
@@ -2600,6 +2635,74 @@ class SessionBranchService:
             self.messages_log[:] = turn_dicts(
                 DisplayProjector.project(events))
 
+    def _persist_session(self) -> None:
+        from deeparche.product.orch.actions.base import save_session
+        save_session(self.host)
+
+    def _journal_new_events(self, created_seq: int) -> tuple:
+        """只读 journal 中 `seq > created_seq` 的事件（有界页；不全量）。"""
+        journal = self._event_journal()
+        if journal is not None:
+            try:
+                from deeparche.core.event_window import MAX_PAGE_LIMIT
+                page = journal.page_after(
+                    max(0, int(created_seq) - 1), limit=MAX_PAGE_LIMIT)
+                return tuple(getattr(page, "events", ()) or ())
+            except Exception:                           # noqa: BLE001
+                pass
+        return tuple(getattr(self.context, "events", ()) or ())
+
+    def _ensure_journal_settled(self) -> None:
+        """未决回退事务先恢复/补偿（resume/open 与命令前的共同守卫）。"""
+        cp = self._checkpoint()
+        journal = cp.get(REVERT_JOURNAL_FIELD)
+        if not isinstance(journal, dict):
+            return
+        events = self._journal_new_events(int(journal.get("created_seq") or 0))
+        result = recover_checkpoint_journal(cp, self.components, events)
+        if result.get("needs_save"):
+            try:
+                self._persist_session()
+            except Exception as exc:                    # noqa: BLE001
+                raise BranchRevertFailed(
+                    f"回退事务恢复结果持久化失败：{exc}") from exc
+        if result.get("error"):
+            raise BranchRevertFailed(str(result["error"]))
+
+    def _finish_txn(self, txn: dict) -> None:
+        """成功：journal=committed → save → 清 journal → save（F5b 补偿点）。"""
+        cp = self._checkpoint()
+        txn["state"] = "committed"
+        cp[REVERT_JOURNAL_FIELD] = txn
+        self._persist_session()
+        cp.pop(REVERT_JOURNAL_FIELD, None)
+        self._persist_session()
+
+    def _fail_txn(self, exc: Exception) -> BranchRevertFailed:
+        """失败：按 journal 恢复（补完/补偿），保证可见且不覆盖未决状态。"""
+        cp = self._checkpoint()
+        journal = cp.get(REVERT_JOURNAL_FIELD)
+        if not isinstance(journal, dict):
+            if isinstance(exc, BranchRevertFailed):
+                return exc
+            return BranchRevertFailed(f"回退失败: {exc}")
+        events = self._journal_new_events(int(journal.get("created_seq") or 0))
+        result = recover_checkpoint_journal(cp, self.components, events)
+        detail = str(result.get("error") or "")
+        if result.get("needs_save"):
+            try:
+                self._persist_session()
+            except Exception as save_exc:               # noqa: BLE001
+                detail = (detail + "；" if detail else "") + (
+                    f"恢复结果持久化失败: {save_exc}")
+        if result.get("completed"):
+            text = f"回退已生效但状态持久化失败（恢复已补齐）：{exc}"
+        else:
+            text = f"回退失败（未提交/已补偿）：{exc}"
+        if detail:
+            text += f"；{detail}"
+        return BranchRevertFailed(text)
+
     def commit_revert(self, plan: BranchPlan) -> RevertResult:
         if plan.operation != "revert":
             raise BranchError(f"非法 revert 计划: {plan.operation!r}")
@@ -2609,24 +2712,30 @@ class SessionBranchService:
         self._require_active()
         try:
             self._require_plan_fence(plan)
+            self._ensure_journal_settled()
             timeline = self._check_plan_fresh(plan)
             journal = self._event_journal()
             scope = str(plan.scope or "")
             engine_scope = SCOPE_TO_ENGINE[scope]
             files = list(plan.cut.files)
-            _has_hash = bool(restorable_snapshot(
-                self._checkpoint(), int(plan.cut.boundary_seq),
-                plan.cut.restore_hash))
-            if scope == "files" and files and not _has_hash:
+            cp = self._checkpoint()
+            gap = segment_gap(cp, int(plan.cut.boundary_seq),
+                              int(plan.cut.branch_head_seq))
+            available, reason = self._revert_file_status(plan.cut)
+            if scope in ("files", "both") and gap:
+                raise BranchRevertFailed(gap)
+            if (scope == "both" and str(plan.cut.mode or "") == "checkpoint"
+                    and not plan.cut.restore_hash and files):
+                raise BranchRevertFailed("检查点无可用文件快照（hash 为空）")
+            if scope == "files" and files and not available:
                 raise BranchRevertFailed(
-                    "目标点无可用文件快照，无法回滚文件")
+                    reason or "目标点无可用文件快照，无法回滚文件")
             if scope == "files" and not files:
                 return RevertResult(
                     view_epoch=int(timeline.view_epoch),
                     cursor=int(plan.cut.branch_head_seq or 0),
                     messages_discarded=0, files_restored=[],
-                    undo_depth=len(self._checkpoint().get("revert_stack")
-                                   or []),
+                    undo_depth=len(cp.get("revert_stack") or []),
                     no_op=True)
             boundary_id = plan.cut.boundary_event_id
             boundary_seq = int(plan.cut.boundary_seq)
@@ -2634,70 +2743,75 @@ class SessionBranchService:
             if scope != "files":
                 plan_ctx = self._prepare_context_revert(
                     journal, boundary_id, boundary_seq)
-            steps = []
-            rolled: list[str] = []
-            skipped: list[str] = []
+            txn = new_revert_journal(
+                kind="revert", scope=engine_scope,
+                target_event_id=boundary_id, target_seq=boundary_seq,
+                branch_head_event_id=plan.cut.branch_head_event_id,
+                branch_head_seq=int(plan.cut.branch_head_seq),
+                created_seq=int(timeline.max_seq))
             try:
+                steps = []
+                rolled: list[str] = []
+                skipped: list[str] = []
                 if plan.cut.mode == "event":
                     step = revert_target(
-                        self._checkpoint(), self.components,
+                        cp, self.components,
                         target_event_id=boundary_id, target_seq=boundary_seq,
                         head_event_id=plan.cut.branch_head_event_id,
                         head_seq=int(plan.cut.branch_head_seq),
                         scope=engine_scope,
                         restore_hash=plan.cut.restore_hash,
-                        messages=int(plan.cut.messages), journal=journal)
+                        messages=int(plan.cut.messages),
+                        txn=txn, persist=self._persist_session)
                     steps = [step]
                     rolled = list(step.files) if step.hash else []
                     skipped = list(step.skipped)
                 elif plan.cut.mode == "turn":
                     steps, _all_files, _final = revert_turns(
-                        timeline, self._checkpoint(), self.components,
+                        timeline, cp, self.components,
                         int(plan.cut.count), scope=engine_scope,
-                        journal=journal)
+                        txn=txn, persist=self._persist_session)
                     rolled = list(dict.fromkeys(
                         f for s in steps if s.hash for f in s.files))
                     skipped = list(dict.fromkeys(
                         f for s in steps for f in s.skipped))
                 elif plan.cut.mode == "checkpoint":
                     step = revert_checkpoint(
-                        timeline, self._checkpoint(), self.components,
+                        timeline, cp, self.components,
                         str(plan.metadata.get("label") or
                             plan.cut.target_desc.replace("检查点 ", "", 1)),
-                        scope=engine_scope, journal=journal)
+                        scope=engine_scope,
+                        txn=txn, persist=self._persist_session)
                     steps = [step]
                     rolled = list(step.files) if step.hash else []
                     skipped = list(step.skipped)
                 else:
                     raise BranchError(f"未知回退模式: {plan.cut.mode!r}")
-            except (ValueError, KeyError):
-                raise
-            if scope == "files":
-                from deeparche.product.orch.actions.base import save_session
-                save_session(self.host)
+                if scope == "files":
+                    self._finish_txn(txn)
+                    return RevertResult(
+                        view_epoch=int(plan.expected_view_epoch),
+                        cursor=int(plan.cut.branch_head_seq or 0),
+                        messages_discarded=0,
+                        files_restored=rolled,
+                        undo_depth=len(cp.get("revert_stack") or []),
+                        no_op=not rolled, files_skipped=skipped)
+                assert plan_ctx is not None
+                self._commit_context_revert(
+                    plan_ctx, boundary_id, target_seq=boundary_seq,
+                    branch_head_event_id=plan.cut.branch_head_event_id,
+                    target_user_event_id=plan.cut.target_user_event_id,
+                    target_user_seq=int(plan.cut.target_user_seq or 0))
+                self._finish_txn(txn)
                 return RevertResult(
-                    view_epoch=int(plan.expected_view_epoch),
-                    cursor=int(plan.cut.branch_head_seq or 0),
-                    messages_discarded=0,
+                    view_epoch=int(plan.expected_view_epoch) + 1,
+                    cursor=int(boundary_seq),
+                    messages_discarded=int(plan.cut.messages),
                     files_restored=(rolled if scope != "context" else []),
-                    undo_depth=len(self._checkpoint().get("revert_stack")
-                                   or []),
-                    no_op=not rolled, files_skipped=skipped)
-            assert plan_ctx is not None
-            self._commit_context_revert(
-                plan_ctx, boundary_id, target_seq=boundary_seq,
-                branch_head_event_id=plan.cut.branch_head_event_id,
-                target_user_event_id=plan.cut.target_user_event_id,
-                target_user_seq=int(plan.cut.target_user_seq or 0))
-            from deeparche.product.orch.actions.base import save_session
-            save_session(self.host)
-            return RevertResult(
-                view_epoch=int(plan.expected_view_epoch) + 1,
-                cursor=int(boundary_seq),
-                messages_discarded=int(plan.cut.messages),
-                files_restored=(rolled if scope != "context" else []),
-                undo_depth=len(self._checkpoint().get("revert_stack") or []),
-                files_skipped=skipped)
+                    undo_depth=len(cp.get("revert_stack") or []),
+                    files_skipped=skipped)
+            except Exception as exc:
+                raise self._fail_txn(exc) from exc
         finally:
             # reservation 从 plan 持有到 commit（成功/失败）或 abort。
             self._release_plan_fence(plan)
@@ -2706,6 +2820,7 @@ class SessionBranchService:
     def undo_revert(self, session_ref: str,
                     steps: int | str = 1) -> UndoResult:
         self._require_session(session_ref)
+        self._ensure_journal_settled()
         stack = list(self._checkpoint().get("revert_stack") or [])
         if not stack:
             # 空栈 no-op：不取 fence（不推进 generation）。
@@ -2730,6 +2845,9 @@ class SessionBranchService:
                 if scope not in ENGINE_TO_SCOPE:
                     raise BranchRevertFailed(
                         f"回退栈条目 scope 非法: {scope!r}")
+                error = undo_entry_error(entry)
+                if error:
+                    raise BranchRevertFailed(error)
                 scopes.add(scope)
             context_changing = any(
                 s in ("both", "context-only") for s in scopes)
@@ -2742,22 +2860,62 @@ class SessionBranchService:
                     head_seq = int(timeline.seq_of(head_id) or 0)
                 plan_ctx = self._prepare_context_revert(
                     journal, head_id, int(head_seq or 0))
-            head, restored = engine_undo(
-                self._checkpoint(), self.components, n)
-            if context_changing:
-                assert plan_ctx is not None
-                self._commit_context_revert(
-                    plan_ctx, head, target_seq=int(head_seq or 0),
-                    branch_head_event_id=pre_head, reason="undo")
-            from deeparche.product.orch.actions.base import save_session
-            save_session(self.host)
-            remaining = len(self._checkpoint().get("revert_stack") or [])
-            return UndoResult(
-                view_epoch=int(timeline.view_epoch) + (
-                    1 if context_changing else 0),
-                cursor=int(head_seq or 0),
-                files_restored=list(restored), undo_depth=int(remaining),
-                performed=True)
+            # 与 engine undo 同序：栈顶（最近一次回退）先恢复，逐层向外。
+            file_entries = [
+                e for e in reversed(popped)
+                if str(e.get("scope") or "") in ("both", "files-only")
+                and e.get("hash") and e.get("files")]
+            restored: list[str] = []
+            txn = new_revert_journal(
+                kind="undo",
+                scope="both" if context_changing else "files-only",
+                target_event_id=head_id, target_seq=int(head_seq or 0),
+                branch_head_event_id=pre_head,
+                branch_head_seq=int(popped[-1].get("branch_head_seq") or 0),
+                created_seq=int(timeline.max_seq))
+            txn["entries"] = [dict(e) for e in popped]
+            if file_entries:
+                repo = getattr(self.components, "checkpoint", None)
+                if repo is None:
+                    raise BranchRevertFailed("无快照仓库，无法撤销文件")
+                pre = str(repo.checkpoint("pre-undo") or "")
+                if not pre:
+                    raise BranchRevertFailed("pre-undo 快照不可用（空 hash）")
+                txn["op_pre_hash"] = pre
+                txn["files"] = list(dict.fromkeys(
+                    str(f) for e in file_entries for f in e["files"]))
+            cp = self._checkpoint()
+            cp[REVERT_JOURNAL_FIELD] = txn
+            try:
+                self._persist_session()
+            except Exception as exc:                    # noqa: BLE001
+                cp.pop(REVERT_JOURNAL_FIELD, None)
+                raise BranchRevertFailed(
+                    f"undo journal 持久化失败（未改状态）: {exc}") from exc
+            try:
+                repo = getattr(self.components, "checkpoint", None)
+                for entry in file_entries:
+                    result = repo.revert(entry["hash"], list(entry["files"]))
+                    restored.extend(result.restored + result.deleted)
+                    if result.failed:
+                        raise RuntimeError(
+                            "文件撤销失败: " + ", ".join(result.failed[:5]))
+                if context_changing:
+                    assert plan_ctx is not None
+                    self._commit_context_revert(
+                        plan_ctx, head_id, target_seq=int(head_seq or 0),
+                        branch_head_event_id=pre_head, reason="undo")
+                del cp["revert_stack"][-n:]
+                self._finish_txn(txn)
+                remaining = len(cp.get("revert_stack") or [])
+                return UndoResult(
+                    view_epoch=int(timeline.view_epoch) + (
+                        1 if context_changing else 0),
+                    cursor=int(head_seq or 0),
+                    files_restored=list(restored), undo_depth=int(remaining),
+                    performed=True)
+            except Exception as exc:
+                raise self._fail_txn(exc) from exc
         finally:
             # undo 全程持有 fence；结束（成功/失败）释放。
             fence.release()

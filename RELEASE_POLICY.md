@@ -14,7 +14,7 @@
 - 公网 PyPI 已发布；具体版本与文件以 PyPI 项目页为准。
 - 产品档：https://pypi.org/project/deeparche/
 - 平台档：https://pypi.org/project/deeparche-platform/
-- 当前公开版本以 GitHub Release / PyPI 项目页为准；0.54.0 为待审批发布候选。
+- 当前公开版本以 GitHub Release / PyPI 项目页为准。
 
 ## 发行方式
 

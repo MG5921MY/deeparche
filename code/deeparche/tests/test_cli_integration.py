@@ -2672,7 +2672,7 @@ def test_cli_exec_delayed_materialization():
 
     toml = (
         '[approval]\n'
-        'enabled = true\n'
+        'tool_confirmation = true\n'
         '[snapshot]\n'
         'enabled = false\n'
         '[providers.fake]\n'
@@ -2883,7 +2883,7 @@ def test_exit_saved_session_hint_only_when_durable():
 
     toml = (
         '[approval]\n'
-        'enabled = true\n'
+        'tool_confirmation = true\n'
         '[snapshot]\n'
         'enabled = false\n'
         '[providers.fake]\n'
@@ -3033,7 +3033,7 @@ def test_cli_business_completion_uses_harness_candidates():
         ws_norm = os.path.realpath(str(ws))
         write_config(
             work, "deeparche.toml",
-            '[approval]\nenabled = false\n'
+            '[approval]\ntool_confirmation = false\n'
             '[snapshot]\nenabled = false\n'
             '[providers.fake]\nname = "Fake"\n'
             'base_url = "https://fake.local"\napi_key = "k"\n'

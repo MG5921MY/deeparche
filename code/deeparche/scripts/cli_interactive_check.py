@@ -319,7 +319,7 @@ def make_project(name: str, approval: bool) -> Path:
         env_lines.append(f"{name}={val}")
     (local / ".env").write_text("\n".join(env_lines) + "\n", encoding="utf-8")
     (local / "permissions.toml").write_text(
-        f"[approval]\nenabled = {'true' if approval else 'false'}\n",
+        f"[approval]\ntool_confirmation = {'true' if approval else 'false'}\n",
         encoding="utf-8")
     tool_dir = d / "tools" / "probe_marker"
     tool_dir.mkdir(parents=True, exist_ok=True)

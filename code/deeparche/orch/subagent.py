@@ -64,6 +64,7 @@
 
 from __future__ import annotations
 
+import copy
 import threading
 import warnings
 from dataclasses import dataclass, field, is_dataclass, replace as _dc_replace
@@ -167,6 +168,9 @@ class SubAgentDeps:
     # 轮次快照回调（完整实例语义——子代理会话 view_count 回退能力；
     # 装配层注入——平台零产品依赖）
     snapshot_recorder: Callable[[dict, int], None] | None = None
+    # 轮次开始快照回调（PLAN-000500 G1：与 recorder 成对；任何子代理
+    # turn 都必须先 capture start，否则该轮记为 gap——不得静默降级）
+    snapshot_begin: Callable[[dict, int], None] | None = None
     # hooks 加载回调（嵌套子代理 hooks spec 解析——产品注入；None = 跳过）
     hooks_loader: Callable[[list[str], str], list] | None = None
     # 智能体级实例接线回调（W0-2 2026-10-06——本卡新增；与 hooks_loader
@@ -1292,6 +1296,19 @@ class SubAgentDriver:
         _tracker = self._active.get(subagent_id, {}).get("tracker")
         _cost_turns_before = len(
             getattr(_tracker, "structured_turns", ()) or ())
+        # PLAN-000500 G1：子代理 turn 的 start 快照必须在 run_stream（文件
+        # 变更）之前捕获；缺失时本轮在持久化侧记为 gap（可见降级）。
+        _snap_cp = (self._active.get(subagent_id) or {}).get(
+            "snapshot_checkpoint")
+        if (self._deps.snapshot_begin is not None
+                and isinstance(_snap_cp, dict)):
+            try:
+                self._deps.snapshot_begin(_snap_cp, _start_seq)
+            except Exception as exc:                # noqa: BLE001
+                import warnings
+                warnings.warn(
+                    f"子代理轮次开始快照失败（本轮记为 gap）: {exc}",
+                    RuntimeWarning, stacklevel=2)
         with self._active_lock:
             _info = self._active.get(subagent_id)
             if _info is not None:
@@ -1343,6 +1360,25 @@ class SubAgentDriver:
         except Exception as exc:
             st.status = "error"
             st.outputs.append(f"子代理执行异常: {exc}")
+        # PLAN-000500 坐标修正：轮次快照坐标 = 本轮任务 user 事件 seq
+        # （不是回合末含控制事件的 seq），与 turn_targets/event fork 同坐标。
+        _snap_seq = None
+        try:
+            for _ev in reversed(sub_loop.context.events):
+                if int(_ev.seq) <= _start_seq:
+                    break
+                _turn = (_ev.payload.get("turn") or {}) \
+                    if _ev.kind == "turn" else {}
+                if _turn.get("role") == "user":
+                    _snap_seq = int(_ev.seq)
+                    break
+        except Exception:  # noqa: BLE001 —— 坐标解析失败不阻断子代理
+            _snap_seq = None
+        if _snap_seq is not None:
+            with self._active_lock:
+                _snap_info = self._active.get(subagent_id)
+                if isinstance(_snap_info, dict):
+                    _snap_info["snapshot_seq"] = _snap_seq
         # T1：assistant 终止事件 durable 后绑定本次新建 TurnCost（只绑新记录）。
         _assistant_eid = None
         try:
@@ -2110,6 +2146,11 @@ class SubAgentManager:
                                              "sub_manager": sub_manager,
                                              "event_journal": _child.event_journal,
                                              "scope": _child.scope,
+                                             # PLAN-000500 G1：子会话 start 快照
+                                             # 基座（persist 与 begin 共用同一 dict）
+                                             "snapshot_checkpoint": copy.deepcopy(
+                                                 (loaded.get("checkpoint")
+                                                  if loaded else {}) or {}),
                                              "msgs": _msgs}
             try:
                 result = self._drive(subagent_id, task, confirm_handler,

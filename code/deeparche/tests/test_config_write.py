@@ -39,7 +39,7 @@ from deeparche.tests._test_bootstrap import setup_stdout  # noqa: F401
 SAMPLE = """# 顶层注释（必须保留）
 [approval]
 # 审批段注释
-enabled = true          # 行内注释
+tool_confirmation = true  # 行内注释
 mode = "manual"         # 未知键（必须保留）
 
 [model_calls.reviewer]
@@ -61,18 +61,18 @@ def test_preserves_comments_unknown_keys_order():
     try:
         p = d / "deeparche.toml"
         p.write_bytes(SAMPLE.replace("\n", "\r\n").encode("utf-8"))
-        upsert_toml_keys(p, {"approval": {"enabled": False}})
+        upsert_toml_keys(p, {"approval": {"tool_confirmation": False}})
         out = p.read_bytes().decode("utf-8")
         assert "# 顶层注释（必须保留）" in out, "顶层注释被破坏"
         assert "# 审批段注释" in out, "段注释被破坏"
         assert 'mode = "manual"' in out, "未知键被破坏"
-        assert "enabled = false" in out, "目标键未更新"
+        assert "tool_confirmation = false" in out, "目标键未更新"
         t = tomllib.loads(out.replace("\r\n", "\n"))   # tomllib.loads 只吃 \n
-        assert t["approval"]["enabled"] is False and t["approval"]["mode"] == "manual"
+        assert t["approval"]["tool_confirmation"] is False and t["approval"]["mode"] == "manual"
         assert t["model_calls"]["reviewer"]["enabled"] is False and t["other"]["x"] == 1
-        # 键序：approval 段内 enabled 仍在 mode 之前
+        # 键序：approval 段内 tool_confirmation 仍在 mode 之前
         seg = out.split("[approval]", 1)[1].split("[model_calls.reviewer]", 1)[0]
-        assert seg.index("enabled") < seg.index("mode"), "键序被改变"
+        assert seg.index("tool_confirmation") < seg.index("mode"), "键序被改变"
         print("✅ I1 保留注释/未知键/键序")
     finally:
         shutil.rmtree(d, ignore_errors=True)
@@ -84,10 +84,11 @@ def test_idempotent():
     try:
         p = d / "a.toml"
         p.write_bytes(SAMPLE.replace("\n", "\r\n").encode("utf-8"))
-        a = upsert_toml_keys(p, {"approval": {"enabled": False}})
-        b = upsert_toml_keys(p, {"approval": {"enabled": False}})
+        a = upsert_toml_keys(p, {"approval": {"tool_confirmation": False}})
+        b = upsert_toml_keys(p, {"approval": {"tool_confirmation": False}})
         assert a.replace("\r\n", "\n") == b.replace("\r\n", "\n"), "非幂等"
-        assert b.count("enabled = false") == 2, f"重复写出新行: {b.count('enabled = false')}"
+        assert b.count("tool_confirmation = false") == 1, \
+            f"重复写出新行: {b.count('tool_confirmation = false')}"
         print("✅ I2 幂等")
     finally:
         shutil.rmtree(d, ignore_errors=True)
@@ -99,13 +100,13 @@ def test_newline_style_inherited():
     try:
         p = d / "crlf.toml"
         p.write_bytes(SAMPLE.replace("\n", "\r\n").encode("utf-8"))
-        upsert_toml_keys(p, {"approval": {"enabled": False}})
+        upsert_toml_keys(p, {"approval": {"tool_confirmation": False}})
         raw = p.read_bytes()
         assert b"\r\n" in raw and raw.count(b"\n") == raw.count(b"\r\n"), \
             "CRLF 被改写为 LF"
         p2 = d / "lf.toml"
         p2.write_bytes(SAMPLE.encode("utf-8"))
-        upsert_toml_keys(p2, {"approval": {"enabled": False}})
+        upsert_toml_keys(p2, {"approval": {"tool_confirmation": False}})
         assert b"\r" not in p2.read_bytes(), "LF 被改写为 CRLF"
         print("✅ I3 换行风格继承（CRLF/LF 各自保持）")
     finally:
@@ -117,10 +118,10 @@ def test_invalid_toml_refuses_write():
     d = _ws()
     try:
         p = d / "bad.toml"
-        p.write_bytes(b"[approval\nenabled = true\n")
+        p.write_bytes(b"[approval\ntool_confirmation = true\n")
         before = p.read_bytes()
         try:
-            upsert_toml_keys(p, {"approval": {"enabled": False}})
+            upsert_toml_keys(p, {"approval": {"tool_confirmation": False}})
             raise AssertionError("非法 TOML 竟然被写入")
         except ConfigWriteError:
             pass

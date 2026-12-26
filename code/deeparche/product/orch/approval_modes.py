@@ -5,13 +5,13 @@
 
 | 模式 | 语义 | 配置等价 |
 |---|---|---|
-| `full` | 完全权限（**不审批**——未命中规则直接放行） | `[approval].enabled = false` |
-| `reviewer` | 模型自动审批（仅"未命中规则的 ask"交给 reviewer 判定） | `[approval].enabled = true` + reviewer enabled |
-| `manual` | 人工审批（未命中规则的 ask 交给用户确认） | `[approval].enabled = true` + reviewer disabled |
+| `full` | 完全权限（**不审批**——未命中规则直接放行） | `[approval].tool_confirmation = false` |
+| `reviewer` | 模型自动审批（仅"未命中规则的 ask"交给 reviewer 判定） | `[approval].tool_confirmation = true` + reviewer enabled |
+| `manual` | 人工审批（未命中规则的 ask 交给用户确认） | `[approval].tool_confirmation = true` + reviewer disabled |
 
-**边界（DEC-000129）**：以上模式与 `[approval].enabled` 只控制**工具权限审批**；
+**边界（DEC-000129）**：以上模式与 `[approval].tool_confirmation` 只控制**工具权限审批**；
 命令确认（`/sessions delete`、`/sessions revert`、`/new`、`/agent` 等）不因
-`full` / `enabled=false` 关闭——仍按 presenter 路由（非 TTY auto -> bus，可由
+`full` / `tool_confirmation=false` 关闭——仍按 presenter 路由（非 TTY auto -> bus，可由
 `/decide` 作答）。`full` 不等于所有确认自动 allow。
 
 设计要点（为什么是"覆盖表"而不是"替换 checker"）：
@@ -119,12 +119,10 @@ def config_mode(work_dir: str | os.PathLike[str], *,
     `provider` = 当前对话供应商：reviewer 未显式配置 provider 时**继承**它
     （否则落盘后被读成 manual——实测过的"写盘成功但回读不同步"缺陷）。
     """
-    from deeparche.orch.approval import load_permission_config
-    from deeparche.product.orch.approval import permission_sources
+    from deeparche.product.orch.approval import tool_confirmation_enabled
 
-    cfg = load_permission_config(
-        permission_sources(str(work_dir or "."), include_user=include_user))
-    if not bool((cfg.get("approval") or {}).get("enabled", False)):
+    if not tool_confirmation_enabled(str(work_dir or "."),
+                                     include_user=include_user):
         return MODE_FULL
     try:
         from deeparche.product.orch.reviewer import ApprovalReviewer
@@ -240,8 +238,8 @@ def persist_plan(work_dir: str | os.PathLike[str],
     """模式 → 写盘清单 `[(path, section, key, value), …]`（**顺序即安全性**）。
 
     规格 = 上面模式表的机械化：
-    - `full`：只写 `[approval] enabled=false`（**不碰** reviewer 键：
-      `enabled=false` 已短路，reviewer 保持用户原样）；
+    - `full`：只写 `[approval] tool_confirmation=false`（**不碰** reviewer 键：
+      `tool_confirmation=false` 已短路，reviewer 保持用户原样）；
     - `manual` / `reviewer`：**必须成对写** reviewer 键——两者差别只在该键，
       漏写会让配置"残留旧值"，切换以更隐蔽的形态复发。
     写入顺序 = **先 reviewer 键、后 approval 键**（中间态偏保守：先关 reviewer
@@ -250,12 +248,12 @@ def persist_plan(work_dir: str | os.PathLike[str],
     m = normalize(mode)
     perms, prod = _targets(work_dir, include_user=include_user)
     if m == MODE_FULL:
-        return [(perms, "approval", "enabled", False)]
+        return [(perms, "approval", "tool_confirmation", False)]
     if m == MODE_MANUAL:
         return [(prod, "model_calls.reviewer", "enabled", False),
-                (perms, "approval", "enabled", True)]
+                (perms, "approval", "tool_confirmation", True)]
     return [(prod, "model_calls.reviewer", "enabled", True),
-            (perms, "approval", "enabled", True)]
+            (perms, "approval", "tool_confirmation", True)]
 
 
 def reviewer_precheck(work_dir: str | os.PathLike[str], *,
@@ -330,6 +328,8 @@ def status(work_dir: str | os.PathLike[str], *,
     `probe_reviewer=True` 时额外做 provider 预校验（较贵——只在需要展示
     "reviewer 是否可用"时开；`/api/state` 走默认 False，保持状态面轻量）。
     """
+    from deeparche.product.orch.approval import tool_confirmation_enabled
+
     wd = str(work_dir or ".")
     ov = get_mode(wd)
     # provider 感知（2026-09-30）：reviewer 未配 provider 时继承当前对话供应商，
@@ -347,6 +347,9 @@ def status(work_dir: str | os.PathLike[str], *,
         "labels": {m: label(m) for m in MODES},
         "config_file": perms,
         "reviewer_file": prod,
+        # 工具权限审批开关（[approval] tool_confirmation 的真实值——不是推导）
+        "tool_confirmation": tool_confirmation_enabled(
+            wd, include_user=include_user),
         # 配置与生效一致 = 已落盘（否则说明只活在进程内/被覆盖）
         "persisted": cfg == eff,
     }
@@ -369,7 +372,10 @@ def describe(work_dir: str | os.PathLike[str], *,
     return "\n".join([
         f"审批模式：{st['label']}  [{st['mode']}]",
         f"来源：{src} · {persisted}",
-        f"配置文件：{st['config_file']}（[approval] enabled）",
+        f"工具权限审批：{'开启' if st['tool_confirmation'] else '关闭'}"
+        f"（[approval] tool_confirmation="
+        f"{'true' if st['tool_confirmation'] else 'false'}）",
+        f"配置文件：{st['config_file']}（[approval] tool_confirmation）",
         f"          {st['reviewer_file']}（[model_calls.reviewer] enabled）",
         f"工作区：{os.path.realpath(str(work_dir or '.'))}",
         f"可选：{' | '.join(MODES)} ｜ status ｜ reset"

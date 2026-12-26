@@ -174,6 +174,7 @@ class SessionRuntime:
                  messages_log: list[dict] | None = None,
                  args: Any = None,
                  snapshot: Callable[[dict, int], None] | None = None,
+                 snapshot_begin: Callable[[dict, int], None] | None = None,
                  revert_finalize: Callable[[dict], bool] | None = None,
                  subagent_mgr: Any = None,
                  approval_rebind: Callable[[Any, Any, Any, Any, str], None] | None = None) -> None:
@@ -194,6 +195,7 @@ class SessionRuntime:
         self.args = args or SimpleNamespace(**_DEFAULT_TURN_ARGS)
         # 产品语义注入点（平台默认 None——零约定）
         self.snapshot = snapshot
+        self.snapshot_begin = snapshot_begin
         self.revert_finalize = revert_finalize
         self.subagent_mgr = subagent_mgr
         # M1.2d：resume 重建后由产品层注入的新 approval port 重绑；
@@ -208,6 +210,7 @@ class SessionRuntime:
              args: Any = None,
              include_cost: bool = True,
              snapshot: Callable[[dict, int], None] | None = None,
+             snapshot_begin: Callable[[dict, int], None] | None = None,
              revert_finalize: Callable[[dict], bool] | None = None,
              subagent_mgr: Any = None,
              approval_rebind: Callable[[Any, Any, Any, Any, str], None] | None = None,
@@ -231,7 +234,8 @@ class SessionRuntime:
             ValueError: session_id 指定但会话不存在
         """
         rt = cls(components, session_mgr, session_id=session_id, args=args,
-                 snapshot=snapshot, revert_finalize=revert_finalize,
+                 snapshot=snapshot, snapshot_begin=snapshot_begin,
+                 revert_finalize=revert_finalize,
                  subagent_mgr=subagent_mgr,
                  approval_rebind=approval_rebind)
         if session_id:
@@ -394,7 +398,8 @@ class SessionRuntime:
             media_parts=media_parts, user_ts=user_ts,
         user_extra=user_extra, emit=emit, title_prompt=title_prompt,
             context=self.components.context, subagent_mgr=self.subagent_mgr,
-            snapshot=self.snapshot, revert_finalize=self.revert_finalize,
+            snapshot=self.snapshot, snapshot_begin=self.snapshot_begin,
+            revert_finalize=self.revert_finalize,
             queue_wait_ms=queue_wait_ms)
         # 平台层展示缓存：事件直投的展示投影（T3——压缩前历史不折叠）。
         # 产品 after_turn 会再刷新为含 command/internal 的完整展示流。
@@ -420,6 +425,7 @@ def run_agent_once(task: str, *, components: Any, session_mgr: Any,
                    media_parts: list | None = None,
                    subagent_mgr: Any = None,
                    snapshot: Callable[[dict, int], None] | None = None,
+                   snapshot_begin: Callable[[dict, int], None] | None = None,
                    revert_finalize: Callable[[dict], bool] | None = None,
                    user_ts: str | None = None
                    ) -> TurnResult:
@@ -429,6 +435,7 @@ def run_agent_once(task: str, *, components: Any, session_mgr: Any,
     """
     rt = SessionRuntime.open(
         components, session_mgr, session_id, args=args, snapshot=snapshot,
+        snapshot_begin=snapshot_begin,
         revert_finalize=revert_finalize, subagent_mgr=subagent_mgr)
     return rt.run(task, on_confirm=on_confirm, on_event=on_event, emit=emit,
                   title_prompt=title_prompt, media_parts=media_parts,

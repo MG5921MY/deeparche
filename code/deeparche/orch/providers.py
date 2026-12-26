@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import time as _time
@@ -715,17 +716,64 @@ ENV_NAME_PATTERN = r"[A-Za-z_][A-Za-z0-9_]*"
 
 _ENV_RE = re.compile(r"\$\{(" + ENV_NAME_PATTERN + r")\}")
 
+_MISSING_POLICIES = ("warn", "error", "ignore")
 
-def resolve_env_value(value: str, where: str) -> str:
+
+@dataclass(frozen=True)
+class EnvPolicy:
+    """环境变量解析策略（平台级通用机制——不携带产品配置语义）。
+
+    `env=None` 使用 `os.environ`；传入 Mapping 时**只读该映射**（不双读
+    os.environ）。`missing` 三档：warn（默认，告警并保留原样）/ error（抛
+    ValueError）/ ignore（静默保留原样）。
+    """
+
+    env: Mapping[str, str] | None = None
+    missing: str = "warn"
+
+    def __post_init__(self) -> None:
+        if self.missing not in _MISSING_POLICIES:
+            raise ValueError(
+                f"EnvPolicy.missing 只能是 {'/'.join(_MISSING_POLICIES)}，"
+                f"实际 {self.missing!r}")
+
+
+@dataclass(frozen=True)
+class ValueProvenance:
+    """配置值来源标签（sidecar——只记录 env 变量名，绝不记录值）。
+
+    kind：literal（字面量）/ env（整串 `${VAR}`）/ mixed（串内插值）/
+    missing（缺失保留原样）/ template（headers 延迟模板）/ default（代码默认）。
+    """
+
+    kind: str
+    env_refs: tuple[str, ...] = ()
+    resolved: bool = True
+
+    @property
+    def env_derived(self) -> bool:
+        """是否 env-derived（隐私候选：env/mixed/missing）。"""
+        return self.kind in ("env", "mixed", "missing")
+
+
+def _env_mapping(env: Mapping[str, str] | None) -> Mapping[str, str]:
+    return os.environ if env is None else env
+
+
+def resolve_env_value(value: str, where: str, *,
+                      env: Mapping[str, str] | None = None) -> str:
     """值 ${ENV} 插值（2026-09-10——密钥/会话令牌不进 toml）。
 
     缺失或空值 → ValueError（显式——配置错误不可见是更大的坑）。
     A′5 2026-09-12：供应商请求头仅经 resolve_headers 在**使用点**调用（惰性）；
     2026-09-15：提升为公共（MCP headers 复用同源——装配侧启动点插值）。
+    `env` 给定则只读该映射（有效 env 由读取方传入，不双读 os.environ）。
     """
+    source = _env_mapping(env)
+
     def _sub(m: "re.Match[str]") -> str:
         name = m.group(1)
-        env_val = os.environ.get(name)
+        env_val = source.get(name)
         if not env_val:
             raise ValueError(f"{where} 引用的环境变量 {name} 未设置")
         return env_val
@@ -733,7 +781,8 @@ def resolve_env_value(value: str, where: str) -> str:
 
 
 def resolve_headers(spec: ProviderSpec,
-                    render: "Callable[[Mapping[str, str]], dict[str, str]] | None" = None
+                    render: "Callable[[Mapping[str, str]], dict[str, str]] | None" = None,
+                    *, env: Mapping[str, str] | None = None
                     ) -> dict[str, str]:
     """供应商请求头解析（A′5 2026-09-12 惰性；H1 2026-09-25 统一渲染接入）。
 
@@ -747,13 +796,14 @@ def resolve_headers(spec: ProviderSpec,
     if render is not None:
         return dict(spec.headers or {})
     where = f"[providers.{spec.id}] headers"
-    return {hk: resolve_env_value(hv, f"{where}.{hk}")
+    return {hk: resolve_env_value(hv, f"{where}.{hk}", env=env)
             for hk, hv in (spec.headers or {}).items()}
 
 
 def resolve_request_extensions(
     spec: ProviderSpec,
     render: "Callable[[Mapping[str, str]], dict[str, str]] | None" = None,
+    *, env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """供应商顶层 body 扩展解析（2026-10-21 affinity）。
 
@@ -764,7 +814,7 @@ def resolve_request_extensions(
     if render is not None:
         return dict(raw)
     where = f"[providers.{getattr(spec, 'id', '')}] request_extensions"
-    return {k: resolve_env_value(v, f"{where}.{k}")
+    return {k: resolve_env_value(v, f"{where}.{k}", env=env)
             for k, v in raw.items()}
 
 
@@ -946,7 +996,8 @@ def api_key_env_name(api_key: str) -> str:
     return m.group(1) if m else ""
 
 
-def resolve_env_ref(raw: object) -> str:
+def resolve_env_ref(raw: object, *,
+                    env: Mapping[str, str] | None = None) -> str:
     """取值——**环境变量加载语句 `${VAR}` 的唯一解析实现**（2026-10-14 用户裁定）。
 
     `[定位]` 本函数是 `${VAR}` 解析的**权威落点**：
@@ -965,6 +1016,7 @@ def resolve_env_ref(raw: object) -> str:
     - 其他值 ⇒ **直接当值用**（明文——用户自己配置、自己负责）；
     - `${VAR}` 所指变量缺失 ⇒ 返回**空串**（调用方决定拒绝还是回退）。
 
+    `env` 给定则只读该映射（有效 env 由读取方传入，不双读 os.environ）。
     `[收束]` 旧写法（字段名带 `_env` 后缀、值为裸名字）属**隐含设计**，已废除：
     "读环境变量"必须写成 `${VAR}`，但**明文仍允许**。
     """
@@ -972,12 +1024,13 @@ def resolve_env_ref(raw: object) -> str:
     m = _ENV_RE.fullmatch(text)
     if m is None:
         return text
-    return os.environ.get(m.group(1), "")
+    return _env_mapping(env).get(m.group(1), "")
 
 
-def resolve_api_key(spec: ProviderSpec) -> str:
+def resolve_api_key(spec: ProviderSpec, *,
+                    env: Mapping[str, str] | None = None) -> str:
     """读取供应商凭证（`api_key` 取值——语义见 `resolve_env_ref`）。"""
-    return resolve_env_ref(spec.api_key)
+    return resolve_env_ref(spec.api_key, env=env)
 
 
 def api_key_hint(api_key: object, *, where: str = "") -> str:
@@ -993,71 +1046,205 @@ def api_key_hint(api_key: object, *, where: str = "") -> str:
     return f"{where}.api_key" if where else "api_key"
 
 
+def _typed_type_for(path: str, typed: Mapping[str, str]) -> str | None:
+    """按点路径查 typed 目标类型（支持 `*` 单段通配与 `[]` 列表下标）。
+
+    动态键名本身含点号（如 `[models."mimo-v2.6-pro"]`）时回退到多段通配
+    匹配（`*` 至少消费一段）；先精确/单段命中，保持既有匹配规则优先。
+    """
+    if not typed or not path:
+        return None
+    if path in typed:
+        return typed[path]
+    norm = re.sub(r"\[\d+\]", "[]", path)
+    parts = norm.split(".")
+    for pattern, type_name in typed.items():
+        pparts = pattern.split(".")
+        if len(pparts) != len(parts):
+            continue
+        if all(p == "*" or p == a for p, a in zip(pparts, parts)):
+            return type_name
+
+    def _match(pparts: list[str], ps: list[str]) -> bool:
+        if not pparts:
+            return not ps
+        head = pparts[0]
+        if head == "*":
+            return any(_match(pparts[1:], ps[i:])
+                       for i in range(1, len(ps) + 1))
+        return bool(ps) and head == ps[0] and _match(pparts[1:], ps[1:])
+
+    for pattern, type_name in typed.items():
+        if _match(pattern.split("."), parts):
+            return type_name
+    return None
+
+
+def _coerce_typed_env(text: str, type_name: str, where: str,
+                      refs: tuple[str, ...]) -> object:
+    """仅对 env-origin 字符串按目标类型解析；非法值 fail-visible（不回显值）。"""
+    refs_text = ", ".join(refs)
+    if type_name == "int":
+        if not re.fullmatch(r"[+-]?[0-9]+", text.strip()):
+            raise ValueError(
+                f"{where} 来自环境变量 {refs_text} 的值无法解析为 int")
+        return int(text.strip())
+    if type_name == "float":
+        try:
+            value = float(text.strip())
+        except ValueError:
+            raise ValueError(
+                f"{where} 来自环境变量 {refs_text} 的值无法解析为 float"
+            ) from None
+        if not math.isfinite(value):
+            raise ValueError(
+                f"{where} 来自环境变量 {refs_text} 的值不是有限 float")
+        return value
+    if type_name == "bool":
+        low = text.strip().lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+        raise ValueError(
+            f"{where} 来自环境变量 {refs_text} 的值无法解析为 bool"
+            "（只接受 true/false）")
+    raise ValueError(f"{where} 未知 typed env 目标类型 {type_name!r}")
+
+
+def _collect_env_refs(node: object) -> tuple[str, ...]:
+    refs: list[str] = []
+
+    def _walk(value: object) -> None:
+        if isinstance(value, str):
+            refs.extend(m.group(1) for m in _ENV_RE.finditer(value))
+        elif isinstance(value, dict):
+            for v in value.values():
+                _walk(v)
+        elif isinstance(value, list):
+            for v in value:
+                _walk(v)
+
+    _walk(node)
+    return tuple(refs)
+
+
+def _record_template_leaves(node: object, path: str,
+                            provenance: dict[str, ValueProvenance] | None) -> None:
+    if provenance is None:
+        return
+    if isinstance(node, dict):
+        if not node:
+            provenance[path] = ValueProvenance("template", (), False)
+            return
+        for key, val in node.items():
+            child = f"{path}.{key}" if path else str(key)
+            _record_template_leaves(val, child, provenance)
+        return
+    if isinstance(node, list):
+        if not node:
+            provenance[path] = ValueProvenance("template", (), False)
+            return
+        for i, val in enumerate(node):
+            _record_template_leaves(val, f"{path}[{i}]", provenance)
+        return
+    refs = tuple(m.group(1) for m in _ENV_RE.finditer(node)) \
+        if isinstance(node, str) else ()
+    provenance[path] = ValueProvenance("template", refs, False)
+
+
 def resolve_env_tree(node: object, *, where: str = "",
                      skip_keys: frozenset[str] = frozenset({"headers"}),
-                     strict: bool = True) -> object:
+                     strict: bool = True,
+                     env: Mapping[str, str] | None = None,
+                     missing: str | None = None,
+                     provenance: dict[str, ValueProvenance] | None = None,
+                     typed: Mapping[str, str] | None = None,
+                     path: str = "") -> object:
     """递归解析配置树里的 `${VAR}`（**配置加载出口的唯一应用点**—2026-10-15 用户裁定）。
 
-    `[为什么要有它]` 此前 `${VAR}` 是**多处按需解析**（provider.api_key /
-    code_index.api_key / feishu 四字段 / feishu_notify 两字段），且**字段覆盖不全**
-    ——实测 `code_index` 只解析 `api_key`，`base_url` / `model` 写 `"${VAR}"` 会被
-    当成字面量发出去（用户报障：`APIConnectionError`）。现改为**在配置加载出口
-    一次解析全树**：任何字段写 `${VAR}` 都生效，无"忘了解析某字段"的可能。
+    `[解析器单一]` 对每个字符串使用 `_ENV_RE`（与 `resolve_env_value` 同源）。
+    规则：整串 `"${VAR}"` ⇒ env；串内含 `${VAR}` ⇒ mixed 插值；无 `${VAR}` ⇒
+    literal；引用缺失/为空 ⇒ 按 `missing` 策略（warn 告警保留原样 / error 抛
+    ValueError / ignore 静默保留原样）。`strict` 为旧参数：`missing=None` 时
+    `strict=True → error`、`strict=False → warn`。
 
-    `[解析器单一]` 本函数**不自带解析逻辑**——对每个字符串调既有的
-    `resolve_env_value`（`_ENV_RE` 同源的唯一实现）。规则：
+    `[env]` `None` 使用 `os.environ`；传入 Mapping 时**只读该映射**（不双读）。
 
-    - 整串 `"${VAR}"` ⇒ 环境变量加载语句；
-    - 串内含 `${VAR}` ⇒ 就地插值（可多处混排）；
-    - 无 `${VAR}` ⇒ 原样（明文）；
-    - 引用的变量缺失或为空 ⇒ 见 `strict`。
+    `[skip_keys]` 默认跳过 `headers`：其 `${ENV}` 属**模板**契约（延迟到使用点
+    渲染），原样保留并在 provenance 标 `template`。
 
-    `[strict]` 缺失语义的两档（**唯一的分档，避免"按字段区分"的多路**）：
-
-    - `True`（默认）：抛 `ValueError`（含键路径）——显式调用与测试用；
-    - `False`：**告警（`RuntimeWarning`，含键路径）+ 置空串**，不阻塞装配。
-      配置加载点用这一档：单个可选变量未设置不应让整个 harness 起不来，但
-      **必须可见**（静默失效最坏）——空串会让使用点明确报错（如"缺少凭证"）。
-
-    `[skip_keys]` 默认跳过 `headers`：其 `${ENV}` 属**模板**契约（可与 `{占位符}`
-    混排、按请求渲染，由 `resolve_headers` / MCP 装配点单源处理），不是一次性
-    加载语句；跳过它才能保留"未选中供应商引用缺失变量不导致启动失败"的既有语义。
-
-    `[缓存稳定性]` 解析发生在**装配前**，且不改变"哪些字段进 system/tools 字节"
-    ——因此不影响缓存纪元；唯一语义是：给进 prompt 的字段写 `${VAR}`，该值会随
-    环境变化（显式选择）。
-
-    `[性能]` 配置规模小，一次线性遍历（微秒级）。
+    `[provenance]` 传入 dict 时写入 `path → ValueProvenance`（只记 env 变量名，
+    绝不记值）。`[typed]` 路径 → int/float/bool：**仅 env-origin** 字符串按目标
+    类型解析；字面量不做类型转换（字面类型错误仍由下游 fail-visible）。
     """
+    if missing is None:
+        missing = "error" if strict else "warn"
+    if missing not in _MISSING_POLICIES:
+        raise ValueError(
+            f"missing 只能是 {'/'.join(_MISSING_POLICIES)}，实际 {missing!r}")
+    source = _env_mapping(env)
+    typed_map = typed or {}
+
+    def _record(p: str, kind: str, refs: tuple[str, ...], resolved: bool) -> None:
+        if provenance is not None:
+            provenance[p] = ValueProvenance(kind, refs, resolved)
+
     if isinstance(node, str):
         key_path = where or "配置"
-        if strict:
-            return resolve_env_value(node, key_path)
-        try:
-            return resolve_env_value(node, key_path)
-        except ValueError as exc:
-            # 缺失 ⇒ **保留原样 + 告警**（不置空、不阻塞）。为什么不置空：
-            # 置空会让 `_parse_provider` 的必填校验失败（"缺少 api_key"）而**阻断
-            # 启动**——而 `.env` 是**装配期**加载的，`load_config` 可能更早被调用。
-            # 保留字面量则既保住启动，又让既有的"使用点解析"路径仍可工作。
-            import warnings
-            warnings.warn(f"[配置] {exc}（该字段保留原样）", RuntimeWarning,
-                          stacklevel=2)
+        refs = tuple(m.group(1) for m in _ENV_RE.finditer(node))
+        if not refs:
+            _record(path, "literal", (), True)
             return node
+        missing_names = [name for name in refs if not source.get(name)]
+        if missing_names:
+            if missing == "error":
+                return resolve_env_value(node, key_path, env=source)
+            if missing == "warn":
+                import warnings
+                warnings.warn(
+                    f"[配置] {key_path} 引用的环境变量 {missing_names[0]} "
+                    "未设置（该字段保留原样）",
+                    RuntimeWarning, stacklevel=2)
+            _record(path, "missing", refs, False)
+            return node
+        resolved = _ENV_RE.sub(lambda m: source[m.group(1)], node)
+        kind = "env" if _ENV_RE.fullmatch(node) else "mixed"
+        target_type = _typed_type_for(path, typed_map)
+        if target_type is not None:
+            resolved = _coerce_typed_env(resolved, target_type, key_path, refs)
+        _record(path, kind, refs, True)
+        return resolved
     if isinstance(node, dict):
         out: dict[object, object] = {}
+        if not node:
+            _record(path, "literal", (), True)
+            return out
         for key, val in node.items():
+            child = f"{where}.{key}" if where else str(key)
+            child_path = f"{path}.{key}" if path else str(key)
             if isinstance(key, str) and key in skip_keys:
                 out[key] = val            # 模板契约字段：原样留给各自单源
+                refs = _collect_env_refs(val)
+                _record(child_path, "template", refs, False)
+                _record_template_leaves(val, child_path, provenance)
                 continue
-            child = f"{where}.{key}" if where else str(key)
-            out[key] = resolve_env_tree(val, where=child, skip_keys=skip_keys,
-                                        strict=strict)
+            out[key] = resolve_env_tree(
+                val, where=child, skip_keys=skip_keys, strict=strict,
+                env=source, missing=missing, provenance=provenance,
+                typed=typed_map, path=child_path)
         return out
     if isinstance(node, list):
-        return [resolve_env_tree(v, where=f"{where}[{i}]", skip_keys=skip_keys,
-                                 strict=strict)
+        if not node:
+            _record(path, "literal", (), True)
+            return []
+        return [resolve_env_tree(
+                    v, where=f"{where}[{i}]", skip_keys=skip_keys,
+                    strict=strict, env=source, missing=missing,
+                    provenance=provenance, typed=typed_map,
+                    path=f"{path}[{i}]")
                 for i, v in enumerate(node)]
+    _record(path, "literal", (), True)
     return node
 
 

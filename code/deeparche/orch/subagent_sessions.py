@@ -229,8 +229,12 @@ class SubAgentSessionService:
         # system_prompt（persist_turn 参数）/ parent / root / lineage /
         # cost_data（参数）/ usage_ledger / agent_type / agent / status。
         _owner = self._deps.session_id or self._deps.parent_session_id
+        _snap_cp = (self._active.get(subagent_id) or {}).get(
+            "snapshot_checkpoint")
+        _base_cp = (_snap_cp if isinstance(_snap_cp, dict)
+                    else ((loaded.get("checkpoint") if loaded else {}) or {}))
         cp_data = {
-            **(loaded.get("checkpoint") if loaded else {}),
+            **_base_cp,
             "usage_ledger": sub_loop.context.export_usage(),
             "agent_type": "subagent",
             "agent": cfg.name,
@@ -243,6 +247,11 @@ class SubAgentSessionService:
             ],
             "status": result.status,
         }
+        # PLAN-000500 G2：子会话不是回退事务的继承者——in-flight journal
+        # 与“本轮开始快照”暂存字段不得跨会话复制（turn pending 保留到 record）。
+        cp_data.pop("revert_journal", None)
+        if getattr(self._deps, "snapshot_begin", None) is None:
+            cp_data.pop("turn_snapshot_pending", None)
         # P3 2B：事件日志先 flush（关键事件 fsync），再写 UI 索引。
         try:
             sub_loop.context.flush_event_journal()
@@ -258,6 +267,7 @@ class SubAgentSessionService:
                 "子会话持久化缺少 SystemPromptSpec——子 Context 必须携带 "
                 "spec（主/子同一恢复契约）")
         from deeparche.orch.persist import persist_turn
+        _snap_seq = (self._active.get(subagent_id) or {}).get("snapshot_seq")
         persist_turn(
             session_mgr=self._deps.session_mgr,
             session_id=subagent_id,
@@ -273,8 +283,10 @@ class SubAgentSessionService:
             message_count=tail_count,
             # 子代理落盘只取当前展示尾页；计数不是完整历史，显示 ~N。
             count_is_estimate=True,
-            # T4：轮次快照坐标 = 子会话最后事件 seq（不是消息条数）
-            event_seq=tail_seq,
+            # PLAN-000500：轮次快照坐标 = 本轮任务 user 事件 seq
+            # （不是回合末含控制事件的 seq）；缺失回退 tail_seq。
+            event_seq=(int(_snap_seq) if _snap_seq is not None
+                       else tail_seq),
         )
         # session 属性回传信号（审计修复——类型声明持久化时模型拿得到 id）
         result.session_id = subagent_id

@@ -50,6 +50,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 
+#: `[workspace]` 节的保留标量键（启动偏好；不是路径条目，不进入
+#: entries_for / trust / alias / pinned；值由 config/startup resolver 读取）。
+WORKSPACE_DEFAULT_KEY = "default"
+WORKSPACE_RESERVED_KEYS = frozenset({WORKSPACE_DEFAULT_KEY})
+
+
 # ============================================================
 # 归一化与别名（比较键单源）
 # ============================================================
@@ -108,7 +114,8 @@ def _layer_tomls(work_dir: str) -> list[tuple[str, Path | None]]:
     ]
 
 
-def _layer_entries(toml_path: Path | None) -> dict[str, dict]:
+def _layer_entries(toml_path: Path | None, *, env=None,
+                   missing: str = "warn") -> dict[str, dict]:
     """单层 `[workspace]` 展开：键=**绝对路径**声明 → {归一键: 字段表}。
 
     **只认绝对路径**（2026-10-02 用户定案 N1——信任路径不做相对解析：
@@ -116,11 +123,16 @@ def _layer_entries(toml_path: Path | None) -> dict[str, dict]:
     相对键 ⇒ **fail-closed 跳过 + 可见告警**（不静默信任、不静默丢弃）。
     用户**输入**侧仍可写相对路径（`/workspace add .`）——登记前经
     `normalize_path` 解析为绝对（输入解析 ≠ 存储解析）。
+
+    路径键**不插值**；字段值（name/alias/pinned 等）走统一 env resolver
+    （typed：pinned=bool，仅 env-origin 转换）。
     """
     if toml_path is None or not toml_path.is_file():
         return {}
     import warnings
     from deeparche.orch.model_config import load_toml
+    from deeparche.orch.providers import resolve_env_tree
+    from deeparche.product.orch.config import WORKSPACE_FIELD_TYPES
     raw = (load_toml(Path(toml_path)).get("workspace") or {})
     if not isinstance(raw, dict):
         return {}
@@ -128,6 +140,8 @@ def _layer_entries(toml_path: Path | None) -> dict[str, dict]:
     for key, fields in raw.items():
         decl = str(key or "").strip()
         if not decl:
+            continue
+        if decl in WORKSPACE_RESERVED_KEYS:
             continue
         if not os.path.isabs(decl):
             warnings.warn(
@@ -140,6 +154,11 @@ def _layer_entries(toml_path: Path | None) -> dict[str, dict]:
         except (OSError, ValueError):
             norm = str(decl)
         rec = dict(fields) if isinstance(fields, dict) else {}
+        if rec:
+            resolved = resolve_env_tree(
+                rec, where=f"[workspace.{decl}]", env=env, missing=missing,
+                typed=WORKSPACE_FIELD_TYPES)
+            rec = resolved if isinstance(resolved, dict) else rec
         out[path_key(norm)] = {"path": norm, "fields": rec}
     return out
 
@@ -149,12 +168,15 @@ def entries_for(work_dir: str, *, include_user: bool = True) -> list[WorkspaceEn
 
     字段覆盖只认**非空声明**（`name`/`alias` 非空串、`pinned` 为 True 才覆盖）
     ——空值不抹除更具体层的声明；数组陷阱不存在（形态即键控映射）。
+    字段值统一用当前 source 的有效 env（source `.env` 覆盖 `os.environ`）。
     """
+    from deeparche.product.orch.env import effective_env
+    env = effective_env(str(work_dir), include_user=include_user)
     merged: dict[str, dict] = {}
     for layer, toml_path in _layer_tomls(str(work_dir)):
         if layer == "user" and not include_user:
             continue
-        for key, rec in _layer_entries(toml_path).items():
+        for key, rec in _layer_entries(toml_path, env=env).items():
             cur = merged.get(key, {"path": rec["path"], "fields": {}, "source": ""})
             f = rec["fields"]
             cur["fields"] = {

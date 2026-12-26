@@ -94,7 +94,7 @@ def test_source_any_config_file():
     tmp = Path(tempfile.mkdtemp(prefix="cfg_anyfile_"))
     _patch_user_dir(tmp / "home")
     work = tmp / "proj"
-    write_config(work, "permissions.toml", "[approval]\nenabled = true\n")
+    write_config(work, "permissions.toml", "[approval]\ntool_confirmation = true\n")
     src = resolve_config_source(str(work))
     assert src.layer == "local" and src.dir == work / ".deeparche", src
     # 只配 .env 同理
@@ -730,14 +730,16 @@ def test_config_new_file_modes():
     ctx = CommandContext(work_dir=str(work))
     out: list[tuple[str, str]] = []
     ctx.emit = lambda text, level="info": out.append((level, text))
-    assert run_config(ctx, "--file deeparche set approval.enabled false")
-    assert run_config(ctx, "--file permissions set approval.enabled false")
+    assert run_config(ctx, "--file deeparche set approval.tool_confirmation false")
+    assert run_config(ctx, "--file permissions set approval.tool_confirmation false")
     deep = work / ".deeparche" / "deeparche.toml"
     perm = work / ".deeparche" / "permissions.toml"
     assert deep.is_file() and perm.is_file(), out
     import tomllib
-    assert tomllib.loads(deep.read_text(encoding="utf-8"))["approval"]["enabled"] is False
-    assert tomllib.loads(perm.read_text(encoding="utf-8"))["approval"]["enabled"] is False
+    assert tomllib.loads(deep.read_text(encoding="utf-8"))[
+        "approval"]["tool_confirmation"] is False
+    assert tomllib.loads(perm.read_text(encoding="utf-8"))[
+        "approval"]["tool_confirmation"] is False
     if os.name == "posix":
         assert stat.S_IMODE(deep.stat().st_mode) == 0o600, "deeparche 新文件应 0600"
         assert stat.S_IMODE(perm.stat().st_mode) == 0o644, "permissions 新文件应 0644"

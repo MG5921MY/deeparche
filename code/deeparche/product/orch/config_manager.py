@@ -28,8 +28,10 @@ from __future__ import annotations
 import heapq
 import math
 import os
+import re
 import shutil
 import warnings
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -42,6 +44,8 @@ from deeparche.product.orch.config_write import (
 
 __all__ = [
     "ConfigManager",
+    "EnvRefConflict",
+    "EnvRefWriteResult",
     "backup_path",
     "split_key_path",
     "CONFIG_BACKUPS_DEFAULT_LIMIT",
@@ -91,6 +95,133 @@ def backup_path(target: str | os.PathLike[str], *,
     return base / kind_name / name
 
 
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_ENV_REF_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
+
+
+@dataclass(frozen=True)
+class EnvRefConflict:
+    """env-ref 写入冲突/失败的结构化描述（不含 secret 值）。"""
+
+    code: str
+    message: str
+    env_key: str = ""
+    env_path: str = ""
+    config_path: str = ""
+    key_path: str = ""
+    existing_kind: str = ""
+    previous_ref: str | None = None
+    shared_refs: tuple[str, ...] = ()
+    retry_hints: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class EnvRefWriteResult:
+    """`ConfigManager.set_env_ref` 的结构化结果（不含 secret 值）。"""
+
+    ok: bool
+    changed: bool
+    key_path: str
+    env_key: str
+    env_path: str
+    config_path: str
+    config_ref: str = ""
+    previous_ref: str | None = None
+    shared_refs: tuple[str, ...] = ()
+    process_env_present: bool = False
+    backup_env: str | None = None
+    backup_config: str | None = None
+    verified: bool = False
+    conflict: EnvRefConflict | None = None
+
+
+def _env_ref_of(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    m = _ENV_REF_RE.fullmatch(value.strip())
+    return m.group(1) if m else None
+
+
+def _iter_config_refs(node: object, path: str = ""):
+    if isinstance(node, dict):
+        for key, val in node.items():
+            child = f"{path}.{key}" if path else str(key)
+            yield from _iter_config_refs(val, child)
+    elif isinstance(node, list):
+        for i, val in enumerate(node):
+            yield from _iter_config_refs(val, f"{path}[{i}]")
+    elif isinstance(node, str):
+        ref = _env_ref_of(node)
+        if ref is not None:
+            yield path, ref
+
+
+def _shared_refs(data: dict, env_key: str, *, exclude_path: str) -> tuple[str, ...]:
+    return tuple(sorted(
+        path for path, ref in _iter_config_refs(data)
+        if ref == env_key and path != exclude_path))
+
+
+def _snapshot_file(path: Path) -> bytes | None:
+    return path.read_bytes() if path.is_file() else None
+
+
+def _restore_file(path: Path, before: bytes | None, *, new_mode: int) -> None:
+    if before is None:
+        path.unlink(missing_ok=True)
+        return
+    atomic_write_text(path, before.decode("utf-8"), new_mode=new_mode,
+                      preserve_mode=True)
+
+
+def _env_backup_path(env_path: Path, *, root: Path | None = None,
+                     now: datetime | None = None) -> Path:
+    base = Path(root) if root else (env_path.parent / "config_backup")
+    stamp = (now or datetime.now()).strftime("%Y-%m-%d-%H-%M-%S")  # noqa: DTZ005
+    return base / "env" / f"env.bak.{stamp}"
+
+
+def _backup_env_file(env_path: Path, *, root: Path | None = None,
+                     now: datetime | None = None) -> Path | None:
+    if not env_path.is_file():
+        return None
+    dst = _env_backup_path(env_path, root=root, now=now)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        for directory in dict.fromkeys((dst.parent.parent, dst.parent)):
+            try:
+                os.chmod(directory, 0o700)
+            except OSError as exc:
+                warnings.warn(
+                    f"备份目录无法设为 0700: {directory}: {exc}",
+                    RuntimeWarning)
+    if dst.exists():
+        i = 1
+        while True:
+            cand = dst.with_name(f"{dst.name}-{i}")
+            if not cand.exists():
+                dst = cand
+                break
+            i += 1
+    shutil.copy2(env_path, dst)
+    return dst
+
+
+def _read_env_entries_strict(env_path: Path):
+    from deeparche.product.orch.env import parse_env_entries
+    if not env_path.is_file():
+        return [], {}, set()
+    text = env_path.read_text(encoding="utf-8")
+    entries = parse_env_entries(text)
+    values: dict[str, str] = {}
+    dups: set[str] = set()
+    for key, value in entries:
+        if key in values:
+            dups.add(key)
+        values[key] = value
+    return entries, values, dups
+
+
 class ConfigManager:
     """单一配置文件的增删改查 + 改前备份 + 回读校验（展示层设置能力的统一入口）。"""
 
@@ -135,7 +266,11 @@ class ConfigManager:
 
     # ------------------------------------------------------------ 备份/恢复
     def backup(self, *, now: datetime | None = None) -> Path | None:
-        """改前备份（原文件不存在 → `None`，不产生空备份）。"""
+        """改前备份（原文件不存在 → `None`，不产生空备份）。
+
+        **TOML-only**：不备份/不触碰 `.env`（env-ref 事务备份由
+        `set_env_ref` 的 `.env` snapshot 负责）。
+        """
         if not self.path.is_file() or not self.keep_backups:
             return None
         dst = backup_path(self.path, kind=self.kind, root=self.backup_root, now=now)
@@ -165,6 +300,8 @@ class ConfigManager:
 
     def restore(self, backup_file: str | os.PathLike[str]) -> dict:
         """从备份恢复（**只允许备份目录直接文件**；校验 TOML + 恢复前备份）。
+
+        **TOML-only**：只恢复 TOML，不恢复/不触碰 `.env`（不保证跨文件同步）。
 
         2026-11-07 OUT-000151：
         - 路径 allowlist：拒绝 ../、绝对路径逃逸、子目录、symlink 解析后逃逸；
@@ -340,21 +477,304 @@ class ConfigManager:
                 "verified": got == value, "backup": str(pre) if pre else None,
                 "changed": True}
 
-    def unset(self, key_path: str) -> dict:
-        """删键（**只删该键所在行**——保留注释/同节其它键/顺序；先备份）。"""
+    def set_env_ref(self, key_path: str, env_key: str, value: str, *,
+                    env_path: str | os.PathLike[str],
+                    overwrite: bool = False) -> EnvRefWriteResult:
+        """显式写 env-ref：`.env` 写值 + TOML 写 `${KEY}`（冲突零写入）。
+
+        - `env_path` 必须显式传入（不从 `self.path` 猜）；
+        - 同 key 同值幂等；同 key 异值默认 conflict（零写入），`overwrite=True`
+          才覆盖 `.env`；
+        - 目标字段原为 `${OTHER}` ⇒ 写新 `${KEY}` 并返回 `previous_ref`；
+        - 目标字段为字面量 ⇒ 显式写入才覆盖为 `${KEY}`（不迁移其他字段）；
+        - `shared_refs` = 其他引用同一 env_key 的配置路径；
+        - `process_env_present` = env_key 是否存在于 os.environ；
+        - 写前备份 `.env`/TOML、写后回读、失败整体回滚；错误不含 secret 值。
+        """
+        env_p = Path(env_path) if env_path is not None else None
+        env_key_text = str(env_key)
+        config_ref = "${" + env_key_text + "}"
+        process_present = env_key_text in os.environ
+
+        def _fail(code: str, message: str, *, existing_kind: str = "",
+                  previous_ref: str | None = None,
+                  shared_refs: tuple[str, ...] = (),
+                  retry_hints: tuple[str, ...] = (),
+                  ) -> EnvRefWriteResult:
+            return EnvRefWriteResult(
+                ok=False, changed=False, key_path=str(key_path),
+                env_key=env_key_text,
+                env_path=str(env_p) if env_p is not None else "",
+                config_path=str(self.path), config_ref=config_ref,
+                previous_ref=previous_ref, shared_refs=tuple(shared_refs),
+                process_env_present=process_present,
+                conflict=EnvRefConflict(
+                    code=code, message=message, env_key=env_key_text,
+                    env_path=str(env_p) if env_p is not None else "",
+                    config_path=str(self.path), key_path=str(key_path),
+                    existing_kind=existing_kind, previous_ref=previous_ref,
+                    shared_refs=tuple(shared_refs),
+                    retry_hints=tuple(retry_hints)))
+
+        if env_p is None or not str(env_path).strip():
+            return _fail("env_path_invalid", "env_path 必须显式指定",
+                         retry_hints=("provide_env_path",))
+        if env_p.exists() and env_p.is_dir():
+            return _fail("env_path_invalid", f"env_path 是目录：{env_p}",
+                         retry_hints=("fix_env_path",))
+        if not isinstance(env_key, str) or not _ENV_KEY_RE.fullmatch(env_key):
+            return _fail(
+                "env_key_invalid",
+                f"env_key 非法：{env_key!r}（需 [A-Za-z_][A-Za-z0-9_]*）",
+                retry_hints=("fix_env_key", "choose_new_env_key"))
+        if (not isinstance(value, str) or not value or "\x00" in value
+                or "\r" in value or "\n" in value or value != value.strip()):
+            return _fail(
+                "env_value_invalid",
+                "value 必须是非空单行字符串（无 NUL/换行/首尾空白）",
+                retry_hints=("fix_value",))
+        section, key = split_key_path(key_path)
+        if not section:
+            return _fail(
+                "config_key_invalid",
+                f"需要完整节路径（如 providers.x.api_key）：{key_path!r}",
+                retry_hints=("fix_key_path",))
+        try:
+            data = self.load()
+        except Exception as exc:  # noqa: BLE001 —— 非法 TOML 写前可见拒绝
+            return _fail("config_invalid",
+                         f"目标 TOML 非法：{self.path} —— {exc}",
+                         retry_hints=("fix_config",))
+        current = self.get(key_path, default=_MISSING)
+        previous_ref = _env_ref_of(current) if current is not _MISSING else None
+        shared = _shared_refs(data, env_key, exclude_path=str(key_path))
+        try:
+            _entries, env_values, dups = _read_env_entries_strict(env_p)
+        except (OSError, UnicodeError) as exc:
+            return _fail("env_read_failed",
+                         f"无法读取 .env：{env_p} —— {exc}",
+                         previous_ref=previous_ref, shared_refs=shared,
+                         retry_hints=("fix_env_path",))
+        if env_key in dups:
+            return _fail(
+                "env_duplicate", f".env 存在重复同名行：{env_key}",
+                existing_kind="duplicate", previous_ref=previous_ref,
+                shared_refs=shared, retry_hints=("repair_env_file",))
+        env_exists = env_key in env_values
+        env_current = env_values.get(env_key)
+        if env_exists and env_current != value and not overwrite:
+            return _fail(
+                "env_key_conflict",
+                f".env 已存在 {env_key} 且值不同（未写入）",
+                existing_kind="different_value", previous_ref=previous_ref,
+                shared_refs=shared,
+                retry_hints=("choose_new_env_key", "explicit_overwrite"))
+        env_changed = (not env_exists) or (env_current != value)
+        config_changed = not (
+            isinstance(current, str) and current.strip() == config_ref)
+        if not env_changed and not config_changed:
+            return EnvRefWriteResult(
+                ok=True, changed=False, key_path=str(key_path),
+                env_key=env_key_text, env_path=str(env_p),
+                config_path=str(self.path), config_ref=config_ref,
+                previous_ref=previous_ref, shared_refs=shared,
+                process_env_present=process_present, verified=True)
+        old_env = _snapshot_file(env_p)
+        old_config = _snapshot_file(self.path)
+        backup_env: Path | None = None
+        backup_config: Path | None = None
+        try:
+            if env_changed:
+                backup_env = _backup_env_file(
+                    env_p, root=self.backup_root)
+                from deeparche.product.orch.env import write_env_value
+                write_env_value(env_p, env_key, value)
+            if config_changed:
+                backup_config = self.backup()
+                upsert_toml_keys(
+                    self.path, {section: {key: config_ref}},
+                    new_mode=self.new_mode, preserve_mode=self.preserve_mode)
+            from deeparche.product.orch.env import read_env_file
+            if read_env_file(env_p).get(env_key) != value:
+                raise ConfigWriteError("env 回读不一致")
+            got = self.get(key_path, default=_MISSING)
+            if not (isinstance(got, str) and got.strip() == config_ref):
+                raise ConfigWriteError("TOML 回读不一致")
+        except Exception as exc:  # noqa: BLE001 —— 失败整体回滚
+            errors: list[str] = []
+            for path, snap, mode in (
+                    (env_p, old_env, 0o600),
+                    (self.path, old_config, self.new_mode)):
+                try:
+                    _restore_file(path, snap, new_mode=mode)
+                except Exception as rexc:  # noqa: BLE001
+                    errors.append(f"{path}: {type(rexc).__name__}: {rexc}")
+            message = f"写入失败已回滚：{type(exc).__name__}: {exc}"
+            if errors:
+                message += "；回滚未完成：" + "；".join(errors)
+            return _fail("write_failed", message, previous_ref=previous_ref,
+                         shared_refs=shared, retry_hints=("retry",))
+        return EnvRefWriteResult(
+            ok=True, changed=True, key_path=str(key_path),
+            env_key=env_key_text, env_path=str(env_p),
+            config_path=str(self.path), config_ref=config_ref,
+            previous_ref=previous_ref, shared_refs=shared,
+            process_env_present=process_present,
+            backup_env=str(backup_env) if backup_env else None,
+            backup_config=str(backup_config) if backup_config else None,
+            verified=True)
+
+    def unset(self, key_path: str, *, cleanup_env: bool = False,
+              env_path: str | os.PathLike[str] | None = None) -> dict:
+        """删键（**只删该键所在行**——保留注释/同节其它键/顺序；先备份）。
+
+        `cleanup_env=False`（默认）只删 TOML、保留 `.env`；`cleanup_env=True`
+        需显式 `env_path`，仅当目标值为 `${KEY}` 且无其他字段共享该 ref 时
+        才删除 `.env` 同名行；仍有 shared refs ⇒ conflict 零写入。
+        """
         section, key = split_key_path(key_path)
         if not self.path.is_file():
             return {"key": key_path, "removed": False, "backup": None,
-                    "changed": False}
+                    "changed": False, "ok": True, "previous_ref": None,
+                    "shared_refs": (), "env_remaining": None,
+                    "conflict": None}
         try:
+            data = self.load()
             current = self.get(key_path, default=_MISSING)
         except Exception as exc:  # noqa: BLE001 —— 非法 TOML 在写前可见拒绝
             raise ConfigWriteError(f"非法 TOML：{exc}") from exc
+        previous_ref = _env_ref_of(current) if current is not _MISSING else None
+        shared = (_shared_refs(data, previous_ref, exclude_path=str(key_path))
+                  if previous_ref else ())
         if current == _MISSING:
             # 无操作：键本就不存在 ⇒ 不备份、不重写。
             return {"key": key_path, "removed": False, "backup": None,
-                    "changed": False}
+                    "changed": False, "ok": True, "previous_ref": None,
+                    "shared_refs": (), "env_remaining": None,
+                    "conflict": None}
+        if cleanup_env:
+            if env_path is None or not str(env_path).strip():
+                raise ValueError("cleanup_env=True 需要显式 env_path")
+            env_p = Path(env_path)
+            if previous_ref and shared:
+                return {
+                    "key": key_path, "removed": False, "backup": None,
+                    "changed": False, "ok": False,
+                    "previous_ref": previous_ref, "shared_refs": shared,
+                    "env_remaining": True,
+                    "conflict": {
+                        "code": "env_shared_refs",
+                        "message": (f"{previous_ref} 仍被其他字段引用："
+                                    + ", ".join(shared)),
+                        "env_key": previous_ref, "env_path": str(env_p),
+                        "config_path": str(self.path),
+                        "key_path": str(key_path),
+                        "shared_refs": shared,
+                        "retry_hints": ("remove_shared_refs",),
+                    },
+                }
+            if previous_ref:
+                try:
+                    _entries, env_values, dups = _read_env_entries_strict(env_p)
+                except (OSError, UnicodeError) as exc:
+                    return {
+                        "key": key_path, "removed": False, "backup": None,
+                        "changed": False, "ok": False,
+                        "previous_ref": previous_ref, "shared_refs": (),
+                        "env_remaining": None,
+                        "conflict": {
+                            "code": "env_read_failed",
+                            "message": f"无法读取 .env：{env_p} —— {exc}",
+                            "env_key": previous_ref,
+                            "env_path": str(env_p),
+                            "config_path": str(self.path),
+                            "key_path": str(key_path),
+                            "retry_hints": ("fix_env_path",),
+                        },
+                    }
+                if previous_ref in dups:
+                    return {
+                        "key": key_path, "removed": False, "backup": None,
+                        "changed": False, "ok": False,
+                        "previous_ref": previous_ref, "shared_refs": (),
+                        "env_remaining": True,
+                        "conflict": {
+                            "code": "env_duplicate",
+                            "message": f".env 存在重复同名行：{previous_ref}",
+                            "env_key": previous_ref,
+                            "env_path": str(env_p),
+                            "config_path": str(self.path),
+                            "key_path": str(key_path),
+                            "retry_hints": ("repair_env_file",),
+                        },
+                    }
+                env_has = previous_ref in env_values
+            else:
+                env_has = False
+            old_env = _snapshot_file(env_p)
+            old_config = _snapshot_file(self.path)
+            backup_env: Path | None = None
+            backup_config: Path | None = None
+            try:
+                backup_config = self.backup()
+                self._remove_key_line(section, key)
+                if previous_ref and env_has:
+                    backup_env = _backup_env_file(
+                        env_p, root=self.backup_root)
+                    from deeparche.product.orch.env import remove_env_value
+                    remove_env_value(env_p, previous_ref)
+                if self.get(key_path, default=_MISSING) != _MISSING:
+                    raise ConfigWriteError("TOML 回读仍存在该键")
+                if previous_ref and env_has:
+                    from deeparche.product.orch.env import read_env_file
+                    if previous_ref in read_env_file(env_p):
+                        raise ConfigWriteError("env 回读仍存在该键")
+            except Exception as exc:  # noqa: BLE001 —— 失败整体回滚
+                errors: list[str] = []
+                for path, snap, mode in (
+                        (env_p, old_env, 0o600),
+                        (self.path, old_config, self.new_mode)):
+                    try:
+                        _restore_file(path, snap, new_mode=mode)
+                    except Exception as rexc:  # noqa: BLE001
+                        errors.append(f"{path}: {type(rexc).__name__}: {rexc}")
+                return {
+                    "key": key_path, "removed": False, "backup": None,
+                    "changed": False, "ok": False,
+                    "previous_ref": previous_ref, "shared_refs": (),
+                    "env_remaining": None,
+                    "conflict": {
+                        "code": "write_failed",
+                        "message": (f"删除失败已回滚：{type(exc).__name__}: {exc}"
+                                    + ("；回滚未完成：" + "；".join(errors)
+                                       if errors else "")),
+                        "env_key": previous_ref or "",
+                        "env_path": str(env_p),
+                        "config_path": str(self.path),
+                        "key_path": str(key_path),
+                        "retry_hints": ("retry",),
+                    },
+                }
+            return {
+                "key": key_path, "removed": True,
+                "backup": str(backup_config) if backup_config else None,
+                "changed": True, "ok": True, "previous_ref": previous_ref,
+                "shared_refs": (),
+                "env_remaining": (False if previous_ref else None),
+                "backup_env": str(backup_env) if backup_env else None,
+                "verified": True, "conflict": None,
+            }
         pre = self.backup()
+        self._remove_key_line(section, key)
+        return {"key": key_path, "removed": True,
+                "backup": str(pre) if pre else None,
+                "changed": True, "ok": True, "previous_ref": previous_ref,
+                "shared_refs": shared, "env_remaining": None,
+                "readback": self.get(key_path, default=_MISSING),
+                "conflict": None}
+
+    def _remove_key_line(self, section: str, key: str) -> bool:
+        """行级删除指定节键（保留注释/同节其它键/顺序；返回是否删除）。"""
         text = self.path.read_text(encoding="utf-8")
         nl = "\r\n" if "\r\n" in text else "\n"
         plain = text.replace("\r\n", "\n")
@@ -373,10 +793,7 @@ class ConfigManager:
             keep.append(line)
         atomic_write_text(self.path, nl.join(keep), new_mode=self.new_mode,
                           preserve_mode=self.preserve_mode)
-        return {"key": key_path, "removed": removed,
-                "backup": str(pre) if pre else None,
-                "changed": removed,
-                "readback": self.get(key_path, default=_MISSING)}
+        return removed
 
 
 class _Missing:

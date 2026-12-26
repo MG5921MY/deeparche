@@ -1,18 +1,22 @@
 """回滚/撤销引擎——**event_id / seq 单坐标**（0.44.4 T4）。
 
-设计对齐 Kilo SessionRevert：
+设计对齐 Kilo SessionRevert（PLAN-000500：turn delta 事务化）：
 - 软回退：revert 只"隐藏"（单条 `sys_branch`），发新消息才永久化（finalize）；
 - 栈式：每个栈条目 = 一个单轮（`/revert both n` = n 条），`/revert undo n` 逐轮恢复；
-- 轮次快照：每轮结束记录工作区快照（`turns`），文件回退/恢复精确到轮；
-- 文件只恢复 agent 改过的（轮次快照 diff），用户自己的修改不受影响。
+- 轮次快照：**每轮开始 + 结束各记录一次完整树**（`turns` 条目含
+  `start`/`end`/`files`/`status`）；文件回退只用该轮
+  `start` 与 `end` 的 **turn delta**，不 checkout 完整树、不跨轮合并；
+- 快照缺口/gap/空 hash = 文件回退**可见失败**（0 兼容；不做 nearest
+  fallback、不从消息事件派生文件清单）。
 
-**坐标（T4 2026-10-31）**
+**坐标（T4 2026-10-31 / PLAN-000500）**
 一切以 EventLog 的 `event_id` / `seq` 为准：
 - `target_event_id` / `target_seq`：回退点（回到该事件**之前**——该事件及其后丢弃）；
 - `branch_head_event_id` / `branch_head_seq`：回退**之前**的视图头（undo 恢复到它）；
-- 轮次快照 `turns` = `{seq, hash, files}`；命名检查点 `points` = `{label, hash, seq, event_id}`；
-- 栈条目 = `{target_*, branch_head_*, files, hash, scope, messages, skipped}`
-  （`messages` = 该步丢弃的可见消息数；files-only 恒 0）；
+- 轮次快照 `turns` = `{seq, start, end, files, status[, error]}`；
+  命名检查点 `points` = `{label, hash, seq, event_id}`；
+- 栈条目 = `{schema, target_*, branch_head_*, files, hash, scope, messages, skipped}`
+  （`schema` 必须是当前值；`messages` = 该步丢弃的可见消息数；files-only 恒 0）；
 - **不读 messages_log、不用消息索引、不认 view_count**（第二坐标已删除）。
 
 undo 仅限**发新消息之前**：`prepare_turn` 在回合开始调用 `finalize` 清栈
@@ -59,6 +63,23 @@ _NODE_SCAN_PAGE = 16
 #: 会把"应当保留的对话"当成已截断。见 `_apply_step`。
 REVERT_SCOPES = ("both", "context-only", "files-only")
 
+#: 栈条目 schema（0 兼容：旧条目缺本字段 ⇒ undo 可见失败，不做 legacy）。
+REVERT_STACK_SCHEMA = 2
+
+#: checkpoint 中的事务 journal 字段（文件变更前持久化；resume/open 恢复）。
+REVERT_JOURNAL_FIELD = "revert_journal"
+
+#: checkpoint 中的“本轮开始快照”暂存字段（回合结束由记录器消费）。
+TURN_PENDING_FIELD = "turn_snapshot_pending"
+
+#: 轮次快照状态。
+TURN_STATUS_COMPLETE = "complete"
+TURN_STATUS_GAP = "gap"
+
+
+class RevertGapError(ValueError):
+    """轮次快照缺口 / 空 hash / 旧 schema —— 文件回退不可用（可见失败）。"""
+
 
 @dataclass
 class RevertStep:
@@ -90,7 +111,8 @@ class RevertStep:
             skipped=list(entry.get("skipped") or []))
 
     def to_entry(self) -> dict:
-        return {"target_event_id": self.target_event_id,
+        return {"schema": REVERT_STACK_SCHEMA,
+                "target_event_id": self.target_event_id,
                 "branch_head_event_id": self.branch_head_event_id,
                 "target_seq": self.target_seq,
                 "branch_head_seq": self.branch_head_seq,
@@ -99,13 +121,24 @@ class RevertStep:
                 "skipped": list(self.skipped)}
 
 
-def seq_map(events: Iterable[Any]) -> dict[str, int]:
-    out: dict[str, int] = {}
-    for ev in events:
-        eid = str(getattr(ev, "event_id", "") or "")
-        if eid:
-            out[eid] = int(getattr(ev, "seq", 0) or 0)
-    return out
+@dataclass(frozen=True)
+class TurnSnapshot:
+    """一个单轮的 start/end 完整树坐标 + 该轮 turn delta 文件。"""
+
+    seq: int
+    start: str
+    end: str
+    files: tuple[str, ...]
+    status: str
+    error: str = ""
+
+
+@dataclass(frozen=True)
+class RestoreGroup:
+    """同一恢复目标 hash 的一组文件（turn delta / checkpoint hash）。"""
+
+    hash: str
+    files: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -873,32 +906,183 @@ class IndexedTimeline:
         }
 
 
+def _turn_entry_snapshot(entry: dict) -> TurnSnapshot:
+    """把 checkpoint 的 turns 条目归一为 TurnSnapshot（旧条目 = gap）。"""
+    seq = int(entry.get("seq") or 0)
+    status = str(entry.get("status") or "")
+    start = str(entry.get("start") or "")
+    end = str(entry.get("end") or "")
+    files = [str(f) for f in (entry.get("files") or []) if str(f)]
+    error = str(entry.get("error") or "")
+    if status != TURN_STATUS_COMPLETE or not start or not end:
+        if not error:
+            if not status:
+                error = ("旧轮次快照缺少 start/end/status"
+                         "（0 兼容：视为 gap，文件回退不可用）")
+            else:
+                error = "轮次快照不完整（缺 start/end）"
+        return TurnSnapshot(seq=seq, start=start, end=end, files=(),
+                            status=TURN_STATUS_GAP, error=error)
+    return TurnSnapshot(seq=seq, start=start, end=end,
+                        files=tuple(dict.fromkeys(files)),
+                        status=TURN_STATUS_COMPLETE)
+
+
+def turn_snapshots(checkpoint: dict, target_seq: int,
+                   head_seq: int) -> list[TurnSnapshot]:
+    """区间 `(target_seq, head_seq]` 内的全部轮次快照（含 gap）。"""
+    out: list[TurnSnapshot] = []
+    for entry in checkpoint.get("turns") or []:
+        try:
+            seq = int(entry.get("seq") or 0)
+        except (TypeError, ValueError):
+            continue
+        if int(target_seq) < seq <= int(head_seq):
+            out.append(_turn_entry_snapshot(entry))
+    return out
+
+
+def segment_files(checkpoint: dict, target_seq: int, head_seq: int) -> list[str]:
+    """回退段内**完整轮次**的 turn delta 文件（不含 gap；不做事件派生）。"""
+    files: list[str] = []
+    for snap in turn_snapshots(checkpoint, target_seq, head_seq):
+        if snap.status == TURN_STATUS_COMPLETE:
+            files.extend(snap.files)
+    return list(dict.fromkeys(files))
+
+
+def segment_gap(checkpoint: dict, target_seq: int, head_seq: int) -> str:
+    """回退段存在快照缺口时返回可见错误文本（否则空串）。"""
+    gaps = [s for s in turn_snapshots(checkpoint, target_seq, head_seq)
+            if s.status != TURN_STATUS_COMPLETE]
+    if not gaps:
+        return ""
+    seqs = ", ".join(str(s.seq) for s in gaps[:5])
+    more = "" if len(gaps) <= 5 else f" 等 {len(gaps)} 轮"
+    return (f"回退范围内存在轮次快照缺口（gap：seq {seqs}{more}）——"
+            "不能按 turn delta 精确恢复文件；可用 context 仅回退对话")
+
+
+def _seal_pending_gap(checkpoint: dict, next_seq: int | None = None) -> bool:
+    """未完成的 start（进程中断/无 end）→ 记为 gap，绝不与下一轮合并。
+
+    Returns: 是否有 checkpoint 变更需要落盘（pending 被消费即视为变更）。
+    """
+    pending = checkpoint.get(TURN_PENDING_FIELD)
+    if not isinstance(pending, dict):
+        return False
+    checkpoint.pop(TURN_PENDING_FIELD, None)
+    turns = checkpoint.setdefault("turns", [])
+    last = max((int(t.get("seq") or 0) for t in turns), default=0)
+    begin = int(pending.get("seq") or 0)
+    seq = begin if begin > last else int(next_seq or 0) - 1
+    if seq <= last:
+        return True  # pending 已消费——磁盘状态仍需同步（清 pending）
+    turns.append({"seq": seq, "start": "", "end": "", "files": [],
+                  "status": TURN_STATUS_GAP,
+                  "error": "上一轮未完成（进程中断/无 end 快照）"})
+    return True
+
+
+def recover_turn_pending(checkpoint: dict) -> bool:
+    """resume/open：把遗留的“本轮开始快照”钉成 gap（不补造 end）。
+
+    Returns: True = pending 被消费并（可能）写入 gap——调用方**必须落盘**。
+    """
+    return _seal_pending_gap(checkpoint)
+
+
+def begin_turn_snapshot(checkpoint: dict, components, last_seq: int) -> None:
+    """回合开始：记录 start 完整树（在文件变更之前；失败保留 gap 标记）。
+
+    与 `record_turn_snapshot` 成对使用：start 在消费前（`run_turn`/
+    子代理 `_drive`），end 在落盘前（`persist_turn` 的 snapshot 回调）。
+    """
+    repo = getattr(components, "checkpoint", None) if components is not None else None
+    if repo is None:
+        return
+    _seal_pending_gap(checkpoint, last_seq)
+    start = ""
+    error = ""
+    try:
+        start = str(repo.checkpoint("turn-start") or "")
+    except Exception as exc:                     # noqa: BLE001 —— gap 可见
+        error = f"轮次开始快照失败: {exc}"
+    if not start and not error:
+        error = "轮次开始快照不可用（空 hash）"
+    checkpoint[TURN_PENDING_FIELD] = {
+        "start": start, "seq": int(last_seq), "error": error}
+
+
+def snapshot_begin(components: Any) -> Callable[[dict, int], None]:
+    """回合开始快照回调（平台 `run_turn` 注入——`(checkpoint, seq)`）。"""
+    def _begin(checkpoint: dict, last_seq: int) -> None:
+        try:
+            begin_turn_snapshot(checkpoint, components, last_seq)
+        except Exception as exc:                 # noqa: BLE001
+            import warnings
+            warnings.warn(
+                f"轮次开始快照失败（本轮将记为 gap；可用 context 回退）: {exc}",
+                RuntimeWarning, stacklevel=2)
+    return _begin
+
+
 def record_turn_snapshot(checkpoint: dict, components, last_seq: int) -> None:
-    """每轮对话结束后记录轮次快照（seq 坐标）。
+    """每轮对话结束后记录轮次快照（start → end 的 turn delta 单源）。
 
     参数：
         checkpoint: 会话 checkpoint dict（`turns` 持久化于此）
         components: 运行组件（`.checkpoint` 为 SnapshotRepo 或 None）
-        last_seq: 本轮结束时的**最后事件 seq**（快照坐标）
+        last_seq: 轮次区间坐标——当前 schema 为**本轮 user 事件 seq**
+            （`turn_targets` / event fork boundary 以用户前可见边界为
+            `target_seq`，`(target_seq, head]` 必须命中本轮 user 事件，
+            而非回合末含 `sys_turn_meta` 等控制事件的 seq）
+
+    失败（无 start / end 空 / diff 异常）→ 记录 `status=gap`（文件回退不可用）。
     """
-    if components is None or components.checkpoint is None:
+    if components is None or getattr(components, "checkpoint", None) is None:
         return
     repo = components.checkpoint
     turns = checkpoint.setdefault("turns", [])
     if turns and int(turns[-1].get("seq") or 0) == int(last_seq):
-        return  # 同一轮重复保存（auto-save 多次调用）不重复拍
-    prev_hash = turns[-1]["hash"] if turns else checkpoint.get("baseline", "")
-    cp_hash = repo.checkpoint(f"turn-{len(turns) + 1}")
+        checkpoint.pop(TURN_PENDING_FIELD, None)  # 同一轮重复保存：不重复拍
+        return
+    pending = checkpoint.pop(TURN_PENDING_FIELD, None)
+    start = ""
+    error = ""
+    if not isinstance(pending, dict):
+        error = "缺少轮次开始快照（snapshot_begin 未执行或中断）"
+    else:
+        start = str(pending.get("start") or "")
+        error = str(pending.get("error") or "")
+        if not start and not error:
+            error = "轮次开始快照不可用（空 hash）"
+    end = ""
     files: list[str] = []
-    if cp_hash and prev_hash:
-        files = repo.diff_files(prev_hash, cp_hash)  # 该轮真实变更（含删除）
-    if cp_hash:
-        turns.append({"seq": int(last_seq), "hash": cp_hash,
-                      "files": list(files)})
+    if not error:
+        try:
+            end = str(repo.checkpoint(f"turn-{len(turns) + 1}") or "")
+        except Exception as exc:                 # noqa: BLE001
+            error = f"轮次结束快照失败: {exc}"
+        if not end and not error:
+            error = "轮次结束快照不可用（空 hash）"
+    if not error:
+        try:
+            files = list(repo.diff_files(start, end) or [])
+        except Exception as exc:                 # noqa: BLE001
+            error = f"轮次快照 diff 失败: {exc}"
+    entry: dict[str, Any] = {
+        "seq": int(last_seq), "start": start, "end": end,
+        "files": list(files),
+        "status": TURN_STATUS_GAP if error else TURN_STATUS_COMPLETE,
+    }
+    if error:
+        entry["error"] = error
+    turns.append(entry)
 
 
 def snapshot_recorder(components: Any) -> Callable[[dict, int], None]:
-    """轮次快照回调（平台 persist/turn 注入——`(checkpoint, last_seq)`）。"""
+    """轮次结束快照回调（平台 persist/turn 注入——`(checkpoint, last_seq)`）。"""
     def _record(checkpoint: dict, last_seq: int) -> None:
         # 快照是辅助设施（文件回退），绝不阻断回合落盘——失败降级为可见告警。
         try:
@@ -911,108 +1095,202 @@ def snapshot_recorder(components: Any) -> Callable[[dict, int], None]:
     return _record
 
 
-def nearest_snapshot(checkpoint: dict, target_seq: int) -> str:
-    """回退点之前最近的快照：轮次快照（turns）> 手动检查点（points）> 基线。
+def restore_groups(checkpoint: dict, *, target_seq: int, head_seq: int,
+                   restore_hash: str | None = None) -> list[RestoreGroup]:
+    """回退段需要的文件恢复组（gap/空 hash → RevertGapError，禁止 fallback）。
 
-    坐标 = `seq`（`seq <= target_seq` 中最大者）。
+    - checkpoint（`restore_hash is not None`）：目标 hash + 段内 complete
+      turns 的文件并集；
+    - turn/event：每个文件恢复到**最早出现它的 complete turn 的 start**。
     """
-    snap = checkpoint.get("baseline", "")
-    best_seq = -1
-    for t in checkpoint.get("turns", []):
-        seq = int(t.get("seq") or 0)
-        if seq <= target_seq and seq >= best_seq:
-            best_seq, snap = seq, t["hash"]
-    for pc in checkpoint.get("points", []):
-        seq = int(pc.get("seq") or 0)
-        if seq <= target_seq and seq >= best_seq:
-            best_seq, snap = seq, pc["hash"]
-    return snap
+    gap = segment_gap(checkpoint, target_seq, head_seq)
+    if restore_hash is not None:
+        if gap:
+            raise RevertGapError(gap)
+        if not restore_hash:
+            raise RevertGapError("检查点无可用文件快照（hash 为空）")
+        files = segment_files(checkpoint, target_seq, head_seq)
+        return ([RestoreGroup(restore_hash, tuple(files))] if files else [])
+    if gap:
+        raise RevertGapError(gap)
+    first_start: dict[str, str] = {}
+    order: list[str] = []
+    for snap in turn_snapshots(checkpoint, target_seq, head_seq):
+        if snap.status != TURN_STATUS_COMPLETE:
+            continue
+        for path in snap.files:
+            if path not in first_start:
+                first_start[path] = snap.start
+                order.append(path)
+    grouped: dict[str, list[str]] = {}
+    for path in order:
+        grouped.setdefault(first_start[path], []).append(path)
+    return [RestoreGroup(h, tuple(fs)) for h, fs in grouped.items()]
 
 
-def restorable_snapshot(checkpoint: dict, target_seq: int,
-                        restore_hash: str | None = None) -> str:
-    """目标点用于文件恢复的快照 hash（空 = 无可用快照）。
+def file_restore_status(checkpoint: dict, *, target_seq: int, head_seq: int,
+                        restore_hash: str | None) -> tuple[bool, str]:
+    """预览用：目标点是否具备文件恢复能力 + 不可用原因。"""
+    gap = segment_gap(checkpoint, target_seq, head_seq)
+    if restore_hash is not None:
+        if gap:
+            return False, gap
+        if not restore_hash:
+            return False, "检查点无可用文件快照（hash 为空）"
+        return bool(segment_files(checkpoint, target_seq, head_seq)), ""
+    snaps = turn_snapshots(checkpoint, target_seq, head_seq)
+    if gap:
+        return False, gap
+    if not snaps:
+        return False, "目标范围无轮次快照记录（文件恢复不可用）"
+    return any(s.files for s in snaps), ""
 
-    与 `_apply_step` 同源：显式检查点 hash 优先，否则取 `target_seq` 之前
-    最近的轮次/手动检查点/基线快照。预览与执行共用本函数，避免"预览说恢复、
-    执行无快照可恢复"的口径分叉。
+
+def _utc_ts() -> str:
+    import datetime
+    return datetime.datetime.now(datetime.timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+
+
+def new_revert_journal(*, kind: str, scope: str,
+                       target_event_id: str | None = None,
+                       target_seq: int = 0,
+                       branch_head_event_id: str | None = None,
+                       branch_head_seq: int = 0,
+                       created_seq: int = 0) -> dict:
+    """新建回退事务 journal（写文件前持久化；resume/open 依据 state 恢复）。"""
+    import uuid
+    return {
+        "op_id": f"rvop-{uuid.uuid4().hex[:12]}",
+        "kind": kind,                 # revert | undo
+        "scope": scope,
+        "state": "prepared",         # prepared | committed | recovery_required
+        "op_pre_hash": "",           # 事务前完整树（补偿恢复用）
+        "files": [],                 # 事务触碰文件并集（补偿恢复用）
+        "entries": [],               # 完成后应进入 revert_stack 的条目
+        "target_event_id": target_event_id,
+        "target_seq": int(target_seq),
+        "branch_head_event_id": branch_head_event_id,
+        "branch_head_seq": int(branch_head_seq),
+        "created_seq": int(created_seq),
+        "created_at": _utc_ts(),
+        "error": "",
+    }
+
+
+def _entry_sig(entry: dict) -> tuple:
+    return (
+        str(entry.get("target_event_id") or ""),
+        int(entry.get("target_seq") or 0),
+        str(entry.get("branch_head_event_id") or ""),
+        int(entry.get("branch_head_seq") or 0),
+        tuple(sorted(str(f) for f in (entry.get("files") or []))),
+        str(entry.get("scope") or ""),
+        str(entry.get("hash") or ""),
+    )
+
+
+def _journal_branch_seen(journal: dict, events: Iterable[Any]) -> bool:
+    """journal 创建后是否已写入匹配的 `sys_branch`（context 已提交的证据）。"""
+    created = int(journal.get("created_seq") or 0)
+    target = journal.get("target_event_id")
+    reason = "undo" if str(journal.get("kind") or "") == "undo" else "revert"
+    for ev in events or ():
+        _eid, seq, kind, payload = timeline_event_view(ev)
+        if kind != KIND_BRANCH or int(seq) <= created:
+            continue
+        body = payload if isinstance(payload, Mapping) else {}
+        if str(body.get("reason") or "") != reason:
+            continue
+        got = body.get("target_event_id")
+        if target is None:
+            if got is None:
+                return True
+        elif str(got or "") == str(target):
+            return True
+    return False
+
+
+def recover_session_revert_state(checkpoint: Any, components: Any,
+                                 events: Iterable[Any] | None = None) -> dict:
+    """resume/open 单一恢复入口：pending 封口 gap + revert_journal 恢复/补偿。
+
+    与 ProductRuntime `_on_loaded_session_restore` 及 CLI `cmd_resume`
+    同源；任一变更（pending 被消费或 journal 恢复/清理）都返回
+    `needs_save=True`，调用方必须落盘；失败返回非空 `error`（fail-visible）。
     """
-    return restore_hash or nearest_snapshot(checkpoint, target_seq)
+    if not isinstance(checkpoint, dict):
+        return {"recovered": False, "needs_save": False,
+                "completed": False, "error": ""}
+    pending_dirty = recover_turn_pending(checkpoint)
+    result = recover_checkpoint_journal(
+        checkpoint, components, events or ())
+    result["needs_save"] = bool(pending_dirty or result.get("needs_save"))
+    return result
 
 
-def read_seq_range(journal, lo_exclusive: int, hi_inclusive: int) -> list[dict]:
-    """从事件日志按页读取 `(lo, hi]` 事件（不调用 load_events 全量）。
+def recover_checkpoint_journal(checkpoint: dict, components: Any,
+                               events: Iterable[Any] | None) -> dict:
+    """resume/open 或下一次命令前：完成/补偿未决回退事务。
 
-    只用于回退段预览/文件派生的**有界**读取；页大小 = 单页上限。
+    Returns: `{recovered, needs_save, completed, error}`。
+    - committed → 清 journal（不误恢复）；
+    - context 已提交（事件匹配）→ 补写/移除栈条目并清 journal；
+    - 未提交 → 文件恢复 op_pre_hash、回滚部分栈条目并清 journal；
+    - 恢复失败 → journal 保留为 recovery_required，error 非空（阻止新写入）。
     """
-    if journal is None or int(hi_inclusive) <= int(lo_exclusive):
-        return []
-    from deeparche.core.event_window import MAX_PAGE_LIMIT
-    out: list[dict] = []
-    cursor = int(lo_exclusive)
-    hi = int(hi_inclusive)
-    while True:
-        page = journal.page_after(cursor, limit=MAX_PAGE_LIMIT)
-        events = list(getattr(page, "events", ()) or ())
-        if not events:
-            break
-        for rec in events:
-            seq = int(rec.get("seq") or 0)
-            if seq > hi:
-                return out
-            out.append(rec)
-        cursor = int(events[-1].get("seq") or cursor)
-        if not getattr(page, "has_after", False):
-            break
-    return out
-
-
-def segment_files(checkpoint: dict, target_seq: int, head_seq: int,
-                  events: Iterable[Any] | None = None, *,
-                  journal=None) -> list[str]:
-    """回退段 `(target_seq, head_seq]` 内轮的变更文件。
-
-    权威来源 = 轮次快照 diff（含 shell 删除/重命名等参数提取不到的变更）；
-    无快照记录时（未启用快照的旧轮）才回退到"事件派生消息"的文件提取。
-
-    `journal` 存在时用展示页基线 + 段页投影提取（不读全量 payload）；
-    否则对传入的 `events` 做展示投影（纯内存/测试路径）。
-    """
-    files: list[str] = []
-    for t in checkpoint.get("turns", []):
-        seq = int(t.get("seq") or 0)
-        if int(target_seq) < seq <= int(head_seq):
-            files.extend(t.get("files") or [])
-    if files:
-        return list(dict.fromkeys(files))
-    from deeparche.product.orch.checkpoint import extract_changed_files
-    from deeparche.product.orch.transcript_view import to_messages
-    if journal is not None:
-        from deeparche.orch.transcript import (
-            DisplayPageBase, DisplayProjector, PAGE_BASE_KINDS)
-
-        controls = list(journal.iter_events_by_kinds(
-            PAGE_BASE_KINDS, after_seq=0, upto_seq=int(head_seq)))
-        base = DisplayProjector.extend_page_base(
-            DisplayPageBase(), controls,
-            resolve_seqs=journal.seqs_by_ids,
-            through_seq=int(head_seq))
-        segment = read_seq_range(journal, target_seq, head_seq)
-        if not segment:
-            return []
-        recs = DisplayProjector.project_page(
-            segment, base, start_seq=int(segment[0].get("seq") or 0))
-        return list(dict.fromkeys(extract_changed_files(to_messages(recs))))
-    if events is None:
-        return []
-    # 无 journal 的纯内存路径：events 只来自当前 Context（有界窗口/显式
-    # UNBOUNDED）；生产 journal 路径不走本分支（见上 `project_page`）。
-    from deeparche.orch.transcript import DisplayProjector
-    seqs = seq_map(events)
-    recs = [r for r in DisplayProjector.project(events)
-            if int(target_seq) < seqs.get(r.event_id, 0) <= int(head_seq)]
-    files = extract_changed_files(to_messages(recs))
-    return list(dict.fromkeys(files))
+    journal = checkpoint.get(REVERT_JOURNAL_FIELD)
+    if not isinstance(journal, dict):
+        return {"recovered": False, "needs_save": False,
+                "completed": False, "error": ""}
+    state = str(journal.get("state") or "prepared")
+    if state == "committed":
+        checkpoint.pop(REVERT_JOURNAL_FIELD, None)
+        return {"recovered": True, "needs_save": True,
+                "completed": True, "error": ""}
+    if state == "recovery_required":
+        return {"recovered": True, "needs_save": False, "completed": False,
+                "error": str(journal.get("error") or "回退事务恢复失败")}
+    repo = getattr(components, "checkpoint", None) if components is not None else None
+    entries = [e for e in (journal.get("entries") or []) if isinstance(e, dict)]
+    try:
+        if _journal_branch_seen(journal, events or ()):
+            stack = checkpoint.setdefault("revert_stack", [])
+            if str(journal.get("kind") or "") == "undo":
+                doomed = {_entry_sig(e) for e in entries}
+                checkpoint["revert_stack"] = [
+                    e for e in stack if _entry_sig(e) not in doomed]
+            else:
+                known = {_entry_sig(e) for e in stack}
+                for entry in entries:
+                    if _entry_sig(entry) not in known:
+                        stack.append(dict(entry))
+            checkpoint.pop(REVERT_JOURNAL_FIELD, None)
+            return {"recovered": True, "needs_save": True,
+                    "completed": True, "error": ""}
+        # 未提交：把工作区补偿回事务前状态（只动本事务触碰的文件）。
+        pre = str(journal.get("op_pre_hash") or "")
+        files = list(dict.fromkeys(
+            str(f) for f in (journal.get("files") or []) if str(f)))
+        if repo is not None and pre and files:
+            result = repo.revert(pre, files)
+            if result.failed:
+                raise RuntimeError(
+                    "补偿文件恢复失败: " + ", ".join(result.failed[:5]))
+        if str(journal.get("kind") or "") != "undo":
+            doomed = {_entry_sig(e) for e in entries}
+            checkpoint["revert_stack"] = [
+                e for e in checkpoint.get("revert_stack", [])
+                if _entry_sig(e) not in doomed]
+        checkpoint.pop(REVERT_JOURNAL_FIELD, None)
+        return {"recovered": True, "needs_save": True,
+                "completed": False, "error": ""}
+    except Exception as exc:                     # noqa: BLE001 —— fail-visible
+        journal["state"] = "recovery_required"
+        journal["error"] = f"回退事务恢复失败: {exc}"
+        checkpoint[REVERT_JOURNAL_FIELD] = journal
+        return {"recovered": True, "needs_save": True, "completed": False,
+                "error": str(journal["error"])}
 
 
 def _as_timeline(
@@ -1049,34 +1327,82 @@ def resolve_checkpoint_target(events: Iterable[Any] | TimelineIndex,
     return _as_timeline(events).checkpoint_target(checkpoint, label)
 
 
+def _txn_abort(checkpoint: dict, repo: SnapshotRepo | None, txn: dict,
+               persist: Callable[[], None] | None, message: str) -> None:
+    """事务失败：补偿文件到 op_pre_hash，回滚已压栈条目，清/保留 journal。"""
+    error = message
+    pre = str(txn.get("op_pre_hash") or "")
+    files = list(dict.fromkeys(
+        str(f) for f in (txn.get("files") or []) if str(f)))
+    failed = False
+    if repo is not None and pre and files:
+        try:
+            result = repo.revert(pre, files)
+            if result.failed:
+                failed = True
+                error += "；补偿失败: " + ", ".join(result.failed[:5])
+        except Exception as exc:                 # noqa: BLE001
+            failed = True
+            error += f"；补偿异常: {exc}"
+    if failed:
+        txn["state"] = "recovery_required"
+        txn["error"] = error
+        checkpoint[REVERT_JOURNAL_FIELD] = txn
+        if persist is not None:
+            try:
+                persist()
+            except Exception:                    # noqa: BLE001
+                pass
+        raise RevertGapError(error)
+    doomed = {_entry_sig(e) for e in (txn.get("entries") or [])
+              if isinstance(e, dict)}
+    checkpoint["revert_stack"] = [
+        e for e in checkpoint.get("revert_stack", [])
+        if _entry_sig(e) not in doomed]
+    checkpoint.pop(REVERT_JOURNAL_FIELD, None)
+    if persist is not None:
+        try:
+            persist()
+        except Exception:                        # noqa: BLE001 —— 盘上 journal 兜底
+            pass
+    raise RevertGapError(error)
+
+
 def _apply_step(checkpoint: dict, repo: SnapshotRepo | None, *,
                 target_event_id: str | None, target_seq: int,
                 head_event_id: str | None, head_seq: int,
-                events: Iterable[Any] | None = None,
-                journal=None,
                 scope: str = "both",
                 restore_hash: str | None = None,
-                messages: int = 0) -> RevertStep:
-    """执行一步回退（文件回退 + 压栈）。
+                messages: int = 0,
+                txn: dict | None = None,
+                persist: Callable[[], None] | None = None) -> RevertStep:
+    """执行一步回退（turn delta 文件回退 + 压栈）。
 
-    - 文件段 = `(target_seq, head_seq]` 的轮次快照 diff；
+    - 文件段 = `(target_seq, head_seq]` 的 complete turns；gap/空 hash 抛
+      `RevertGapError`（无 fallback）；
     - `both` / `context-only`：条目记 target（对话回退）；
     - `files-only`：条目记**当前视图头**（对话不变，见模块 docstring）；
-    - `restore_hash`（`/revert <label>`）：用检查点 hash 还原，而非最近快照。
+    - `restore_hash`（`/revert <label>`）：用检查点 hash 还原（**只**还原
+      files 并集；空 hash 可见失败）；
+    - `txn` + `persist`：文件变更前先持久化 journal，失败补偿（R4）。
     """
     from deeparche.core.invariants import invariant
     invariant(int(target_seq) <= int(head_seq),
               f"回退点越过视图头：target_seq={target_seq} head_seq={head_seq}",
               package="revert")
-    files = segment_files(checkpoint, target_seq, head_seq, events,
-                          journal=journal)
+    files = segment_files(checkpoint, target_seq, head_seq)
+    groups: list[RestoreGroup] = []
+    if scope != "context-only":
+        try:
+            groups = restore_groups(checkpoint, target_seq=target_seq,
+                                    head_seq=head_seq,
+                                    restore_hash=restore_hash)
+        except RevertGapError:
+            if scope in ("both", "files-only"):
+                raise
+            raise
     pre_hash: str | None = None
     skipped: list[str] = []
-    if scope != "context-only" and files and repo is not None:
-        tgt = restorable_snapshot(checkpoint, target_seq, restore_hash)
-        if tgt:
-            pre_hash = repo.checkpoint("pre-revert")
-            skipped = repo.revert(tgt, files).skipped
     if scope == "files-only":
         recorded_id, recorded_seq = head_event_id, head_seq
     else:
@@ -1084,17 +1410,69 @@ def _apply_step(checkpoint: dict, repo: SnapshotRepo | None, *,
     step = RevertStep(
         target_event_id=recorded_id, branch_head_event_id=head_event_id,
         target_seq=recorded_seq, branch_head_seq=head_seq,
-        files=files, hash=pre_hash, scope=scope,
+        files=files, hash=None, scope=scope,
         messages=0 if scope == "files-only" else int(messages),
         skipped=skipped)
+    if groups and repo is not None:
+        if txn is not None:
+            if persist is None:
+                raise ValueError("事务 journal 需要 persist 回调")
+            try:
+                pre_hash = str(repo.checkpoint("pre-revert") or "")
+            except Exception as exc:             # noqa: BLE001
+                raise RevertGapError(f"pre-revert 快照失败: {exc}") from exc
+            if not pre_hash:
+                raise RevertGapError("pre-revert 快照不可用（空 hash）")
+            txn["op_pre_hash"] = str(txn.get("op_pre_hash") or pre_hash)
+            txn_files = list(txn.get("files") or [])
+            for path in files:
+                if path not in txn_files:
+                    txn_files.append(path)
+            txn["files"] = txn_files
+            step.hash = pre_hash
+            txn.setdefault("entries", []).append(step.to_entry())
+            checkpoint[REVERT_JOURNAL_FIELD] = txn
+            try:
+                persist()
+            except Exception as exc:             # noqa: BLE001
+                checkpoint.pop(REVERT_JOURNAL_FIELD, None)
+                raise RevertGapError(
+                    f"回退 journal 持久化失败（未改文件）: {exc}") from exc
+            try:
+                for group in groups:
+                    result = repo.revert(group.hash, list(group.files))
+                    skipped.extend(result.skipped)
+                    if result.failed:
+                        raise RevertGapError(
+                            "文件恢复失败: " + ", ".join(result.failed[:5]))
+            except Exception as exc:             # noqa: BLE001
+                _txn_abort(checkpoint, repo, txn, persist, str(exc))
+                raise
+        else:
+            pre_hash = str(repo.checkpoint("pre-revert") or "") or None
+            for group in groups:
+                result = repo.revert(group.hash, list(group.files))
+                skipped.extend(result.skipped)
+            step.hash = pre_hash
+    elif txn is not None and persist is not None:
+        # 无文件变更的 both/context-only：journal 仍需覆盖 context + save。
+        txn.setdefault("entries", []).append(step.to_entry())
+        checkpoint[REVERT_JOURNAL_FIELD] = txn
+        try:
+            persist()
+        except Exception as exc:                 # noqa: BLE001
+            checkpoint.pop(REVERT_JOURNAL_FIELD, None)
+            raise RevertGapError(
+                f"回退 journal 持久化失败（未改状态）: {exc}") from exc
+    step.skipped = skipped
     checkpoint.setdefault("revert_stack", []).append(step.to_entry())
     return step
 
 
 def revert_turns(events: Iterable[Any] | TimelineIndex, checkpoint: dict,
                  components, n: int, *, scope: str = "both",
-                 segment_events: Iterable[Any] | None = None,
-                 journal=None
+                 txn: dict | None = None,
+                 persist: Callable[[], None] | None = None
                  ) -> tuple[list[RevertStep], list[str], str | None]:
     """执行 /revert n（每个单轮 = 一个栈条目）。
 
@@ -1105,8 +1483,6 @@ def revert_turns(events: Iterable[Any] | TimelineIndex, checkpoint: dict,
     """
     timeline = _as_timeline(events)
     targets = timeline.turn_targets(n)
-    fallback = (segment_events if segment_events is not None
-                else (events if isinstance(events, (list, tuple)) else None))
     repo = components.checkpoint if components is not None else None
     steps: list[RevertStep] = []
     # 每步丢弃消息数（当前视图口径）：visible_after(target) 的相邻差；
@@ -1120,8 +1496,8 @@ def revert_turns(events: Iterable[Any] | TimelineIndex, checkpoint: dict,
             checkpoint, repo,
             target_event_id=t["target_event_id"], target_seq=t["target_seq"],
             head_event_id=t["branch_head_event_id"],
-            head_seq=t["branch_head_seq"], events=fallback,
-            journal=journal, scope=scope, messages=messages))
+            head_seq=t["branch_head_seq"], scope=scope, messages=messages,
+            txn=txn, persist=persist))
     all_files = list(dict.fromkeys(f for s in steps for f in s.files))
     final = None if scope == "files-only" else steps[-1].target_event_id
     return steps, all_files, final
@@ -1131,22 +1507,23 @@ def revert_target(checkpoint: dict, components, *,
                   target_event_id: str | None, target_seq: int,
                   head_event_id: str | None, head_seq: int,
                   scope: str = "both", restore_hash: str | None = None,
-                  messages: int = 0, journal=None,
-                  segment_events: Iterable[Any] | None = None) -> RevertStep:
+                  messages: int = 0,
+                  txn: dict | None = None,
+                  persist: Callable[[], None] | None = None) -> RevertStep:
     """执行一次显式事件边界回退（文件 + 压栈；SessionBranchService 单源）。"""
     repo = components.checkpoint if components is not None else None
     return _apply_step(
         checkpoint, repo,
         target_event_id=target_event_id, target_seq=int(target_seq),
         head_event_id=head_event_id, head_seq=int(head_seq),
-        events=segment_events, journal=journal, scope=scope,
-        restore_hash=restore_hash, messages=int(messages))
+        scope=scope, restore_hash=restore_hash, messages=int(messages),
+        txn=txn, persist=persist)
 
 
 def revert_checkpoint(events: Iterable[Any] | TimelineIndex, checkpoint: dict,
                       components, label: str, *, scope: str = "both",
-                      segment_events: Iterable[Any] | None = None,
-                      journal=None) -> RevertStep:
+                      txn: dict | None = None,
+                      persist: Callable[[], None] | None = None) -> RevertStep:
     """执行 /revert <label>：单步回退（文件 + 压栈）。"""
     timeline = _as_timeline(events)
     resolved = timeline.checkpoint_target(checkpoint, label)
@@ -1157,14 +1534,12 @@ def revert_checkpoint(events: Iterable[Any] | TimelineIndex, checkpoint: dict,
     invariant(not stack or resolved["target_seq"] <= int(stack[-1].get("target_seq") or 0)
               or scope == "files-only",
               "回退栈视图扩张", package="revert")
-    fallback = (segment_events if segment_events is not None
-                else (events if isinstance(events, (list, tuple)) else None))
     return _apply_step(
         checkpoint, repo,
         target_event_id=resolved["target_event_id"], target_seq=resolved["target_seq"],
         head_event_id=resolved["head_event_id"], head_seq=resolved["head_seq"],
-        events=fallback, journal=journal, scope=scope,
-        restore_hash=resolved["hash"] or None, messages=messages)
+        scope=scope, restore_hash=resolved["hash"], messages=messages,
+        txn=txn, persist=persist)
 
 
 def undo_head(checkpoint: dict, n: int) -> tuple[str | None, int | None]:
@@ -1187,13 +1562,25 @@ def undo_head(checkpoint: dict, n: int) -> tuple[str | None, int | None]:
             int(first.get("branch_head_seq") or 0))
 
 
+def undo_entry_error(entry: dict) -> str:
+    """undo 条目校验：只接受当前 schema/scope（旧 stack fail-visible）。"""
+    if int(entry.get("schema") or 0) != REVERT_STACK_SCHEMA:
+        return ("回退栈条目缺少当前 schema（旧会话）——"
+                "0 兼容：不可 undo（无 legacy 路径）")
+    scope = str(entry.get("scope") or "")
+    if scope not in REVERT_SCOPES:
+        return f"回退栈条目 scope 非法: {scope!r}"
+    if scope in ("both", "files-only"):
+        if entry.get("hash") and not entry.get("files"):
+            return "回退栈条目文件记录缺失（hash 存在但 files 为空）"
+    return ""
+
+
 def undo(checkpoint: dict, components, n: int
          ) -> tuple[str | None, list[str]]:
     """执行 /revert undo n：撤销最近 n 次回滚（文件逐级恢复 + 弹栈）。
 
-    Returns:
-        (head_event_id, restored_files)：`head_event_id` = 撤销后的视图头
-        （None = 空视图；调用方按它 `apply_revert(head)`）。
+    旧 schema 条目 ⇒ `ValueError`（0 兼容 fail-visible，不做 legacy undo）。
     """
     repo = components.checkpoint if components is not None else None
     stack = checkpoint.get("revert_stack", [])
@@ -1201,6 +1588,10 @@ def undo(checkpoint: dict, components, n: int
         return None, []
     n = min(n, len(stack))
     head_id, _head_seq = undo_head(checkpoint, n)
+    for entry in stack[-n:]:
+        error = undo_entry_error(entry)
+        if error:
+            raise ValueError(error)
     restored: list[str] = []
     for _ in range(n):
         entry = stack.pop()
@@ -1235,13 +1626,19 @@ def finalize(checkpoint: dict) -> bool:
 
 
 __all__ = [
-    "REVERT_SCOPES", "RevertStep", "TimelineNode", "TimelineIndex",
+    "REVERT_SCOPES", "REVERT_STACK_SCHEMA", "REVERT_JOURNAL_FIELD",
+    "TURN_PENDING_FIELD", "TURN_STATUS_COMPLETE", "TURN_STATUS_GAP",
+    "recover_session_revert_state",
+    "RevertGapError", "RevertStep", "TurnSnapshot", "RestoreGroup",
+    "TimelineNode", "TimelineIndex",
     "TimelineVisibility", "timeline_control_action",
     "timeline_event_view", "timeline_node_for_event",
     "timeline_node_from_fields",
-    "record_turn_snapshot", "snapshot_recorder",
-    "nearest_snapshot", "restorable_snapshot", "segment_files",
-    "read_seq_range", "seq_map",
+    "begin_turn_snapshot", "snapshot_begin", "record_turn_snapshot",
+    "snapshot_recorder", "recover_turn_pending",
+    "turn_snapshots", "segment_gap", "segment_files",
+    "restore_groups", "file_restore_status",
+    "new_revert_journal", "recover_checkpoint_journal", "undo_entry_error",
     "resolve_turn_targets", "resolve_checkpoint_target",
     "revert_turns", "revert_checkpoint", "revert_target",
     "undo", "undo_head", "finalize",

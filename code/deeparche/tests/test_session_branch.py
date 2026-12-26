@@ -348,7 +348,9 @@ def test_revert_event_cut_before_and_undo_roundtrip():
 def test_revert_files_scope_and_undo_restore_files():
     """files-only / both 走 SnapshotRepo + revert_stack；undo 恢复文件。"""
     from deeparche.product.orch.actions.revert import cmd_sessions_revert
-    from deeparche.product.orch.revert import record_turn_snapshot
+    from deeparche.product.orch.revert import (
+        begin_turn_snapshot, record_turn_snapshot,
+    )
 
     work = tempfile.mkdtemp(prefix="branch_files_")
     try:
@@ -367,6 +369,8 @@ def test_revert_files_scope_and_undo_restore_files():
         ctx.messages_log[:] = turn_dicts(
             DisplayProjector.project(ctx.context.events))
         f = Path(work) / "f.txt"
+        begin_turn_snapshot(ctx.session.checkpoint, ctx.components,
+                            ctx.context.events[-1].seq)
         f.write_text("v1", encoding="utf-8")
         record_turn_snapshot(ctx.session.checkpoint, ctx.components,
                              ctx.context.events[-1].seq)
@@ -2751,39 +2755,17 @@ class _NoFullReadGuard:
 
 
 def _old_segment_files_journal(checkpoint, target_seq, head_seq, events):
-    """旧 segment_files journal 分支 oracle（全量前缀页基线）。"""
-    from deeparche.product.orch.checkpoint import extract_changed_files
-    from deeparche.orch.transcript import DisplayPageBase, DisplayProjector
-    from deeparche.product.orch.transcript_view import to_messages
-
+    """PLAN-000500 oracle：只取 complete turn delta（无事件派生 fallback）。"""
     files = []
     for t in checkpoint.get("turns", []):
         seq = int(t.get("seq") or 0)
-        if int(target_seq) < seq <= int(head_seq):
-            files.extend(t.get("files") or [])
-    if files:
-        return list(dict.fromkeys(files))
-    seqs = {str(ev.get("event_id") or ""): int(ev.get("seq") or 0)
-            for ev in events}
-
-    def _resolve_seq(event_id):
-        return seqs.get(str(event_id))
-
-    def _until_head():
-        for rec in events:
-            if int(rec.get("seq") or 0) > int(head_seq):
-                return
-            yield rec
-
-    base = DisplayProjector.extend_page_base(
-        DisplayPageBase(), _until_head(), resolve_seq=_resolve_seq)
-    segment = [ev for ev in events
-               if int(target_seq) < int(ev.get("seq") or 0) <= int(head_seq)]
-    if not segment:
-        return []
-    recs = DisplayProjector.project_page(
-        segment, base, start_seq=int(segment[0].get("seq") or 0))
-    return list(dict.fromkeys(extract_changed_files(to_messages(recs))))
+        if not (int(target_seq) < seq <= int(head_seq)):
+            continue
+        if (str(t.get("status") or "") != "complete"
+                or not t.get("start") or not t.get("end")):
+            continue
+        files.extend(t.get("files") or [])
+    return list(dict.fromkeys(files))
 
 
 def _old_cost_totals(events):
@@ -2795,15 +2777,13 @@ def _old_cost_totals(events):
 
 def _expected_revert_warnings(checkpoint, scope, files, restore_hash,
                               boundary_seq):
-    from deeparche.product.orch.revert import restorable_snapshot
-    has_hash = bool(restorable_snapshot(
-        checkpoint, int(boundary_seq), restore_hash))
+    """PLAN-000500 oracle：files 只用 complete turns（本夹具无 turns）。"""
     warnings = []
     if scope == "files":
         if not files:
             warnings.append("无文件变更（上下文保持现状）")
-        elif not has_hash:
-            warnings.append("目标点无可用文件快照，无法回滚文件")
+        elif not (checkpoint.get("turns") or []):
+            warnings.append("目标范围无轮次快照记录（文件恢复不可用）")
     if scope == "context" and files:
         warnings.append(f"未回滚 {len(files)} 个文件（工作区保持现状）")
     return warnings
@@ -3258,7 +3238,10 @@ def test_revert_branch_read_path_indexed_oracle_and_guards():
                         raise AssertionError("plan 后追加事件必须 stale")
                     svc.abort_branch_plan(stale_plan)
                 assert guard.calls["seq_ids"] > 0, backend
-                assert guard.calls["page_after"] > 0, backend
+                # PLAN-000500：segment_files 只读 checkpoint 的 turn delta，
+                # 不得再按事件页派生文件（无 journal fallback）。
+                assert guard.calls["page_after"] == 0, (
+                    "segment_files 不得读取事件页（无事件派生 fallback）")
             finally:
                 if guard is not None and real is not None:
                     c.detach_event_journal()
@@ -3282,162 +3265,29 @@ def test_revert_branch_read_path_indexed_oracle_and_guards():
           "iter_events + segment_files 单次")
 
 
-def test_segment_files_journal_fallback_indexed_oracle_and_errors():
-    """segment_files journal 回退：控制投影+seq 读取 oracle 等价/失败语义。"""
-    from deeparche.orch.session import FileSessionStore
-    from deeparche.product.orch.paths import sessions_dir
-    from deeparche.product.orch.revert import segment_files
-    from deeparche.product.orch.session_store import make_session_store
-
-    for backend in ("file", "sqlite"):
-        work = tempfile.mkdtemp(prefix=f"seg_files_idx_{backend}_")
-        ctx = None
-        real = None
-        guard = None
-        try:
-            store = (make_session_store(sessions_dir(work))
-                     if backend == "sqlite"
-                     else FileSessionStore(sessions_dir(work)))
-            ctx = _ctx(work, store=store)
-            _emit(ctx)
-            c = ctx.context
-
-            def _tool_turn(label, paths):
-                u = c.add_user(label)
-                parts = [Part(type="text", text=f"a-{label}")]
-                for i, path in enumerate(paths):
-                    parts.append(Part(
-                        type="tool_call", tool_call_id=f"c-{label}-{i}",
-                        tool_name="write",
-                        tool_arguments={"path": path, "content": "x"}))
-                a = c.add_assistant(Turn(role="assistant", parts=parts))
-                for i, _path in enumerate(paths):
-                    c.add_tool_result(f"c-{label}-{i}", "write", "ok")
-                return u, a
-
-            u0, a0 = _tool_turn("u0", ["f0.txt"])
-            c.append_control("sys_reclaim", {
-                "target_event_ids": [u0.event_id],
-                "note": " [reclaimed]"}, critical=True)
-            c.set_assistant_text("revised a0")
-            u1, a1 = _tool_turn("u1", ["f1.txt"])
-            c.append_control("sys_turn_meta", {
-                "target_event_id": a1.event_id,
-                "duration_ms": 9}, critical=True)
-            c.append_control("sys_reset", {}, critical=True)
-            u2, a2 = _tool_turn("u2", ["f2.txt"])
-            c.append_control("sys_branch", {
-                "branch_id": "b1",
-                "target_event_id": a2.event_id,
-                "target_seq": int(a2.seq),
-                "source_window_id": None,
-                "branch_head_event_id": None, "reason": "revert",
-                "target_user_event_id": u2.event_id,
-                "target_user_seq": int(u2.seq)}, critical=True)
-            u3, a3 = _tool_turn("u3", ["f3.txt"])
-            c.append_control("sys_revert", {
-                "target_event_id": a3.event_id,
-                "target_seq": int(a3.seq)}, critical=True)
-            u4, a4 = _tool_turn("u4", ["f4.txt"])
-            c.flush_event_journal()
-            ctx.messages_log[:] = turn_dicts(
-                DisplayProjector.project(c.events))
-            events = [dict(ev) if isinstance(ev, dict) else ev
-                      for ev in c.event_journal.iter_events()]
-            head_seq = max(int(ev["seq"]) for ev in events)
-            target_seqs = [
-                0, int(u0.seq), int(a0.seq), int(u1.seq),
-                int(a1.seq), int(u2.seq), int(a3.seq), int(u4.seq),
-            ]
-            head_seqs = sorted({
-                int(u1.seq), int(u2.seq), int(u3.seq),
-                int(u4.seq), head_seq})
-
-            real = c.event_journal
-            guard = _NoFullReadGuard(real)
-            c.detach_event_journal()
-            c.attach_event_journal(guard, sync=False)
-            try:
-                for target_seq in target_seqs:
-                    for head in head_seqs:
-                        before = (
-                            len(guard.calls["kinds"]),
-                            guard.calls["seq_ids"],
-                            guard.calls["page_after"])
-                        got = segment_files(
-                            {}, target_seq, head, journal=guard)
-                        want = _old_segment_files_journal(
-                            {}, target_seq, head, events)
-                        assert got == want, (
-                            backend, target_seq, head, got, want)
-                        assert len(guard.calls["kinds"]) > before[0], (
-                            backend, target_seq, head)
-                        assert guard.calls["seq_ids"] > before[1], (
-                            backend, target_seq, head)
-                        if head > target_seq:
-                            assert guard.calls["page_after"] > before[2], (
-                                backend, target_seq, head)
-                # 轮次快照优先，不触 journal 扫描
-                snapshot_cp = {
-                    "turns": [{"seq": int(u2.seq),
-                               "files": ["snap2.txt"]}],
-                }
-                before_counter = (
-                    len(guard.calls["kinds"]), guard.calls["seq_ids"],
-                    guard.calls["page_after"])
-                got = segment_files(
-                    snapshot_cp, 0, head_seq, journal=guard)
-                assert got == ["snap2.txt"], (backend, got)
-                assert before_counter == (
-                    len(guard.calls["kinds"]), guard.calls["seq_ids"],
-                    guard.calls["page_after"]), (
-                    "快照命中不应再读 journal", backend)
-                # 缺失目标：旧/新均 fail-visible（ValueError 展示页目标不存在）
-                c.append_control("sys_branch", {
-                    "target_event_id": "evt-missing-target"}, critical=True)
-                c.flush_event_journal()
-                bad_head = int(c.events[-1].seq)
-                try:
-                    _old_segment_files_journal(
-                        {}, 0, bad_head, events + [{
-                            "event_id": "evt-missing-target",
-                            "seq": bad_head, "kind": "sys_branch",
-                            "payload": {"target_event_id":
-                                        "evt-missing-target"}}])
-                    # 控制事件在 bad_head，旧 oracle 若未见该事件则不会报错；
-                    # 下面直接用真实 journal 校验新路径 fail-visible。
-                except ValueError as exc:
-                    assert "展示页目标事件不存在" in str(exc)
-                try:
-                    segment_files({}, 0, bad_head, journal=guard)
-                except ValueError as exc:
-                    assert "展示页目标事件不存在" in str(exc), (
-                        backend, exc)
-                else:
-                    raise AssertionError(
-                        f"{backend}: segment_files 缺失目标未 fail-visible")
-                assert guard.calls["iter_events"] == 0
-            finally:
-                if guard is not None and real is not None:
-                    c.detach_event_journal()
-                    try:
-                        real.close()
-                    except Exception:                   # noqa: BLE001
-                        pass
-        finally:
-            if ctx is not None:
-                try:
-                    active = ctx.context.event_journal
-                    if active is not None:
-                        ctx.context.detach_event_journal()
-                        if active is not real:
-                            active.close()
-                except Exception:                       # noqa: BLE001
-                    pass
-            import shutil as _sh
-            _sh.rmtree(work, ignore_errors=True)
-    print("✅ segment_files journal 回退：控制投影+seq 读取 oracle 等价/"
-          "无全量 iter_events/缺失目标 fail-visible")
+def test_segment_files_turn_delta_only_no_journal_fallback():
+    """PLAN-000500 T4：segment_files 只读 complete turn delta；gap 不退到事件。"""
+    from deeparche.product.orch.revert import (
+        RevertGapError, restore_groups, segment_files, segment_gap)
+    cp = {"turns": [
+        {"seq": 4, "start": "S4", "end": "E4", "files": ["a.txt"],
+         "status": "complete"},
+        {"seq": 8, "start": "S8", "end": "E8", "files": ["b.txt"],
+         "status": "complete"},
+    ]}
+    assert segment_files(cp, 0, 10) == ["a.txt", "b.txt"]
+    assert segment_files(cp, 4, 10) == ["b.txt"]
+    assert segment_files(cp, 10, 20) == []
+    old = {"turns": [{"seq": 4, "hash": "T4", "files": ["c.txt"]}]}
+    assert segment_files(old, 0, 10) == [], "旧 schema 不得提供文件清单"
+    assert "gap" in segment_gap(old, 0, 10)
+    try:
+        restore_groups(old, target_seq=0, head_seq=10)
+    except RevertGapError:
+        pass
+    else:
+        raise AssertionError("旧 schema 未被判为 gap")
+    print("✅ segment_files：complete turn delta 单源；gap/旧 schema 无 fallback")
 
 
 def test_branch_info_indexed_fork_costs_and_guard():
@@ -5301,7 +5151,7 @@ if __name__ == "__main__":
         test_fork_plan_indexed_oracle_equivalence_and_visibility_matrix,
         test_fork_plan_indexed_no_full_iter_events_and_bounded_cut_count,
         test_revert_branch_read_path_indexed_oracle_and_guards,
-        test_segment_files_journal_fallback_indexed_oracle_and_errors,
+        test_segment_files_turn_delta_only_no_journal_fallback,
         test_branch_info_indexed_fork_costs_and_guard,
         test_fork_event_physical_prefix_durable_and_runtime_equivalence,
         test_fork_event_physical_control_visibility_and_hidden_tool,

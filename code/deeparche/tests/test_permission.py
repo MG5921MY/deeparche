@@ -40,7 +40,7 @@ from deeparche.product.orch.approval import build_rules, make_checker
 
 def _perms(work: str, body: str = "") -> dict:
     write_config(work, "permissions.toml",
-                 "[approval]\nenabled = true\n\n" + body)
+                 "[approval]\ntool_confirmation = true\n\n" + body)
     return build_rules(work, include_user=False)
 
 
@@ -88,13 +88,13 @@ def test_rules_mode_and_default_pack():
         assert any(r.resource.kind == "cmd" for r in ext["rules"])
 
         write_config(d, "permissions.toml",
-                     '[approval]\nenabled = true\n'
+                     '[approval]\ntool_confirmation = true\n'
                      '[permissions]\nrules_mode = "replace"\n')
         empty = build_rules(d, include_user=False)
         assert empty["rules"] == []
 
         write_config(d, "permissions.toml",
-                     '[approval]\nenabled = true\n'
+                     '[approval]\ntool_confirmation = true\n'
                      '[permissions]\nrules_mode = "replace"\nrules = [\n'
                      ' { action="*", resource="cmd:rm*", effect="deny" },\n]\n')
         only = build_rules(d, include_user=False)
@@ -102,7 +102,7 @@ def test_rules_mode_and_default_pack():
 
         # 同资源 deny > allow：用户 allow 不能覆盖默认设备 deny
         write_config(d, "permissions.toml",
-                     '[approval]\nenabled = true\n'
+                     '[approval]\ntool_confirmation = true\n'
                      '[permissions]\nrules = [\n'
                      ' { action="shell_execute", resource="fs:/dev/sd*", effect="allow" },\n]\n')
         override = build_rules(d, include_user=False)
@@ -110,7 +110,7 @@ def test_rules_mode_and_default_pack():
                         rules=tuple(override["rules"])) == "deny"
         # replace 才可显式改变默认 deny 面
         write_config(d, "permissions.toml",
-                     '[approval]\nenabled = true\n'
+                     '[approval]\ntool_confirmation = true\n'
                      '[permissions]\nrules_mode="replace"\nrules = [\n'
                      ' { action="shell_execute", resource="fs:/dev/sd*", effect="allow" },\n]\n')
         replaced = build_rules(d, include_user=False)
@@ -328,7 +328,7 @@ def test_unobservable_policy_and_parser_corpus():
     with tempfile.TemporaryDirectory(prefix="perm_unobservable_") as d:
         bad = "echo 'unterminated"
         write_config(d, "permissions.toml",
-                     '[approval]\nenabled = false\n'
+                     '[approval]\ntool_confirmation = false\n'
                      '[permissions]\nunobservable = "continue"\n')
         off = make_checker(d, include_user=False, require_approval=False)
         on = make_checker(d, include_user=False, require_approval=True)

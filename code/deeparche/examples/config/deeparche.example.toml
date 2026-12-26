@@ -171,6 +171,11 @@ context_window = 1048576
 # 别名 > 名称（歧义可见拒绝）。目录自声明 = 本地级写**本目录绝对路径**
 # 写操作（`/workspace add|remove|rename`）只写**用户级**；本地层条目
 # remove 会可见拒绝并指向声明文件。
+# 保留键（不是路径条目，不进入 entries_for / trust / alias / pinned）：
+# [workspace]
+# default = "D:/projects/app" # 启动默认工作区（绝对路径指针；无 alias/相对路径）
+#   # 只读取当前生效配置源（local > user；local 存在时 user default 不生效）。
+#   # 不授予 trust（目标仍须登记或 --allow-workdir）；无效/未登记 fail-visible。
 # 示例（用户级——`/workspace add` 自动写入绝对路径键）：
 # 默认关闭：不要默认登记示例路径；需要时取消注释或使用 `/workspace add`。
 # [workspace."D:/projects/app"]
@@ -1214,19 +1219,22 @@ media_exts = []
 # 用户级 ~/.deeparche/permissions.toml——只读来源层那一个，不跨层合并）。
 # 完整模板：同目录 permissions.example.toml（含推荐配方——可整份复制）。
 # 当前权限模型（单一 Rule/evaluator）：
-#   [approval] enabled         # 审批开关（缺省 false——未命中规则直接放行）
+#   [approval] tool_confirmation  # 工具权限审批开关（缺省 false——未命中规则直接放行）
+#   [approval] command_confirmation  # 命令确认开关（缺省 true；false = 全局关闭）
 #   [permissions] rules_mode   # extend（默认：内置 pack + 用户 rules）/ replace
 #   [permissions] rules        # 唯一规则表（action × fs:/net:/cmd:/tool:/mcp）
 #   [workspace."<绝对路径>"]   # 信任工作区（fs:** 展开为各信任根）
 # 决策：每个资源独立匹配；同资源 deny > allow；跨资源 deny > ask > allow；
 # 未命中 → 开关 ? ask : allow。规则顺序不是安全优先级。
-# 边界：[approval].enabled 只控制**工具权限审批**的未命中 ask；
-# 命令确认（/sessions delete、/sessions revert、/new、/agent 等）仍按 presenter
-# 路由（非 TTY auto -> bus，可由 /decide 作答）。full 不等于所有确认自动 allow。
+# 边界：[approval].tool_confirmation 只控制**工具权限审批**的未命中 ask；
+# [approval].command_confirmation 只控制命令确认（/sessions delete、/sessions
+# revert、/new、/agent 等）——true 按 presenter 路由（非 TTY auto -> bus，
+# 可由 /decide 作答）；false 全局关闭命令确认（不发布 bus、不等待）。
+# 两个开关互不影响；full 不等于所有确认自动 allow。
 # 全局拒绝 = 普通 allow/deny 规则：{ action = "*", resource = "cmd:...", effect = "deny" }
 # 推荐配方（区内文件工具免审批；区外/未放行操作 → 审批）：
 #   [approval]
-#   enabled = true
+#   tool_confirmation = true
 #   [permissions]
 #   rules_mode = "extend"
 #   rules = [
@@ -1406,7 +1414,7 @@ mode = "auto"
 # 审批 reviewer：仅"未命中权限规则的 ask"进入（deny/allow 永不进入）；唯一真源
 # 供应商复用 [providers.<id>]；凭证只从环境变量读。
 # [model_calls.reviewer]
-# enabled = true # 默认 false——完全不介入（需 permissions.toml [approval].enabled=true）
+# enabled = true # 默认 false——完全不介入（需 permissions.toml [approval].tool_confirmation=true）
 # provider = "deepseek" # 缺省 = 主会话供应商（可显式指定）
 # model = "deepseek-flash" # 缺省 = **主会话当前模型**（与供应商成对——见上）
 # api_key = "${DEEPSEEK_API_KEY}" # 缺省 = 供应商 api_key

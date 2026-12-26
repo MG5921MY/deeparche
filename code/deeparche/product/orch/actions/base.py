@@ -205,9 +205,20 @@ class CommandContext:
         在 `/pending` 或 TTY 面板里看到的两类请求**同构**——工具审批是
         "工具 + 参数 + 风险 + 原因"，命令确认是"命令 + 参数 + 那句问句"。
 
-        职责分离：本方法只做"补齐命令上下文"；**怎么问**在展示层注入的
-        `_confirm_impl`（CLI 弹窗 / 飞书卡片 / 自建前端）。
+        `[approval].command_confirmation` 是命令确认的**唯一全局开关**
+        （单源读取：`product/orch/approval.py::command_confirmation_enabled`）：
+        - `true`（默认）：交给展示层注入的 `_confirm_impl`（CLI 弹窗 /
+          飞书卡片 / 自建前端）——怎么问不变；
+        - `false`：直接放行（不调用 `_confirm_impl`、不发布总线、不等待），
+          TTY / 非 TTY / `--exec` / `--task` / 服务面 / 渠道一致。
+
+        职责分离：本方法是**唯一门禁**；渠道只实现展示，不读取该配置。
         """
+        from deeparche.product.orch.approval import (
+            command_confirmation_enabled,
+        )
+        if not command_confirmation_enabled(self.work_dir or os.getcwd()):
+            return True
         return bool(self._confirm_impl(prompt, self.command_name,
                                        self.command_arg))
 

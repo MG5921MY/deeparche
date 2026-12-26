@@ -30,6 +30,7 @@ False，**既无替代指引、也不落审计**。⇒ deeparche 被 CLI 当任�
 """
 
 import contextlib
+import inspect
 import io
 import os
 import sys
@@ -473,6 +474,113 @@ def _capture_then_answer(wd: str, sink: list, *, answer: str = APPROVE,
         time.sleep(0.02)
 
 
+# ---------------------------------------------------------------- 全局开关 T2
+
+def test_confirm_gate_default_true_keeps_presenter_payload():
+    """默认 true：命令确认照常走展示实现（命令名/参数载荷逐字段不变）。"""
+    from deeparche.product.orch.actions.base import CommandContext
+    from deeparche.tests._config_fixture import write_config
+
+    wd = scratch_path("cc_gate_on_")
+    write_config(wd, "permissions.toml", "", encoding="utf-8")
+    seen: list = []
+    ctx = CommandContext(
+        work_dir=wd,
+        _confirm_impl=lambda prompt, command, args: (
+            seen.append((prompt, command, args)), True)[1])
+    ctx.command_name, ctx.command_arg = "/sessions", "delete demo"
+    assert ctx.confirm("删除 demo？") is True
+    assert seen == [("删除 demo？", "/sessions", "delete demo")], seen
+    print("✅ 默认 true：confirm → 展示实现（命令名/参数载荷不变）")
+
+
+def test_confirm_gate_false_skips_presenter_and_bus():
+    """false：TTY/非 TTY 都直接放行；不调用展示实现；不发布命令确认到总线。"""
+    from deeparche.product.orch.actions.base import CommandContext
+    from deeparche.tests._config_fixture import write_config
+
+    wd = scratch_path("cc_gate_off_")
+    write_config(wd, "permissions.toml",
+                 "[approval]\ncommand_confirmation = false\n",
+                 encoding="utf-8")
+    called: list = []
+    ctx = CommandContext(
+        work_dir=wd,
+        _confirm_impl=lambda *a: (called.append(a), False)[1])
+    for tty in (True, False):
+        with _stdio(tty=tty):
+            assert ctx.confirm("删除 3 个会话？") is True, "false 必须直接放行"
+    assert called == [], f"false 不得调用展示实现（TTY/非 TTY 同一路径）: {called}"
+    assert FileApprovalBus(wd).list_pending() == [], \
+        "false 不得发布命令确认到总线"
+    print("✅ false：TTY/非 TTY 直接放行（不调展示、不发布总线）")
+
+
+def test_confirm_gate_invalid_config_warns_and_keeps_confirmation():
+    """非法值：可见告警 + 保持 true（不得静默关闭确认）。"""
+    import warnings
+
+    from deeparche.product.orch.actions.base import CommandContext
+    from deeparche.tests._config_fixture import write_config
+
+    wd = scratch_path("cc_gate_bad_")
+    write_config(wd, "permissions.toml",
+                 '[approval]\ncommand_confirmation = "no"\n',
+                 encoding="utf-8")
+    calls: list = []
+    ctx = CommandContext(
+        work_dir=wd,
+        _confirm_impl=lambda *a: (calls.append(a), True)[1])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert ctx.confirm("继续？") is True
+    assert len(calls) == 1, "非法值不得静默关闭命令确认"
+    assert any("command_confirmation" in str(w.message) for w in caught), \
+        [str(w.message) for w in caught]
+    print("✅ 非法值：可见告警 + 保持 true（不静默关闭）")
+
+
+def test_command_confirmation_single_gate_source_guard():
+    """源码守卫：命令确认开关只有一个配置读取点 + 一个门禁调用点。"""
+    from pathlib import Path
+
+    from deeparche.product.orch.actions import base as actions_base
+
+    root = Path(aui.__file__).resolve().parents[2]
+    refs = sorted(
+        p.relative_to(root).as_posix() for p in root.rglob("*.py")
+        if "tests" not in p.parts
+        and "command_confirmation_enabled" in p.read_text(encoding="utf-8"))
+    assert refs == [
+        "product/orch/actions/approval.py",
+        "product/orch/actions/base.py",
+        "product/orch/approval.py",
+    ], refs
+    src = inspect.getsource(actions_base.CommandContext.confirm)
+    assert src.index("command_confirmation_enabled") < src.index("_confirm_impl"), \
+        "门禁必须在调用展示实现之前"
+    print("✅ 单点：配置读取仅 approval.py；门禁仅 CommandContext.confirm")
+
+
+def test_approval_status_shows_tool_and_command_switches():
+    """/approval status 同时展示 tool_confirmation 与 command_confirmation。"""
+    from deeparche.product.orch.actions.approval import cmd_approval
+    from deeparche.tests._config_fixture import write_config
+
+    wd = scratch_path("cc_status_")
+    write_config(wd, "permissions.toml",
+                 "[approval]\ntool_confirmation = true\n"
+                 "command_confirmation = false\n", encoding="utf-8")
+    sink: list = []
+    ctx = _ctx(wd, sink)
+    cmd_approval(ctx, "")
+    text = "\n".join(sink)
+    assert "工具权限审批：开启" in text, text
+    assert "命令确认：关闭" in text, text
+    assert "command_confirmation=false" in text, text
+    print("✅ /approval status：两个开关同屏（工具审批开启 · 命令确认关闭）")
+
+
 if __name__ == "__main__":
     setup_stdout()
     tests = [
@@ -491,6 +599,11 @@ if __name__ == "__main__":
         test_non_tty_deny_answer_cancels_command,
         test_non_tty_explicit_timeout_denies_without_hanging,
         test_e2e_publish_then_command_face_decide_allows,
+        test_confirm_gate_default_true_keeps_presenter_payload,
+        test_confirm_gate_false_skips_presenter_and_bus,
+        test_confirm_gate_invalid_config_warns_and_keeps_confirmation,
+        test_command_confirmation_single_gate_source_guard,
+        test_approval_status_shows_tool_and_command_switches,
     ]
     failed = 0
     for fn in tests:

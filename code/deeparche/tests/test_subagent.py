@@ -158,7 +158,7 @@ def make_parent(fn_calls=None, llm_factory=None, max_concurrent=2, max_total=10,
     # "shell_execute 需审批"的用例会被**直接拒绝**、`confirm_handler` 根本不
     # 被调用（实测 7 项误红）。测试不得依赖真实配置（台账 R5）。
     wd = scratch_path("subagent_wd_")
-    write_config(wd, "permissions.toml", "[approval]\nenabled = true\n")
+    write_config(wd, "permissions.toml", "[approval]\ntool_confirmation = true\n")
     safety = make_checker(wd, require_approval=True, include_user=False,
                           extra_rules=[Rule("subagent", None, "allow")])
     context = ContextManager(system_message="父系统消息（缓存红线锚点）")

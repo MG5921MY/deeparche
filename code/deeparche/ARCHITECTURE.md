@@ -431,7 +431,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | `--exec` | 启动即执行命令（可重复——按 argv 顺序执行；与交互输入 /xxx 同一命令注册表、同 handler；可与 --task 混排按序执行；示例 --exec "/sessions resume all &lt;id&gt;"、--exec "/c… |
 | `--session` | 启动前恢复精确会话 ID，再进入 REPL/--task/--exec |
 | `--supervise` | P6.2 本地 supervisor：托管 --task 或 --exec "/sessions resume &lt;main\|subagent\|all&gt; &lt;id&gt;" 子进程，崩溃/挂起后按预算重启（不自动重放任务；调参见 [supervis… |
-| `--work-dir` | 工作目录（缺省 = 当前目录）。与运行时 /cd 同源（resolve_work_dir 单源，见 product/orch/config.py） |
+| `--work-dir` | 工作目录（缺省 = 当前配置源 [workspace].default；无 default 则当前目录）。与运行时 /cd 同源（resolve_work_dir 单源，见 product/orch/config.py） |
 | `--allow-workdir` | 显式授权未登记的启动工作目录（本次启动生效——记入审计日志）。语义：'我确认允许 harness 操作该目录'；路径须与实际工作目录一致（防复制粘贴误授权其他目录） |
 | `--image` | 图片附件（可多次；本地文件自动 base64，URL 直传） |
 | `--audio` | 音频附件（可多次；本地文件自动 base64，URL 直传） |
@@ -787,7 +787,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 | `truncate` | orch.service |
 | `truncate_result` | core.tools |
 
-#### 测试套件（233 个——run_all_tests.ps1 一键全量）
+#### 测试套件（236 个——run_all_tests.ps1 一键全量）
 
 - test_adapter_protocol.py
 - test_agent_config_merge.py
@@ -845,6 +845,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 - test_config_info_hints.py
 - test_config_info_pack.py
 - test_config_layers.py
+- test_config_loader_unification.py
 - test_config_manager.py
 - test_config_sync.py
 - test_config_write.py
@@ -956,6 +957,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 - test_restore_plan.py
 - test_resume_window.py
 - test_revert.py
+- test_revert_delta_transaction.py
 - test_revert_from_archive.py
 - test_run_stream_anchor.py
 - test_runtime.py
@@ -1017,6 +1019,7 @@ DeepArche is organized into a layered modular architecture with strict dependenc
 - test_workdir_resolve.py
 - test_workdir_source_guard.py
 - test_workspace_command.py
+- test_workspace_default.py
 - test_workspace_scaffold.py
 - test_workspace_service.py
 - test_workspace_startup_trust.py
@@ -1468,6 +1471,24 @@ with service.state.watch(handle) as watch:        # snapshot → updated/deleted
 - 项目仓库级（`./deeparche.toml` + `./.env`）旧设计不存在；不探测、不读取、不提示。
 - 派生定制（二次开发零改代码）：`DACH_CONFIG_FILE`（toml 文件名覆盖）、
   `DACH_LOCAL_DIR`（本地级目录名覆盖）——必须设为系统环境变量
+- **默认工作区启动偏好**：当前来源层 `[workspace].default = "<绝对路径>"` 是保留
+  标量（不是工作区条目，不进入 entries_for/trust/alias/pinned）。统一走
+  `load_config(cwd, env=effective, missing="ignore")`：`effective` = 当前 source
+  `.env` 覆盖 `os.environ`（纯读取，不写 `os.environ`、不调用 `load_env`）；
+  default 支持 `${VAR}`（解析后仍须为绝对路径）；无关字段缺失变量不告警，无关
+  配置错误 fail-visible。CLI 启动优先级：显式 `--work-dir` > 当前 source 的
+  default > cwd；local 遮蔽 user（local 无 default ⇒ 不偷读 user default）。
+  default 不授予信任（仍需登记或 `--allow-workdir`），无效/未登记 fail-visible；
+  `config init|auth`、`--help`、`--version` 与 `resolve_work_dir(None)` /
+  `ProductRuntime(work_dir=None)` 不应用 default。
+- **环境变量解析**：`load_config(work_dir, *, env=None, missing="warn")` 默认
+  `missing="warn"`（告警并保留原样；`error`/`ignore` 可选）；`env=None` 用
+  `os.environ`，传入 Mapping 时只读该映射。`read_env_values` 纯读取来源层 `.env`
+  （不写 `os.environ`），`load_env` 复用同一解析器。`headers` 子树延迟模板；
+  typed env 仅对 schema-aware 已知字段且 env-origin 字符串按 int/float/bool 解析
+  （字面量不做类型转换，字面类型错误仍 fail-visible）。`ResolvedConfig.provenance`
+  sidecar 记录 literal/env/mixed/missing/template/default（只记变量名，不返回值），
+  不进入 data/写盘/缓存。
 - auth 向导：`deeparche config auth [--target local|user]`（默认写入本地级——安全默认）
 
 ## 新增能力面（2026-08-14~16 维护期——债务清偿）
@@ -1698,7 +1719,7 @@ python scripts/check_terminology.py   # 如启用
   线程）→ 父线程 tick 弹窗 → 决策经 `resolve_approval` 回传
 - 最小语义（2026-08-26 用户定稿）：**审批开关缺省关**——直接调用内核
   （evaluate——无 checker）工具全部放行——开发者需要审批时显式开启
-  （permissions.toml `[approval] enabled = true`）并注入 checker
+  （permissions.toml `[approval] tool_confirmation = true`）并注入 checker
 - 职责分离（最终形态）：
   - 内核（core/permission.py）：Resource/Rule 数据契约 + evaluate 纯匹配
     （规则参数化 → allow/deny/None——未命中不落策略）——审批原语在 loop
@@ -1872,10 +1893,15 @@ exclude_tools = ["write", "shell_execute"]
 - **基线**：会话开始记录工作区状态（`SnapshotRepo.baseline()`）
 - **检查点**：`/checkpoint` 命令记录（`SnapshotRepo.checkpoint()`）
 - **回滚**：`/sessions revert <context|both|files> event <user_event_id>|turn <n>|checkpoint <label>` 恢复代码/上下文
-  （`status` 只读、`undo` 按栈条目 scope 撤销）——**优先用逐轮快照 git diff 恢复
-  该轮改过的文件**（`record_turn_snapshot` 记录每轮变更，含 write/edit/
-  shell 删除等——`orch/revert.py`）；消息中提取 path 仅是 fallback
-  （2026-08-05 审计：文档修正——代码比文档更先进），用户自己的修改不受影响
+  （`status` 只读、`undo` 按栈条目 scope 撤销）——**默认 turn delta**：
+  每轮开始/结束各记录一次完整树（`turns` 条目的 `start`/`end`/`files`/
+  `status`），文件回退只按该轮 `start→end` diff 恢复文件组，**不默认
+  checkout 完整树**、不跨 gap 合并；`checkpoint` 以 `point.hash` 为目标，
+  只恢复其后 complete turns 的 `files` 并集。
+  快照缺口（gap）/空 hash/旧 schema = 文件回退**可见失败**
+  （0 兼容，不做 nearest/事件派生 fallback）；回退事务先持久化
+  `revert_journal`，失败补偿/resume 先恢复或标记。用户自己的修改仅在
+  turn delta 覆盖范围内被恢复
 - **非 git 环境**：检查点/回滚不可用（提示），会话持久化不受影响
 - 归属：`orch/revert.py` + `orch/checkpoint.py`（编排层）；内核零改动
 
@@ -1913,7 +1939,7 @@ python code/deeparche/scripts/check_terminology.py    # 术语一致性（reason
 python code/deeparche/scripts/check_feature_tree.py   # 功能实现树漂移检测（生成区与代码一致）
 ```
 
-Test suites（tests/ 目录——**233 个测试套件 + 21 个检查脚本 = 254 项**全量回归，`run_all_tests.py` / `run_all_tests.ps1` 一键；数字以 `run_all_tests.py` 实测为准——2026-12-23 校准）：
+Test suites（tests/ 目录——**236 个测试套件 + 21 个检查脚本 = 257 项**全量回归，`run_all_tests.py` / `run_all_tests.ps1` 一键；数字以 `run_all_tests.py` 实测为准——2026-12-26 校准）：
 ```bash
 python code/deeparche/tests/test_api.py               # api 层（展示服务）
 python code/deeparche/tests/test_subagent.py          # 子代理

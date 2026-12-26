@@ -29,7 +29,7 @@ from deeparche.tests._test_bootstrap import setup_stdout  # noqa: F401
 
 PRISTINE = """# 用户注释（必须保留）
 [approval]
-enabled = false          # 行内注释
+tool_confirmation = false  # 行内注释
 unknown_key = "keep-me"
 
 [permissions]
@@ -84,7 +84,7 @@ def test_p2_preservation():
         assert "# 用户注释（必须保留）" in out, "注释丢失"
         assert 'unknown_key = "keep-me"' in out, "未知键丢失"
         assert "[permissions]" in out and "action = \"deny\"" in out, "规则节丢失"
-        assert "enabled = true" in out, "目标键未更新"
+        assert "tool_confirmation = true" in out, "目标键未更新"
         print("✅ P2 保留性（注释/未知键/规则节逐字保留）")
     finally:
         shutil.rmtree(d, ignore_errors=True)
@@ -125,7 +125,7 @@ def test_p4_invalid_toml_refused():
     try:
         p = d / ".deeparche" / "permissions.toml"
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(b"[approval\nenabled = false\n")
+        p.write_bytes(b"[approval\ntool_confirmation = false\n")
         before = p.read_bytes()
         modes._reset_for_tests()
         try:

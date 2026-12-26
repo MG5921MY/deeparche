@@ -30,11 +30,14 @@
 # 不可完整观察项由 [permissions].unobservable 统一裁决（工具不持第二策略）。
 
 [approval]
-enabled = false  # 缺省 false；显式开启后才对未命中规则 ask
-# 边界：本开关只控制**工具权限审批**的未命中 ask。
-# 命令确认（/sessions delete、/sessions revert、/new、/agent 等）不受本开关
-# 影响：仍按 presenter 路由；非 TTY auto -> bus，可由 /decide 作答。
-# full 不等于所有确认自动 allow。
+tool_confirmation = false  # 缺省 false；显式开启后才对未命中规则 ask
+command_confirmation = true  # 缺省 true；false = 命令确认全局关闭（危险）
+# 边界：tool_confirmation 只控制**工具权限审批**的未命中 ask。
+# command_confirmation 只控制命令确认（/sessions delete、/sessions revert、
+# /new、/agent 等）：true 按 presenter 路由（非 TTY auto -> bus，可由 /decide
+# 作答）；false 全局关闭（TTY / --exec / --task / 服务面 / 渠道一致，
+# 不发布 bus、不等待）。两个开关互不影响；full 不等于所有确认自动 allow。
+# 安全建议：只在完全可信的固定脚本里把 command_confirmation 设为 false。
 
 # 唯一规则表（active）——本文件当前生效值。
 [permissions]
@@ -83,7 +86,7 @@ rules = [
 # ⚠ rules_mode = "replace" 且 rules=[] 是高风险管理动作：内置最小 pack
 # 同时失效；用户必须自行承担全部默认安全项。
 # ══════════ 常用场景 ══════════
-# 只开审批（全部未命中弹窗） → [approval] enabled=true；rules 可空
+# 只开审批（全部未命中弹窗） → [approval] tool_confirmation=true；rules 可空
 # 区内文件工具免审批（推荐） → 上方 read/write/edit/grep/glob + fs:** allow 规则
 # 指定命令免审批 → shell_execute + cmd:... allow（用户显式信任）
 # 完全禁用工具 → action="*" + tool:<name> deny

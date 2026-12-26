@@ -26,26 +26,40 @@ from deeparche.product.config_path import (
 )
 from deeparche.product.orch.config import (
     BootstrapTargetError,
+    ResolvedConfig,
     SessionConfig,
+    StartupWorkDir,
+    StartupWorkDirError,
     describe_bootstrap_target,
     load_config,
     resolve_bootstrap_target,
     resolve_session_config,
+    resolve_startup_work_dir,
     resolve_work_dir,
 )
-from deeparche.product.orch.env import load_env
+from deeparche.product.orch.env import (
+    effective_env,
+    load_env,
+    read_env_values,
+)
 
 __all__ = [
     "BootstrapTargetError",
     "ConfigDirInfo",
+    "ResolvedConfig",
     "SessionConfig",
+    "StartupWorkDir",
+    "StartupWorkDirError",
     "describe_bootstrap_target",
+    "effective_env",
     "init_config",
     "load_config",
     "load_env",
+    "read_env_values",
     "resolve_bootstrap_target",
     "resolve_config_dir",
     "resolve_session_config",
+    "resolve_startup_work_dir",
     "resolve_work_dir",
 ]
 

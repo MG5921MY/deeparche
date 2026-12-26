@@ -28,7 +28,7 @@ import deeparche.orch.providers as _providers_mod  # noqa: E402  # R1 打桩点�
 
 _TOML = """\
 [approval]
-enabled = true
+tool_confirmation = true
 
 # Wave2：本套件验证服务面行为，不测 git 快照；显式关闭快照避免每个
 # ProductRuntime 构造都做 baseline 子进程。真实 snapshot 语义由
@@ -1507,7 +1507,7 @@ def test_default_tool_registrars_do_not_hold_unobservable_policy():
 
     with tempfile.TemporaryDirectory(prefix="api_unobservable_") as d:
         write_config(d, "permissions.toml",
-                     "[approval]\nenabled = false\n"
+                     "[approval]\ntool_confirmation = false\n"
                      "[permissions]\nunobservable = \"deny\"\n")
         register, child_register = default_tool_registrars(
             d, {}, None, None, context_getter=None)

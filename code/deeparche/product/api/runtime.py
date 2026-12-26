@@ -2164,6 +2164,7 @@ class WorkspaceAssembler:
                 finalize as revert_finalize,
             )
             from deeparche.product.orch.revert import (
+                snapshot_begin,
                 snapshot_recorder,
             )
             rt = SessionRuntime(
@@ -2171,6 +2172,7 @@ class WorkspaceAssembler:
                 session_id=self.session_id, messages_log=self._messages,
                 args=self.args,
                 snapshot=snapshot_recorder(self.components),
+                snapshot_begin=snapshot_begin(self.components),
                 revert_finalize=revert_finalize,
                 subagent_mgr=self._subagent_mgr,
                 approval_rebind=self._rebind_resume_approval)
@@ -4336,6 +4338,7 @@ class SessionLifecycle:
             finalize as revert_finalize,
         )
         from deeparche.product.orch.revert import (
+            snapshot_begin,
             snapshot_recorder,
         )
         # G-02：恢复计划/重启保护在 open 前就需要确定 session id；此前在 open
@@ -4345,15 +4348,16 @@ class SessionLifecycle:
             self.components, self.session_mgr, session_id,
             args=self.args,
             snapshot=snapshot_recorder(self.components),
+            snapshot_begin=snapshot_begin(self.components),
             revert_finalize=revert_finalize,
             # 2026-09-14 修复：补子代理管理器接线（与 CLI 同源；此前不传 →
             # 续接会话的回合收口空操作——取消/错误不终止子代理）
             subagent_mgr=self._subagent_mgr,
             # M1.2d：resume 后由产品层重绑新 approval port
             approval_rebind=self._rebind_resume_approval,
-            # 产品语义恢复（可选开关——恢复配方前应用：LLM 设置/身份视图）
-            on_loaded=(self._on_loaded_product_restore
-                       if self._restore_product_state else None))
+            # PLAN-000500 G3：resume/open 先恢复/标记 revert_journal 与
+            # 未完成 turn 快照；产品语义恢复（可选）随后应用。
+            on_loaded=self._on_loaded_session_restore)
         self._runtime = rt
         self._messages = rt.messages_log
         # 2026-12-05：resume 重建 loop/context/journal 后同步 assembly 桥接源
@@ -4425,6 +4429,52 @@ class SessionLifecycle:
             self._rebuild_tool_view_from_master()
         # PLAN-000417 T1：resume 改变会话坐标（构造期尚无队列——guard 内跳过）。
         self._sync_input_queue_owner()
+        # PLAN-000500 G3：恢复结果（清 journal/补栈/补偿文件）必须落盘，
+        # 否则下一次 open 会重复处理（或覆盖未决状态）。
+        _recovery = getattr(self, "_journal_recovery", None)
+        self._journal_recovery = None
+        if isinstance(_recovery, dict) and _recovery.get("needs_save"):
+            from types import SimpleNamespace
+            from deeparche.product.orch.actions.base import save_session
+            # SessionLifecycle 不是 CommandContext：用当前恢复结果构造最小
+            # 落盘上下文（字段与 save_session 读取面同源）。
+            _save_ctx = SimpleNamespace(
+                pending_session=False,
+                current_session_id=session_id,
+                session=self.session,
+                context=self.context,
+                session_mgr=self.session_mgr,
+                messages_log=self.messages_log,
+                cost_tracker=self.cost_tracker)
+            try:
+                save_session(_save_ctx)
+            except Exception as exc:                # noqa: BLE001
+                raise RuntimeError(
+                    f"回退日志恢复结果持久化失败：{exc}") from exc
+
+    def _on_loaded_session_restore(self, loaded: dict) -> None:
+        """SessionRuntime.open 的 on_loaded 钩子（PLAN-000500 G3 单源）。
+
+        先恢复/标记回退事务与未完成 turn 快照，再按开关执行产品语义恢复。
+        恢复失败（journal 无法补偿）⇒ 抛异常中止打开（fail-visible）。
+        """
+        from deeparche.product.orch.revert import (
+            recover_session_revert_state,
+        )
+        cp = loaded.get("checkpoint")
+        self._journal_recovery = None
+        if isinstance(cp, dict):
+            # G3：pending + journal 同源恢复（pending 封口 gap / journal
+            # 补偿清理）——任一有变更都必须 needs_save，由 resume 后落盘。
+            result = recover_session_revert_state(
+                cp, self.components, loaded.get("events") or ())
+            self._journal_recovery = result
+            if result.get("error"):
+                raise RuntimeError(
+                    f"回退事务恢复失败：{result['error']}"
+                    "（recovery required）")
+        if self._restore_product_state:
+            self._on_loaded_product_restore(loaded)
 
     def _on_loaded_product_restore(self, loaded: dict) -> None:
         """SessionRuntime.open 的 on_loaded 钩子（restore_product_state=True）。

@@ -465,7 +465,7 @@ def test_runtime_plan_replacement_fork_abort_and_session_switch():
 
     toml = """\
 [approval]
-enabled = false
+tool_confirmation = false
 
 [snapshot]
 enabled = false

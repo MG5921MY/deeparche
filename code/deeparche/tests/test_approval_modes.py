@@ -35,11 +35,11 @@ from deeparche.tests._test_bootstrap import setup_stdout  # noqa: F401
 
 PERM_ON = """\
 [approval]
-enabled = true
+tool_confirmation = true
 """
 PERM_OFF = """\
 [approval]
-enabled = false
+tool_confirmation = false
 """
 # 未命中规则时审批开启 → ask 的实测可靠对（fs 写——0.29.1 安装版闸门实证）
 ASK_PAIR = ("write", "fs")
@@ -111,7 +111,7 @@ def test_mode_semantics_override():
             decision, reason = checker2("shell_execute", [Resource("cmd", "echo hi")])
             assert decision == "allow", (decision, reason)  # 未命中 → 放行
             assert "full" in reason, reason
-            # config → 清除覆盖：恢复配置语义（enabled=true → ask）
+            # config → 清除覆盖：恢复配置语义（tool_confirmation=true → ask）
             modes.clear_mode(str(ws))
             decision, _ = _ask(checker2, ws)
             assert decision == "ask", decision
@@ -302,6 +302,99 @@ def test_command_feedback_all_paths():
     print("✅ 命令反馈（status/设置+落盘/config/非法取值/reviewer 拒切换——五路径可见）")
 
 
+def test_tool_confirmation_single_source_default_and_legacy_ignored():
+    """单源读取：缺省 false；旧键 enabled 作为未知键忽略；非法值 fail-visible。"""
+    from deeparche.product.orch.approval import (
+        build_rules,
+        permission_sources,
+        tool_confirmation_enabled,
+    )
+
+    with tempfile.TemporaryDirectory() as t:
+        ws = Path(t) / "ws"
+        ws.mkdir()
+        write_config(ws, "permissions.toml", "", encoding="utf-8")
+        modes._reset_for_tests()
+        assert tool_confirmation_enabled(str(ws), include_user=False) is False
+        assert build_rules(str(ws), include_user=False)[
+            "require_approval"] is False
+        assert modes.config_mode(str(ws), include_user=False) == "full"
+        # 0 兼容：旧键 enabled 只作为未知键忽略——不读取、不警告、不报错、
+        # 不 alias/双读/映射（旧值 true 不得被当成 tool_confirmation=true）。
+        write_config(ws, "permissions.toml", "[approval]\nenabled = true\n",
+                     encoding="utf-8")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            assert tool_confirmation_enabled(
+                str(ws), include_user=False) is False
+            assert build_rules(str(ws), include_user=False)[
+                "require_approval"] is False
+            assert modes.config_mode(str(ws), include_user=False) == "full"
+            checker = make_checker(str(ws), include_user=False)
+            assert _ask(checker, ws)[0] == "allow"
+        approval_warnings = [str(w.message) for w in caught
+                             if "enabled" in str(w.message)
+                             or "[approval]" in str(w.message)]
+        assert not approval_warnings, approval_warnings
+        # 平台默认路径（产品单源之外的 build_rules 配置读取）同样忽略旧键
+        from deeparche.orch.approval import build_rules as platform_build_rules
+        assert platform_build_rules(
+            str(ws),
+            permission_paths=permission_sources(
+                str(ws), include_user=False))["require_approval"] is False
+        # 非法值 → fail-visible
+        write_config(ws, "permissions.toml",
+                     '[approval]\ntool_confirmation = "yes"\n',
+                     encoding="utf-8")
+        try:
+            tool_confirmation_enabled(str(ws), include_user=False)
+            raise AssertionError("非法值未被拒绝")
+        except ValueError as exc:
+            assert "tool_confirmation" in str(exc), exc
+    print("✅ tool_confirmation 单源：缺省 false · 旧键忽略 · 非法值 fail-visible")
+
+
+def test_command_confirmation_single_source_default_and_invalid():
+    """command_confirmation 单源：缺省 true；显式 false；非法值告警并保持 true。"""
+    from deeparche.product.orch.approval import (
+        command_confirmation_enabled,
+        tool_confirmation_enabled,
+    )
+
+    with tempfile.TemporaryDirectory() as t:
+        ws = Path(t) / "ws"
+        ws.mkdir()
+        write_config(ws, "permissions.toml", "", encoding="utf-8")
+        # 缺省 true（保持既有命令确认行为）
+        assert command_confirmation_enabled(
+            str(ws), include_user=False) is True
+        # 与工具审批开关正交：tool_confirmation=false 不影响命令确认
+        write_config(ws, "permissions.toml",
+                     "[approval]\ntool_confirmation = false\n",
+                     encoding="utf-8")
+        assert tool_confirmation_enabled(
+            str(ws), include_user=False) is False
+        assert command_confirmation_enabled(
+            str(ws), include_user=False) is True
+        # 显式 false = 全局关闭命令确认（不改变工具审批键）
+        write_config(ws, "permissions.toml",
+                     "[approval]\ncommand_confirmation = false\n",
+                     encoding="utf-8")
+        assert command_confirmation_enabled(
+            str(ws), include_user=False) is False
+        # 非法值：可见告警 + 保持 true（不得静默关闭确认）
+        write_config(ws, "permissions.toml",
+                     '[approval]\ncommand_confirmation = "no"\n',
+                     encoding="utf-8")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            assert command_confirmation_enabled(
+                str(ws), include_user=False) is True
+        assert any("command_confirmation" in str(w.message) for w in caught), \
+            [str(w.message) for w in caught]
+    print("✅ command_confirmation 单源：缺省 true · 非法值告警并保持 true")
+
+
 def test_persist_mode_modes_and_backup():
     """Phase 3：permissions 新 0644 / deeparche 新 0600；已有 preserve + backup。"""
     work = Path(tempfile.mkdtemp(prefix="approval_mode_"))
@@ -322,7 +415,8 @@ def test_persist_mode_modes_and_backup():
 
         work2 = Path(tempfile.mkdtemp(prefix="approval_mode2_"))
         try:
-            write_config(work2, "permissions.toml", "[approval]\nenabled = false\n")
+            write_config(work2, "permissions.toml",
+                         "[approval]\ntool_confirmation = false\n")
             if os.name == "posix":
                 os.chmod(work2 / ".deeparche" / "permissions.toml", 0o640)
             modes._reset_for_tests()
@@ -355,6 +449,8 @@ if __name__ == "__main__":
         test_reviewer_mode_without_config_is_visible,
         test_command_registered_and_wired,
         test_command_feedback_all_paths,
+        test_tool_confirmation_single_source_default_and_legacy_ignored,
+        test_command_confirmation_single_source_default_and_invalid,
         test_persist_mode_modes_and_backup,
     ]
     failed = 0
