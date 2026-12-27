@@ -212,7 +212,7 @@ def test_webfetch_scheme_guard():
     fn = read.fn
     assert "仅支持 http/https" in fn(url="file:///etc/passwd")
     assert "仅支持 http/https" in fn(url="ftp://x")
-    assert "错误" in fn(url="")  # 空 URL → urlparse 空 scheme
+    assert "URL 不能为空" in fn(url="")  # 空 URL 明确提示
     assert "只接受 GET/HEAD" in fn(
         url="http://example.com", method="POST"), "webfetch 不接受副作用方法"
     assert "只接受 POST/PUT/PATCH/DELETE" in mutate.fn(

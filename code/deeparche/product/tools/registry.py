@@ -72,6 +72,8 @@ _LIMIT_SOURCES: dict[str, tuple[str, str]] = {
     "webfetch_max_chars": ("webfetch", "max_chars"),
     "webfetch_max_redirects": ("webfetch", "max_redirects"),
     "webfetch_max_body_bytes": ("webfetch", "max_body_bytes"),
+    "webfetch_block_private_addresses": ("webfetch", "block_private_addresses"),
+    "webfetch_allowed_private_hosts": ("webfetch", "allowed_private_hosts"),
     "shell_default_timeout_s": ("shell", "default_timeout_s"),
     "shell_error_detail_chars": ("shell", "error_detail_chars"),
     "recall_max_hits": ("recall", "max_hits"),
@@ -198,11 +200,50 @@ def build_tool_limits(tools_config: dict | None) -> ToolLimits:
             source = f"tools.{table}.{key}"
         if raw is None:
             continue
-        try:
-            overrides[f.name] = float(raw) if f.type == "float" else int(raw)
-        except (TypeError, ValueError):
+        if f.type == "bool":
+            # 仅接受真实 bool 或 "true"/"false"（忽略空白/大小写）；不得落入 int(raw)
+            if isinstance(raw, bool):
+                overrides[f.name] = raw
+                continue
+            if isinstance(raw, str):
+                norm = raw.strip().casefold()
+                if norm == "true":
+                    overrides[f.name] = True
+                    continue
+                if norm == "false":
+                    overrides[f.name] = False
+                    continue
             warnings.warn(
                 f"[{source}]={raw!r} 非法——回退默认 {f.default}",
+                RuntimeWarning, stacklevel=3)
+        elif f.type in ("tuple[str, ...]", "list[str]"):
+            # 仅接受 list/tuple；逐项必须 str（非 str 项告警丢弃）；结果 tuple[str, ...]
+            if isinstance(raw, (list, tuple)):
+                items: list[str] = []
+                for i, item in enumerate(raw):
+                    if isinstance(item, str):
+                        items.append(item)
+                    else:
+                        warnings.warn(
+                            f"[{source}] 第 {i} 项={item!r} 非字符串——已忽略",
+                            RuntimeWarning, stacklevel=3)
+                overrides[f.name] = tuple(items)
+            else:
+                warnings.warn(
+                    f"[{source}]={raw!r} 非法（需要字符串列表）——"
+                    f"回退默认 {f.default}",
+                    RuntimeWarning, stacklevel=3)
+        elif f.type in ("float", "int"):
+            try:
+                overrides[f.name] = float(raw) if f.type == "float" else int(raw)
+            except (TypeError, ValueError):
+                warnings.warn(
+                    f"[{source}]={raw!r} 非法——回退默认 {f.default}",
+                    RuntimeWarning, stacklevel=3)
+        else:
+            warnings.warn(
+                f"[{source}]={raw!r} 未知字段类型 {f.type!r}——"
+                f"回退默认 {f.default}",
                 RuntimeWarning, stacklevel=3)
     return dataclasses.replace(ToolLimits(), **overrides)
 

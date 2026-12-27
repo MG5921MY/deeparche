@@ -25,9 +25,11 @@ import re
 import socket
 import urllib.error
 import urllib.request
+import warnings
 import zlib
+from dataclasses import dataclass
 from html.parser import HTMLParser
-from typing import Any
+from typing import Any, Iterable
 from urllib.parse import urljoin, urlparse
 
 from deeparche.core.tools import ToolRegistry
@@ -68,18 +70,184 @@ _MAX_BODY_BYTES = 2 * 1024 * 1024
 MAX_WEBFETCH_REDIRECTS = ToolLimits().webfetch_max_redirects
 _MAX_REDIRECTS_LIMIT = 10
 
+_HOSTNAME_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_ENTRY_FORBIDDEN_CHARS = ("\\", "@", "?", "#", "[", "]", "%")
 
-def _ssrf_check(parsed) -> str | None:
+
+@dataclass(frozen=True)
+class _SSRFPolicy:
+    """webfetch SSRF 目的地策略（enabled=False 完全关闭 DNS/IP 预检）。"""
+
+    enabled: bool
+    trusted_host_exact: frozenset[str]
+    trusted_host_suffixes: tuple[str, ...]
+    trusted_networks: tuple[Any, ...]
+
+
+def _normalize_hostname(text: object) -> str | None:
+    """条目/URL host 同规归一：小写、去尾点、IDNA→ASCII/punycode。"""
+    if not isinstance(text, str) or not text:
+        return None
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F
+           for ch in text):
+        return None
+    host = text.lower()
+    if host.endswith("."):
+        host = host[:-1]
+    if not host:
+        return None
+    try:
+        host = host.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return None
+    if len(host) > 253:
+        return None
+    if any(not _HOSTNAME_LABEL_RE.fullmatch(label)
+           for label in host.split(".")):
+        return None
+    return host
+
+
+def _normalize_url_host(host: str) -> str:
+    """URL host 归一（与名单条目同规；不做条目级合法性拒绝）。"""
+    text = (host or "").lower()
+    if text.endswith("."):
+        text = text[:-1]
+    if not text:
+        return ""
+    try:
+        return text.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return text
+
+
+def _normalize_network(network: Any) -> Any:
+    """IPv4-mapped IPv6 网段归一为 IPv4 网段。"""
+    if isinstance(network, ipaddress.IPv6Network):
+        mapped = network.network_address.ipv4_mapped
+        if mapped is not None and network.prefixlen >= 96:
+            return ipaddress.IPv4Network(
+                (mapped, network.prefixlen - 96), strict=False)
+    return network
+
+
+def _parse_trusted_entry(entry: object) -> tuple[str, Any] | None:
+    """解析名单条目：主机名精确 / *.suffix / 字面 IP / CIDR；非法返回 None。"""
+    if not isinstance(entry, str) or not entry:
+        return None
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F
+           for ch in entry):
+        return None
+    if "://" in entry or any(ch in entry for ch in _ENTRY_FORBIDDEN_CHARS):
+        return None
+    if entry == "*":
+        return None
+    if entry.startswith("*."):
+        suffix = _normalize_hostname(entry[2:])
+        if suffix is None:
+            return None
+        return "suffix", f".{suffix}"
+    if "*" in entry:
+        return None
+    if "/" in entry:
+        try:
+            network = ipaddress.ip_network(entry, strict=False)
+        except ValueError:
+            return None
+        return "network", _normalize_network(network)
+    try:
+        network = ipaddress.ip_network(entry, strict=False)
+    except ValueError:
+        pass
+    else:
+        return "network", _normalize_network(network)
+    if ":" in entry:
+        return None
+    host = _normalize_hostname(entry)
+    if host is None:
+        return None
+    return "exact", host
+
+
+def _compile_ssrf_policy(
+        enabled: bool,
+        allowed_private_hosts: Iterable[str] | str | None,
+) -> _SSRFPolicy:
+    """编译信任名单（非法条目 RuntimeWarning 告警并丢弃——fail-closed）。"""
+    active = bool(enabled)
+    if not active:
+        return _SSRFPolicy(enabled=active, trusted_host_exact=frozenset(),
+                           trusted_host_suffixes=(), trusted_networks=())
+    if isinstance(allowed_private_hosts, str):
+        entries: tuple[Any, ...] = (allowed_private_hosts,)
+    elif allowed_private_hosts is None:
+        entries = ()
+    else:
+        entries = tuple(allowed_private_hosts)
+    exact: set[str] = set()
+    suffixes: list[str] = []
+    networks: list[Any] = []
+    for entry in entries:
+        parsed = _parse_trusted_entry(entry)
+        if parsed is None:
+            warnings.warn(
+                f"webfetch SSRF 信任名单条目非法，已忽略: {entry!r}",
+                RuntimeWarning, stacklevel=2)
+            continue
+        kind, value = parsed
+        if kind == "exact":
+            exact.add(value)
+        elif kind == "suffix":
+            if value not in suffixes:
+                suffixes.append(value)
+        elif not any(value == net for net in networks):
+            networks.append(value)
+    return _SSRFPolicy(enabled=active,
+                       trusted_host_exact=frozenset(exact),
+                       trusted_host_suffixes=tuple(suffixes),
+                       trusted_networks=tuple(networks))
+
+
+_DEFAULT_SSRF_POLICY = _compile_ssrf_policy(
+    ToolLimits().webfetch_block_private_addresses,
+    ToolLimits().webfetch_allowed_private_hosts)
+
+
+def _hostname_trusted(normalized_host: str, policy: _SSRFPolicy) -> bool:
+    if not normalized_host:
+        return False
+    if normalized_host in policy.trusted_host_exact:
+        return True
+    return any(normalized_host.endswith(suffix)
+               for suffix in policy.trusted_host_suffixes)
+
+
+def _ip_trusted(ip: Any, policy: _SSRFPolicy) -> bool:
+    return any(ip in network for network in policy.trusted_networks)
+
+
+def _ssrf_check(parsed, *, policy: _SSRFPolicy | None = None) -> str | None:
     """DNS 解析后按 IP 判定内网/回环/元数据/保留地址（fail-closed）。"""
+    active = policy if policy is not None else _DEFAULT_SSRF_POLICY
     host = parsed.hostname or ""
     if not host:
         return "错误[webfetch/ssrf] URL 缺少主机名"
+    if not active.enabled:
+        return None
     try:
         infos = socket.getaddrinfo(host, None)
     except socket.gaierror as exc:
         return f"错误[webfetch/ssrf] 主机名解析失败（{host}——拒绝请求）: {exc}"
+    if not infos:
+        return (f"错误[webfetch/ssrf] 主机名解析失败"
+                f"（{host}——拒绝请求）: 无解析记录")
+    host_exempt = _hostname_trusted(_normalize_url_host(host), active)
     for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            return (f"错误[webfetch/ssrf] 主机名解析失败"
+                    f"（{host}——拒绝请求）: 地址记录无效")
         # IPv4-mapped IPv6（::ffff:10.0.0.1）先还原为 IPv4。
         if (isinstance(ip, ipaddress.IPv6Address)
                 and ip.ipv4_mapped is not None):
@@ -88,19 +256,28 @@ def _ssrf_check(parsed) -> str | None:
         if (blocked or not ip.is_global or ip.is_private or ip.is_loopback
                 or ip.is_link_local or ip.is_reserved or ip.is_multicast
                 or ip.is_unspecified):
+            if host_exempt or _ip_trusted(ip, active):
+                continue
             return (f"错误[webfetch/ssrf] 拒绝访问内网/保留地址"
                     f"（{host} → {ip}——SSRF 防护）")
     return None
 
 
-def _validate_fetch_url(url: str) -> tuple[object | None, str | None]:
+def _validate_fetch_url(
+        url: str, *, policy: _SSRFPolicy | None = None,
+) -> tuple[object | None, str | None]:
     """校验抓取/重定向 URL：scheme、userinfo、SSRF。"""
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
-        return None, f"错误[webfetch/ssrf] 仅支持 http/https（收到 {parsed.scheme or '空'}）"
+        if not url.strip():
+            return None, "错误[webfetch/ssrf] URL 不能为空"
+        if not parsed.scheme:
+            return None, "错误[webfetch/ssrf] URL 缺少协议（仅支持 http/https）"
+        return None, (f"错误[webfetch/ssrf] 不支持的协议 {parsed.scheme}"
+                      f"（仅支持 http/https）")
     if parsed.username is not None or parsed.password is not None:
         return None, "错误[webfetch/ssrf] URL 不得包含 userinfo（用户名/密码）"
-    block_reason = _ssrf_check(parsed)
+    block_reason = _ssrf_check(parsed, policy=policy)
     if block_reason:
         return None, block_reason
     return parsed, None
@@ -130,11 +307,13 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     """逐跳校验的 HTTP redirect handler（0.44.0）。"""
 
     def __init__(self, max_redirects: int = MAX_WEBFETCH_REDIRECTS,
-                 follow_redirects: bool = True) -> None:
+                 follow_redirects: bool = True,
+                 policy: _SSRFPolicy | None = None) -> None:
         super().__init__()
         self.max_redirects = max(0, min(_MAX_REDIRECTS_LIMIT,
                                         int(max_redirects)))
         self.follow_redirects = bool(follow_redirects)
+        self.policy = policy
         self.redirect_count = 0
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -146,7 +325,7 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
             raise _RedirectBlocked(
                 f"错误[webfetch/redirect] 超过 {self.max_redirects} 跳")
         target = urljoin(req.full_url, str(newurl or ""))
-        _parsed, error = _validate_fetch_url(target)
+        _parsed, error = _validate_fetch_url(target, policy=self.policy)
         if error:
             raise _RedirectBlocked(
                 f"错误[webfetch/redirect] 目标被拒绝：{error}")
@@ -165,7 +344,7 @@ def _prepare_headers(headers: dict[str, Any] | None,
     if headers is None:
         headers = {}
     if not isinstance(headers, dict):
-        return {}, "错误[webfetch/http] headers 必须是字符串映射"
+        return {}, "错误[webfetch/http] headers 必须是对象（名称→值映射）"
     if len(headers) > _MAX_HEADER_COUNT:
         return {}, f"错误[webfetch/http] headers 超过 {_MAX_HEADER_COUNT} 项"
     out: dict[str, str] = {
@@ -445,7 +624,7 @@ def _render_response(resp: Any, requested_url: str, *, method: str,
     if not _is_textual(content_type, raw):
         return (_metadata(status, final_url, content_type, "", "", fmt)
                 + f"\n错误[webfetch/content-type] 不支持的内容类型: "
-                  f"{content_type or '(none)'}")
+                  f"{content_type or '未声明'}")
     charset = _detect_charset(headers, raw) if headers else "utf-8"
     text = raw.decode(charset, errors="replace")
     title = _extract_title(text) if _looks_html(content_type, text) else ""
@@ -496,7 +675,8 @@ def _fetch(url: str, *, timeout: float | None, max_bytes: int,
            body: str | None = None, fmt: str = "text",
            max_redirects: int = MAX_WEBFETCH_REDIRECTS,
            max_body_bytes: int | None = None,
-           retry: bool = False) -> str:
+           retry: bool = False,
+           policy: _SSRFPolicy | None = None) -> str:
     """抓取 URL 并返回元数据 + 文本/Markdown/raw（预算内）。"""
     method = (method or "GET").upper()
     if method not in _ALLOWED_METHODS:
@@ -516,7 +696,7 @@ def _fetch(url: str, *, timeout: float | None, max_bytes: int,
             return f"错误[webfetch/http] {exc}"
         if len(body_bytes) > body_cap:
             return f"错误[webfetch/http] body 超过 {body_cap} 字节上限"
-    _parsed, error = _validate_fetch_url(url)
+    _parsed, error = _validate_fetch_url(url, policy=policy)
     if error:
         return error
     req_headers, error = _prepare_headers(headers, body=body_bytes)
@@ -554,7 +734,8 @@ def _fetch(url: str, *, timeout: float | None, max_bytes: int,
             req = urllib.request.Request(
                 url, data=body_bytes, headers=req_headers, method=method)
             opener = urllib.request.build_opener(_SafeRedirectHandler(
-                max_redirects=max_redirects, follow_redirects=follow))
+                max_redirects=max_redirects, follow_redirects=follow,
+                policy=policy))
             try:
                 resp = opener.open(req, timeout=timeout)
                 holder["resp"] = resp
@@ -630,6 +811,9 @@ def register_webfetch_tool(registry: ToolRegistry, *,
                        int(lim.webfetch_max_body_bytes))
     if body_default < 0:
         raise ValueError("webfetch.max_body_bytes 不能为负")
+    policy = _compile_ssrf_policy(
+        lim.webfetch_block_private_addresses,
+        lim.webfetch_allowed_private_hosts)
 
     def _run(tool_name: str, allowed: tuple[str, ...], *,
              url: str, method: str, headers: dict[str, str] | None,
@@ -652,7 +836,7 @@ def register_webfetch_tool(registry: ToolRegistry, *,
             url, timeout=(None if t <= 0 else float(t)),
             max_bytes=b, hard_max_bytes=lim.webfetch_hard_max_bytes,
             max_chars=c, method=method, headers=headers, body=body,
-            fmt=output_format, max_body_bytes=max_body_bytes)
+            fmt=output_format, max_body_bytes=max_body_bytes, policy=policy)
         return store_preview(text, tool_name, dump_dir,
                              lim.result_budget, work_dir)
 
@@ -679,7 +863,8 @@ def register_webfetch_tool(registry: ToolRegistry, *,
             url, timeout=(None if t <= 0 else float(t)),
             max_bytes=b, hard_max_bytes=lim.webfetch_hard_max_bytes,
             max_chars=c, method=method, headers=headers, body=None,
-            fmt=format, max_redirects=max_redirects, retry=retry)
+            fmt=format, max_redirects=max_redirects, retry=retry,
+            policy=policy)
         return store_preview(text, "webfetch", dump_dir,
                              lim.result_budget, work_dir)
 

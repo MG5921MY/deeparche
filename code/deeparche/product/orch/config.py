@@ -426,6 +426,7 @@ CONFIG_FIELD_TYPES: dict[str, str] = {
     "tools.webfetch.max_chars": "int",
     "tools.webfetch.max_redirects": "int",
     "tools.webfetch.max_body_bytes": "int",
+    "tools.webfetch.block_private_addresses": "bool",
     # [tools.websearch]
     "tools.websearch.timeout_s": "float",
     "tools.websearch.max_bytes": "int",

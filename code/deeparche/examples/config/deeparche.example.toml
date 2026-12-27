@@ -1039,6 +1039,8 @@ media_exts = []
 # max_chars = 0
 # max_redirects = 3
 # max_body_bytes = 2097152 # 请求体上限；0=不限（仍受 2MiB 硬上限）
+# block_private_addresses = true # SSRF 私网地址预检（默认 true；false 完全关闭 DNS/IP 私网预检，含回环/链路本地/元数据，且不设隐藏拦截——显式信任边界）
+# allowed_private_hosts = [] # 信任名单（仅 block_private_addresses=true 生效；默认 []）：主机名精确 / *.suffix（仅子域，不含 apex）/ 字面 IP（IPv6 裸写 ::1，不带方括号）/ IPv4·IPv6 CIDR；拒绝裸 *；非法条目告警并丢弃（fail-closed）；示例 ["localhost", "*.corp.example", "10.0.0.0/8"]
 
 [tools.websearch]
 # provider = "searxng" # 留空/none = 不注册 web_search

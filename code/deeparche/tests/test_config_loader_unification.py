@@ -796,6 +796,7 @@ def test_typed_env_tools_fields_and_limits():
         ("tools.webfetch", "max_chars", "TWF_CHARS", "300", 300),
         ("tools.webfetch", "max_redirects", "TWF_REDIR", "4", 4),
         ("tools.webfetch", "max_body_bytes", "TWF_BODY", "500", 500),
+        ("tools.webfetch", "block_private_addresses", "TWF_BLOCK", "false", False),
         ("tools.websearch", "timeout_s", "TWS_T", "11.5", 11.5),
         ("tools.websearch", "max_bytes", "TWS_MAX", "900", 900),
         ("tools.websearch", "max_results", "TWS_RES", "6", 6),
@@ -880,6 +881,9 @@ enabled = "${FT_OPS}"
     assert cfg["tools"]["product_packs"] is False
     assert cfg.provenance["tools.webfetch.timeout_s"].kind == "env"
     assert cfg.provenance[
+        "tools.webfetch.block_private_addresses"].kind == "env"
+    assert cfg["tools"]["webfetch"]["block_private_addresses"] is False
+    assert cfg.provenance[
         "tools.feishu_notify.targets.ops.eu.enabled"].kind == "env"
 
     lim = build_tool_limits(cfg["tools"])
@@ -891,6 +895,8 @@ enabled = "${FT_OPS}"
             lim.webfetch_hard_max_bytes, lim.webfetch_max_chars,
             lim.webfetch_max_redirects, lim.webfetch_max_body_bytes) == (
         12.5, 1000, 2000, 300, 4, 500)
+    assert lim.webfetch_block_private_addresses is False
+    assert lim.webfetch_allowed_private_hosts == ()
     assert (lim.websearch_timeout_s, lim.websearch_max_bytes,
             lim.websearch_max_results, lim.websearch_max_chars,
             lim.websearch_snippet_chars) == (11.5, 900, 6, 700, 120)
@@ -978,6 +984,87 @@ enabled = "false"
     with assert_raises(FeishuError):
         parse_targets(lit["tools"]["feishu_notify"])
     print("✅ typed env 扩容：tools 全字段/limits/feishu target；字面错误可见")
+
+
+def test_typed_env_webfetch_ssrf_config():
+    from deeparche.product.orch.config import load_config
+    from deeparche.product.tools.registry import build_tool_limits
+
+    work = _work("cfg_unify_ssrf_bool_")
+    write_config(work, "deeparche.toml", r"""
+[tools.webfetch]
+block_private_addresses = "${TWF_SSRF}"
+""")
+    cfg = load_config(str(work), env={"TWF_SSRF": " true "}, missing="ignore")
+    assert cfg["tools"]["webfetch"]["block_private_addresses"] is True
+    assert cfg.provenance[
+        "tools.webfetch.block_private_addresses"].kind == "env"
+    assert build_tool_limits(
+        cfg["tools"]).webfetch_block_private_addresses is True
+    cfg = load_config(str(work), env={"TWF_SSRF": "false"}, missing="ignore")
+    assert cfg["tools"]["webfetch"]["block_private_addresses"] is False
+    assert build_tool_limits(
+        cfg["tools"]).webfetch_block_private_addresses is False
+
+    for bad in ("yes", "1", "0", "on"):
+        with assert_raises(ValueError) as raised:
+            load_config(str(work), env={"TWF_SSRF": bad}, missing="ignore")
+        assert bad not in str(raised.value), str(raised.value)
+
+    lit_work = _work("cfg_unify_ssrf_lit_")
+    write_config(lit_work, "deeparche.toml", r"""
+[tools.webfetch]
+block_private_addresses = false
+allowed_private_hosts = ["${TWF_HOST}", "10.0.0.0/8"]
+""")
+    lit = load_config(str(lit_work), env={"TWF_HOST": "localhost"},
+                      missing="ignore")
+    assert lit["tools"]["webfetch"]["block_private_addresses"] is False
+    assert lit["tools"]["webfetch"]["allowed_private_hosts"] == [
+        "localhost", "10.0.0.0/8"]
+    assert lit.provenance[
+        "tools.webfetch.allowed_private_hosts[0]"].kind == "env"
+    lim = build_tool_limits(lit["tools"])
+    assert lim.webfetch_block_private_addresses is False
+    assert isinstance(lim.webfetch_block_private_addresses, bool)
+    assert lim.webfetch_allowed_private_hosts == ("localhost", "10.0.0.0/8")
+    assert isinstance(lim.webfetch_allowed_private_hosts, tuple)
+
+    whole_work = _work("cfg_unify_ssrf_whole_")
+    write_config(whole_work, "deeparche.toml", r"""
+[tools.webfetch]
+allowed_private_hosts = "${TWF_LIST}"
+""")
+    whole = load_config(
+        str(whole_work), env={"TWF_LIST": "localhost,10.0.0.0/8"},
+        missing="ignore")
+    assert whole["tools"]["webfetch"]["allowed_private_hosts"] == \
+        "localhost,10.0.0.0/8"
+    with warnings.catch_warnings(record=True) as got:
+        warnings.simplefilter("always")
+        whole_lim = build_tool_limits(whole["tools"])
+    msgs = " ".join(str(w.message) for w in got)
+    assert "tools.webfetch.allowed_private_hosts" in msgs, msgs
+    assert whole_lim.webfetch_allowed_private_hosts == ()
+    assert isinstance(whole_lim.webfetch_allowed_private_hosts, tuple)
+
+    with warnings.catch_warnings(record=True) as got:
+        warnings.simplefilter("always")
+        miss = load_config(str(lit_work), env={}, missing="warn")
+    assert miss["tools"]["webfetch"]["allowed_private_hosts"] == [
+        "${TWF_HOST}", "10.0.0.0/8"]
+    assert any("TWF_HOST" in str(w.message) for w in got), \
+        [str(w.message) for w in got]
+    import deeparche.builtin.webfetch_tool as wf
+    with warnings.catch_warnings(record=True) as got:
+        warnings.simplefilter("always")
+        policy = wf._compile_ssrf_policy(
+            True, miss["tools"]["webfetch"]["allowed_private_hosts"])
+    assert policy.trusted_host_exact == frozenset()
+    assert any("${TWF_HOST}" in str(w.message) for w in got), \
+        [str(w.message) for w in got]
+    print("✅ typed env webfetch SSRF：env bool/非法 fail-visible/literal 透传/"
+          "list 元素 env/整表 env 回退 ()")
 
 
 def test_typed_env_manifest_extended_fields():
@@ -1886,6 +1973,7 @@ TESTS = [
     test_typed_env_models_and_model_calls_env_origin,
     test_typed_env_models_and_model_calls_literal_errors,
     test_typed_env_tools_fields_and_limits,
+    test_typed_env_webfetch_ssrf_config,
     test_typed_env_manifest_extended_fields,
     test_load_config_provenance_sidecar_and_defaults,
     test_load_config_missing_policies_and_no_env_mutation,

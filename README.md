@@ -1,5 +1,7 @@
 # DeepArche
 
+简体中文 | [English](README.en.md)
+
 教学级 AI Agent Harness——**平台/产品两层架构**：用最小完整内核，把 Agent 的必要职责收敛为 **Context、Tools、Loop** 三个原语。
 
 ```text
@@ -24,6 +26,16 @@ PyPI 发布状态以 [PyPI 项目页](https://pypi.org/project/deeparche/) 为�
 - 不是 Graph / Workflow 架构；流程策略属于 Loop 的外层编排。
 - 不是向量数据库内核；代码索引与检索属于 Tool。
 - 不是完整 WebUI 产品；当前正式展示面是 CLI，历史展示层实现已归档且不随发行包提供。
+
+## 设计哲学
+
+> 认识世界给方法，改造世界是留白。
+
+认识世界，提供理解环境、探索问题和解决问题的方法。
+
+改造世界，保留自主探索、选择路径和创造可能性的空间。
+
+DeepArche 希望构建的不是一个预先规定所有行为的 Agent，而是一个提供必要能力、明确边界，同时为 Agent 保留自主性的 Harness。
 
 ## 平台 / 产品架构
 

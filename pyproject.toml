@@ -165,6 +165,7 @@ only-include = [
     "docs/协议规范",            # `[sources]` 映射的源（协议文档随平台档）
     "pyproject.toml",          # 构建描述（必需）
     "README.md",               # 包首页
+    "README.en.md",            # README.md 的英文副本
     "LICENSE",                 # 许可证全文（PEP 639 License-File）
 ]
 

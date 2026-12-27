@@ -60,6 +60,10 @@ class ToolLimits:
     # 0.44.0 批次 B：redirect 上限 / 请求 body 上限（硬上限见 webfetch_tool）
     webfetch_max_redirects: int = 3
     webfetch_max_body_bytes: int = 2 * 1024 * 1024
+    # SSRF 目的地策略：私网预检开关（false = 完全关闭 DNS/IP 预检）+ 信任名单
+    # （条目语法/归一/匹配唯一实现见 webfetch_tool）
+    webfetch_block_private_addresses: bool = True
+    webfetch_allowed_private_hosts: tuple[str, ...] = ()
 
     # shell：默认超时（0=不限）/ 失败详情字符上限
     # 2026-10-19（用户裁定）：120 → 600s（长构建/长测试不再被默认杀掉）

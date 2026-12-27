@@ -308,6 +308,67 @@ def test_batch_b_missing_keys_mapping():
     print("✅ 批次 B：repo_map/webfetch/websearch 新键映射与默认")
 
 
+def test_webfetch_ssrf_limits_mapping_and_fallbacks():
+    """SSRF 两键：默认单源、bool/list 映射与非法回退（不落入 int(raw)）。"""
+    import warnings
+    from deeparche.builtin.limits import ToolLimits
+    from deeparche.product.tools.registry import build_tool_limits
+
+    default = ToolLimits()
+    assert default.webfetch_block_private_addresses is True
+    assert default.webfetch_allowed_private_hosts == ()
+    assert isinstance(default.webfetch_allowed_private_hosts, tuple)
+    built = build_tool_limits({})
+    assert built.webfetch_block_private_addresses is True
+    assert built.webfetch_allowed_private_hosts == ()
+
+    lim = build_tool_limits({"webfetch": {
+        "block_private_addresses": False,
+        "allowed_private_hosts": ["localhost", "*.corp.example",
+                                  "10.0.0.0/8"],
+    }})
+    assert lim.webfetch_block_private_addresses is False
+    assert isinstance(lim.webfetch_block_private_addresses, bool)
+    assert lim.webfetch_allowed_private_hosts == (
+        "localhost", "*.corp.example", "10.0.0.0/8")
+    assert isinstance(lim.webfetch_allowed_private_hosts, tuple)
+
+    assert build_tool_limits({"webfetch": {
+        "block_private_addresses": " TRUE "}}).webfetch_block_private_addresses is True
+    assert build_tool_limits({"webfetch": {
+        "block_private_addresses": "false"}}).webfetch_block_private_addresses is False
+    assert build_tool_limits({"webfetch": {
+        "allowed_private_hosts": ("::1",)}}).webfetch_allowed_private_hosts == ("::1",)
+
+    for bad in (1, 0, "yes", []):
+        with warnings.catch_warnings(record=True) as got:
+            warnings.simplefilter("always")
+            out = build_tool_limits({"webfetch": {
+                "block_private_addresses": bad}})
+        msgs = " ".join(str(w.message) for w in got)
+        assert "tools.webfetch.block_private_addresses" in msgs, (bad, msgs)
+        assert out.webfetch_block_private_addresses is True, bad
+        assert isinstance(out.webfetch_block_private_addresses, bool), bad
+
+    with warnings.catch_warnings(record=True) as got:
+        warnings.simplefilter("always")
+        mixed = build_tool_limits({"webfetch": {
+            "allowed_private_hosts": ("localhost", 7, None, "10.0.0.0/8")}})
+    msgs = " ".join(str(w.message) for w in got)
+    assert "tools.webfetch.allowed_private_hosts" in msgs, msgs
+    assert mixed.webfetch_allowed_private_hosts == ("localhost", "10.0.0.0/8")
+    assert isinstance(mixed.webfetch_allowed_private_hosts, tuple)
+    with warnings.catch_warnings(record=True) as got:
+        warnings.simplefilter("always")
+        fallback = build_tool_limits({"webfetch": {
+            "allowed_private_hosts": "localhost,10.0.0.0/8"}})
+    msgs = " ".join(str(w.message) for w in got)
+    assert "tools.webfetch.allowed_private_hosts" in msgs, msgs
+    assert fallback.webfetch_allowed_private_hosts == ()
+    assert isinstance(fallback.webfetch_allowed_private_hosts, tuple)
+    print("✅ webfetch SSRF 两键：默认单源 + bool/tuple 映射 + 非法回退")
+
+
 if __name__ == "__main__":
     tests = [test_limits_mapping, test_persistent_limit_honored,
              test_subagent_limits_honored,
@@ -320,7 +381,8 @@ if __name__ == "__main__":
              test_runtime_turn_args_compaction_single_source,
              test_mcp_reconnect_backoff_single_source,
              test_legacy_flat_tools_keys_ignored,
-             test_batch_b_missing_keys_mapping]
+             test_batch_b_missing_keys_mapping,
+             test_webfetch_ssrf_limits_mapping_and_fallbacks]
     failed = 0
     for fn in tests:
         try:
