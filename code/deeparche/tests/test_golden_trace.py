@@ -347,7 +347,7 @@ _EXPECTED = {
            "render": "bbbbd0542f35bd193ab45fde9c1ec2edb40f7c0aa98ef53cd77308ef48eb393d"},
     "G2": {"result": "26c1520e343b045412dd0e4fbc6e0dcad2dcaaed4bc5289bf91a8db8d57be08f",
            "messages": "4a0c5a95024bc16637784407732d7bd93ef365ebfed4726e50608b1e84d90223",
-           "parent_tools": "faf15c588eb99dbb01a95fbfec255eef46a094c7bca43af55b29cb096a578528"},
+           "parent_tools": "911dacb4625bcd48cf3911d0a9ffdcc2ce83543123df8e4bca12c0c0adadedc7"},
     # G4 是 reasoning-only assistant：严格形状为 content:""（旧哈希锁定
     # content:null）；这里只做严格形状的机械闭包更新，不削弱断言。
     "G4": {"messages": "b3d9cedc82f875caa884d214fe2441050c84682cb08299c6c76f23f092fc0718",

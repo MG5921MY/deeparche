@@ -135,7 +135,6 @@ PRODUCT_PLATFORM_ALLOWED = (
     "deeparche.builtin.mcp",
     "deeparche.builtin.model_info_tool",
     "deeparche.builtin.persistent_tool",
-    "deeparche.builtin.recall_tool",
     "deeparche.builtin.registry",
     "deeparche.builtin.shell_manual",
     "deeparche.builtin.shell_tool",

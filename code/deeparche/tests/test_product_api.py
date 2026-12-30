@@ -11,6 +11,8 @@ import contextlib
 import os
 import sys
 import tempfile
+import threading
+import time
 import warnings
 from pathlib import Path
 from typing import Any
@@ -196,7 +198,7 @@ def test_resume_attaches_journal_save_and_full_fork():
     loop = AgentLoop(None, ContextManager("SYS"), ToolRegistry())
     context, loop = rebuild_core(
         loaded, loaded["transcript"], 0, loop=loop, tools=ToolRegistry(),
-        require_spec=True, session_store=store)
+        require_spec=True, owner_id="test-root-owner", session_store=store)
     # P1-6：resume 后 Context 挂同一 session 的可写 journal。
     _journal = context.event_journal
     assert _journal is not None and _journal.session_id == sid
@@ -218,6 +220,7 @@ def test_resume_attaches_journal_save_and_full_fork():
             checkpoint=dict(loaded.get("checkpoint") or {})),
         components=components, master_tools=ToolRegistry(),
         tools=loop.tools, cost_tracker=None, session_mgr=store,
+        writer_owner="test-root-owner",
         work_dir=str(Path(root).parent), current_session_id=sid,
         messages_log=[], emit=lambda text, level="info": None)
 
@@ -725,12 +728,13 @@ def test_session_journal_helper_contract():
     assert ctx.event_journal is None
 
     # 同 Context 同 session：幂等返回同一实例。
-    j1 = ensure_session_journal(ctx, store, "s1")
+    j1 = ensure_session_journal(ctx, store, "s1", owner_id="test-root-owner")
     assert j1 is not None and ctx.event_journal is j1
-    assert ensure_session_journal(ctx, store, "s1") is j1
+    assert ensure_session_journal(
+        ctx, store, "s1", owner_id="test-root-owner") is j1
 
     # 不同 session：新 journal attach；旧 journal 关闭（同一 Context 切换）。
-    j2 = ensure_session_journal(ctx, store, "s2")
+    j2 = ensure_session_journal(ctx, store, "s2", owner_id="test-root-owner")
     assert j2 is not None and j2.session_id == "s2"
     assert ctx.event_journal is j2
     assert getattr(j1, "_closed", False) is True
@@ -738,7 +742,7 @@ def test_session_journal_helper_contract():
 
     # attach 新 journal 失败：关闭新建、恢复旧 journal，不返回半构造状态。
     ctx2 = ContextManager("SYS")
-    old = ensure_session_journal(ctx2, store, "s3")
+    old = ensure_session_journal(ctx2, store, "s3", owner_id="test-root-owner")
     assert old is not None
     orig_attach = ctx2.attach_event_journal
 
@@ -749,7 +753,7 @@ def test_session_journal_helper_contract():
 
     ctx2.attach_event_journal = _fail_new
     try:
-        ensure_session_journal(ctx2, store, "s4")
+        ensure_session_journal(ctx2, store, "s4", owner_id="test-root-owner")
     except RuntimeError as exc:
         assert "attach boom" in str(exc)
     else:
@@ -1125,6 +1129,107 @@ def test_product_runtime_subagent_mcp_wiring():
         os.environ.pop("FAKE_KEY", None)
 
 
+def test_product_runtime_subagent_root_follows_session_switch():
+    """服务面装配根 root_session_id_getter 注入 + /new & resume 后子代理
+    parent/root/lineage 跟随当前主会话（持久与非持久）。"""
+    import re
+
+    from deeparche.product.api import ProductRuntime
+    from deeparche.tests.support.context_fixture import write_event_session
+
+    class _TextAdapter(FakeAdapter):
+        def __init__(self):
+            self.calls = 0
+
+        def chat_stream(self, messages, tools=None, capabilities=None,
+                        format=None, **kwargs):
+            self.calls += 1
+            yield {"type": "text", "delta": "子代理完成"}
+            yield {"type": "done",
+                   "usage": Usage(input_tokens=1, output_tokens=1)}
+
+    work = _make_workdir()
+    (work / ".deeparche" / "agents" / "dev").mkdir(parents=True)
+    (work / ".deeparche" / "agents" / "dev" / "agent.toml").write_text(
+        '[agent]\nname = "dev"\nmode = "all"\n', encoding="utf-8")
+    orig = _providers_mod.build_adapter
+    _providers_mod.build_adapter = lambda **k: _TextAdapter()
+    try:
+        with _isolated_user_config():
+            os.environ["FAKE_KEY"] = "k"
+            rt = ProductRuntime(provider="fake", api_key="k",
+                                work_dir=str(work),
+                                sandbox_mode="passthrough", load_env=False)
+            try:
+                mgr = rt.assembly.subagent_mgr
+                assert mgr is not None
+                assert callable(mgr._deps.root_session_id_getter), \
+                    "装配根 deps 必须注入 root_session_id_getter=cfg.session_id_getter"
+                assert callable(mgr._deps.session_id_getter)
+                assert mgr._deps.root_session_id == rt.session_id
+                assert mgr._root_session_id() == rt.session_id
+                assert mgr._parent_session_id() == rt.session_id
+
+                # /new 切换主会话（materialize pending 后执行子代理）
+                old_sid = rt.session_id
+                assert rt._execute_command_internal("/new") is True
+                assert rt._execute_command_internal("/help") is True
+                new_sid = rt.session_id
+                assert new_sid != old_sid
+                assert mgr._root_session_id() == new_sid
+                assert mgr._parent_session_id() == new_sid
+
+                r1 = mgr.run_subagent("切主后任务", "dev")
+                assert r1.status == "ok", r1.output
+                assert re.fullmatch(r"sub-[0-9a-f]{12}", r1.subagent_id), \
+                    r1.subagent_id
+                loaded = rt.session_mgr.load_window(r1.subagent_id)
+                try:
+                    cp = loaded["checkpoint"]
+                    assert cp["parent"] == new_sid, cp
+                    assert cp["root"] == new_sid, cp
+                    assert list(cp["lineage"]) == [new_sid], cp
+                finally:
+                    arch = loaded.get("event_archive")
+                    if arch is not None:
+                        arch.close()
+
+                # resume 切换到既有主会话：getter 继续跟随新当前会话
+                write_event_session(
+                    rt.session_mgr, "ses-prod-resume-root", "父 system",
+                    [{"role": "user", "content": "历史"}], name="resume",
+                    checkpoint={"agent_type": "primary", "agent": "code",
+                                "revert_stack": []})
+                rt.resume("ses-prod-resume-root")
+                assert rt.session_id == "ses-prod-resume-root"
+                assert mgr._root_session_id() == "ses-prod-resume-root"
+                assert mgr._parent_session_id() == "ses-prod-resume-root"
+                r2 = mgr.run_subagent("resume 后任务", "dev")
+                assert r2.status == "ok", r2.output
+                loaded2 = rt.session_mgr.load_window(r2.subagent_id)
+                try:
+                    cp2 = loaded2["checkpoint"]
+                    assert cp2["parent"] == "ses-prod-resume-root", cp2
+                    assert cp2["root"] == "ses-prod-resume-root", cp2
+                    assert list(cp2["lineage"]) == ["ses-prod-resume-root"], cp2
+                finally:
+                    arch2 = loaded2.get("event_archive")
+                    if arch2 is not None:
+                        arch2.close()
+
+                # 非持久子代理：同生成器 id、不返回 session
+                r_np = mgr.run_subagent("非持久", "dev", persistent=False)
+                assert r_np.status == "ok", r_np.output
+                assert re.fullmatch(r"sub-[0-9a-f]{12}", r_np.subagent_id)
+                assert not getattr(r_np, "session_id", "")
+            finally:
+                rt.close()
+        print("✅ 服务面 root getter：/new & resume 后子代理 parent/root/lineage 跟随当前主会话")
+    finally:
+        _providers_mod.build_adapter = orig
+        os.environ.pop("FAKE_KEY", None)
+
+
 def test_product_runtime_child_scoped_commands():
     """P1-2/S2：子 scoped registry 命令面完整（/tools /notices + 业务/包命令）。
 
@@ -1157,7 +1262,7 @@ def test_product_runtime_child_scoped_commands():
             for expected in ("/tools", "/notices", "/help", "/cost", "/agent",
                              "/todo", "/skills"):
                 assert expected in cmds, (expected, sorted(cmds))
-            assert "/subagent-cancel" in cmds, cmds
+            assert "/subagent" in cmds, cmds
             assert "subagent" in child.names, child.names
             assert "subagent_list" in child.names, child.names
             empty = mgr._build_child_tools(
@@ -3958,6 +4063,104 @@ def test_step_cost_view_hot_event_lookup():
     print("✅ P1：hot 单事件投影 + 未命中诊断 + partial/cancelled/UNVERIFIED")
 
 
+def test_product_runtime_root_owner_stable_and_owner_bound_leases():
+    """OUT-000875 C1：ProductRuntime root owner 单实例稳定、命令上下文注入同一
+    token；首轮 ensure 用 root owner 取得；异 owner busy/错 owner release 可见；
+    新 root 实例独立新 owner。"""
+    from deeparche.orch.session_lock import SessionBusy, WriterOwnerMismatch
+    from deeparche.product.api import ProductRuntime
+
+    work = _make_workdir()
+    orig = _providers_mod.build_adapter
+    _providers_mod.build_adapter = lambda **k: FakeAdapter()
+    owner1 = ""
+    try:
+        with _isolated_user_config():
+            os.environ["FAKE_KEY"] = "k"
+            rt = ProductRuntime(
+                provider="fake", api_key="k", work_dir=str(work),
+                sandbox_mode="passthrough", load_env=False)
+            try:
+                owner1 = rt._writer_owner()
+                assert owner1.startswith("root-"), owner1
+                ctx_a = rt.command_context()
+                ctx_b = rt.command_context()
+                assert ctx_a.writer_owner == ctx_b.writer_owner == owner1, (
+                    ctx_a.writer_owner, ctx_b.writer_owner, owner1)
+                assert rt.assembly.writer_owner == owner1
+                assert rt.assembly.scope.get("writer_owner") == owner1
+                rt.run("执行一个命令", on_approval=lambda info: "approve")
+                sid = rt.session_id
+                store = rt.session_mgr
+                lease = store.writer_lease(sid)
+                assert lease is not None, "首轮 ensure 必须取得写租约"
+                assert store.acquire_writer(sid, owner1) is lease, (
+                    "同 root owner 重入应返回同一 lease 对象")
+                try:
+                    store.acquire_writer(sid, "other-root-owner")
+                except SessionBusy:
+                    pass
+                else:
+                    raise AssertionError("异 owner acquire 必须 busy")
+                try:
+                    store.release_writer(sid, "other-root-owner")
+                except WriterOwnerMismatch:
+                    pass
+                else:
+                    raise AssertionError("错 owner release 必须可见报错")
+                assert store.writer_lease(sid) is lease
+                assert rt.command_context().writer_owner == owner1
+            finally:
+                rt.close()
+            store_after = rt.session_mgr
+            assert store_after.writer_lease(sid) is None
+            # owner token 仅内存：不得写进会话/名单/事件等持久数据（close 后读）
+            sdir = Path(store_after.sessions_dir)
+            for sdir_file in (sdir / sid).rglob("*"):
+                if sdir_file.is_file():
+                    try:
+                        raw = sdir_file.read_bytes()
+                    except PermissionError:
+                        continue
+                    assert owner1.encode("utf-8") not in raw, (
+                        f"owner token 不得写入持久文件: {sdir_file}")
+
+            rt2 = ProductRuntime(
+                provider="fake", api_key="k", work_dir=str(work),
+                session_id=sid, sandbox_mode="passthrough",
+                load_env=False, restore_product_state=True)
+            try:
+                owner2 = rt2._writer_owner()
+                assert owner2.startswith("root-") and owner2 != owner1
+                store2 = rt2.session_mgr
+                lease2 = store2.writer_lease(sid)
+                assert lease2 is not None
+                assert store2.acquire_writer(sid, owner2) is lease2
+                try:
+                    store2.acquire_writer(sid, owner1)
+                except SessionBusy:
+                    pass
+                else:
+                    raise AssertionError("新 root owner 不同：旧 owner 必须 busy")
+                try:
+                    store2.release_writer(sid, owner1)
+                except WriterOwnerMismatch:
+                    pass
+                else:
+                    raise AssertionError("旧 owner 释放不得成功")
+                assert store2.writer_lease(sid) is lease2
+                assert rt2.command_context().writer_owner == owner2
+                assert rt2.assembly.writer_owner == owner2
+                assert rt2.assembly.scope.get("writer_owner") == owner2
+            finally:
+                rt2.close()
+        print("✅ ProductRuntime root owner：命令上下文同 token/首轮租约/"
+              "异 owner busy/新根独立")
+    finally:
+        _providers_mod.build_adapter = orig
+        os.environ.pop("FAKE_KEY", None)
+
+
 def test_step_ready_cancel_partial_and_no_fake_step():
     """G1-G6：step_ready 只发新 step；取消由 done/cost.steps 表达。"""
     from deeparche.core.context import ContextManager
@@ -4059,6 +4262,131 @@ def test_step_ready_cancel_partial_and_no_fake_step():
     print("✅ 取消 partial：无新 step 不发 step_ready；cost.steps 仍可查")
 
 
+def test_product_runtime_cancel_pending_and_close_waits_settle():
+    """T3：stream 弃流立即返回；根审批 pending 被取消唤醒；close 等 settle。"""
+    from deeparche.product.api import ProductRuntime
+
+    work = _make_workdir()
+    orig = _providers_mod.build_adapter
+    _providers_mod.build_adapter = lambda **k: FakeAdapter()
+    rt = None
+    try:
+        with _isolated_user_config():
+            os.environ["FAKE_KEY"] = "k"
+            rt = ProductRuntime(provider="fake", api_key="k",
+                                work_dir=str(work),
+                                sandbox_mode="passthrough", load_env=False)
+            rt.loop.safety_checker = lambda name, resources: ("ask", "需审批")
+            entered = threading.Event()
+            release = threading.Event()
+
+            def _blocking_approval(info):
+                entered.set()
+                release.wait(5.0)
+                return "deny"
+
+            svc = rt._local_approval_service()
+            assert svc is not None
+            gen = rt.stream("执行一个命令", on_approval=_blocking_approval)
+            first = next(gen)
+            assert first is not None
+            assert entered.wait(2.0), "审批回调未进入（假 adapter 工具确认）"
+            assert svc.list_pending(), "审批 pending 应存在"
+            t0 = time.perf_counter()
+            gen.close()
+            close_ms = (time.perf_counter() - t0) * 1000.0
+            assert close_ms < 500.0, f"stream.close {close_ms:.1f}ms"
+            assert rt.turn_retiring is True
+            assert svc.list_pending() == [], "取消必须清空根审批 pending"
+            statuses = [e.payload.get("status")
+                        for e in rt.context.events if e.kind == "sys_approval"]
+            assert "cancelled" in statuses, statuses
+
+            done = threading.Event()
+
+            def _close():
+                rt.close()
+                done.set()
+
+            closer = threading.Thread(target=_close, daemon=True)
+            closer.start()
+            closer.join(timeout=0.2)
+            assert closer.is_alive(), "close() 必须等待 active/retiring settle"
+            release.set()
+            closer.join(timeout=5.0)
+            assert not closer.is_alive(), "settle 后 close() 必须完成"
+            assert done.is_set()
+            assert rt.turn_retiring is False
+        print("✅ T3 ProductRuntime stream 弃流快速返回 + 根审批取消唤醒 + close 等 settle")
+    finally:
+        if rt is not None and not getattr(rt, "_closed", False):
+            try:
+                rt.close()
+            except Exception:                                  # noqa: BLE001
+                pass
+        _providers_mod.build_adapter = orig
+        os.environ.pop("FAKE_KEY", None)
+
+
+def test_product_runtime_hanging_llm_fast_cancel():
+    """T3：挂起伪 LLM（非协作取消）→ stream.close/close ack<500ms、后台取消收口。"""
+    from deeparche.core.types import StreamEvent as _SE
+    from deeparche.product.api import ProductRuntime
+
+    class _HangLLM:
+        def __init__(self) -> None:
+            self.started = threading.Event()
+            self.release = threading.Event()
+
+        def stream(self, messages, tools=None, capabilities=None):
+            self.started.set()
+            yield _SE(type="text", delta="partial")
+            self.release.wait(10.0)
+            yield _SE(type="done", content="late")
+
+    work = _make_workdir()
+    orig = _providers_mod.build_adapter
+    _providers_mod.build_adapter = lambda **k: FakeAdapter()
+    rt = None
+    llm = _HangLLM()
+    try:
+        with _isolated_user_config():
+            os.environ["FAKE_KEY"] = "k"
+            rt = ProductRuntime(provider="fake", api_key="k",
+                                work_dir=str(work),
+                                sandbox_mode="passthrough", load_env=False,
+                                llm=llm)
+            gen = rt.stream("hang")
+            first = next(gen)
+            assert first is not None
+            assert llm.started.wait(2.0)
+            t0 = time.perf_counter()
+            gen.close()
+            close_ms = (time.perf_counter() - t0) * 1000.0
+            assert close_ms < 500.0, f"stream.close {close_ms:.1f}ms"
+            t1 = time.perf_counter()
+            rt.close()
+            close_rt_ms = (time.perf_counter() - t1) * 1000.0
+            assert close_rt_ms < 500.0, f"rt.close {close_rt_ms:.1f}ms"
+            assert rt._closed is True
+            assert rt.turn_retiring is False
+            ends = [ev for ev in rt.context.events
+                    if ev.kind == "sys_turn_end"]
+            assert ends and ends[-1].payload.get("status") == "cancelled", ends
+            llm.release.set()
+        print("✅ T3 ProductRuntime 挂起 LLM 快速取消（close/teardown ack<500ms；"
+              "终态 cancelled 非伪 completed）")
+    finally:
+        llm.release.set()
+        if rt is not None and not getattr(rt, "_closed", False):
+            try:
+                rt.close()
+            except Exception:                                  # noqa: BLE001
+                pass
+        _providers_mod.build_adapter = orig
+        os.environ.pop("FAKE_KEY", None)
+
+
 if __name__ == "__main__":
     setup_stdout()
     test_startup_pending_materializes_on_first_command()
@@ -4099,6 +4427,7 @@ if __name__ == "__main__":
     test_system_notice_marker_single_source()
     test_product_runtime_config_wiring()
     test_product_runtime_subagent_mcp_wiring()
+    test_product_runtime_subagent_root_follows_session_switch()
     test_product_runtime_child_scoped_commands()
     test_product_runtime_mcp_lazy_config_wiring()
     test_product_runtime_view_rebuild_from_master()
@@ -4121,4 +4450,7 @@ if __name__ == "__main__":
     test_step_cost_view_pagination_turn_filter_owner()
     test_step_cost_view_hot_event_lookup()
     test_step_ready_cancel_partial_and_no_fake_step()
+    test_product_runtime_root_owner_stable_and_owner_bound_leases()
+    test_product_runtime_cancel_pending_and_close_waits_settle()
+    test_product_runtime_hanging_llm_fast_cancel()
     print("产品服务面测试全部通过 ✅")

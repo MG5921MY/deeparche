@@ -725,7 +725,7 @@ def _capture(args) -> dict:
     if set(command_names) != expected_commands:
         raise RuntimeError("启动命令集合与旧 scoped registry/local 并集不一致")
     required_commands = {
-        "/tools", "/skills", "/persistent", "/subagent-cancel", "/goal",
+        "/tools", "/skills", "/persistent", "/subagent", "/goal",
         "/todo", "/notices", "/mcp", "/code_index", "/feishu",
     }
     missing_commands = sorted(required_commands - expected_commands)

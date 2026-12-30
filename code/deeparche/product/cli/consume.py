@@ -247,7 +247,15 @@ def consume_turn(stream: Any, user_input: str, *, verbose: bool,
                           f"max-output-tokens 或 /config 修改）{RESET}")
                 elif finish_reason == "content_filter":
                     print(f"{YELLOW}  ⚠ 输出被内容过滤截断{RESET}")
-        completed = True
+        if bool(getattr(stream, "early_cancelled", False)) or \
+                bool(getattr(stream, "cancelled", False)):
+            cancelled = True
+            completed = False
+            spinner.stop()
+            if renderer.reasoning_active:
+                renderer.flush_reasoning()
+        else:
+            completed = True
     except KeyboardInterrupt:
         cancelled = True
         spinner.stop()

@@ -65,11 +65,13 @@ def test_gate_off_excludes_only_config_info():
         # 2026-10-10（P3）：新增 goal pack（6 个工具）——它同样受总闸管辖 ⇒ 期望集随之扩大。
         # 2026-10-11：goal 增 `goal_update`（修改正文；锁定态拒绝）⇒ 7 个工具。
         # 2026-11-02（PLAN-000084 Task 2）：feishu_notify 扩为 3 工具。
+        # 2026-12-30：新增 session_view pack（1 工具）——受总闸管辖。
         assert on - off == {"config_info", "code_index", "feishu_send",
                             "feishu_send_media", "feishu_targets",
                             "workspace_scaffold", "goal_set", "goal_status",
                             "goal_pause", "goal_resume", "goal_done",
-                            "goal_update", "tools_audit", "hot_reload"}, (
+                            "goal_update", "tools_audit", "hot_reload",
+                            "session_view"}, (
             f"总闸应恰好影响产品 pack 的全部工具；实际多减 {sorted(on - off)}"
             f" / 多出 {sorted(off - on)}")
         # 能力命令**与能力面同开关**：goal pack 自持 `/goal`（与 /skills /mcp 同族）

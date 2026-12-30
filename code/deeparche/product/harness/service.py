@@ -50,6 +50,7 @@ from deeparche.product.harness.contracts import (
     HarnessError,
     InputAttachmentRef,
     InputStorageInfo,
+    LiveEvent,
     McpServerInfo,
     MediaBuildInfo,
     MediaCapabilities,
@@ -143,6 +144,8 @@ from deeparche.product.orch.workspace_service import (
     WorkspaceService,
 )
 from deeparche.product.orch.workspaces import config_paths
+from deeparche.orch.service.live_feed import LiveFeedError, LiveSessionFeed
+from deeparche.orch.service.stream import TurnEventMailbox
 
 __all__ = ["HarnessService"]
 
@@ -185,6 +188,9 @@ def _translate(exc: BaseException) -> HarnessError | None:
         code = "workspace_alias_conflict"
     elif type(exc).__name__ == "SessionBusy":
         code = "session_busy"
+    elif isinstance(exc, LiveFeedError):
+        return HarnessError(
+            exc.code, exc.message, details=dict(exc.details))
     else:
         code = str(getattr(exc, "code", "") or "")
     if not code:
@@ -192,6 +198,12 @@ def _translate(exc: BaseException) -> HarnessError | None:
     return HarnessError(
         code, str(exc) or type(exc).__name__,
         details={"type": type(exc).__name__})
+
+
+def _feed_error_to_harness(exc: LiveFeedError) -> HarnessError:
+    details = dict(exc.details)
+    details.setdefault("method", "event.follow")
+    return HarnessError(exc.code, exc.message, details=details)
 
 
 def _raise_mapped(exc: BaseException) -> None:
@@ -550,7 +562,10 @@ class HarnessService:
             生命周期。`session.create` 以空 `SessionRef.session_id` 调用它建
             pending；注入实现必须让 runtime 自己生成内部 ID 并在
             `runtime.session_ref` 暴露，否则 create 可见失败。
-        host: 可选的 `HarnessHost` 实例（测试/高级宿主）；缺省自建空 Host。
+        host: 可选的 `HarnessHost` 实例（进程级共享只读入口；公开导出）。
+            同进程多个 service 显式传入同一 Host 即共享已打开 runtime
+            observer 与 live feed 注册表；缺省自建独立 Host（未共享 ⇒
+            彼此隔离并回退 durable）。不新增全局单例。
         attachment_media: 渠道级附件默认媒体模式（`path` | `auto`；默认
             `path`）。回合级 `attachment_media` 参数优先。
 
@@ -573,8 +588,14 @@ class HarnessService:
         self.attachment_media = _attachment_media_mode(attachment_media)
         # 进程内 driver lease（每 ProductRuntime 一个槽；不持久化/不跨进程）。
         # stream/drive/run 共用同一 acquire；第二个 driver 可见 turn_busy。
-        self._driver_lock = threading.Lock()
+        # holder 保留至 worker 真正 settle；取消后 state=retiring 可见。
+        self._driver_lock = threading.Condition()
         self._driver_leases: dict[int, dict] = {}
+        # per-runtime driver gate：acquire/cancel/生命周期 mutation 串行化
+        # （锁序固定 gate → _driver_lock；_release_driver 不拿 gate；
+        # 引用计数回收，无 gate 字典泄漏/无并发重复创建）。
+        self._driver_gate_lock = threading.Lock()
+        self._driver_gates: dict[int, dict] = {}
         # queue.create 的 per-item 回调转发槽（只路由事件/审批/展示，
         # 不是第二业务队列；条目删除/消费后清理）。
         self._drive_slot_lock = threading.Lock()
@@ -637,11 +658,16 @@ class HarnessService:
 
     def _live_unavailable_error(self, handle: SessionReadHandle,
                                 method: str) -> HarnessError:
+        live = bool(getattr(handle, "live", False))
+        attached = bool(getattr(handle, "runtime_attached", False))
+        details = {"method": method, "live": live,
+                   "runtime_attached": attached}
+        if live and not attached:
+            details["feed_only"] = True
         return HarnessError(
             "read_only_live_unavailable",
             f"只读会话视图未连接运行态：{method}",
-            details={"method": method, "live": bool(handle.live),
-                     "runtime_attached": bool(handle.runtime_attached)})
+            details=details)
 
     @staticmethod
     def _read_handle_claims_live(handle: SessionReadHandle) -> bool:
@@ -654,11 +680,14 @@ class HarnessService:
                 "invalid_argument",
                 f"SessionReadHandle.mode 必须为 'read_only'：{handle.mode!r}")
         if handle.live or handle.runtime_attached:
+            details = {"method": method, "live": bool(handle.live),
+                       "runtime_attached": bool(handle.runtime_attached)}
+            if handle.live and not handle.runtime_attached:
+                details["feed_only"] = True
             raise HarnessError(
                 "read_only_live_unavailable",
                 f"只读会话视图未连接运行态（live=False）：{method}",
-                details={"method": method, "live": bool(handle.live),
-                         "runtime_attached": bool(handle.runtime_attached)})
+                details=details)
 
     def _live_read_entry(self, handle: SessionReadHandle) -> dict | None:
         with self._read_lock:
@@ -673,9 +702,229 @@ class HarnessService:
         with self._read_lock:
             self._live_reads[id(handle)] = {
                 "handle": handle,
+                "kind": "runtime_attached",
                 "attachment_id": str(attachment_id),
                 "runtime_ref": runtime_ref,
+                "subscriptions": set(),
             }
+
+    def _register_feed_only_read(self, session_ref: SessionRef,
+                                 feed: LiveSessionFeed) -> SessionReadHandle:
+        """注册 feed-live 只读句柄（`session.read` 命中共享 Host feed 时使用）。
+
+        只生成 `(live=True, runtime_attached=False)` 句柄并绑定给定 feed；
+        不打开 runtime/lease；不改变 feed 生命周期（close 只释放自身订阅）。
+        """
+        if not isinstance(session_ref, SessionRef):
+            raise HarnessError(
+                "invalid_argument",
+                f"需要 SessionRef，收到 {type(session_ref).__name__}")
+        if not isinstance(feed, LiveSessionFeed):
+            raise HarnessError(
+                "invalid_argument",
+                f"需要 LiveSessionFeed，收到 {type(feed).__name__}")
+        root = self._canonical_work_dir(session_ref.work_dir, required=True)
+        sid = _text(session_ref.session_id, "session_id", required=True)
+        if str(feed.session_id) != sid:
+            raise HarnessError(
+                "invalid_argument",
+                "feed.session_id 与 session_ref 不一致",
+                details={"session_id": sid,
+                         "feed_session_id": str(feed.session_id)})
+        feed_gen = int(feed.generation)
+        ref_gen = int(session_ref.generation or 0)
+        if ref_gen not in (0, feed_gen):
+            raise HarnessError(
+                "invalid_argument",
+                "feed.generation 与 session_ref 不一致",
+                details={"session_ref_generation": ref_gen,
+                         "feed_generation": feed_gen})
+        if feed.closed:
+            if feed.close_reason == "stale_generation":
+                raise HarnessError(
+                    "stale_generation",
+                    "feed 已因 generation 切换失效")
+            raise HarnessError(
+                "invalid_argument",
+                "feed 已关闭，不能注册只读句柄",
+                details={"close_reason": feed.close_reason})
+        handle_ref = SessionRef(root, sid, feed_gen)
+        handle = SessionReadHandle(
+            session_ref=handle_ref, mode="read_only",
+            live=True, runtime_attached=False)
+        with self._read_lock:
+            self._live_reads[id(handle)] = {
+                "handle": handle,
+                "kind": "feed_only",
+                "runtime_ref": handle_ref,
+                "feed": feed,
+                "subscriptions": set(),
+            }
+        return handle
+
+    def _resolve_feed_read(self, handle: SessionReadHandle,
+                           method: str) -> tuple[Any, dict]:
+        """feed-live `SessionReadHandle(T,F)` -> (当前有效 feed, registry entry)。"""
+        if (not isinstance(handle, SessionReadHandle)
+                or not handle.live or handle.runtime_attached):
+            raise self._live_unavailable_error(handle, method)
+        entry = self._live_read_entry(handle)
+        if entry is None or entry.get("kind") != "feed_only":
+            raise self._live_unavailable_error(handle, method)
+        feed = entry.get("feed")
+        if not isinstance(feed, LiveSessionFeed):
+            raise self._live_unavailable_error(handle, method)
+        ref = handle.session_ref
+        if not isinstance(ref, SessionRef):
+            raise self._live_unavailable_error(handle, method)
+        feed_gen = int(feed.generation)
+        ref_gen = int(ref.generation or 0)
+        if (feed_gen != ref_gen
+                or str(feed.session_id) != str(ref.session_id or "")):
+            raise HarnessError(
+                "stale_generation",
+                "feed generation 与只读句柄不匹配",
+                details=self._feed_stale_details(
+                    feed, ref_gen, method,
+                    reason="feed_generation_mismatch"))
+        if feed.closed:
+            reason = str(feed.close_reason or "")
+            if reason == "stale_generation":
+                raise HarnessError(
+                    "stale_generation",
+                    "feed 已因 generation 切换失效",
+                    details=self._feed_stale_details(
+                        feed, ref_gen, method, reason=reason))
+            raise HarnessError(
+                "read_only_live_unavailable",
+                f"只读会话视图未连接运行态：{method}",
+                details={"method": method, "live": True,
+                         "runtime_attached": False, "feed_only": True,
+                         "reason": "feed_closed",
+                         "feed_close_reason": reason})
+        return feed, entry
+
+    def _feed_stale_details(self, feed: LiveSessionFeed, handle_gen: int,
+                            method: str, *, reason: str) -> dict:
+        """stale_generation details：携带 live_seq/范围/generation/现状。"""
+        live_seq = int(feed.latest_live_seq)
+        earliest = int(feed.earliest_live_seq)
+        feed_gen = int(feed.generation)
+        return {
+            "method": method,
+            "live": True,
+            "runtime_attached": False,
+            "feed_only": True,
+            "reason": str(reason),
+            "session_id": str(feed.session_id),
+            "generation": feed_gen,
+            "feed_generation": feed_gen,
+            "handle_generation": int(handle_gen),
+            "live_seq": live_seq,
+            "earliest_live_seq": earliest,
+            "latest_live_seq": live_seq,
+            "ring_earliest_live_seq": earliest,
+            "ring_latest_live_seq": live_seq,
+            "resync_required": True,
+        }
+
+    def _runtime_live_feed(self, runtime: Any, method: str) -> LiveSessionFeed:
+        """runtime-attached 路径取当前 generation feed（缺 feed fail-visible）。"""
+        getter = getattr(runtime, "_live_feed_current", None)
+        if not callable(getter):
+            raise HarnessError(
+                "read_only_live_unavailable",
+                f"只读会话视图未连接运行态：{method}",
+                details={"method": method, "live": True,
+                         "runtime_attached": True, "feed_only": False,
+                         "reason": "feed_unavailable"})
+        try:
+            feed = getter()
+        except HarnessError:
+            raise
+        except Exception as exc:                           # noqa: BLE001
+            _raise_mapped(exc)
+        if not isinstance(feed, LiveSessionFeed):
+            raise HarnessError(
+                "read_only_live_unavailable",
+                f"只读会话视图未连接运行态：{method}",
+                details={"method": method, "live": True,
+                         "runtime_attached": True, "feed_only": False,
+                         "reason": "feed_unavailable"})
+        if feed.closed:
+            reason = str(feed.close_reason or "")
+            if reason == "stale_generation":
+                live_seq = int(feed.latest_live_seq)
+                earliest = int(feed.earliest_live_seq)
+                raise HarnessError(
+                    "stale_generation",
+                    "live feed generation 已失效",
+                    details={"method": method, "live": True,
+                             "runtime_attached": True, "feed_only": False,
+                             "reason": reason,
+                             "session_id": str(feed.session_id),
+                             "generation": int(feed.generation),
+                             "feed_generation": int(feed.generation),
+                             "live_seq": live_seq,
+                             "earliest_live_seq": earliest,
+                             "latest_live_seq": live_seq,
+                             "ring_earliest_live_seq": earliest,
+                             "ring_latest_live_seq": live_seq,
+                             "resync_required": True})
+            raise HarnessError(
+                "read_only_live_unavailable",
+                f"只读会话视图未连接运行态：{method}",
+                details={"method": method, "live": True,
+                         "runtime_attached": True, "feed_only": False,
+                         "reason": "feed_closed",
+                         "feed_close_reason": reason})
+        runtime_ref = getattr(runtime, "session_ref", None)
+        if isinstance(runtime_ref, SessionRef) and (
+                feed.session_id != str(runtime_ref.session_id or "")
+                or int(feed.generation) != int(runtime_ref.generation or 0)):
+            live_seq = int(feed.latest_live_seq)
+            earliest = int(feed.earliest_live_seq)
+            raise HarnessError(
+                "stale_generation",
+                "live feed generation 与 runtime 不匹配",
+                details={"method": method, "live": True,
+                         "runtime_attached": True, "feed_only": False,
+                         "reason": "feed_generation_mismatch",
+                         "session_id": str(feed.session_id),
+                         "generation": int(feed.generation),
+                         "feed_generation": int(feed.generation),
+                         "live_seq": live_seq,
+                         "earliest_live_seq": earliest,
+                         "latest_live_seq": live_seq,
+                         "ring_earliest_live_seq": earliest,
+                         "ring_latest_live_seq": live_seq,
+                         "resync_required": True})
+        return feed
+
+    def _track_read_subscription(self, handle: SessionReadHandle,
+                                 subscription: Any) -> None:
+        """把 event.follow 订阅挂到只读句柄（session.close 只释放自身订阅）。"""
+        with self._read_lock:
+            entry = self._live_reads.get(id(handle))
+            ok = entry is not None and entry.get("handle") is handle
+            if ok:
+                subs = entry.setdefault("subscriptions", set())
+                subs.add(subscription)
+        if not ok:
+            try:
+                subscription.close()
+            except Exception:                          # noqa: BLE001
+                pass
+            raise self._live_unavailable_error(handle, "event.follow")
+
+    def _untrack_read_subscription(self, handle: SessionReadHandle,
+                                   subscription: Any) -> None:
+        with self._read_lock:
+            entry = self._live_reads.get(id(handle))
+            if entry is not None and entry.get("handle") is handle:
+                subs = entry.get("subscriptions")
+                if isinstance(subs, set):
+                    subs.discard(subscription)
 
     def _resolve_live_read(self, handle: SessionReadHandle,
                            method: str) -> tuple[Any, Attachment]:
@@ -712,19 +961,42 @@ class HarnessService:
             _raise_mapped(exc)
 
     def _close_live_read(self, handle: SessionReadHandle, *, method: str) -> None:
-        """释放单个 live observer attachment（不影响 writer/runtime）。"""
+        """释放单个 live 只读句柄（observer attachment 或 feed 订阅）。
+
+        - `(T,F)` feed-live：只关闭该句柄名下 event.follow 订阅并移除注册项，
+          不关闭 feed、不影响 writer/runtime；
+        - `(T,T)` runtime-live：关闭该句柄名下订阅并 detach 自身 observer
+          attachment；writer/runtime 继续。
+        """
         if not isinstance(handle, SessionReadHandle):
             raise HarnessError(
                 "invalid_argument",
                 f"需要 SessionReadHandle，收到 {type(handle).__name__}")
         entry = self._live_read_entry(handle)
-        if entry is None or not (handle.live and handle.runtime_attached):
+        if entry is None or not handle.live:
+            raise self._live_unavailable_error(handle, method)
+        kind = str(entry.get("kind") or "")
+        if kind == "runtime_attached":
+            if not handle.runtime_attached:
+                raise self._live_unavailable_error(handle, method)
+        elif kind == "feed_only":
+            if handle.runtime_attached:
+                raise self._live_unavailable_error(handle, method)
+        else:
             raise self._live_unavailable_error(handle, method)
         with self._read_lock:
             current = self._live_reads.get(id(handle))
             if current is not entry:
                 raise self._live_unavailable_error(handle, method)
             self._live_reads.pop(id(handle), None)
+            subscriptions = list(entry.get("subscriptions") or ())
+        for subscription in subscriptions:
+            try:
+                subscription.close()
+            except Exception:                          # noqa: BLE001
+                pass
+        if kind == "feed_only":
+            return
         try:
             runtime = self._host.get(entry["runtime_ref"])
         except (SessionNotOpen, StaleGeneration):
@@ -984,9 +1256,11 @@ class HarnessService:
 
     def _runtime_mutation(self, handle: SessionHandle) -> Any:
         """写操作/命令执行路径的 runtime 访问（只读句柄统一 read_only）。"""
-        return self._runtime(
+        runtime = self._runtime(
             handle, on_read_only="mutation",
             method="command.execute")
+        self._lifecycle_guard(runtime, "command.execute")
+        return runtime
 
     def _command_attachment(self, handle: Any) -> Attachment:
         _runtime, attachment = self._resolve_handle(
@@ -1012,22 +1286,65 @@ class HarnessService:
         """lease 作用域 = 本进程 ProductRuntime（rekey 后仍是同一队列 owner）。"""
         return id(runtime)
 
+    @contextmanager
+    def _runtime_driver_gate(self, runtime: Any) -> Iterator[None]:
+        """per-runtime driver 串行化 gate（锁序 gate → _driver_lock）。
+
+        每个 runtime 独立 gate，慢取消只阻塞同 runtime，不阻塞其他会话；
+        引用计数最后持有者释放后回收条目（无 gate 字典泄漏、无并发重复
+        创建）。`_release_driver` 不拿 gate（旧 worker 不被取消路径反等）。
+        """
+        key = self._driver_key(runtime)
+        with self._driver_gate_lock:
+            entry = self._driver_gates.get(key)
+            if entry is None:
+                entry = {"lock": threading.Lock(), "users": 0}
+                self._driver_gates[key] = entry
+            entry["users"] += 1
+        gate = entry["lock"]
+        acquired = False
+        try:
+            gate.acquire()
+            acquired = True
+            yield
+        finally:
+            if acquired:
+                gate.release()
+            with self._driver_gate_lock:
+                entry["users"] -= 1
+                if entry["users"] <= 0:
+                    if self._driver_gates.get(key) is entry:
+                        del self._driver_gates[key]
+
     def _acquire_driver(self, runtime: Any, kind: str,
                         item_id: str = "") -> str:
         """取得唯一 driver lease；已有 driver → HarnessError(turn_busy)。"""
         key = self._driver_key(runtime)
         token = uuid.uuid4().hex
-        with self._driver_lock:
-            holder = self._driver_leases.get(key)
-            if holder is not None:
-                raise HarnessError(
-                    "turn_busy",
-                    f"会话已有 driver 在运行：{holder.get('kind', '')}",
-                    details={"kind": str(holder.get("kind", "")),
-                             "item_id": str(holder.get("item_id", ""))})
-            self._driver_leases[key] = {
-                "token": token, "kind": str(kind),
-                "item_id": str(item_id or "")}
+        with self._runtime_driver_gate(runtime):
+            with self._driver_lock:
+                holder = self._driver_leases.get(key)
+                if holder is not None:
+                    state = str(holder.get("state", "running") or "running")
+                    retiring = state == "retiring"
+                    reason = "retiring" if retiring else "busy"
+                    raise HarnessError(
+                        "turn_busy",
+                        (f"会话正在取消收尾（retiring）："
+                         f"{holder.get('kind', '')}"
+                         if retiring else
+                         f"会话已有 driver 在运行：{holder.get('kind', '')}"),
+                        details={"kind": str(holder.get("kind", "")),
+                                 "item_id": str(holder.get("item_id", "")),
+                                 "state": state,
+                                 "reason": reason,
+                                 "retiring": retiring})
+                self._driver_leases[key] = {
+                    "token": token, "kind": str(kind),
+                    "item_id": str(item_id or ""),
+                    "state": "running",
+                    "cancel_event": threading.Event(),
+                    "waiter": None}
         return token
 
     def _set_driver_item(self, runtime: Any, token: str,
@@ -1039,13 +1356,109 @@ class HarnessService:
             if holder is not None and holder.get("token") == token:
                 holder["item_id"] = str(item_id or "")
 
+    def _bind_driver_waiter(self, runtime: Any, token: str,
+                            callback: Callable[[], None]) -> None:
+        """绑定本 driver 的取消唤醒回调（已 retiring 立即触发，不丢取消）。"""
+        key = self._driver_key(runtime)
+        retiring = False
+        with self._driver_lock:
+            holder = self._driver_leases.get(key)
+            if holder is not None and holder.get("token") == token:
+                holder["waiter"] = callback
+                retiring = holder.get("state") == "retiring"
+        if retiring:
+            try:
+                callback()
+            except Exception:                         # noqa: BLE001
+                pass
+
+    def _driver_cancel_event(self, runtime: Any,
+                             token: str) -> threading.Event | None:
+        key = self._driver_key(runtime)
+        with self._driver_lock:
+            holder = self._driver_leases.get(key)
+            if holder is not None and holder.get("token") == token:
+                return holder.get("cancel_event")
+            return None
+
+    def _driver_state(self, runtime: Any, token: str | None = None
+                      ) -> str | None:
+        key = self._driver_key(runtime)
+        with self._driver_lock:
+            holder = self._driver_leases.get(key)
+            if holder is None:
+                return None
+            if token is not None and holder.get("token") != token:
+                return None
+            return str(holder.get("state", "running") or "running")
+
+    def _cancel_driver_in_gate(
+            self, runtime: Any, token: str | None = None
+    ) -> tuple[bool, Callable[[], None] | None, str]:
+        """gate 已持有：匹配/置 retiring/唤醒 + runtime.cancel。
+
+        返回 `(matched, waiter, target_token)`；waiter 交由调用方在释放
+        `_driver_lock` 与 gate 之后执行（锁外、异常隔离）。
+        `token=None` 无 holder 时仍调 runtime.cancel（保留后台取消语义）；
+        指定 token 且无 holder/不匹配时不调用 runtime.cancel。
+        """
+        key = self._driver_key(runtime)
+        waiter = None
+        matched = False
+        target_token = ""
+        with self._driver_lock:
+            holder = self._driver_leases.get(key)
+            if holder is not None and (token is None
+                                       or holder.get("token") == token):
+                matched = True
+                target_token = str(holder.get("token") or "")
+                holder["state"] = "retiring"
+                event = holder.get("cancel_event")
+                if event is not None:
+                    event.set()
+                waiter = holder.get("waiter")
+                self._driver_lock.notify_all()
+        if token is None or matched:
+            try:
+                runtime.cancel()
+            except Exception:                         # noqa: BLE001
+                pass
+        return matched, waiter, target_token
+
+    @staticmethod
+    def _run_driver_waiter(waiter: Callable[[], None] | None) -> None:
+        if waiter is None:
+            return
+        try:
+            waiter()
+        except Exception:                             # noqa: BLE001
+            pass
+
+    def _request_driver_cancel(self, runtime: Any,
+                               token: str | None = None) -> bool:
+        """请求取消 driver：置 retiring/唤醒 waiter + gate 内 runtime.cancel。
+
+        `token=None` = 取消当前 driver（无 driver 时仍调 runtime.cancel——
+        `turn.cancel` 幂等路径）；指定 token 时只作用于本 token（旧 close
+        不得触碰新 driver）。per-runtime gate 串行化 acquire/cancel：旧 token
+        在取消期间释放后，新 driver 必须等 runtime.cancel 完成才能 acquire；
+        waiter 在释放 `_driver_lock` 与 gate 之后调用。不 join、不释放 lease
+        （worker finally 释放）。
+        """
+        with self._runtime_driver_gate(runtime):
+            matched, waiter, _target = self._cancel_driver_in_gate(
+                runtime, token)
+        self._run_driver_waiter(waiter)
+        return matched
+
     def _release_driver(self, runtime: Any, token: str) -> None:
-        """释放本 driver 的 lease（幂等；token 不匹配不误放他人）。"""
+        """释放本 driver 的 lease（幂等；token 不匹配不误放他人；不拿 gate）。"""
         key = self._driver_key(runtime)
         with self._driver_lock:
             holder = self._driver_leases.get(key)
             if holder is not None and holder.get("token") == token:
                 del self._driver_leases[key]
+                self._driver_lock.notify_all()
 
     def _owns_driver(self, runtime: Any, token: str) -> bool:
         key = self._driver_key(runtime)
@@ -1060,7 +1473,143 @@ class HarnessService:
             if holder is None:
                 return None
             return {"kind": str(holder.get("kind", "")),
-                    "item_id": str(holder.get("item_id", ""))}
+                    "item_id": str(holder.get("item_id", "")),
+                    "state": str(holder.get("state", "running")
+                                 or "running")}
+
+    def _wait_driver_settled(self, runtime: Any,
+                             timeout: float | None = None) -> bool:
+        """等待当前 driver lease 释放（worker settle 后）；返回是否已空。"""
+        key = self._driver_key(runtime)
+        deadline = (None if timeout is None
+                    else time.monotonic() + float(timeout))
+        with self._driver_lock:
+            while key in self._driver_leases:
+                if deadline is None:
+                    self._driver_lock.wait()
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._driver_lock.wait(remaining)
+            return True
+
+    def _wait_driver_token_settled(self, runtime: Any, token: str,
+                                   timeout: float | None = None) -> bool:
+        """等待指定 token 释放（token-scoped；新 driver 不被误等）。"""
+        key = self._driver_key(runtime)
+        deadline = (None if timeout is None
+                    else time.monotonic() + float(timeout))
+        with self._driver_lock:
+            while True:
+                holder = self._driver_leases.get(key)
+                if holder is None or holder.get("token") != token:
+                    return True
+                if deadline is None:
+                    self._driver_lock.wait()
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._driver_lock.wait(remaining)
+
+    def _cancel_and_wait_driver(self, runtime: Any,
+                                timeout: float | None = None) -> bool:
+        """同步取消并等待本回 driver settle（语义 A；controller-only 外层）。
+
+        有 holder：per-runtime gate 内按该 token 取消（runtime.cancel 在
+        gate 内完成），释放 gate/waiter 后按 token 等待 settle；返回 True
+        表示该前景 driver 已 settle；timeout 到期未 settle 返回 False（仍
+        retiring，不伪造）。无 holder：仍在 gate 内调用 runtime.cancel（同
+        turn.cancel 清理后台任务/子代理/审批）后返回 True；wait 只等前景
+        driver lease，不等待后台任务完成。
+        """
+        key = self._driver_key(runtime)
+        waiter = None
+        had_holder = False
+        target_token = ""
+        with self._runtime_driver_gate(runtime):
+            with self._driver_lock:
+                holder = self._driver_leases.get(key)
+                if holder is not None:
+                    had_holder = True
+                    target_token = str(holder.get("token") or "")
+            if had_holder and target_token:
+                _matched, waiter, target = self._cancel_driver_in_gate(
+                    runtime, target_token)
+                if target:
+                    target_token = target
+            else:
+                _matched, waiter, _target = self._cancel_driver_in_gate(
+                    runtime, None)
+        self._run_driver_waiter(waiter)
+        if not had_holder:
+            return True
+        return self._wait_driver_token_settled(
+            runtime, target_token, timeout)
+
+    def _driver_busy_snapshot(self, runtime: Any) -> dict | None:
+        key = self._driver_key(runtime)
+        with self._driver_lock:
+            holder = self._driver_leases.get(key)
+            if holder is None:
+                return None
+            return {
+                "kind": str(holder.get("kind", "")),
+                "item_id": str(holder.get("item_id", "")),
+                "state": str(holder.get("state", "running") or "running"),
+            }
+
+    @staticmethod
+    def _raise_lifecycle_busy(snapshot: dict | None, method: str, *,
+                              only_retiring: bool = False) -> None:
+        if snapshot is None:
+            return
+        state = snapshot["state"]
+        if only_retiring and state != "retiring":
+            return
+        retiring = state == "retiring"
+        reason = "retiring" if retiring else "busy"
+        message = (
+            f"会话正在取消收尾（retiring），生命周期操作已拒绝：{method}"
+            if retiring else
+            f"会话回合运行中（{state}），生命周期操作已拒绝：{method}")
+        raise HarnessError(
+            "turn_busy", message,
+            details={"method": method, **snapshot,
+                     "reason": reason, "retiring": retiring})
+
+    def _lifecycle_guard(self, runtime: Any, method: str, *,
+                         only_retiring: bool = False) -> None:
+        """生命周期闸：driver active/retiring 未 settle 时 fail-visible turn_busy。
+
+        driver 已 retiring 时立即 fail-visible（不被慢 cancel 阻塞）；无
+        driver 时持同 per-runtime gate 与进行中的 token=None cancel 串行化。
+        """
+        snapshot = self._driver_busy_snapshot(runtime)
+        self._raise_lifecycle_busy(
+            snapshot, method, only_retiring=only_retiring)
+        with self._runtime_driver_gate(runtime):
+            snapshot = self._driver_busy_snapshot(runtime)
+            self._raise_lifecycle_busy(
+                snapshot, method, only_retiring=only_retiring)
+
+    @contextmanager
+    def _lifecycle_mutation(self, runtime: Any, method: str, *,
+                            only_retiring: bool = False) -> Iterator[None]:
+        """生命周期 mutation：guard + 操作全程持 per-runtime gate。
+
+        runtime.cancel 完成前不允许同 runtime 生命周期操作把 driver 视为
+        空闲而关闭/重建；driver retiring 时立即 fail-visible turn_busy。
+        """
+        snapshot = self._driver_busy_snapshot(runtime)
+        self._raise_lifecycle_busy(
+            snapshot, method, only_retiring=only_retiring)
+        with self._runtime_driver_gate(runtime):
+            snapshot = self._driver_busy_snapshot(runtime)
+            self._raise_lifecycle_busy(
+                snapshot, method, only_retiring=only_retiring)
+            yield
 
     # ---- 内部：queue.create 回调转发槽（仅事件/审批/展示路由） ----
 
@@ -1139,25 +1688,27 @@ class HarnessService:
         （或已由命令自身 detach），这里统一失效旧句柄、把 Host registry
         key/writer lease 迁到新坐标，并用同一 writer 重新取 controller。
         """
-        runtime.detach_all()
-        # 会话切换：旧队列 pending 不迁移，其 drive 回调槽一并失效。
-        self._discard_all_drive_slots(runtime)
-        try:
-            self._host.rekey(handle.session_ref, new_ref)
-        except ValueError as exc:
-            raise HarnessError(
-                "command_session_rekey_failed", str(exc),
-                details={"session_id": str(new_ref.session_id)}) from exc
-        attachment = runtime.attach("controller")
-        if self._same_path(handle.session_ref.work_dir, self.work_dir):
-            self._switch_base(new_ref.work_dir)
-        return SessionHandle(
-            session_ref=new_ref,
-            attachment=attachment,
-            owner_id=handle.owner_id,
-            lease_id=handle.lease_id,
-            created=False,
-        )
+        with self._lifecycle_mutation(
+                runtime, "session.rebind", only_retiring=True):
+            runtime.detach_all()
+            # 会话切换：旧队列 pending 不迁移，其 drive 回调槽一并失效。
+            self._discard_all_drive_slots(runtime)
+            try:
+                self._host.rekey(handle.session_ref, new_ref)
+            except ValueError as exc:
+                raise HarnessError(
+                    "command_session_rekey_failed", str(exc),
+                    details={"session_id": str(new_ref.session_id)}) from exc
+            attachment = runtime.attach("controller")
+            if self._same_path(handle.session_ref.work_dir, self.work_dir):
+                self._switch_base(new_ref.work_dir)
+            return SessionHandle(
+                session_ref=new_ref,
+                attachment=attachment,
+                owner_id=handle.owner_id,
+                lease_id=handle.lease_id,
+                created=False,
+            )
 
     # ---- 启动/能力只读投影（CLI 启动台；不暴露内部对象） ----
 
@@ -1535,13 +2086,12 @@ class _WorkspaceAPI:
             if updated is None:
                 raise HarnessError(
                     "workspace_not_found", f"工作区未登记：{ref!r}")
-            # set_alias 返回的是**局部条目**（只含 path/alias/source）；
-            # 重新取合并视图，避免把 name/pinned 投影成空值。
+            # set_alias 返回同源回读条目；重新取当前真源条目保证完整投影。
             full = ws.get(updated.path) or updated
             return self._service._workspace_info(full.path, entry=full)
 
     def delete(self, ref: str) -> dict:
-        """摘除**用户级**登记（不删目录/会话；本地层声明 ⇒ 可见拒绝）。"""
+        """摘除当前真源登记（不删目录/会话；写当前 work_dir 的读写目标）。"""
         with _mapped():
             entry = self._service._entry(ref)
             ws = self._service._workspace_service
@@ -1589,9 +2139,10 @@ class _WorkspaceAPI:
     ) -> WorkspaceStartupTrust:
         """启动信任决策（canonical `WorkspaceService.startup_trust` 单源）。
 
-        `y` ⇒ `joined`（写用户级声明）；`--allow-workdir` ⇒ `allow-flag`
-        （一次性放行、不写）；`n`/非交互 ⇒ `refused`。内部 `TrustDecision`
-        只在本层映射为公共 DTO，CLI 不接触 orch 私有面。
+        `y` ⇒ `joined`（写目标自身 `config_write_target` 真源）；
+        `--allow-workdir` ⇒ `allow-flag`（一次性放行、不写）；`n`/非交互 ⇒
+        `refused`。内部 `TrustDecision` 只在本层映射为公共 DTO，CLI 不接触
+        orch 私有面。
         """
         with _mapped():
             ws = self._service._workspace_service
@@ -1658,47 +2209,49 @@ class _WorkspaceAPI:
                 )
 
             runtime, _attachment = self._service._require_controller(handle)
-            old_root = str(runtime.work_dir)
-            result = runtime.reload_workspace(root)
-            if not isinstance(result, dict) or not result.get("ok"):
-                _raise_use_failure(
-                    result if isinstance(result, dict) else {})
-            new_ref = runtime.session_ref
-            new_sid = str(result.get("session_id") or "")
-            if not new_sid or str(new_ref.session_id) != new_sid:
-                raise HarnessError(
-                    "workspace_use_failed",
-                    "重装配未产生与 runtime 一致的 session id",
-                    details={"session_id": new_sid,
-                             "runtime_session_id": str(new_ref.session_id)})
-            if result.get("noop"):
+            with self._service._lifecycle_mutation(runtime, "workspace.use"):
+                old_root = str(runtime.work_dir)
+                result = runtime.reload_workspace(root)
+                if not isinstance(result, dict) or not result.get("ok"):
+                    _raise_use_failure(
+                        result if isinstance(result, dict) else {})
+                new_ref = runtime.session_ref
+                new_sid = str(result.get("session_id") or "")
+                if not new_sid or str(new_ref.session_id) != new_sid:
+                    raise HarnessError(
+                        "workspace_use_failed",
+                        "重装配未产生与 runtime 一致的 session id",
+                        details={"session_id": new_sid,
+                                 "runtime_session_id": str(new_ref.session_id)})
+                if result.get("noop"):
+                    return WorkspaceBinding(
+                        workspace=self._service._workspace_info(
+                            str(result.get("work_dir") or old_root)),
+                        noop=True, session_handle=handle)
+                try:
+                    self._service._host.rekey(handle.session_ref, new_ref)
+                except ValueError as exc:
+                    raise HarnessError(
+                        "workspace_use_failed", str(exc),
+                        details={"session_id": str(new_ref.session_id)}) from exc
+                if self._service._same_path(old_root, self._service.work_dir):
+                    self._service._switch_base(
+                        str(result.get("work_dir") or root))
+                attachment = runtime.attach("controller")
+                new_handle = SessionHandle(
+                    session_ref=new_ref,
+                    attachment=attachment,
+                    owner_id=handle.owner_id,
+                    lease_id=handle.lease_id,
+                    created=False)
                 return WorkspaceBinding(
                     workspace=self._service._workspace_info(
-                        str(result.get("work_dir") or old_root)),
-                    noop=True, session_handle=handle)
-            try:
-                self._service._host.rekey(handle.session_ref, new_ref)
-            except ValueError as exc:
-                raise HarnessError(
-                    "workspace_use_failed", str(exc),
-                    details={"session_id": str(new_ref.session_id)}) from exc
-            if self._service._same_path(old_root, self._service.work_dir):
-                self._service._switch_base(str(result.get("work_dir") or root))
-            attachment = runtime.attach("controller")
-            new_handle = SessionHandle(
-                session_ref=new_ref,
-                attachment=attachment,
-                owner_id=handle.owner_id,
-                lease_id=handle.lease_id,
-                created=False)
-            return WorkspaceBinding(
-                workspace=self._service._workspace_info(
-                    str(result.get("work_dir") or root)),
-                noop=False,
-                rebuilt=tuple(result.get("rebuilt") or ()),
-                not_rebuilt=tuple(result.get("not_rebuilt") or ()),
-                session_handle=new_handle,
-            )
+                        str(result.get("work_dir") or root)),
+                    noop=False,
+                    rebuilt=tuple(result.get("rebuilt") or ()),
+                    not_rebuilt=tuple(result.get("not_rebuilt") or ()),
+                    session_handle=new_handle,
+                )
 # ============================================================
 # Session API
 # ============================================================
@@ -1746,15 +2299,22 @@ class _SessionAPI:
             )
 
     def read(self, session_ref: SessionRef) -> SessionReadHandle:
-        """构造只读会话视图句柄（Layer A durable / Layer B 已有 runtime observer）。
+        """构造只读会话视图句柄（三档：durable / feed-live / runtime-live）。
 
-        - Host 已打开该 session 的 runtime ⇒ 复用现有
+        - 共享 `HarnessHost` 已打开该 session 的 runtime ⇒ 复用现有
           `Attachment.role="observer"`（无 writer lease、无 controller、
           不加载工具/模型、不触发 runtime 装配），返回
-          `SessionReadHandle(live=True, runtime_attached=True)`；
-        - Host 未打开 ⇒ 返回 Layer A durable
-          `SessionReadHandle(live=False, runtime_attached=False)`，
+          `SessionReadHandle(live=True, runtime_attached=True)`（T,T）；
+        - Host live feed registry 按 canonical root + session_id 精确命中
+          （运行中 AgentLoop child / 仅 feed 来源）⇒ 绑定该 feed 返回
+          `SessionReadHandle(live=True, runtime_attached=False)`（T,F），
+          不打开 runtime/lease；
+        - 未命中 ⇒ 返回 Layer A durable
+          `SessionReadHandle(live=False, runtime_attached=False)`（F,F），
           不自动 open/runtime/lease；缺会话/旧格式/损坏 fail-visible。
+
+        权限沿用 PyAPI 进程内可信模型：合法 canonical `SessionRef` 即访问
+        凭据；registry 只定位不授权（无枚举/无公开列表/无新增用户 ACL）。
         """
         with _mapped():
             if isinstance(session_ref, SessionReadHandle):
@@ -1775,6 +2335,9 @@ class _SessionAPI:
                 self._service._register_live_read(
                     handle, attachment.attachment_id, actual_ref)
                 return handle
+            feed = self._service._host._lookup_live_feed(ref)
+            if feed is not None:
+                return self._service._register_feed_only_read(ref, feed)
             catalog = self._service._catalog(root)
             resolution = catalog.resolve(sid)
             if resolution.error:
@@ -1798,8 +2361,11 @@ class _SessionAPI:
         with _mapped():
             read_handle = isinstance(session_ref, SessionReadHandle)
             if read_handle:
-                if self._service._read_handle_claims_live(session_ref):
+                if session_ref.live and session_ref.runtime_attached:
                     self._service._resolve_live_read(
+                        session_ref, "session.show")
+                elif session_ref.live:
+                    self._service._resolve_feed_read(
                         session_ref, "session.show")
                 else:
                     self._service._check_read_only_layer_a(
@@ -1823,10 +2389,13 @@ class _SessionAPI:
             read_handle = isinstance(session_ref, SessionReadHandle)
             live_runtime = None
             if read_handle:
-                if self._service._read_handle_claims_live(session_ref):
+                if session_ref.live and session_ref.runtime_attached:
                     live_runtime, _attachment = (
                         self._service._resolve_live_read(
                             session_ref, "session.state"))
+                elif session_ref.live:
+                    self._service._resolve_feed_read(
+                        session_ref, "session.state")
                 else:
                     self._service._check_read_only_layer_a(
                         session_ref, "session.state")
@@ -1942,10 +2511,20 @@ class _SessionAPI:
             resolution = catalog.resolve(sid)
             if resolution.error:
                 raise _resolution_error(resolution, ref=sid)
-            if any(row.get("session_id") == sid
-                   and self._service._same_path(
-                       str(row.get("work_dir") or ""), root)
-                   for row in self._service._host.list_sessions()):
+            open_rows = [
+                row for row in self._service._host.list_sessions()
+                if row.get("session_id") == sid
+                and self._service._same_path(
+                    str(row.get("work_dir") or ""), root)]
+            if open_rows:
+                for row in open_rows:
+                    try:
+                        runtime = self._service._host.get(SessionRef(
+                            str(row.get("work_dir") or root), sid,
+                            int(row.get("generation") or 0)))
+                    except (SessionNotOpen, StaleGeneration):
+                        continue
+                    self._service._lifecycle_guard(runtime, "session.delete")
                 raise HarnessError(
                     "session_busy",
                     f"会话仍在运行，先 session.close：{sid!r}",
@@ -2001,9 +2580,10 @@ class _SessionAPI:
     def close(self, handle: SessionHandle | SessionReadHandle) -> None:
         """关闭会话 runtime（幂等；释放 writer/attachment；数据继续持久化）。
 
-        live `SessionReadHandle` 的 close 只 detach 自身 observer attachment：
-        不释放 writer lease、不关闭/影响 writer runtime；durable read handle
-        仍按 mutation 统一 `read_only` 拒绝。
+        live `SessionReadHandle` 的 close 只释放自身能力：`(T,F)` 关闭其
+        feed 订阅并移除句柄注册（不关 feed/不碰 writer/runtime）；`(T,T)`
+        detach 自身 observer attachment 并关订阅（不释放 writer lease/不关闭
+        writer runtime）；durable read handle 仍按 mutation 统一 `read_only` 拒绝。
         """
         with _mapped():
             if isinstance(handle, SessionReadHandle):
@@ -2017,9 +2597,20 @@ class _SessionAPI:
                 raise HarnessError(
                     "invalid_argument",
                     f"需要 SessionHandle，收到 {type(handle).__name__}")
-            self._service._host.release_writer(
-                handle.session_ref, handle.owner_id)
-            self._service._host.close(handle.session_ref)
+            try:
+                runtime = self._service._host.get(handle.session_ref)
+            except (SessionNotOpen, StaleGeneration):
+                runtime = None
+            if runtime is not None:
+                with self._service._lifecycle_mutation(
+                        runtime, "session.close"):
+                    self._service._host.release_writer(
+                        handle.session_ref, handle.owner_id)
+                    self._service._host.close(handle.session_ref)
+            else:
+                self._service._host.release_writer(
+                    handle.session_ref, handle.owner_id)
+                self._service._host.close(handle.session_ref)
 
     # ---- 保存 / 时间线分支（现有 ProductRuntime 单源） ----
 
@@ -2039,25 +2630,31 @@ class _SessionAPI:
         """生成只读回退计划（事件/轮次/检查点三选一；scope 必填）。"""
         with _mapped():
             runtime, attachment = self._service._require_controller(handle)
-            plan = runtime.revert_plan(
-                attachment.attachment_id, event_id=event_id, turn=turn,
-                checkpoint=checkpoint, scope=str(scope))
-            return dict(plan.to_dict())
+            with self._service._lifecycle_mutation(
+                    runtime, "session.revert_plan"):
+                plan = runtime.revert_plan(
+                    attachment.attachment_id, event_id=event_id, turn=turn,
+                    checkpoint=checkpoint, scope=str(scope))
+                return dict(plan.to_dict())
 
     def revert_commit(self, handle: SessionHandle, plan_id: str) -> dict:
         """提交由同会话 revert_plan 生成的计划（view/head 变化可见拒绝）。"""
         with _mapped():
             runtime, attachment = self._service._require_controller(handle)
-            return dict(runtime.revert_commit(
-                attachment.attachment_id, str(plan_id)).to_dict())
+            with self._service._lifecycle_mutation(
+                    runtime, "session.revert_commit"):
+                return dict(runtime.revert_commit(
+                    attachment.attachment_id, str(plan_id)).to_dict())
 
     def revert_undo(self, handle: SessionHandle,
                     steps: int | str = 1) -> dict:
         """撤销已有回退（空栈 no-op；performed=False）。"""
         with _mapped():
             runtime, attachment = self._service._require_controller(handle)
-            return dict(runtime.revert_undo(
-                attachment.attachment_id, steps).to_dict())
+            with self._service._lifecycle_mutation(
+                    runtime, "session.revert_undo"):
+                return dict(runtime.revert_undo(
+                    attachment.attachment_id, steps).to_dict())
 
     def branch_info(self, handle: SessionHandle | SessionReadHandle) -> dict:
         """当前会话分支/成本/回退栈只读信息。"""
@@ -2093,34 +2690,35 @@ class _SessionAPI:
         with _mapped():
             runtime, attachment = self._service._require_controller(handle)
             event = _text(event_id, "event_id") or None
-            result = runtime.fork_session(
-                attachment.attachment_id, event_id=event)
-            new_ref = getattr(runtime, "session_ref", None)
-            new_sid = str(getattr(result, "new_session_id", "") or "")
-            if (new_ref is None or not new_sid
-                    or str(new_ref.session_id) != new_sid):
-                raise HarnessError(
-                    "fork_failed", "fork 未产生一致的 session id",
-                    details={"session_id": new_sid})
-            try:
-                self._service._host.rekey(handle.session_ref, new_ref)
-            except ValueError as exc:
-                raise HarnessError(
-                    "fork_failed", str(exc),
-                    details={"session_id": new_sid}) from exc
-            attachment_id = str(
-                getattr(result, "new_attachment_id", "") or "")
-            forked = (runtime.get_attachment(attachment_id)
-                      if attachment_id else None)
-            if forked is None:
-                forked = runtime.attach("controller")
-            return SessionHandle(
-                session_ref=new_ref,
-                attachment=forked,
-                owner_id=handle.owner_id,
-                lease_id=handle.lease_id,
-                created=False,
-            )
+            with self._service._lifecycle_mutation(runtime, "session.fork"):
+                result = runtime.fork_session(
+                    attachment.attachment_id, event_id=event)
+                new_ref = getattr(runtime, "session_ref", None)
+                new_sid = str(getattr(result, "new_session_id", "") or "")
+                if (new_ref is None or not new_sid
+                        or str(new_ref.session_id) != new_sid):
+                    raise HarnessError(
+                        "fork_failed", "fork 未产生一致的 session id",
+                        details={"session_id": new_sid})
+                try:
+                    self._service._host.rekey(handle.session_ref, new_ref)
+                except ValueError as exc:
+                    raise HarnessError(
+                        "fork_failed", str(exc),
+                        details={"session_id": new_sid}) from exc
+                attachment_id = str(
+                    getattr(result, "new_attachment_id", "") or "")
+                forked = (runtime.get_attachment(attachment_id)
+                          if attachment_id else None)
+                if forked is None:
+                    forked = runtime.attach("controller")
+                return SessionHandle(
+                    session_ref=new_ref,
+                    attachment=forked,
+                    owner_id=handle.owner_id,
+                    lease_id=handle.lease_id,
+                    created=False,
+                )
 
     # ---- 内部 ----
 
@@ -2165,12 +2763,12 @@ class _SessionAPI:
 
     def _runtime_state_for(self, runtime: Any) -> SessionRuntimeState:
         driver = self._service._driver_status(runtime)
-        queue = getattr(runtime, "input_queue", None)
-        in_flight = (getattr(queue, "in_flight_item", None)
-                     if queue is not None else None)
+        q = getattr(runtime, "input_queue", None)
+        in_flight = (getattr(q, "in_flight_item", None)
+                     if q is not None else None)
         queue_depth = None
-        if queue is not None:
-            depth = getattr(queue, "depth", None)
+        if q is not None:
+            depth = getattr(q, "depth", None)
             if isinstance(depth, int) and not isinstance(depth, bool):
                 queue_depth = int(depth)
         pending_approvals = None
@@ -2257,15 +2855,17 @@ class _DriveCallbacks:
 
 
 class _TurnStream:
-    """回合事件迭代器（事件转发队列不是第二业务 queue）。
+    """回合事件迭代器（事件转发邮箱不是第二业务 queue）。
 
     迭代产出既有 `DisplayEvent`；`close()`（含未开始迭代时的显式关闭）
-    会取消当前回合并等待 worker 收口。回合内部异常在正常迭代到结束时
-    以 `HarnessError` 抛出；`close()` 本身不抛异常（对齐 generator 语义）。
+    立即请求取消并返回（不 join worker）；本 token 的 driver lease 保留到
+    worker 真正 settle（worker finally 幂等释放），期间状态可见 retiring。
+    回合内部异常在正常迭代到结束时以 `HarnessError` 抛出；`close()` 本身
+    不抛异常（对齐 generator 语义）。
     """
 
     def __init__(self, service: "HarnessService", runtime: Any,
-                 accepted: TurnAccepted, events: queue.Queue[Any],
+                 accepted: TurnAccepted, events: Any,
                  box: dict[str, Any], worker: threading.Thread,
                  lease_token: str,
                  on_event: Callable[[Any], None] | None) -> None:
@@ -2278,6 +2878,8 @@ class _TurnStream:
         self._lease_token = lease_token
         self._on_event = on_event
         self._closed = False
+        self._cancel_requested = False
+        self._early_cancelled = False
 
     @property
     def accepted(self) -> TurnAccepted:
@@ -2289,6 +2891,17 @@ class _TurnStream:
         """回合完成后的 TurnResult（未完成/提前关闭 ⇒ None，不猜）。"""
         return self._box.get("result")
 
+    @property
+    def cancelled(self) -> bool:
+        """本驱动已请求取消/因取消提前结束（未完成不得伪报完成）。"""
+        return bool(self._cancel_requested or self._early_cancelled)
+
+    @property
+    def retiring(self) -> bool:
+        """本 token 仍在 retiring（取消已请求、worker 未 settle）。"""
+        return (self._service._driver_state(
+                    self._runtime, self._lease_token) == "retiring")
+
     def __iter__(self) -> "_TurnStream":
         return self
 
@@ -2298,11 +2911,13 @@ class _TurnStream:
         try:
             while True:
                 item = self._events.get()
+                if item is None:
+                    self._closed = True
+                    self._early_cancelled = True
+                    self._cancel_requested = True
+                    raise StopIteration
                 if item is _DONE:
                     self._closed = True
-                    self._worker.join()
-                    self._service._release_driver(
-                        self._runtime, self._lease_token)
                     if "error" in self._box:
                         _raise_mapped(self._box["error"])
                     raise StopIteration
@@ -2323,12 +2938,10 @@ class _TurnStream:
         if ("result" not in self._box and "error" not in self._box
                 and self._service._owns_driver(
                     self._runtime, self._lease_token)):
-            try:
-                self._runtime.cancel()
-            except Exception:                         # noqa: BLE001
-                pass
-        self._worker.join()
-        self._service._release_driver(self._runtime, self._lease_token)
+            self._cancel_requested = True
+            self._service._request_driver_cancel(
+                self._runtime, self._lease_token)
+        # 不 join / 不提前释放：worker finally 在真正 settle 后幂等释放本 token。
 
     def __del__(self) -> None:
         try:
@@ -2351,7 +2964,7 @@ class _TurnDrive:
 
     def __init__(self, service: "HarnessService", runtime: Any,
                  lease_token: str, accepted: QueueAccepted, *,
-                 events: queue.Queue[Any] | None = None,
+                 events: Any = None,
                  box: dict[str, Any] | None = None,
                  worker: threading.Thread | None = None,
                  on_event: Callable[[Any], None] | None = None,
@@ -2369,6 +2982,8 @@ class _TurnDrive:
         self._command_result = command_result
         self._new_handle = new_handle
         self._closed = closed
+        self._cancel_requested = False
+        self._early_cancelled = False
 
     @property
     def accepted(self) -> QueueAccepted:
@@ -2397,6 +3012,17 @@ class _TurnDrive:
             return None
         return _turn_result_info(raw)
 
+    @property
+    def cancelled(self) -> bool:
+        """本驱动已请求取消/因取消提前结束（未完成不得伪报完成）。"""
+        return bool(self._cancel_requested or self._early_cancelled)
+
+    @property
+    def retiring(self) -> bool:
+        """本 token 仍在 retiring（取消已请求、worker 未 settle）。"""
+        return (self._service._driver_state(
+                    self._runtime, self._lease_token) == "retiring")
+
     def __iter__(self) -> "_TurnDrive":
         return self
 
@@ -2406,12 +3032,13 @@ class _TurnDrive:
         try:
             while True:
                 item = self._events.get()
+                if item is None:
+                    self._closed = True
+                    self._early_cancelled = True
+                    self._cancel_requested = True
+                    raise StopIteration
                 if item is _DONE:
                     self._closed = True
-                    if self._worker is not None:
-                        self._worker.join()
-                    self._service._release_driver(
-                        self._runtime, self._lease_token)
                     if "error" in self._box:
                         _raise_mapped(self._box["error"])
                     raise StopIteration
@@ -2431,13 +3058,10 @@ class _TurnDrive:
         if ("result" not in self._box and "error" not in self._box
                 and self._service._owns_driver(
                     self._runtime, self._lease_token)):
-            try:
-                self._runtime.cancel()
-            except Exception:                         # noqa: BLE001
-                pass
-        if self._worker is not None:
-            self._worker.join()
-        self._service._release_driver(self._runtime, self._lease_token)
+            self._cancel_requested = True
+            self._service._request_driver_cancel(
+                self._runtime, self._lease_token)
+        # 不 join / 不提前释放：worker finally 在真正 settle 后幂等释放本 token。
 
     def __del__(self) -> None:
         try:
@@ -2532,6 +3156,7 @@ class _TurnAPI:
             user_ts: str | None = None,
             set_ts: bool = False,
             stream_owned: bool = False,
+            cancel_flag: Any = None,
             source: str = "api") -> Any:
         """用户文本入队**单源**（附件→payload→槽→enqueue→rollback）。
 
@@ -2561,6 +3186,8 @@ class _TurnAPI:
             payload["notice"] = notice
         if stream_owned:
             payload["_stream_owned"] = True
+        if cancel_flag is not None:
+            payload["_turn_cancel_flag"] = cancel_flag
         if set_ts and user_ts:
             payload["ts"] = user_ts
         try:
@@ -2627,15 +3254,20 @@ class _TurnAPI:
           行——运行时在 interval 睡眠**之前**经该回调下发（`emit` 保留为
           回合边界行，调用方很可能延迟到回合收尾才展示）。
 
-        迭代器提前关闭（break/异常/GC）会取消当前回合并等待 worker 收口；
-        回合内部异常以 `HarnessError` 可见抛出（DisplayEvent 错误事件之外）。
+        迭代器提前关闭（break/异常/GC）立即请求取消并返回（不 join worker）；
+        driver lease 保留到 worker 真正 settle 后由 worker finally 幂等释放，
+        期间 `turn.status().driver.state == "retiring"`；回合内部异常以
+        `HarnessError` 可见抛出（DisplayEvent 错误事件之外）。
         """
         with _mapped():
             content = _text(text, "text", required=True)
             runtime, attachment = self._service._require_controller(handle)
             lease_token = self._service._acquire_driver(runtime, "stream")
+            events = TurnEventMailbox()
+            box: dict[str, Any] = {}
             try:
-                events: queue.Queue[Any] = queue.Queue()
+                cancel_event = self._service._driver_cancel_event(
+                    runtime, lease_token)
                 accepted = self._enqueue_user_text(
                     runtime, attachment.attachment_id, content,
                     attachments=attachments,
@@ -2648,6 +3280,7 @@ class _TurnAPI:
                     user_ts=user_ts,
                     set_ts=True,
                     stream_owned=True,
+                    cancel_flag=cancel_event,
                     source=_text(source, "source", required=True))
                 if not accepted.accepted:
                     raise HarnessError(
@@ -2668,10 +3301,14 @@ class _TurnAPI:
                     except BaseException as exc:          # noqa: BLE001 —— 转发
                         box["error"] = exc
                     finally:
+                        # worker 真正 settle：一次幂等释放本 token driver lease，
+                        # 再通知流结束（_DONE 时 driver 已可见为空）。
+                        self._service._release_driver(runtime, lease_token)
                         events.put(_DONE)
 
-                box: dict[str, Any] = {}
                 worker = threading.Thread(target=_produce, daemon=True)
+                self._service._bind_driver_waiter(
+                    runtime, lease_token, events.cancel)
                 worker.start()
             except BaseException:
                 self._service._release_driver(runtime, lease_token)
@@ -2706,6 +3343,8 @@ class _TurnAPI:
             runtime, attachment = self._service._require_controller(handle)
             lease_token = self._service._acquire_driver(runtime, "run")
             try:
+                cancel_event = self._service._driver_cancel_event(
+                    runtime, lease_token)
                 accepted = self._enqueue_user_text(
                     runtime, attachment.attachment_id, content,
                     attachments=attachments,
@@ -2713,6 +3352,7 @@ class _TurnAPI:
                     media_parts=media_parts,
                     on_event=on_event,
                     on_approval=on_approval,
+                    cancel_flag=cancel_event,
                     source=_text(source, "source", required=True))
                 if not accepted.accepted:
                     raise HarnessError(
@@ -2832,7 +3472,11 @@ class _TurnAPI:
                         except Exception:                 # noqa: BLE001
                             pass
                     slot = _DriveCallbacks()
-                events: queue.Queue[Any] = queue.Queue()
+                events = TurnEventMailbox()
+                cancel_event = self._service._driver_cancel_event(
+                    runtime, lease_token)
+                if cancel_event is not None:
+                    payload["_turn_cancel_flag"] = cancel_event
                 slot.attach(
                     on_event=events.put, on_approval=on_approval,
                     emit=emit, notice=notice)
@@ -2855,9 +3499,13 @@ class _TurnAPI:
                     except BaseException as exc:          # noqa: BLE001 —— 转发
                         box["error"] = exc
                     finally:
+                        # worker 真正 settle：一次幂等释放本 token driver lease。
+                        self._service._release_driver(runtime, lease_token)
                         events.put(_DONE)
 
                 worker = threading.Thread(target=_produce, daemon=True)
+                self._service._bind_driver_waiter(
+                    runtime, lease_token, events.cancel)
                 try:
                     worker.start()
                 except BaseException:
@@ -2956,10 +3604,59 @@ class _TurnAPI:
             return tuple(runtime.flush_boundary())
 
     def cancel(self, handle: SessionHandle) -> None:
-        """取消当前回合/后台任务（与 CLI Ctrl+C 同一回路）。"""
+        """取消当前回合/后台任务（与 CLI Ctrl+C 同一回路）。
+
+        立即置本 driver 为 retiring（turn.status 可见）+ 唤醒流等待方 +
+        runtime.cancel（T1/T2 abort、根审批拒绝唤醒、子代理级联）；不 join
+        后台 worker；lease 保留至 worker settle；幂等。
+        """
         with _mapped():
             runtime, _attachment = self._service._require_controller(handle)
-            runtime.cancel()
+            self._service._request_driver_cancel(runtime)
+
+    def cancel_and_wait(self, handle: SessionHandle, *,
+                        timeout: float | None = None) -> bool:
+        """同步取消并等待当前前景 driver settle（controller-only）。
+
+        语义 A：有 driver holder 时按该 token 取消（per-runtime gate 内
+        runtime.cancel 完成后释放 gate/waiter）并等待该 token 真正 settle；
+        True = 前景 driver 已 settle；timeout 到期未 settle 返回 False（仍
+        retiring，不伪造）。无活跃 holder 时仍在 gate 内调用 runtime.cancel
+        （清理后台任务/子代理/审批，同 turn.cancel）后返回 True；本方法只
+        等待前景 driver lease，不等待后台任务完成。token-scoped 判断避免
+        旧 token 释放后新 driver 被误等/误取消。
+        """
+        with _mapped():
+            if timeout is not None:
+                if isinstance(timeout, bool) or not isinstance(
+                        timeout, (int, float)) or timeout < 0:
+                    raise HarnessError(
+                        "invalid_argument", "timeout 必须是非负数字或 None",
+                        details={"timeout": repr(timeout)})
+            runtime, _attachment = self._service._require_controller(
+                handle, method="turn.cancel_and_wait")
+            return self._service._cancel_and_wait_driver(
+                runtime, None if timeout is None else float(timeout))
+
+    def wait_settled(self, handle: SessionHandle | SessionReadHandle, *,
+                     timeout: float | None = None) -> bool:
+        """等待当前 driver lease settle（worker 释放）后返回 True。
+
+        `timeout=None` 表示无界等待（Condition 唤醒，不忙等）；超时未空
+        返回 False（不抛 turn_busy）。供 CLI 可见等待（/exit、retiring 后
+        新输入自动重试）与调用方收口。
+        """
+        with _mapped():
+            if timeout is not None:
+                if isinstance(timeout, bool) or not isinstance(
+                        timeout, (int, float)) or timeout < 0:
+                    raise HarnessError(
+                        "invalid_argument", "timeout 必须是非负数字或 None",
+                        details={"timeout": repr(timeout)})
+            runtime, _attachment = self._service._resolve_handle(
+                handle, method="turn.wait_settled")
+            return self._service._wait_driver_settled(
+                runtime, None if timeout is None else float(timeout))
 
 
 class _QueueAPI:
@@ -3251,8 +3948,12 @@ class _EventAPI:
         self._service = service
 
     def _durable_parts(self, handle: SessionReadHandle,
-                       method: str) -> tuple[SessionRef, str, str]:
-        self._service._check_read_only_layer_a(handle, method)
+                       method: str, *, live_feed: bool = False
+                       ) -> tuple[SessionRef, str, str]:
+        if live_feed:
+            self._service._resolve_feed_read(handle, method)
+        else:
+            self._service._check_read_only_layer_a(handle, method)
         ref = handle.session_ref
         root = self._service._canonical_work_dir(ref.work_dir, required=True)
         sid = _text(ref.session_id, "session_id", required=True)
@@ -3281,12 +3982,13 @@ class _EventAPI:
         """
         with _mapped():
             if isinstance(handle, SessionReadHandle):
-                if self._service._read_handle_claims_live(handle):
+                if handle.live and handle.runtime_attached:
                     runtime, attachment = self._service._resolve_handle(
                         handle, method="event.snapshot")
                     return _snapshot_with_interaction_page(
                         runtime.session_snapshot(attachment.attachment_id))
-                ref, root, sid = self._durable_parts(handle, "event.snapshot")
+                ref, root, sid = self._durable_parts(
+                    handle, "event.snapshot", live_feed=bool(handle.live))
                 catalog, access = self._open_durable(root, sid)
                 try:
                     config = catalog.display_config()
@@ -3323,12 +4025,13 @@ class _EventAPI:
                 raise HarnessError(
                     "event_not_found", "event_id 必须是非空字符串")
             if isinstance(handle, SessionReadHandle):
-                if self._service._read_handle_claims_live(handle):
+                if handle.live and handle.runtime_attached:
                     runtime, attachment = self._service._resolve_handle(
                         handle, method="event.detail")
                     return runtime.event_detail(
                         attachment.attachment_id, event_id)
-                ref, root, sid = self._durable_parts(handle, "event.detail")
+                ref, root, sid = self._durable_parts(
+                    handle, "event.detail", live_feed=bool(handle.live))
                 _catalog, access = self._open_durable(root, sid)
                 try:
                     try:
@@ -3366,13 +4069,14 @@ class _EventAPI:
             wanted = (EVENTS_SINCE_DEFAULT_LIMIT if limit is None
                       else validate_events_since_limit(limit))
             if isinstance(handle, SessionReadHandle):
-                if self._service._read_handle_claims_live(handle):
+                if handle.live and handle.runtime_attached:
                     runtime, attachment = self._service._resolve_handle(
                         handle, method="event.since")
                     batch = runtime.events_since(
                         attachment.attachment_id, cursor, limit=wanted)
                     return batch
-                ref, root, sid = self._durable_parts(handle, "event.since")
+                ref, root, sid = self._durable_parts(
+                    handle, "event.since", live_feed=bool(handle.live))
                 _catalog, access = self._open_durable(root, sid)
                 try:
                     try:
@@ -3414,14 +4118,15 @@ class _EventAPI:
             if direction == "forward" and cursor_seq is None:
                 raise ValueError("direction='forward' 需要 cursor")
             if isinstance(handle, SessionReadHandle):
-                if self._service._read_handle_claims_live(handle):
+                if handle.live and handle.runtime_attached:
                     runtime, attachment = self._service._resolve_handle(
                         handle, method="event.history")
                     page = runtime.history_page(
                         attachment.attachment_id, cursor=cursor_seq,
                         direction=direction, limit=size)
                     return _interaction_page(page, direction=direction)
-                ref, root, sid = self._durable_parts(handle, "event.history")
+                ref, root, sid = self._durable_parts(
+                    handle, "event.history", live_feed=bool(handle.live))
                 catalog, access = self._open_durable(root, sid)
                 try:
                     config = catalog.display_config()
@@ -3560,6 +4265,163 @@ class _EventAPI:
             if now >= idle_deadline:
                 return
             time.sleep(min(poll_interval, idle_deadline - now))
+
+    def follow(self, handle: SessionHandle | SessionReadHandle, *,
+               after_live_seq: int = 0,
+               include_ephemeral: bool = True,
+               ) -> Iterator[LiveEvent]:
+        """实时事件订阅（`LiveEvent` 迭代器；durable + ephemeral 同流）。
+
+        - 只接受 live 句柄：controller/observer `SessionHandle`、
+          `(T,T)` runtime-live 或 `(T,F)` feed-live `SessionReadHandle`；
+          durable `(F,F)` 明确 `read_only_live_unavailable`；伪造/未注册
+          `(T,F)` fail-visible；
+        - `after_live_seq` 必须落在当前 feed ring 覆盖范围内（0 = 从头，
+          仅在 ring 仍保留起点时有效）；过期/缺口/未来游标 ⇒
+          `HarnessError("resync_required")`（details 带 live_seq/覆盖范围/
+          generation/after_live_seq/现状），stale generation ⇒
+          `stale_generation`；
+        - `include_ephemeral=False` 只交付 durable 事件（仍经同一 live_seq
+          坐标；durable 事件 `event.seq` 为原 EventLog seq）；
+        - 参数/session/游标在调用时即刻校验；返回迭代器支持 `close()`
+          （只释放自身订阅；`session.close(read_handle)` 释放该句柄名下全部
+          订阅）；正常结束/句柄关闭 ⇒ StopIteration；
+        - 慢消费由 feed 有界队列标记 `resync_required`（发布者永不等待/
+          不阻塞 writer；不伪造完整流）。
+        """
+        with _mapped():
+            after = _nonneg_int(after_live_seq, "after_live_seq")
+            if not isinstance(include_ephemeral, bool):
+                raise HarnessError(
+                    "invalid_argument", "include_ephemeral 必须是布尔值",
+                    details={"method": "event.follow"})
+            feed: LiveSessionFeed
+            session_ref: SessionRef
+            track_handle: SessionReadHandle | None = None
+            if isinstance(handle, SessionReadHandle):
+                if handle.live and handle.runtime_attached:
+                    runtime, _attachment = self._service._resolve_live_read(
+                        handle, "event.follow")
+                    feed = self._service._runtime_live_feed(
+                        runtime, "event.follow")
+                    session_ref = handle.session_ref
+                    track_handle = handle
+                elif handle.live:
+                    feed, entry = self._service._resolve_feed_read(
+                        handle, "event.follow")
+                    entry_ref = entry.get("runtime_ref")
+                    session_ref = (entry_ref if isinstance(
+                        entry_ref, SessionRef) else handle.session_ref)
+                    track_handle = handle
+                else:
+                    raise self._service._live_unavailable_error(
+                        handle, "event.follow")
+            elif isinstance(handle, SessionHandle):
+                runtime, _attachment = self._service._resolve_handle(
+                    handle, method="event.follow")
+                feed = self._service._runtime_live_feed(
+                    runtime, "event.follow")
+                runtime_ref = getattr(runtime, "session_ref", None)
+                if not isinstance(runtime_ref, SessionRef):
+                    raise HarnessError(
+                        "internal_error", "runtime 缺少 session_ref",
+                        details={"method": "event.follow"})
+                session_ref = runtime_ref
+            else:
+                raise HarnessError(
+                    "invalid_argument",
+                    f"需要 SessionHandle 或 SessionReadHandle，收到 "
+                    f"{type(handle).__name__}",
+                    details={"method": "event.follow"})
+            try:
+                subscription = feed.subscribe(
+                    after_live_seq=after,
+                    include_ephemeral=include_ephemeral)
+            except LiveFeedError as exc:
+                raise _feed_error_to_harness(exc) from exc
+            if track_handle is not None:
+                self._service._track_read_subscription(
+                    track_handle, subscription)
+            return _LiveFollowIterator(
+                self._service, subscription, session_ref, track_handle)
+
+
+class _LiveFollowIterator:
+    """`event.follow` 迭代器（LiveEvent 投影；close 只释放自身订阅）。"""
+
+    def __init__(self, service: HarnessService, subscription: Any,
+                 session_ref: SessionRef,
+                 handle: SessionReadHandle | None) -> None:
+        self._service = service
+        self._subscription = subscription
+        self._session_ref = session_ref
+        self._handle = handle
+        self._closed = False
+        self._lock = threading.Lock()
+
+    def __iter__(self) -> "_LiveFollowIterator":
+        return self
+
+    def __next__(self) -> LiveEvent:
+        if self._closed:
+            raise StopIteration
+        try:
+            item = self._subscription.next_event()
+        except LiveFeedError as exc:
+            self.close()
+            raise _feed_error_to_harness(exc) from exc
+        if item is None:
+            self.close()
+            raise StopIteration
+        payload = dict(item.payload)
+        if item.ephemeral:
+            return LiveEvent(
+                ephemeral=True,
+                live_seq=int(item.live_seq),
+                kind=str(item.kind),
+                payload=payload,
+                durable_anchor_seq=int(item.durable_anchor_seq))
+        envelope = EventEnvelope(
+            session_ref=self._session_ref,
+            seq=int(item.event_seq),
+            event_id=str(item.event_id),
+            kind=str(item.kind),
+            payload=payload,
+            ts=str(item.ts))
+        return LiveEvent(
+            ephemeral=False,
+            live_seq=int(item.live_seq),
+            kind=str(item.kind),
+            payload=payload,
+            event=envelope)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        try:
+            self._subscription.close()
+        except Exception:                              # noqa: BLE001
+            pass
+        try:
+            if isinstance(self._handle, SessionReadHandle):
+                self._service._untrack_read_subscription(
+                    self._handle, self._subscription)
+        except Exception:                              # noqa: BLE001
+            pass
+
+    def __enter__(self) -> "_LiveFollowIterator":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:                              # noqa: BLE001
+            pass
 
 
 class _InputAPI:

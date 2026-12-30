@@ -18,6 +18,7 @@ def rebuild_core(loaded: dict, transcript: list, view_count: int,
                  *, loop: Any, tools: Any,
                  require_spec: bool = False,
                  lease: Any = None,
+                 owner_id: Any = None,
                  session_store: Any = None,
                  recover_interrupted: bool = True) -> tuple[Any, Any]:
     """resume 核心恢复原语（主/子代理共用——2026-08-19 阶段2）。
@@ -50,6 +51,7 @@ def rebuild_core(loaded: dict, transcript: list, view_count: int,
         require_spec: 产品路径强制 spec（0.45.8）
         session_store: 显式 SessionStore（挂载可写 journal 的唯一来源；
             带 event_archive 的恢复必须提供，禁止由读存档反推存储）
+        owner_id: 无 lease 且需获取写租约时的显式运行实例 owner
 
     Returns:
         (新 context, 新 loop)——无 system_prompt（旧会话/损坏 JSON）返回
@@ -124,7 +126,7 @@ def rebuild_core(loaded: dict, transcript: list, view_count: int,
         try:
             ensure_session_journal(
                 context, session_store, _archive.session_id,
-                sync=False, lease=lease)
+                sync=False, lease=lease, owner_id=owner_id)
         finally:
             # 读存档已被可写 journal 取代：显式关闭（SQLite 连接不泄漏）。
             if getattr(context, "event_journal", None) is not _archive:

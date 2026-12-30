@@ -533,7 +533,8 @@ class ProtocolAdapter:
                     capabilities: dict | None = None,
                     response_format: dict | None = None,
                     *, reasoning=(), timeout: float | None = None,
-                    max_retries: int | None = None):
+                    max_retries: int | None = None,
+                    cancel_token=None):
         """流式对话（Phase 2：委托协议策略）。
 
         `timeout`（CMP-2B）：**本次请求**的供应商 inactivity 阈值（秒）。
@@ -543,6 +544,10 @@ class ProtocolAdapter:
         `max_retries`（PLAN-000428 C1）：**本次请求的传输层重试覆盖**。
         非 None 时以该值替代"timeout ⇒ 0"的默认，使带 inactivity timeout 的
         侧调用（summarize）也能按配置重试无输出/网络失败。None = 旧行为。
+
+        `cancel_token`（T1）：取消凭据（TurnToken/兼容对象）。协议层在流建立
+        与读取间检查/竞态该取消源，取消时主动 close 底层流且不产 done/error；
+        全部实际流式协议（compatible/responses/claude）支持显式该参数。
         """
         extra = {}
         if reasoning:
@@ -551,6 +556,8 @@ class ProtocolAdapter:
             extra["timeout"] = float(timeout)
         if max_retries is not None:
             extra["max_retries"] = int(max_retries)
+        if cancel_token is not None:
+            extra["cancel_token"] = cancel_token
         if not extra:
             # 空旁路 = 旧行为（自定义/测试 Strategy 的 stream 无需新增参数）
             return self._strategy.stream(self, messages, tools, capabilities,

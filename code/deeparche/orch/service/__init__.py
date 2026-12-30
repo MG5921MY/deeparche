@@ -24,6 +24,12 @@ from deeparche.orch.service.events import (
     TYPE_WARN,
     DisplayEvent,
 )
+from deeparche.orch.service.live_feed import (
+    LiveFeedError,
+    LiveFeedEvent,
+    LiveSessionFeed,
+    LiveSubscription,
+)
 from deeparche.orch.service.media import build_media_parts, media_capabilities
 from deeparche.orch.service.stream import StreamSession
 
@@ -44,6 +50,11 @@ __all__ = [
     "TYPE_STEP_READY",
     # stream
     "StreamSession",
+    # live feed（generic；无产品依赖）
+    "LiveSessionFeed",
+    "LiveFeedEvent",
+    "LiveFeedError",
+    "LiveSubscription",
     # log（实现单源 orch/log.py）
     "SessionLog",
     # contract

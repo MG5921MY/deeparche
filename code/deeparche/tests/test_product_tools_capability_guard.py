@@ -4,7 +4,7 @@
 对 `builtin.register_generic_tools` 与 `product.register_product_tools` 的
 **交集工具**逐项比较：产品注册不得丢失工具、参数、描述或削弱安全/执行元数据。
 
-允许 product 额外增加 recall / persistent / hot_reload / packs。
+允许 product 额外增加 persistent / hot_reload / packs。
 不调用真实网络/子进程；同一临时 work_dir、同一归一化 tools_config。
 """
 

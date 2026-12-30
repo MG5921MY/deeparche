@@ -51,12 +51,28 @@ def _deps_of(manager: Any) -> Any:
 
 
 def _manager_session_id(manager: Any) -> str:
+    fn = getattr(manager, "_parent_session_id", None)
+    if callable(fn):
+        try:
+            sid = fn()
+        except Exception:                                  # noqa: BLE001
+            sid = ""
+        if sid:
+            return str(sid)
     deps = _deps_of(manager)
     return str(getattr(deps, "session_id", "")
                or getattr(deps, "parent_session_id", "") or "")
 
 
 def _manager_root_id(manager: Any) -> str:
+    fn = getattr(manager, "_root_session_id", None)
+    if callable(fn):
+        try:
+            root = fn()
+        except Exception:                                  # noqa: BLE001
+            root = ""
+        if root:
+            return str(root)
     deps = _deps_of(manager)
     return str(getattr(deps, "root_session_id", "")
                or getattr(deps, "session_id", "")
@@ -270,7 +286,8 @@ class SubAgentApprovalService:
         返回值保留 approve/remember/deny/timeout/cancelled 原始语义；
         超时由 broker 以 `timeout` 收口（origin port 写唯一终态）。
         """
-        # 来源标注（用户需求：第 N 个 agent + 类型名）；与产品侧解析同值。
+        # 来源标注（用户需求：agent 序号/标识 + 类型名）；与产品侧解析同值。
+        # 新随机 id 无顺序段：取 id 尾部标识（`sub-<12hex>` → 12hex）。
         seq = subagent_id.split("-")[-1] if "-" in subagent_id else subagent_id
         label = (f"第 {seq} 个 agent: {type_name}" if type_name
                  else f"第 {seq} 个 agent")

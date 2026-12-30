@@ -66,11 +66,11 @@ def assemble(api_key: str = "") -> AgentComponents:
         protocol=os.environ.get("PROTOCOL", "compatible"),
         max_turns=30,
         register_tools=register_tools,     # 内置工具注入
-        # 指令与记忆（默认已启用）：
+        # 指令与记忆（显式传入；平台零约定）：
         # - AGENTS.md 指令：新会话加载注入 system；变更时轻量提醒（模型主动读取）
-        # - 记忆 = 目录（默认 .deeparche/memory/，project/ + timeline/日期/ 两级）：模型用现有文件工具读写，
-        #   人类可读、跨会话持久；变更时轻量提醒，内容不自动注入
-        # 指令/记忆目录由调用方显式决定（本示例用平台默认）
+        # - 产品层记忆由 memory / memory_docs 工具提供（project/global 文档根为
+        #   documents/，record 为 memory.json）；平台示例不绑定产品约定，
+        #   目录与策略由调用方显式决定
         mcp_servers=[],                    # MCP 配置（见第 5 步）
     )
 
@@ -93,8 +93,8 @@ def chat(components: AgentComponents, user_input: str) -> str:
         elif event.type == "tool_result":
             print(f"  ↩️  {event.tool_result[:80]}")
         elif event.type == "done":
-            # 成本记账（A′2 2026-09-12）：已由内核 usage_sink 自动完成
-            # （build_agent 注入 cost_tracker.add）——消费方不再手工记账
+            # 成本记账：已由内核 usage_sink 自动完成
+            # （build_agent 注入 cost_tracker.add）——消费方无需手工记账
             final = event.content or final
     print()
     return final
@@ -107,18 +107,19 @@ from deeparche.orch.session import FileSessionStore
 
 
 def session_demo(components: AgentComponents, messages: list[dict]) -> None:
-    """演示会话持久化（FileSessionStore——会话事件日志 + 索引（.deeparche/sessions/））：
+    """演示会话持久化（本示例显式选平台 FileSessionStore 后端；非产品默认）：
 
-    存储层已接口化（SessionStore 协议）——换后端实现同一协议即可，
-    调用方零改动；本示例只演示默认文件后端。
+    产品默认 `make_session_store` 为 SQLite（session.db 唯一权威 +
+    session.meta.json A cache）；FileSessionStore 是平台显式可选后端，
+    两者实现同一 SessionStore / EventJournalPort 端口，调用方按同一协议使用。
     """
     import tempfile
     from pathlib import Path
     from deeparche.llm.pricing import CostTracker
 
-    demo_dir = Path(tempfile.mkdtemp())  # 演示用临时目录（生产用 .deeparche/）
+    demo_dir = Path(tempfile.mkdtemp())  # 演示用临时目录（持久化目录由调用方显式传入）
 
-    # 事件真源（P4 2026-10-22）：消息写 events.jsonl + UI 索引；manifest 已退役
+    # File 后端落盘：事件 journal + UI 索引（backend-local 布局）
     from deeparche.core.context import ContextManager
     from deeparche.core.types import Part, Turn
     from deeparche.orch.event_journal import EventJournal
@@ -238,12 +239,7 @@ from deeparche.core.types import StreamEvent as SE
 
 
 class MockLLM:
-    """模拟 LLM：奇数轮调工具，偶数轮收敛。
-
-    2026-08-05：补 complete 方法——LLMProtocol 契约完整实现
-    （stream + complete；此前缺 complete——压缩等路径调用会 TypeError——
-    本次 Mock 演示未触发属侥幸）。
-    """
+    """模拟 LLM：奇数轮调工具，偶数轮收敛；完整实现 LLMProtocol（stream + complete）。"""
 
     def __init__(self):
         self._turn = 0

@@ -27,6 +27,7 @@ CLI/门面/示例重复实现，漏一步即状态漂移。
 from __future__ import annotations
 
 import threading
+import uuid
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -177,9 +178,13 @@ class SessionRuntime:
                  snapshot_begin: Callable[[dict, int], None] | None = None,
                  revert_finalize: Callable[[dict], bool] | None = None,
                  subagent_mgr: Any = None,
-                 approval_rebind: Callable[[Any, Any, Any, Any, str], None] | None = None) -> None:
+                 approval_rebind: Callable[[Any, Any, Any, Any, str], None] | None = None,
+                 owner_id: str | None = None) -> None:
         self.components = components
         self.session = components.session
+        #: 活根运行实例 root owner（会话写租约归属；跨 run/resume 同一枚）。
+        self.root_owner = (str(owner_id or "").strip()
+                           or f"root-{uuid.uuid4().hex}")
         # Phase A：存储读取协议只有窗口/显式 UNBOUNDED——旧存储缺接口
         # 必须 fail-visible；不 fallback 到 recover/load（零兼容）。
         for _name in ("load_window", "recover_window"):
@@ -214,7 +219,8 @@ class SessionRuntime:
              revert_finalize: Callable[[dict], bool] | None = None,
              subagent_mgr: Any = None,
              approval_rebind: Callable[[Any, Any, Any, Any, str], None] | None = None,
-             on_loaded: Callable[[dict], None] | None = None) -> "SessionRuntime":
+             on_loaded: Callable[[dict], None] | None = None,
+             owner_id: str | None = None) -> "SessionRuntime":
         """打开运行时：无 session_id → 新会话；有 → 载入并恢复（单源配方）。
 
         Args:
@@ -237,7 +243,7 @@ class SessionRuntime:
                  snapshot=snapshot, snapshot_begin=snapshot_begin,
                  revert_finalize=revert_finalize,
                  subagent_mgr=subagent_mgr,
-                 approval_rebind=approval_rebind)
+                 approval_rebind=approval_rebind, owner_id=owner_id)
         if session_id:
             # Phase A：生产 resume 唯一入口 = recover_window（repair 流式
             # 扫描后 load_window）；缺接口 fail-visible，不 fallback。
@@ -256,7 +262,7 @@ class SessionRuntime:
                 held = getattr(session_mgr, "writer_lease", None)
                 already = (held(session_id) is not None
                            if callable(held) else False)
-                lease = acquire(session_id)
+                lease = acquire(session_id, rt.root_owner)
                 acquired_here = not already
             try:
                 loaded = _recover(session_id)
@@ -273,7 +279,7 @@ class SessionRuntime:
                 if lease is not None and acquired_here:
                     release = getattr(session_mgr, "release_writer", None)
                     if callable(release):
-                        release(session_id)
+                        release(session_id, rt.root_owner)
                 raise
         return rt
 
@@ -299,7 +305,7 @@ class SessionRuntime:
         context, loop = rebuild_core(
             loaded, transcript, visible_count(transcript),
             loop=old_loop, tools=self.components.tools,
-            require_spec=True, lease=lease,
+            require_spec=True, lease=lease, owner_id=self.root_owner,
             session_store=self.session_mgr)
         # 0.45.8 单 owner：Session 只读投影从 Context/M 规格同步（唯一写路径
         # 的投影回调之外，恢复入口也只经此绑定）。
@@ -400,7 +406,7 @@ class SessionRuntime:
             context=self.components.context, subagent_mgr=self.subagent_mgr,
             snapshot=self.snapshot, snapshot_begin=self.snapshot_begin,
             revert_finalize=self.revert_finalize,
-            queue_wait_ms=queue_wait_ms)
+            queue_wait_ms=queue_wait_ms, owner_id=self.root_owner)
         # 平台层展示缓存：事件直投的展示投影（T3——压缩前历史不折叠）。
         # 产品 after_turn 会再刷新为含 command/internal 的完整展示流。
         # 只投影当前 ContextManager.events（有界窗口或显式 UNBOUNDED）；
@@ -427,7 +433,8 @@ def run_agent_once(task: str, *, components: Any, session_mgr: Any,
                    snapshot: Callable[[dict, int], None] | None = None,
                    snapshot_begin: Callable[[dict, int], None] | None = None,
                    revert_finalize: Callable[[dict], bool] | None = None,
-                   user_ts: str | None = None
+                   user_ts: str | None = None,
+                   owner_id: str | None = None
                    ) -> TurnResult:
     """无头一行版：打开（新建/续接）+ 一轮（装配→运行→落盘→成本）。
 
@@ -436,7 +443,8 @@ def run_agent_once(task: str, *, components: Any, session_mgr: Any,
     rt = SessionRuntime.open(
         components, session_mgr, session_id, args=args, snapshot=snapshot,
         snapshot_begin=snapshot_begin,
-        revert_finalize=revert_finalize, subagent_mgr=subagent_mgr)
+        revert_finalize=revert_finalize, subagent_mgr=subagent_mgr,
+        owner_id=owner_id)
     return rt.run(task, on_confirm=on_confirm, on_event=on_event, emit=emit,
                   title_prompt=title_prompt, media_parts=media_parts,
                   user_ts=user_ts)

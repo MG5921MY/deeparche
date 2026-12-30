@@ -20,7 +20,8 @@ from typing import Any
 
 from deeparche.product.api.display import (
     ApprovalInfo, Attachment, CostComponentInfo, CostReportInfo,
-    MoneyInfo, PricingInfo, SessionRef, TurnCostInfo, UsageInfo)
+    EventEnvelope, MoneyInfo, PricingInfo, SessionRef, TurnCostInfo,
+    UsageInfo)
 from deeparche.product.harness.page import (
     PageResult,
     QueuePageMeta,
@@ -57,6 +58,7 @@ __all__ = [
     "HarnessError",
     "InputAttachmentRef",
     "InputStorageInfo",
+    "LiveEvent",
     "McpServerInfo",
     "MediaBuildInfo",
     "MediaCapabilities",
@@ -174,7 +176,8 @@ class WorkspaceStartupTrust:
 
     `mode` ∈ `trusted | allow-flag | joined | refused`：
     `trusted` 已登记；`allow-flag` 显式一次性授权（不写声明）；
-    `joined` 交互确认后已写用户级声明；`refused` 未放行。
+    `joined` 交互确认后已写目标真源（local 有配置写 local，否则 user）；
+    `refused` 未放行。
     `paths` 是决策时考虑的配置/权限/.env 位置（展示数据单源）；
     `fix_hint` 是 `refused` 的可执行修复指引。内部 `TrustDecision`
     不进入 CLI 公共面。
@@ -355,19 +358,26 @@ class SessionHandle:
 class SessionReadHandle:
     """只读会话视图句柄（连接能力，不是持久 session mode 字段）。
 
-    - `session.read(session_ref)` 返回；只引用 `SessionRef` 与视图能力位，
-      无 writer lease、无 controller 写权限、不是 writer `SessionHandle`；
-    - Layer A durable（`live=False` / `runtime_attached=False`）仅支持
+    沿用既有两布尔字段，三档能力：
+
+    - `(live=False, runtime_attached=False)` durable：仅支持
       `session.state/show` 与 `event.snapshot/history/since/detail`；
-    - Layer B attached observer（`live=True` / `runtime_attached=True`，仅当
-      Host 已打开该 session runtime 时由 `session.read` 返回）复用现有
+    - `(live=True, runtime_attached=False)` feed-live：支持 `event.follow`
+      （LiveEvent 实时流）+ 上述 durable 只读方法；runtime-only API 统一
+      `read_only_live_unavailable`（details 标明 `live=True` /
+      `runtime_attached=False` / `feed_only=True`）；`session.state(...).
+      runtime` 仍为 None；`session.close` 仅释放自身 feed 订阅；R1 仅内部
+      fake/feed-only 路径使用，R2 由共享 Host/child meta 装配；
+    - `(live=True, runtime_attached=True)` runtime-live：Host 已打开该
+      session runtime 时由 `session.read` 返回；复用
       `Attachment.role="observer"`（无 lease/无 controller/不加载工具/模型），
-      支持上述 durable 方法与现有只读 Harness API（event.*/session.state live/
-      turn.status/queue 读/approval 读/cost/config 读/附件 storage 等）；
-      `session.close(read_handle)` 只释放该 observer attachment；
-    - runtime-only 读取在 durable 下返回 `read_only_live_unavailable`，
-      mutation 统一 `read_only` 拒绝，矩阵外 fail-visible；不构造/暗开
-      runtime、不加载工具、不持 lease。
+      支持 durable 方法、现有只读 Harness API 与 `event.follow`；
+      `session.close(read_handle)` 只释放该 observer attachment 与其 feed
+      订阅；
+    - runtime-only 读取在 durable/feed-live 下按各自差异返回
+      `read_only_live_unavailable`（details 带 `feed_only`），mutation 统一
+      `read_only` 拒绝，矩阵外 fail-visible；不构造/暗开 runtime、不加载
+      工具、不持 lease。
     """
 
     session_ref: SessionRef
@@ -384,6 +394,62 @@ class SessionReadHandle:
         if not isinstance(self.runtime_attached, bool):
             raise ValueError(
                 "SessionReadHandle.runtime_attached 必须是 bool")
+
+
+@dataclass(frozen=True)
+class LiveEvent:
+    """`event.follow` 产出的实时只读事件（冻结 DTO）。
+
+    字段（不新增第五个公共字段）：
+
+    - `ephemeral`：True = 仅在内存实时流中可见（不落盘/不可恢复）；False =
+      EventLog durable 事件（与原事件日志同源）；
+    - `live_seq`：当前 feed generation 内从 1 单调递增的 live 坐标
+      （不是 EventLog seq；generation 切换后重置）；
+    - `kind`：事件类型（durable = EventLog kind；ephemeral = 实时事件类型，
+      见 CONTRACT《Harness》小节）；
+    - `payload`：事件 payload dict；
+    - durable 事件附 `event: EventEnvelope`（原 EventLog seq 不变），此时
+      `durable_anchor_seq is None`；
+    - ephemeral 事件附 `durable_anchor_seq: int`（最近已提交 EventLog seq；
+      尚无 durable 事件时为 0），此时 `event is None`。
+    """
+
+    ephemeral: bool
+    live_seq: int
+    kind: str
+    payload: dict = field(default_factory=dict)
+    event: EventEnvelope | None = None
+    durable_anchor_seq: int | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.ephemeral, bool):
+            raise ValueError("LiveEvent.ephemeral 必须是 bool")
+        if (isinstance(self.live_seq, bool)
+                or not isinstance(self.live_seq, int)
+                or self.live_seq < 1):
+            raise ValueError(
+                f"LiveEvent.live_seq 必须是正整数：{self.live_seq!r}")
+        if not isinstance(self.kind, str) or not self.kind:
+            raise ValueError("LiveEvent.kind 必须是非空字符串")
+        if not isinstance(self.payload, dict):
+            raise ValueError("LiveEvent.payload 必须是 dict")
+        if self.ephemeral:
+            if self.event is not None:
+                raise ValueError(
+                    "ephemeral LiveEvent 不得携带 event（EventEnvelope）")
+            if (isinstance(self.durable_anchor_seq, bool)
+                    or not isinstance(self.durable_anchor_seq, int)
+                    or self.durable_anchor_seq < 0):
+                raise ValueError(
+                    "ephemeral LiveEvent 必须携带非负整数 durable_anchor_seq")
+        else:
+            if not isinstance(self.event, EventEnvelope):
+                raise ValueError(
+                    "durable LiveEvent 必须携带 event（EventEnvelope）")
+            if self.durable_anchor_seq is not None:
+                raise ValueError(
+                    "durable LiveEvent 的 durable_anchor_seq 必须为 None")
 
 
 @dataclass(frozen=True)
@@ -434,7 +500,9 @@ class TurnStatus:
     """当前会话队列状态（in_flight 不可编辑/清空）。
 
     `driver` 是当前进程内 driver lease 的只读投影（`kind` = `stream` /
-    `drive` / `run`，`item_id` 可为空）；None = 无 driver。
+    `drive` / `run`，`item_id` 可为空，`state` = `running` / `retiring`）；
+    None = 无 driver。driver 保留至 worker 真正 settle；取消后 `state` 可见
+    `retiring`，期间第二 driver/生命周期操作 fail-visible `turn_busy`。
     `pending` 是有界首页 `PageResult[QueueItemInfo, QueuePageMeta]`：
     `pending.items` 为条目，`pending.page.has_more/next_cursor` 支持继续
     翻页（也可用 `queue.list` 同一游标），`pending.page.depth` 是精确

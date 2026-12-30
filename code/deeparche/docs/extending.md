@@ -298,6 +298,10 @@ prompt_system / prompt_system_file   # 可选：覆盖内置 8 段摘要协议�
 点击/Tab/方向键插入）是**展示层**的事，其数据源曾是 `GET /api/commands`
 （注册表**单源**）——该前端已随展示层封存归档（2026-10-01）。
 
+**`/t` 与 `/N` 输出历史（0 基编号）**：条目从 `0` 起编号并显示为 `#N`
+（`#0` 为第一条）；`/t 0` / `/0` 查第一条，`/t` 查最近一条、`/t all` 列全部。
+仅保存模型输出历史，不存命令输入输出（命令审计见 `sys_command` 事件）。
+
 **服务型前端的启停（已归档，2026-10-01）**：`deeparche web` 子命令与 WebUI 的
 `-m` 启动入口曾提供"启动打印 PID/端口/停止方法 +
 `--stop` 优雅停止（单一停止路径 `request_stop`）+ 运行态文件 + 双实例提示"。
@@ -336,8 +340,10 @@ DSH 桌面端取代其定位 ⇒ 与 webui 同批封存归档（`code/archived/d
   turn 级生成耗时 durable 事实（`sys_turn_meta.generation_ms` 同值；
   `duration_ms` 是 wall 语义，不得冒充生成耗时）；resume 成本行从事件重建
   tok/s/生成耗时，不依赖 usage 窗口；旧事件 `elapsed=0` 显示“未记录”。
-  `CostTracker`/`cost_data`/`usage_ledger` 是投影缓存；父成本见
-  `derive_parent_cost`（自身 + 子结果摘要）；
+  `CostTracker`/`cost_data`/`usage_ledger` 是投影缓存；成本独立记账
+  （DEC-000130）：父 `/cost` 仅父自身；子成本由名单条目 id + 子会话
+  `cost_data` 派生（owner=`subagent:<id>`，缺失/legacy/多 unit 标
+  `partial/unknown`），不并入父 total/父账本；旧子结果摘要事件不读不迁移；
 - **旧 WAL**：`sessions/<id>.jsonl*` 不再读/写/迁移；`delete`/drop 仅按文件名
   清理残留。
 **WebUI 主题与 i18n（已归档，2026-10-01）**：主题（`theme.toml` 清单 + 亮暗
@@ -448,7 +454,7 @@ state = get_tool_state(registry, "my_tool")            # 未登记/未就绪 ⇒
 from deeparche.product.tools._state import session_state_of
 state = session_state_of(work_dir, ctx.current_session_id, tool="my_tool")
 
-# 装配方：**一个入参**把"当前会话"告诉全部家族（todo/memory 走参数、其余走注册表）
+# 装配方：**一个入参**把"当前会话"告诉全部家族（todo/memory 会话状态走参数或注入、其余走注册表）
 register_product_tools(registry, work_dir,
                        session_id_getter=lambda: <当前会话 id | None>)
 ```
@@ -474,7 +480,8 @@ register_product_tools(registry, work_dir,
   实现见下方 §1.3（**你不需要写任何搬运代码**；嵌套子目录也会被携带）
 - **接线（谁负责把"当前会话"告诉工具面）**：**装配方**调
   `register_product_tools(registry, work_dir, session_id_getter=lambda: <当前会话 id>)`
-  —— **一个入参**即让全部会话级家族生效（`todo`/`memory` 经参数注入、`goal` 经注册表登记）；
+  —— **一个入参**即让全部会话级家族生效（`todo` 经参数注入、`memory` 的 session
+  backend 与 project/global record backend 由产品一次注入、`goal` 经注册表登记）；
   未接线 / 会话未就绪（返回 `None`/空）⇒ 工具**退回内存**（**默认不落盘**）。
   各面只需回答一个问题："当前会话 id 是什么"（CLI 用 `command_ctx.current_session_id`，
   服务面用 `self.session_id`）。**新增家族不改任何接线点**。
@@ -482,6 +489,149 @@ register_product_tools(registry, work_dir,
   `normalize_key` / `atomic` / `suffix` / `mkdir`——目录与文件名可完全自定义
 - `read()` 返回 `None` 是**正常路径**（不是错误）：**不要假设"状态一定在"**
 - 无大小上限（由工具自己决定）；同进程内 per-key 锁
+
+### 1.2.1 统一记忆工具（`memory` / `memory_docs`——产品接线）
+
+产品装配 `register_product_tools(registry, work_dir, session_id_getter=...)`
+同一 builtin `memory` 能力包注册两个固定 schema 工具（均主动调用、不自动注入/采集）：
+
+- `memory`：结构化 record（`search/list/read/save/forget`；
+  `scope=session|project|global`；参数 `query/type/limit/offset/id/title/
+  description/body`；无 form/path）。`search`/`list` 缺省 `scope=all`；
+  `read/save/forget` 必须显式单一 scope；scope 严格隔离/无回退。`search` 空 query
+  可见报错并提示 `action="list"`；`*` 不做通配。`list` 无需 query，可按 `type`
+  过滤（小写归一）、`limit` 复用 `search_limit`（0=不限）、`offset` 非负整数分页
+  （负数/bool/非整数可见报错）；按 `(updated_at desc, id asc)` 排序，每项返回完整
+  基础元数据（scope/id/type/revision/title/description/source/created_at/
+  updated_at）+ 有界 `body_preview`（`snippet_chars` 预算；截断显式标
+  `[摘要已截断；用 read <id> 查看全文]`，保留 `…`）；页脚给 total/has_more/
+  next_offset；空/无 type 匹配/offset 越界/backend 缺失/损坏均可见；只读不写盘，
+  全文仍由 `read` 获取。
+- `memory_docs`：project/global Markdown 只读（`search/read`；参数 `query/path/
+  limit`；无 session/save/forget/form/id/title/body；不新增 list/不改 schema）；
+  只扫描各 scope `documents/` 根内 `.md`/`.markdown` 并剪枝隐藏/`.git`/二进制/
+  超大/越界 symlink；`read` 显式 scope + 根相对 path 且 containment 在根内。文档
+  写/改/删由 file 工具完成。共享单字 CJK fallback 与摘要截断显式标记自动生效
+  （`read <docs path>` 提示）。
+- 存储布局（`product/orch/paths.py` 单源）：
+  - session record：`<sessions>/<sid>/.state/memory.json`（保持 `ToolStateStore
+    (tool="memory")`/writer lease/现格式；`.state` 结构/信封/顶层 namespace 不变，
+    session 无文档；fork/copy/delete 由既有递归 sidecar 自动携带）；
+  - project record：`<workdir>/.deeparche/memory/memory.json`；docs：
+    `<workdir>/.deeparche/memory/documents/`；
+  - global record：`<user_root>/.deeparche/global/memory/memory.json`；docs：
+    `<user_root>/.deeparche/global/memory/documents/`（复用
+    `product.orch.config.user_config_dir()` 单源；用户级/工作区外/不与 project 重叠）。
+- 并发：project/global record 由产品一次构建/注入 record backend：
+  `ToolStateStore(root, tool="memory")` + 核心跨进程 `FileLock` + 进程内锁 + 原子
+  RMW（save/update/forget 不丢更新；锁超时可见）。session 仍走 `session_state_getter`。
+- 共享检索底座 `builtin._memory_search`（复用 `_bm25.py`）统一 BM25/分词/CJK/
+  snippet/score floor/limit/结果格式；两工具不各自实现检索/评分/分页/限额。
+  单字 CJK 查询（strip 后单个 CJK 字符）走有界确定性 substring fallback（按出现
+  次数/长度/稳定 key 排序、score>0；沿用 snippet/limit/输出格式），多字中文/ASCII
+  仍走原 BM25 不变（`_bm25.py` 多字索引/评分/排序未改）；摘要/列表预览被 `snippet_chars`
+  裁切时共享渲染层显式标 `[摘要已截断；用 read <locator> 查看全文]`（保留 `…`；
+  locator=memory id/docs path；不把全文塞入 search/list；预算/页脚保护共用）。
+- 配置（`[tools.memory]` 四键单源）：`search_limit=10`（0=不限）/`snippet_chars=400`/
+  `file_max_bytes=2MiB`（`memory_docs` 单文档字节上限，0=不限）/`footer_reserve=512`
+  （<0 按 0；结果预算中页脚保留字符数）。两工具 search 共用
+  `_memory_search.render_results` / `render_list_results` 的 `result_budget`
+  （`[tools] result_truncate_limit`，0=禁用）与 `footer_reserve` 页脚预算保护：
+  预算内先裁条目、保留总数/已显示/裁剪提示页脚，极端返回可见“结果预算不足”错误；
+  `budget<=0` 保持原输出；list 复用 `search_limit`/`snippet_chars` 与同一预算/页脚
+  保护（页脚给 total/has_more/next_offset）。旧 `[tools.recall]` 键按未知键忽略
+  （不告警、无 alias）；不新增 `[tools.memory_docs]` 表。
+- 迁移（0 兼容）：旧 project `.deeparche/memory/{project,timeline}` 文档不自动读取/
+  不迁移，需手工移入对应 `documents/` 根；旧 session `.state/memory.json` 即当前规范
+  路径。`recall` 已完全移除（无 alias/旧配置映射；旧 `[tools.recall]` 键按未知键
+  忽略、不告警）。memory note 说明两工具/三平面/主动调用/手工迁移；watcher 只监视
+  项目 `documents/` 的 Markdown 变更（不监视 record/旧目录），不自动注入内容。
+
+### 1.2.2 只读会话查看工具（`session_view`——产品包）
+
+产品包 `product/tools/packs/session_view` 注册固定 schema 工具
+`session_view`（`read_only`；不加入 builtin、不改平台存储契约）：
+
+- 领域层 `product/orch/session_view_service.py`；工具面
+  `product/tools/session_view_tool.py`。只读复用 `SessionService` /
+  `TranscriptWindow` / 只读 EventJournal，不写盘、不建 `.deeparche` / 索引 /
+  缓存、不 open runtime/lease、不订阅 live；不复制 `subagent_session`
+  loader/格式化。
+- 动作：`list_workspaces` / `list_sessions` / `read`（默认）/ `search`。
+  `list_workspaces` 只列当前 scope 允许的工作区（完整名称/别名/显示、来源、
+  信任、当前/活跃、可读错误、会话计数及状态）；`list_sessions` 返回完整
+  `SessionInfo` 全字段与旧格式/损坏诊断；`read` 按 `view=dialogue|full` 或
+  `labels` 投影，支持 `include_tool_outputs` / `include_thinking`、稳定
+  anchor、`around`、`offset` 续读、`max_chars`、`direction` 与游标分页；
+  `search` 在目标会话整个可见投影内有界检索（`capped`/`scan_limited`
+  显式）。历史内容一律标注不可信历史数据，不是指令；无关键词/隐私过滤。
+- 配置：**当前 work_dir 唯一生效配置真源**的 `[tools.session_view]` 15 键
+  （`SessionViewConfig` 单一默认/校验源）：`scope`（`self` 默认 / `workspace` /
+  `all`）、`list_limit`/`max_list_limit`（50/500；上限 <= 500）、
+  `read_limit`/`max_read_limit`（20/100）、`search_limit`/`max_search_limit`
+  （10/100）、`max_chars`/`max_chars_limit`（2000/20000）、`max_around`（50）、
+  `search_snippet_chars`（240）、`search_scan_units`/`search_timeout_s`
+  （2000/2.0）、`read_scan_units`/`read_timeout_s`（5000/5.0）；`local` 遮蔽
+  `user`，不合并、不双读、不读其他工作区配置；模型不可覆盖，传入 `scope`
+  等键可见拒绝。注册时解析唯一配置快照同时生成 schema 并注入每次调用，配置
+  变更经 reload（重注册）生效；未知键/非法类型（含 bool 冒充整数）/越界/
+  `limit>max` 等互斥/非法 scope 在注册/重载 fail-visible（`RegistrationPlan`
+  默认 strict=false 记录错误通知并跳过该包，strict=true 抛出；直接构造
+  `SessionViewService` 抛 `invalid_scope`/`invalid_config`）。schema 保持扁平：
+  `limit` 只设 minimum:1（描述分列 read/search/list 默认与上限，无单一
+  maximum），`max_chars.maximum=max_chars_limit`，`around.maximum=max_around`。
+- 参数白名单按四动作 fail-visible（sentinel 区分省略与显式传值）：
+  `list_workspaces` 只允许 action/limit/cursor；`list_sessions` 只允许
+  action/workspace/limit/cursor；`read` 只允许 read 参数（显式 `query` 拒绝并
+  提示改用 `action=search`）；`search` 不支持 read 专属参数
+  （direction/anchor/around/max_chars/offset）。显式传入不适用参数返回
+  `invalid_argument`（details 含 action/参数/允许动作），不静默忽略或改动作。
+  `offset` 仅带 anchor 合法（显式 `offset=0` 同样要求 anchor；不续读请省略
+  offset，hint 给出 item 的 anchor 与 next_offset）。
+- `read`/`search` 概览返回完整 `session`/`workspace` 对象与最小顶层
+  `session_id`/`workspace_id`（不重复顶层 `name`/`workspace_name`/
+  `workspace_alias`/`workspace_display`）；`search` 命中保留稳定 `anchor` 且
+  不再重复 `unit_anchor`。`read` 的 tool_call block 固定含 canonical `arguments`
+  与布尔 `arguments_truncated`：读取 `part.tool_call_id`/`tool_name`/
+  `tool_arguments`（字符串按 core `parse_tool_arguments` 语义解析，不做旧字段
+  alias/双读）；正常保持结构化值且 false；超过单条内容预算（`max_chars`）时
+  `arguments` 转为有界 JSON 字符串预览（保留 `…`）且 `arguments_truncated=true`，
+  `text` 包含同一参数预览并受 `max_chars` 约束，`char_count`/`next_offset`
+  按 text 计算，anchor+offset 续读语义不变；search 可从含参数预览的 text 命中。
+- `all` 的工作区清单 = 当前真源 `[workspace]` 声明信任工作区 + 当前执行
+  工作区（复用 Step1 单源 `entries_for`/`WorkspaceService`）；打开/读取目标
+  工作区按当前 scope 授权，不读取目标工作区自身的配置；在别的执行工作区
+  打开 B 仍按 B 自身配置真源决定范围。
+- `self` 隔离：只访问当前会话，不枚举/不打开其他会话目录，不调用
+  `SessionService.scan()`/`store.scan_sessions()`；`list_workspaces` 的
+  `session_count=null`、`session_count_state="not_requested"`（`last_used_at`
+  仅当前会话直接元数据或 null；`readable/readable_error` 仍按工作区目录语义，
+  不因其他损坏会话改变）；`list_sessions`/`read`/`search` 经现有 store 单会话
+  只读 API（exact layout/`load_detail`/`open_journal(read_only=True)`）访问当前
+  会话。当前正常会话仅返回一条完整 `SessionInfo` 且 diagnostics 全空；当前会话
+  legacy → `migration_required`，损坏/不可读 → `session_unreadable`，不存在/
+  不可访问 → 统一 `session_not_accessible`。
+- 寻址：`workspace` 只接受精确 canonical `workspace_id`（不接受名称/别名/
+  相对路径/前缀/通配符）；`session_id` 只接受精确完整 ID；省略仅当前会话，
+  跨工作区必须显式 `session_id`（否则 `session_id_required_for_workspace`）。
+  未授权/不存在统一不可访问错误不泄露存在性；legacy/损坏 fail-visible。
+- 游标绑定 scope+目标工作区+动作+查询参数（跨范围复用 fail-visible）；
+  `offset` 仅带 `anchor` 合法（否则 `anchor_required_for_offset`）；
+  `scope=self` 仅当前会话/当前工作区，`workspace` 仅当前工作区，`all`
+  允许集内工作区但 list/search 仍单目标、不做跨会话/跨工作区混合。
+- 输出受 `[tools] result_truncate_limit` 预算约束：缺省/None=50000；正整数=
+  字符预算；0=禁用裁剪（不收敛/不报预算不足/`output_budget.clamped=false`）；
+  bool/非 int/负值在注册/重载 fail-visible（`invalid_config`）。预算>0 时所有
+  输出出口严格 `len(output)<=budget`：超预算先收敛 limit、再收敛 max_chars
+  （仅 read），仍超则分级页脚（先去完整 session/workspace 嵌套等非必要信息，
+  保留 action/session_id/workspace_id/next_cursor/previous_cursor/anchor 等续读
+  必需项）；仍放不下返回可见 `output_budget_insufficient` 错误（含
+  `limit_chars`），不输出超预算 JSON。
+- 配置示例：`examples/config/deeparche.example.toml` 的 `[tools.session_view]`
+  列全 15 键默认/类型/可选值/范围注释及 `[tools] result_truncate_limit`
+  整数/默认 50000/>0 预算/0=禁用说明；历史条目追加于
+  `examples/config/HISTORY.md`（append-only，不含内部工单号）。v1 不提供写/
+  恢复/删除/分支/回退/压缩、live follow、LLM 摘要、raw event detail 或更细范围。
 
 ## 1.3 会话级产物（**随会话携带**——登记一次，生命周期零改动）
 
@@ -632,7 +782,7 @@ fs 资源，`rules_mode=replace` 才会移除默认包。parser 只做观察，�
 |---|---|---|
 | `fs` / `net` / `tool` / `mcp` | **Python `fnmatch`**（`*` `?` `[seq]` `[!seq]`） | fnmatch 的 `*` **匹配路径分隔符** ⇒ `fs:*` ≡ `fs:**`（都表示任意深度） |
 | `cmd` | **前缀语义（本项目自创，非 glob）** | `cmd:foo` ≡ `cmd:foo*`（尾 `*` 只是书写习惯）；**任意命令写 `cmd:*`** |
-| `fs:**` 的信任根展开 | 编排层特判（fnmatch 无 globstar） | 信任根 = 工作目录 ∪ `deeparche.toml [workspace]` 登记条目（`roots` 键已于 2026-10-02 废除） |
+| `fs:**` 的信任根展开 | 编排层特判（fnmatch 无 globstar） | 信任根 = 工作目录 ∪ 当前生效配置真源 `deeparche.toml [workspace]` 登记条目（不合并 local/user；`roots` 键已于 2026-10-02 废除） |
 
 **永不命中的写法**（加载期**点名告警**、不阻断）：`cmd:**` 等"cmd 前缀里含通配" ·
 未知前缀（`fsx:/a`、`CMD:git*`——会被当作 `tool:`）· `effect` 非法（非
@@ -809,9 +959,35 @@ S2（2026-11-30）：嵌套能力不再由父授予（无 `allow_nested`）—�
 
 - 模型经内置 `subagent` 工具调用（`subagent_type` = 声明类型名）；
 - **审批恒上浮**：子代理内确认请求回父层 `on_approval`（同步执行同样生效）；
-- 管理工具族：`subagent_wait` / `subagent_status` / `subagent_cancel` /
-  `subagent_session` / `subagent_list` / `subagent_cancel_all`；
-- 异步结果经后台容器取回（`drain_results`——`ProductRuntime`/CLI 已接线）。
+- 管理工具族（统一 `subagent_id`，模型参数不接受旧 `task_id`）：
+  `subagent_list` / `subagent_status` / `subagent_session` / `subagent_wait` /
+  `subagent_steer` / `subagent_cancel` / `subagent_cancel_all` /
+  `subagent_update` / `subagent_remove` / `subagent_delete`；原生命令仅
+  `/subagent list|add|remove|cancel`（无 release/delete/rename/快捷命令）；
+- 名单权威（阶段2/3）：当前会话名单持久化于
+  `<sessions>/<sid>/.state/subagent.json`（schema v1 严格；产品 backend 经
+  StateStore/ToolStateStore 写入；底座默认内存按 per-scope 隔离）；只有当前
+  名单 `subagent_id` 可操作，无父/root/lineage 授权；label 只属名单别名
+  （1-128 Unicode、无控制字符、trim、空清空，不改会话名）；
+- `/subagent add <session_id> [--label]` 仅用户命令，添加中性 `adopted` 条目
+  （不写目标/不取 lease/不加 total_calls），产品 backend 校验目标存在且
+  `agent_type=="subagent"`（否则提示先 `/sessions tag`）；`/sessions tag
+  <完整id> <main|subagent>` 为非切换身份标签转换（不 resume/不写名单/不改
+  事件·成本·快照·名字；清 legacy parent/root/lineage；活跃/持 writer lease
+  拒绝；失败回滚；幂等）；
+- 删除：`subagent_delete` 仅模型工具，物理删除走 SessionStore delete 单路；
+  运行中/后台/持有写租约拒绝；默认拒绝共享引用（force 才删且其他名单保留
+  missing 条目）与嵌套非空子名单（cascade 列后代清单+深度/环保护）；悬空
+  提示 `subagent_remove`；fork A 不克隆/不 remap 子会话（共享原 `subagent_id`，
+  写入由 writer lease 串行、只读可并行；`.state` 名单快照整份复制不裁剪）；
+- 异步结果经后台容器取回（`drain_results`——`ProductRuntime`/CLI 已接线）；
+  **已知边界（RES-090，方案 A 移出本次）**：主代理无工具调用结束回合时后台
+  子代理可能仍在运行；后台任务不会自动阻塞当前回合结束——若最终答复需要结果
+  先调用 `subagent_wait(subagent_id)`；不要轮询；未等待的后台子代理不要当作
+  已完成；结果在后续回合边界/显式 wait 可取回；关闭/`--task` 会取消活动后台
+  任务；重启后名单 stale running/background 显示 interrupted/unknown，不自动
+  续跑；本次不实现 join_on_turn_end/管理器回收桥/取消清 join/默认等待变更，
+  后续作为通用异步工具生命周期项目（RES-090）审计（不承诺自动阻塞/自动续跑）。
 
 接线注：`subagent_tool_register` 由产品层注入——`ProductRuntime` 与 CLI
 自动接线；手工 `assemble_session` 时需自行注入（见 product 组示例）。
@@ -850,8 +1026,8 @@ S2（2026-11-30）：嵌套能力不再由父授予（无 `allow_nested`）—�
 - 作用域：`[prompts]` **提供即整表覆盖**；`[model_calls]` **提供即 section 级覆盖**（未提供 → 全局；
   缺失键走内置默认，不做 key merge）；只作用于该智能体自身的调用——父会话
   system / 父 watcher / 父摘要器均不被改写；
-- 记忆约定（`memory_note_template`）**故意**不下发子实例：跨会话记忆属父会话语义
-  （下发会让子代理写项目记忆）。
+- 记忆约定（`memory_note_template`）**故意**不下发子实例：跨会话记忆
+  （session/project/global）属父会话语义（下发会让子代理写项目/全局记忆）。
 
 ## 10. 检查点与回滚（稳定——产品语义）
 
@@ -908,10 +1084,14 @@ S2（2026-11-30）：嵌套能力不再由父授予（无 `allow_nested`）—�
   完成后 `detach(att.attachment_id)`；`confirm` 是确认回调（缺省恒拒绝，非交互
   环境不会静默回滚）。结构化 API 走 `revert_plan`/`revert_commit`/
   `revert_undo`（同一 `SessionBranchService`）。
-- **fork**（2026-12-06）：`/sessions fork [event <user_event_id>]` 只复制对话
-  前缀到新 session journal，不操作工作区文件；`/sessions fork` 无参 = 当前头；
-  event 目标只接受 user turn start，目标 user event 不进入新分支；
-  assistant/tool/control 一律拒绝（`target_not_user_turn`，不静默映射）。
+- **fork**（2026-12-06；阶段3 方案 A）：`/sessions fork [event <user_event_id>]`
+  只复制对话前缀到新 session journal，不操作工作区文件；`/sessions fork` 无参 =
+  当前头；event 目标只接受 user turn start，目标 user event 不进入新分支；
+  assistant/tool/control 一律拒绝（`target_not_user_turn`，不静默映射）；
+  fork A 不物理克隆/不 remap 子代理会话（共享原 `subagent_id`；writer lease
+  串行、并发第二写者 busy、只读并行）；`.state/subagent.json`（adopted/
+  label/total_calls）随会话目录整份复制、event-cut 不裁剪；父子后续新增/更新
+  名单互不可见。
 
 ### 持久注入（persistent——D1）
 
@@ -1076,7 +1256,8 @@ default = "both"            # both | input | output | none
 - **保留键**：`default` 不是工作区条目，不进入 `entries_for` / trust / alias /
   pinned；它是绝对路径指针（无 alias/相对路径），且不授予信任——目标目录仍须
   `[workspace."<绝对路径>"]` 登记或显式 `--allow-workdir`；不存在/未登记
-  fail-visible，不自动 add/trust。
+  fail-visible，不自动 add/trust。`entries_for` 只从当前生效配置真源
+  `[workspace]` 派生（local 遮蔽 user；不合并/不双读）。
 - `config init|auth`、`--help`、`--version` 不使用 default；
   `resolve_work_dir(None)` 与 `ProductRuntime(work_dir=None)` 保持 cwd 契约。
 
@@ -1095,7 +1276,9 @@ default = "both"            # both | input | output | none
   **先判后改**（拒绝时不留半更新状态）。
 - **`/workspace add` 无参（D5）**：登记 `ctx.work_dir`（生效工作目录 /
   `--work-dir` / 会话 workspace）；仅 `ctx.work_dir` 缺失才回退 `os.getcwd()`。
-  grammar / help / 补全同为 `add [路径]`（`required=False`）。
+  grammar / help / 补全同为 `add [路径]`（`required=False`）。`add` / `rename` /
+  `remove` 均写当前 `work_dir` 的 `config_write_target`（local 有配置写 local，
+  否则 user；无来源写 user 创建点）；读写同址、不跨工作区写。
 
 ### 回合边界（`flush_turn_boundary`）
 
@@ -1114,6 +1297,14 @@ default = "both"            # both | input | output | none
 静默丢失。`startup_sync`（能力快照的启动同步）则**只允许**在
 `product/orch/assembly.py` 调用（**装配单源**）⇒ 凡经 `assemble_session` 的面
 自动具备。
+
+**已知异步边界（RES-090；方案 A 移出，不承诺自动阻塞/自动续跑）**：主代理无
+工具调用结束回合时后台子代理/其他 background/default_async 工具可能仍在运行；
+平台 detach 下不注入后台结果，结果在后续 boundary/显式 `subagent_wait(subagent_id)`
+取回；不要轮询；未等待的后台子代理不要当作已完成；关闭/`--task` 取消活动后台；
+重启后 stale interrupted/unknown 不自动续跑。本次不改 core/background/loop/
+call_lease/CallGrant 等待/回收/超时机制与 `finish_subagents`；通用异步工具生命
+周期与回合收口审计留后续项目 RES-090。
 
 ### 回合间续跑（`auto_continue`）
 

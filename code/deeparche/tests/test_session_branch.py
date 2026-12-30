@@ -1154,7 +1154,7 @@ def _write_task_child(store, sid: str, parent: str, status: str,
 
 
 def test_fork_skips_inflight_task_children():
-    """head fork：终止 task 子会话复制/remap；active/status in-flight 不复制。"""
+    """fork A：不克隆/不 remap 任何子代理子会话（ok/active/in-flight 共享原 id）。"""
     from deeparche.product.orch.actions.session import cmd_sessions_fork
 
     work = tempfile.mkdtemp(prefix="branch_task_inflight_")
@@ -1191,38 +1191,36 @@ def test_fork_skips_inflight_task_children():
         assert res.ok, res
         new_sid = ctx.current_session_id
         after = {m.session_id for m in ctx.session_mgr.list_sessions()}
-        assert len(after - before) == 2, (before, after)
+        assert after == before | {new_sid}, (before, after)
 
         events = [dict(e) if isinstance(e, dict) else e
                   for e in ctx.context.event_journal.iter_events()]
         payloads = [e["payload"] for e in events
                     if e["kind"] == "sys_subagent_result"]
         assert len(payloads) == 3, payloads
-        assert str(payloads[0]["session_id"]) != "child-ok"
-        assert payloads[0]["subagent_id"] == payloads[0]["session_id"]
-        for payload, untouched in zip(
-                payloads[1:], ("child-live", "child-running")):
-            assert str(payload["session_id"]) == untouched
-            assert str(payload["subagent_id"]) == untouched
-
-        copied_sid = str(payloads[0]["session_id"])
-        assert copied_sid.startswith(f"sub-{new_sid[:8]}-")
-        copied = ctx.session_mgr.load_window(copied_sid)
-        assert copied is not None
-        cp = copied.get("checkpoint") or {}
-        assert cp.get("parent") == new_sid
-        assert cp.get("lineage") == [new_sid]
-        # 旧子会话不变（in-flight 不继续）。
+        # 方案 A：事件原样复制（旧 sys 事件不解析/不 remap）；共享原 child id
+        assert [str(p["session_id"]) for p in payloads] == [
+            "child-ok", "child-live", "child-running"]
+        assert all(p["subagent_id"] == p["session_id"] for p in payloads)
+        # 新随机 id 无 root[:8] 前缀：仍断言 fork 不新建/不克隆任何子会话
+        assert after - before == {new_sid}
+        assert not any(str(s).startswith("sub-") and str(s) not in before
+                       for s in after)
+        # 旧子会话不变（不克隆/不终止/不复制）。
         for old_child, status in (("child-ok", "ok"),
                                   ("child-live", "ok"),
                                   ("child-running", "running")):
             loaded = ctx.session_mgr.load_window(old_child)
-            assert (loaded.get("checkpoint") or {}).get("parent") == old_sid
-            assert (loaded.get("checkpoint") or {}).get("status") == status
+            try:
+                cp = loaded.get("checkpoint") or {}
+                assert cp.get("parent") == old_sid
+                assert cp.get("status") == status
+            finally:
+                _close_archive_quiet(loaded)
     finally:
         import shutil as _sh
         _sh.rmtree(work, ignore_errors=True)
-    print("✅ in-flight task 不复制；终止 task 复制/remap；旧子会话不变")
+    print("✅ fork A：不克隆/不 remap 任何子代理子会话（共享原 id；旧子会话不变）")
 
 
 def test_fork_sidecar_failure_rolls_back_without_half_product():
@@ -1350,7 +1348,7 @@ def test_fork_event_rejects_half_closed_tool_call():
 
 
 def test_fork_copies_and_remaps_terminated_task_child():
-    """终止 task 子会话复制到新 parent + 事件引用 remap；旧子会话不变。"""
+    """fork A：子会话共享不克隆/不 remap；.state 名单快照完整复制。"""
     from deeparche.core.context import ContextManager
     from deeparche.product.orch.actions.session import cmd_sessions_fork
     from deeparche.tests.support.context_fixture import prompt_spec_dict
@@ -1399,38 +1397,73 @@ def test_fork_copies_and_remaps_terminated_task_child():
             "session_id": child, "subagent_id": child, "status": "ok",
             "depth": 1, "usage": None, "cost": None}, critical=True)
         ctx.context.flush_event_journal()
+        # 父 `.state/subagent.json` 名单快照（adopted + total_calls）
+        from deeparche.orch.subagent import validate_roster_data
+        from deeparche.tests.support.state_fixture import session_tool_state
+        entry = {
+            "subagent_id": "sub-adopted-1", "type": "adopted",
+            "label": "分叉快照", "depth": 1, "mode": None,
+            "status": "adopted", "task_id": None,
+            "created_at": 1.0, "started_at": None, "updated_at": 2.0,
+            "ended_at": None, "max_turns": 0,
+            "progress": {
+                "progress_available": False, "turns_used": 0,
+                "max_turns": 0, "current_action": "", "tool_calls_count": 0,
+                "tokens": {"input": 0, "output": 0, "cache_read": 0},
+                "cost": None, "elapsed_ms": 0, "last_error": ""},
+            "usage": None, "cost": None, "result_summary": "",
+            "error": "", "steer_pending": [], "cancel_residual": "",
+            "persistent": True, "created_by": old_sid,
+        }
+        roster_data = {"version": 1, "total_calls": 7,
+                       "entries": {"sub-adopted-1": entry}}
+        validate_roster_data(roster_data)
+        session_tool_state(store.sessions_dir, old_sid, tool="subagent").write(
+            "subagent", roster_data)
+        parent_state = (store.sessions_dir / old_sid / ".state"
+                        / "subagent.json")
+        parent_state_bytes = parent_state.read_bytes()
+        before = {m.session_id for m in ctx.session_mgr.list_sessions()}
         res = cmd_sessions_fork(ctx, [])
         assert res.ok, res
         new_sid = ctx.current_session_id
+        after = {m.session_id for m in ctx.session_mgr.list_sessions()}
+        assert after == before | {new_sid}, (before, after)
         events = [dict(e) if isinstance(e, dict) else e
                   for e in ctx.context.event_journal.iter_events()]
         payload = next(e["payload"] for e in events
                        if e["kind"] == "sys_subagent_result")
-        new_child = str(payload["session_id"])
-        assert new_child != child and payload["subagent_id"] == new_child
+        # 方案 A：不 remap；旧引用原样保留（共享原 child id）
+        assert str(payload["session_id"]) == child
+        assert str(payload["subagent_id"]) == child
         tool_text = next(p["tool_result"] for e in events
                          if e["kind"] == "turn"
                          for p in ((e["payload"].get("turn") or {})
                                    .get("parts") or [])
                          if p.get("type") == "tool_result")
-        assert f'session="{new_child}"' in tool_text
-        copied = ctx.session_mgr.load_window(new_child)
-        assert copied is not None
-        cp = copied.get("checkpoint") or {}
-        assert cp.get("parent") == new_sid
-        assert cp.get("lineage") == [new_sid]
+        assert f'session="{child}"' in tool_text
         old = ctx.session_mgr.load_window(child)
-        assert (old.get("checkpoint") or {}).get("parent") == old_sid
-        new_child_dir = store.sessions_dir / new_child
-        assert (new_child_dir / ".state" / "todo.json").read_text(
-            encoding="utf-8") == child_state.read_text(encoding="utf-8")
-        assert (new_child_dir / "attachments" / "uploads" / "att-c"
-                / "data.bin").read_bytes() == b"child-attachment"
+        try:
+            assert (old.get("checkpoint") or {}).get("parent") == old_sid
+        finally:
+            _close_archive_quiet(old)
+        # 旧子会话不克隆、文件不变（新随机 id 无 root[:8] 前缀）
+        assert after - before == {new_sid}
+        assert not any(str(s).startswith("sub-") and str(s) not in before
+                       for s in after if s != new_sid)
         assert child_upload.is_file() and child_state.is_file()
+        assert child_upload.read_bytes() == b"child-attachment"
+        assert child_state.read_text(encoding="utf-8") \
+            == '{"data":{"tasks":{"c":1}}}'
+        # fork .state 名单完整复制（adopted 条目 + total_calls 快照）
+        fork_roster = session_tool_state(
+            store.sessions_dir, new_sid, tool="subagent").read("subagent")
+        assert fork_roster == roster_data, fork_roster
+        assert parent_state.read_bytes() == parent_state_bytes
     finally:
         import shutil as _sh
         _sh.rmtree(work, ignore_errors=True)
-    print("✅ 终止 task 子会话复制/remap（含 .state + uploads）；旧子会话不变")
+    print("✅ fork A：共享原 child id（不克隆/不 remap）+ .state 名单/total_calls/adopted 完整复制")
 
 
 def test_pending_session_keeps_legacy_errors_and_old_commands_absent():
@@ -2116,27 +2149,7 @@ def test_fork_head_physical_failure_injection_cleans_all():
             else:
                 raise AssertionError("entries 注入失败未传播")
         _assert_clean("entries")
-        # 2) clone 子会话失败（父 staging 已建）
-        orig_clone = store.clone_session_storage
-        calls = {"n": 0}
-
-        def _flaky_clone(src, dst, *, through_seq=None):
-            calls["n"] += 1
-            if calls["n"] >= 2:
-                raise RuntimeError("inject child clone")
-            return orig_clone(src, dst, through_seq=through_seq)
-
-        with mock.patch.object(store, "clone_session_storage",
-                               side_effect=_flaky_clone):
-            try:
-                svc = SessionBranchService(ctx)
-                svc.commit_fork(svc.plan_fork_head(old_sid))
-            except RuntimeError as exc:
-                assert "inject child clone" in str(exc), exc
-            else:
-                raise AssertionError("child clone 注入失败未传播")
-        _assert_clean("child-clone")
-        # 3) target 精确改写失败（平台 staging typed mutation 阶段）
+        # 2) target 精确改写失败（平台 staging typed mutation 阶段）
         with mock.patch.object(
                 store, "rewrite_staged_session",
                 side_effect=RuntimeError("inject db rewrite")):
@@ -2148,15 +2161,9 @@ def test_fork_head_physical_failure_injection_cleans_all():
             else:
                 raise AssertionError("db rewrite 注入失败未传播")
         _assert_clean("db-rewrite")
-        # 4) 最终发布失败（子会话先发布成功也需一并清理）
-        orig_finalize = store.finalize_cloned_session
-        fin_calls = {"n": 0}
-
+        # 3) 最终发布失败（fork A 仅父发布；失败清理全部新产物）
         def _flaky_finalize(staging_id, target_id):
-            fin_calls["n"] += 1
-            if fin_calls["n"] >= 2:
-                raise RuntimeError("inject finalize")
-            return orig_finalize(staging_id, target_id)
+            raise RuntimeError("inject finalize")
 
         with mock.patch.object(store, "finalize_cloned_session",
                                side_effect=_flaky_finalize):
@@ -4297,26 +4304,6 @@ def test_fork_event_physical_sqlite_failure_injection_cleans_all():
                 raise AssertionError("entries 注入未传播")
         _assert_clean("entries")
 
-        orig_clone = ctx.session_mgr.clone_session_storage
-        calls = {"n": 0}
-
-        def _flaky_clone(src, dst, *, through_seq=None):
-            calls["n"] += 1
-            if calls["n"] >= 2:
-                raise RuntimeError("inject child clone")
-            return orig_clone(src, dst, through_seq=through_seq)
-
-        with mock.patch.object(
-                ctx.session_mgr, "clone_session_storage",
-                side_effect=_flaky_clone):
-            try:
-                _run_expect()
-            except RuntimeError as exc:
-                assert "inject child clone" in str(exc), exc
-            else:
-                raise AssertionError("child clone 注入未传播")
-        _assert_clean("child-clone")
-
         with mock.patch.object(
                 ctx.session_mgr, "rewrite_staged_session",
                 side_effect=RuntimeError("inject db rewrite")):
@@ -4328,14 +4315,8 @@ def test_fork_event_physical_sqlite_failure_injection_cleans_all():
                 raise AssertionError("rewrite 注入未传播")
         _assert_clean("db-rewrite")
 
-        orig_finalize = ctx.session_mgr.finalize_cloned_session
-        fin = {"n": 0}
-
         def _flaky_finalize(staging_id, target_id):
-            fin["n"] += 1
-            if fin["n"] >= 2:
-                raise RuntimeError("inject finalize")
-            return orig_finalize(staging_id, target_id)
+            raise RuntimeError("inject finalize")
 
         with mock.patch.object(
                 ctx.session_mgr, "finalize_cloned_session",
@@ -4480,7 +4461,7 @@ def test_fork_event_physical_empty_prefix_epoch_file_and_sqlite():
 
 
 def test_fork_event_physical_nested_children_remap_and_active_skip():
-    """event 物理 fork：嵌套 terminal children 递归 clone/remap；active 跳过。"""
+    """fork A event 物理 fork：不克隆/不 remap 嵌套/active 子会话（共享原 id）。"""
     from types import SimpleNamespace
 
     from deeparche.core.context import ContextManager
@@ -4553,42 +4534,35 @@ def test_fork_event_physical_nested_children_remap_and_active_skip():
             e for e in target_events
             if e["kind"] == "sys_subagent_result"]
         assert len(result_ctrl) == 2
-        remapped = {
+        refs = {
             str((e["payload"] or {}).get("session_id"))
             for e in result_ctrl}
-        assert child not in remapped
-        assert active_child in remapped, remapped
-        new_child = next(
-            sid for sid in remapped if sid not in (child, active_child))
-        copied_child = store.load_window(new_child)
-        assert copied_child is not None
-        try:
-            cp = copied_child["checkpoint"]
-            assert cp.get("parent") == new_sid
-            assert cp.get("root") == old_sid
-            assert cp.get("lineage") == [new_sid]
-            grand_refs = [
-                e for e in copied_child["events"]
-                if e["kind"] == "sys_subagent_result"]
-            assert len(grand_refs) == 1
-            new_grand = str(
-                (grand_refs[0]["payload"] or {}).get("session_id"))
-            assert new_grand not in (grand, child, active_child)
-            assert (grand_refs[0]["payload"] or {}).get(
-                "subagent_id") == new_grand
-        finally:
-            _close_archive_quiet(copied_child)
-        copied_grand = store.load_window(new_grand)
-        assert copied_grand is not None
-        try:
-            gcp = copied_grand["checkpoint"]
-            assert gcp.get("parent") == new_child
-            assert gcp.get("root") == old_sid
-            assert gcp.get("lineage") == [new_sid, new_child]
-        finally:
-            _close_archive_quiet(copied_grand)
+        # 方案 A：不 remap/不克隆；共享原 child/active_child id
+        assert refs == {child, active_child}, refs
+        now_sessions = {m.session_id for m in store.list_sessions()}
+        assert now_sessions == {old_sid, new_sid, grand, child, active_child}, \
+            now_sessions
+        # 原 child/grand/active 会话与名字/父子身份均不变
         assert store.load_detail(grand)["meta"].name == "grand work"
         assert store.load_detail(child)["meta"].name == "child work"
+        child_loaded = store.load_window(child)
+        try:
+            assert (child_loaded["checkpoint"] or {}).get("parent") == "s1"
+            grand_refs = [
+                e for e in child_loaded["events"]
+                if e["kind"] == "sys_subagent_result"]
+            assert len(grand_refs) == 1
+            assert str((grand_refs[0]["payload"] or {}).get("session_id")) \
+                == grand
+            assert (grand_refs[0]["payload"] or {}).get("subagent_id") == grand
+        finally:
+            _close_archive_quiet(child_loaded)
+        grand_loaded = store.load_window(grand)
+        try:
+            assert (grand_loaded["checkpoint"] or {}).get("parent") \
+                == child
+        finally:
+            _close_archive_quiet(grand_loaded)
         active_meta = store.load_detail(active_child)["checkpoint"]
         assert active_meta.get("parent") == "s1"
         assert store.load_detail(active_child)["meta"].name == "live work"
@@ -4599,7 +4573,7 @@ def test_fork_event_physical_nested_children_remap_and_active_skip():
             active.close()
         import shutil as _sh
         _sh.rmtree(work, ignore_errors=True)
-    print("✅ event 物理 fork：嵌套 terminal children 递归 clone/remap + active skip")
+    print("✅ event 物理 fork（方案 A）：共享原 child/active id（不克隆/不 remap）")
 
 
 def test_fork_physical_hardening_concurrent_append_boundaries():
@@ -4820,7 +4794,7 @@ def test_fork_physical_hardening_conflict_meta_and_locks():
             old_sid = ctx.current_session_id
             save_session(ctx, name="源失败矩阵")
             ctx.context.flush_event_journal()
-            src_lease = store.acquire_writer(old_sid)
+            src_lease = store.acquire_writer(old_sid, "branch-source-owner")
             other_lease = SessionLease.acquire(store.sessions_dir,
                                                "other-lock")
             sdir = Path(store.sessions_dir)
@@ -4923,7 +4897,10 @@ def test_fork_physical_hardening_conflict_meta_and_locks():
             if other_lease is not None:
                 other_lease.release()
             if src_lease is not None:
-                src_lease.release()
+                try:
+                    store.release_writer(old_sid, "branch-source-owner")
+                except Exception:
+                    src_lease.release()
             if ctx is not None:
                 active = getattr(ctx.context, "event_journal", None)
                 if active is not None:

@@ -99,7 +99,7 @@ def main() -> int:
     journal.close()
     hold.release()
     store = FileSessionStore(root)
-    store.acquire_writer(sid)
+    store.acquire_writer(sid, "manual-lock-owner")
     try:
         loaded = store.load_window(sid)
         texts = [
@@ -111,7 +111,7 @@ def main() -> int:
             raise SystemExit(f"❌ B acquire 后未读到最新事件：{texts}")
         print("✅ B acquire 后读取最新 events")
     finally:
-        store.release_writer(sid)
+        store.release_writer(sid, "manual-lock-owner")
 
     proc = _spawn(root, sid)
     try:

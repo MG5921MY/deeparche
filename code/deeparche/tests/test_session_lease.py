@@ -300,7 +300,7 @@ def test_lock_files_not_in_session_entries_or_copy():
         {"role": "user", "content": "copy me"},
     ])
     holder = FileSessionStore(root)
-    holder.acquire_writer(sid)
+    holder.acquire_writer(sid, "holder-owner")
     try:
         rels = [entry.rel for entry in store.session_entries(sid)]
         assert not any(".locks" in rel for rel in rels), rels
@@ -319,7 +319,7 @@ def test_old_epoch_rejected_and_reload_latest():
     root = Path(tempfile.mkdtemp(prefix="lease_epoch_"))
     sid = "guard"
     store = FileSessionStore(root)
-    lease = store.acquire_writer(sid)
+    lease = store.acquire_writer(sid, "lease-owner-a")
     ctx = ContextManager("SYS")
     journal = EventJournal(root, sid, lease=lease)
     ctx.attach_event_journal(journal)
@@ -332,7 +332,7 @@ def test_old_epoch_rejected_and_reload_latest():
         sid, system_prompt="SYS", checkpoint={"marker": "v2"},
         system_spec=prompt_spec_dict("SYS"), message_count=1,
         count_is_estimate=False)
-    store.release_writer(sid)
+    store.release_writer(sid, "lease-owner-a")
     assert lease.active is False
 
     try:
@@ -342,7 +342,7 @@ def test_old_epoch_rejected_and_reload_latest():
     else:
         raise AssertionError("已释放租约的 writable EventJournal 必须拒绝")
 
-    lease2 = store.acquire_writer(sid)
+    lease2 = store.acquire_writer(sid, "lease-owner-b")
     assert lease2.writer_epoch > epoch_before, (
         epoch_before, lease2.writer_epoch)
     journal2 = EventJournal(root, sid, lease=lease2)
@@ -364,7 +364,7 @@ def test_old_epoch_rejected_and_reload_latest():
     assert "A 写入" in texts and "B 写入" in texts, texts
     assert (loaded.get("checkpoint") or {}).get("marker") == "v2", loaded.get("checkpoint")
     journal2.close()
-    store.release_writer(sid)
+    store.release_writer(sid, "lease-owner-b")
     print("✅ 旧 epoch 写入拒绝；B acquire 后读取最新 events/checkpoint")
 
 
@@ -376,11 +376,11 @@ def test_session_active_lease_first():
         {"role": "user", "content": "active"},
     ])
     assert session_active(str(work), sid) is False
-    lease = store.acquire_writer(sid)
+    lease = store.acquire_writer(sid, "active-owner")
     try:
         assert session_active(str(work), sid) is True   # OS 租约优先
     finally:
-        store.release_writer(sid)
+        store.release_writer(sid, "active-owner")
     assert session_active(str(work), sid) is False
     hb_dir = work / ".deeparche" / "supervisor"
     hb_dir.mkdir(parents=True)
@@ -401,10 +401,11 @@ def test_cmd_resume_busy_fail_visible():
         {"role": "user", "content": "busy"},
     ])
     holder = FileSessionStore(root)
-    holder.acquire_writer(sid)
+    holder.acquire_writer(sid, "holder-process-owner")
     emitted: list[str] = []
     ctx = CommandContext(
         session_mgr=store, current_session_id="",
+        writer_owner="resume-root-owner",
         emit=lambda text, level="info": emitted.append(str(text)))
     try:
         result = cmd_resume(ctx, sid)

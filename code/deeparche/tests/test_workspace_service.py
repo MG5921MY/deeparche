@@ -3,7 +3,7 @@
 覆盖：
 1. list/get/resolve：路径精确 > 别名（casefold）> 名称（casefold）；歧义可见拒绝；
 2. create：去重（realpath + Windows normcase）；目录缺失可见失败；
-3. update/delete：别名设置/清除/冲突；remove 只摘用户级、本地层声明拒绝；
+3. update/delete：别名设置/清除/冲突；remove 摘除当前 work_dir 真源声明；
 4. tree/sessions：置顶优先；按工作区读会话元数据；目录不可读不阻断其它区；
 5. trust_status：精确登记 = 信任；子目录不继承；active = 精确当前 work_dir；
 6. 命令适配：handler 只调服务，保留 `use` 走 reload_workspace 单源。
@@ -30,17 +30,32 @@ from deeparche.product.orch.workspace_service import (
 from deeparche.tests._test_bootstrap import setup_stdout  # noqa: F401
 
 
-def _isolated_user(toml_path: Path):
-    """用户级声明指向隔离 toml（不碰真实 `~/.deeparche/deeparche.toml`）。"""
-    import deeparche.product.orch.workspaces as ws_mod
-    orig = ws_mod.user_toml_path
-    ws_mod.user_toml_path = lambda: toml_path
-    return orig
+_USER_ENV_KEYS = ("HOME", "USERPROFILE", "APPDATA")
+
+
+def _user_toml(root: Path) -> Path:
+    return root / "user_home" / ".deeparche" / "deeparche.toml"
+
+
+def _isolated_user(target):
+    """用户级配置指向隔离 HOME（不碰真实 `~/.deeparche/deeparche.toml`）。"""
+    if isinstance(target, Path):
+        home = target.parent.parent
+        home.mkdir(parents=True, exist_ok=True)
+        saved = {k: os.environ.get(k) for k in _USER_ENV_KEYS}
+        for key in saved:
+            os.environ[key] = str(home)
+        return saved
+    for key, value in target.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+    return None
 
 
 def _restore(orig) -> None:
-    import deeparche.product.orch.workspaces as ws_mod
-    ws_mod.user_toml_path = orig
+    _isolated_user(orig)
 
 
 def _fwd(path: Path) -> str:
@@ -48,6 +63,7 @@ def _fwd(path: Path) -> str:
 
 
 def _write_user_manifest(toml_path: Path, rows: list[tuple[Path, bool]]) -> None:
+    toml_path.parent.mkdir(parents=True, exist_ok=True)
     lines: list[str] = []
     for path, pinned in rows:
         lines.append(f'[workspace."{_fwd(path)}"]')
@@ -64,7 +80,7 @@ def test_list_get_resolve_priority_and_ambiguous():
         ws_a, ws_b = root / "A", root / "B"
         ws_a.mkdir()
         ws_b.mkdir()
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             from deeparche.product.orch.workspaces import add_workspace, set_alias
             a = add_workspace(str(ws_a), name="同名")
@@ -99,7 +115,7 @@ def test_create_dedup_realpath_and_missing_dir():
         root = Path(t)
         ws = root / "ProjA"
         ws.mkdir()
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             service = WorkspaceService(str(root))
             first = service.create(str(ws))
@@ -129,7 +145,7 @@ def test_update_alias_set_clear_conflict_and_local_layer():
         ws_a, ws_b, ws_local = root / "A", root / "B", root / "Local"
         for p in (ws_a, ws_b, ws_local):
             p.mkdir()
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             service = WorkspaceService(str(root))
             service.create(str(ws_a))
@@ -163,39 +179,44 @@ def test_update_alias_set_clear_conflict_and_local_layer():
             _restore(orig)
 
 
-def test_delete_user_only_and_local_rejected():
+def test_delete_removes_from_current_same_source_and_keeps_sessions():
     with tempfile.TemporaryDirectory() as t:
         root = Path(t)
         ws = root / "proj"
         (ws / ".deeparche" / "sessions").mkdir(parents=True)
         sess = ws / ".deeparche" / "sessions" / "abc.json"
         sess.write_text("{}", encoding="utf-8")
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             service = WorkspaceService(str(root))
             service.create(str(ws))
             result = service.delete(str(ws))
             assert result["removed"] is True
             assert result["path"] == os.path.realpath(str(ws))
+            assert "still_declared" not in result, result
             assert sess.is_file(), "移除工作区不得删会话文件（隐私边界）"
             assert service.list().entries == ()
             assert service.delete(str(ws)) is None, "未登记引用返回 None"
 
             local = root / "local"
             local.mkdir()
-            write_config(local, "deeparche.toml",
-                         f'[workspace."{_fwd(local)}"]\nname = "自声明"\n',
-                         encoding="utf-8")
+            local_toml = write_config(
+                local, "deeparche.toml",
+                f'[workspace."{_fwd(local)}"]\nname = "自声明"\n',
+                encoding="utf-8")
+            user_before = _user_toml(root).read_bytes()
             local_service = WorkspaceService(str(local))
             assert [e for e in local_service.list().entries
                     if e.source == "local"]
-            try:
-                local_service.delete(str(local))
-                raise AssertionError("本地层声明必须可见拒绝")
-            except ValueError as exc:
-                text = str(exc)
-                assert "local" in text and "deeparche.toml" in text, text
-            print("✅ service delete：只摘用户级 + 会话文件保留；本地层声明拒绝")
+            removed = local_service.delete(str(local))
+            assert removed["removed"] is True, removed
+            assert local_service.list().entries == (), "本地真源条目已移除"
+            import tomllib
+            cfg = tomllib.loads(Path(local_toml).read_text(encoding="utf-8"))
+            assert not (cfg.get("workspace") or {}), cfg
+            assert _user_toml(root).read_bytes() == user_before, \
+                "本地删除不得触碰用户级"
+            print("✅ service delete：当前真源同址移除 + 会话文件保留（无跨层保留）")
         finally:
             _restore(orig)
 
@@ -206,7 +227,7 @@ def test_list_sessions_pinned_and_unreadable():
         ws_a, ws_b, ws_bad = root / "A", root / "B", root / "Bad"
         for p in (ws_a, ws_b, ws_bad):
             p.mkdir()
-        toml_path = root / "deeparche.toml"
+        toml_path = _user_toml(root)
         _write_user_manifest(toml_path, [(ws_a, False), (ws_b, True),
                                          (ws_bad, False)])
         orig = _isolated_user(toml_path)
@@ -266,7 +287,7 @@ def test_trust_status_exact_and_active():
         ws_a = root / "A"
         child = ws_a / "child"
         child.mkdir(parents=True)
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             WorkspaceService(str(root)).create(str(ws_a))
             service = WorkspaceService(str(ws_a))
@@ -308,7 +329,7 @@ if __name__ == "__main__":
         test_list_get_resolve_priority_and_ambiguous,
         test_create_dedup_realpath_and_missing_dir,
         test_update_alias_set_clear_conflict_and_local_layer,
-        test_delete_user_only_and_local_rejected,
+        test_delete_removes_from_current_same_source_and_keeps_sessions,
         test_list_sessions_pinned_and_unreadable,
         test_trust_status_exact_and_active,
         test_use_not_in_service_and_handler_delegates,

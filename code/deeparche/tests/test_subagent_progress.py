@@ -90,12 +90,17 @@ def _make(llm_factory, type_max_turns=None):
     return reg, mgr
 
 
-def _bg_task_id(reg, task="多轮任务"):
+def _bg_sid(reg, task="多轮任务"):
     out = reg.get("subagent").fn(task=task, subagent_type="all",
                                  background=True)
-    m = re.search(r'<background_task id="([^"]+)"', out)
+    m = re.search(r'<background_task subagent_id="([^"]+)"', out)
     assert m, out
     return m.group(1)
+
+
+def _bg_task_id(reg, mgr, task="多轮任务"):
+    sid = _bg_sid(reg, task)
+    return sid, str(mgr.subagent_status(sid).get("task_id") or "")
 
 
 # ---------------------------------------------------------------- 多轮计数
@@ -103,8 +108,8 @@ def _bg_task_id(reg, task="多轮任务"):
 def test_multi_turn_terminal_counts():
     """多轮（3 次 LLM 调用，含 2 个工具轮）⇒ 终态 turns_used == 3。"""
     reg, mgr = _make(lambda: MultiTurnLLM(calls=3))
-    tid = _bg_task_id(reg)
-    mgr.wait_background(tid, timeout_ms=10000)
+    sid, tid = _bg_task_id(reg, mgr)
+    mgr.subagent_wait(sid, 10000)
     s = json.loads(mgr.status_background(tid, structured=True))
     assert s["progress_available"] is True, s
     assert s["status"] == "done", s
@@ -112,6 +117,10 @@ def test_multi_turn_terminal_counts():
     assert s["tokens"]["input"] == _IN_PER_CALL * 3, s      # 回归锚点：各次之和
     assert s["tokens"]["output"] == _OUT_PER_CALL * 3, s
     assert isinstance(s["cost"], (int, float)), f"终态 cost 应为数字：{s}"
+    # 名单状态同步（结构化单源）
+    detail = mgr.subagent_status(sid)
+    assert detail["display_status"] == "completed", detail
+    assert detail["progress"]["turns_used"] == 3, detail
     print(f"✅ 多轮终态：turns_used={s['turns_used']}（真实 3）· "
           f"tokens={s['tokens']}（=各次增量之和）· cost={s['cost']}")
 
@@ -120,7 +129,7 @@ def test_running_progress_visible():
     """第 2 轮阻塞期间查 ⇒ turns_used ≥ 1、tokens.input > 0、cost = null。"""
     gate = threading.Event()
     reg, mgr = _make(lambda: MultiTurnLLM(gate=gate, gate_turn=2, calls=3))
-    tid = _bg_task_id(reg)
+    sid, tid = _bg_task_id(reg, mgr)
     # 等第 1 轮 usage 落地（轮询短等，避免 flaky）
     s = None
     for _ in range(100):
@@ -132,10 +141,14 @@ def test_running_progress_visible():
     assert s["turns_used"] >= 1, f"运行中应已计 1 轮：{s}"
     assert s["tokens"]["input"] > 0, f"运行中 token 应 > 0：{s}"
     assert s["cost"] is None, f"运行中 cost 应为 null：{s}"
+    # 名单状态也可观测进度
+    detail = mgr.subagent_status(sid)
+    assert detail["display_status"] == "background", detail
+    assert detail["progress"]["turns_used"] >= 1, detail
     print(f"✅ 运行中可见：turns_used={s['turns_used']} · "
           f"tokens.input={s['tokens']['input']} · cost={s['cost']}（null）")
     gate.set()
-    mgr.wait_background(tid, timeout_ms=10000)
+    mgr.subagent_wait(sid, 10000)
     s2 = json.loads(mgr.status_background(tid, structured=True))
     assert s2["turns_used"] == 3, s2
     print(f"✅ 放行后终态：turns_used={s2['turns_used']} · cost={s2['cost']}")
@@ -161,8 +174,8 @@ def test_max_turns_is_effective_value():
     若把绑定改回"工具参数原样"（None）⇒ 得 0 ⇒ **本断言失败**（可证伪）。
     """
     reg, mgr = _make(lambda: MultiTurnLLM(calls=2), type_max_turns=7)
-    tid = _bg_task_id(reg)
-    mgr.wait_background(tid, timeout_ms=10000)
+    sid, tid = _bg_task_id(reg, mgr)
+    mgr.subagent_wait(sid, 10000)
     s = json.loads(mgr.status_background(tid, structured=True))
     assert s["max_turns"] == 7, f"应绑生效值（类型配置 7 ⇒ 生效 7）：{s}"
     print(f"✅ max_turns 绑生效值：{s['max_turns']}（类型配置 7，工具参数未传）")
@@ -172,7 +185,7 @@ def test_text_path_unchanged():
     """structured=false ⇒ 现有文本格式（前缀 + 运行中/完成）不变（G5）。"""
     gate = threading.Event()
     reg, mgr = _make(lambda: MultiTurnLLM(gate=gate, gate_turn=1, calls=2))
-    tid = _bg_task_id(reg)
+    _sid, tid = _bg_task_id(reg, mgr)
     txt = mgr.status_background(tid)
     assert txt.startswith(f"任务 {tid}: "), txt
     assert "运行中" in txt, txt

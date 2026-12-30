@@ -2987,21 +2987,21 @@
             "label": "Priority",
             "label2": "",
             "level": "info",
-            "value": "local > user · highest existing wins",
+            "value": "config source: local > user · only first existing layer loaded",
             "value2": ""
           },
           {
             "label": "local",
             "label2": "",
             "level": "ok",
-            "value": "active   <WORKDIR>\\.deeparche",
+            "value": "effective (loaded)    <WORKDIR>\\.deeparche",
             "value2": ""
           },
           {
             "label": "user",
             "label2": "",
             "level": "dim",
-            "value": "inactive <HOME>\\.deeparche",
+            "value": "shadowed (not loaded) <HOME>\\.deeparche",
             "value2": ""
           },
           {

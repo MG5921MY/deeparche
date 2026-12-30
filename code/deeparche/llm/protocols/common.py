@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import threading
+import warnings
 from typing import Any, Callable, Iterator, Mapping
 
+from deeparche.core.turn_token import iter_with_cancel
 from deeparche.llm import adapter as _adapter
 
 media_block = _adapter.media_block
@@ -19,22 +22,96 @@ _SAMPLING_WIRE = _adapter._SAMPLING_WIRE
 _CLAUDE_FALLBACK_MAX_TOKENS = _adapter._CLAUDE_FALLBACK_MAX_TOKENS
 
 
-def iter_with_close(stream: Any) -> Iterator[Any]:
-    """包装 SDK 流：提前退出（超时/取消/调用方 close）时关闭传输连接。
+class StreamCloser:
+    """SDK 流幂等关闭器（取消回调/finally 并发共用；失败可见不抛出）。"""
 
-    `yield from` 会把 `close()` 委托给内层生成器；本包装的 `finally` 再
-    显式调用 SDK `Stream.close()`（openai/anthropic 均提供）——保证
-    inactivity abort 是**真正终止请求**，不是丢弃结果后继续读。
-    """
-    try:
-        yield from stream
-    finally:
+    __slots__ = ("_stream", "_lock", "_closed")
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+        self._lock = threading.Lock()
+        self._closed = False
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            stream = self._stream
         close = getattr(stream, "close", None)
         if callable(close):
             try:
                 close()
-            except Exception:  # noqa: BLE001 —— close 失败不掩盖原异常
+            except Exception as exc:  # noqa: BLE001 —— close 失败按既有 warning 口径可见
+                warnings.warn(
+                    f"[llm] stream close failed: {type(exc).__name__}: {exc}",
+                    RuntimeWarning)
+
+
+def bind_cancel_close(cancel_token: Any | None,
+                      closer: StreamCloser) -> int:
+    """在取消源注册底层流主动 close；返回监听器句柄（0 = 已取消/无源）。
+
+    回调派发由 TurnToken 异步执行，流 close 永不落在 cancel 调用方关键路径。
+    """
+    if cancel_token is None:
+        return 0
+
+    def _on_cancel(_reason: str) -> None:
+        closer.close()
+
+    return cancel_token.add_cancel_callback(_on_cancel)
+
+
+def _raw_stream_items(stream: Any) -> Iterator[Any]:
+    """手动迭代 SDK 流（不用 yield from 委派 close，避免重复/阻塞 close）。"""
+    it = iter(stream)
+    while True:
+        try:
+            item = next(it)
+        except StopIteration:
+            return
+        yield item
+
+
+def iter_sdk_stream(stream: Any, closer: StreamCloser,
+                    cancel_token: Any | None = None, *,
+                    thread_name: str = "llm-sdk-stream"):
+    """迭代 SDK 原始流：取消竞态 + 主动 close（幂等、非阻塞取消关键路径）。
+
+    - cancel_token 为 None：同步迭代（既有语义）；
+    - 有 token：注册取消回调主动 close，经 `iter_with_cancel` 竞态取下一
+      事件（取消唤醒立即返回，不等读超时/非合作 provider）；取消时不在消费
+      线程同步 close（交给异步回调线程），正常/提前关闭时幂等 close。
+    """
+    handle = bind_cancel_close(cancel_token, closer)
+    try:
+        if cancel_token is None:
+            yield from _raw_stream_items(stream)
+        else:
+            yield from iter_with_cancel(
+                _raw_stream_items(stream), cancel_token,
+                thread_name=f"{thread_name}-reader")
+    finally:
+        if handle:
+            try:
+                cancel_token.remove_cancel_callback(handle)
+            except Exception:  # noqa: BLE001 —— 清理失败不掩盖取消/原异常
                 pass
+        if cancel_token is None or not cancel_token.cancelled:
+            closer.close()
+
+
+def iter_with_close(stream: Any) -> Iterator[Any]:
+    """包装 SDK 流：提前退出（超时/取消/调用方 close）时关闭传输连接。
+
+    保留既有公共形参；内部统一幂等 StreamCloser（close 失败可见）。
+    """
+    closer = StreamCloser(stream)
+    try:
+        yield from _raw_stream_items(stream)
+    finally:
+        closer.close()
 
 
 def _merge_prompt_cache(adapter, kwargs: dict) -> None:

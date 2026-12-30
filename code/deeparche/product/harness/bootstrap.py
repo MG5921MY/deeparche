@@ -34,9 +34,10 @@ __all__ = ["BootstrapInfo", "bootstrap"]
 class BootstrapInfo:
     """启动前只读事实（provider/model/protocol/thinking/trust/config_paths）。
 
-    `config` 是来源层合并后的配置字典（只读副本，不是第二配置源）；
-    `source` 是生效配置层（local/user/none）；`trust` 是精确 work_dir 的
-    信任状态；`config_paths` 与启动台 `trust_paths` 同源。
+    `config` 是唯一生效配置真源的配置字典（DEFAULTS 基线 + 该单源文件；
+    只读副本，不是第二配置源）；`source` 是生效配置层（local/user/none）；
+    `trust` 是精确 work_dir 的信任状态；`config_paths` 与启动台 `trust_paths`
+    同源（仅诊断候选，实际只加载生效真源）。
     """
 
     work_dir: str

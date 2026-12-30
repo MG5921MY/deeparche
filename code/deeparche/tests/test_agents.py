@@ -777,11 +777,12 @@ def test_subagent_tool_names_match_family():
     assert registered == set(SUBAGENT_TOOL_NAMES), (
         f"注册名与族名单漂移——注册: {sorted(registered)} / "
         f"名单: {sorted(SUBAGENT_TOOL_NAMES)}")
-    # 当前期望值锁定（8 个——新增/改名须同步 orch/tool_families.py）
+    # 当前期望值锁定（11 个——新增/改名须同步 orch/tool_families.py）
     assert registered == {
         "subagent", "subagent_wait", "subagent_status", "subagent_cancel",
         "subagent_session", "subagent_list", "subagent_cancel_all",
-        "subagent_steer"}
+        "subagent_steer", "subagent_update", "subagent_remove",
+        "subagent_delete"}
     print("✅ subagent 工具族名单守卫（注册名 == SUBAGENT_TOOL_NAMES）")
 
 

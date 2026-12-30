@@ -8,7 +8,7 @@ Record<string, Info>；mimo 分 client slash（UI 本地）/ server slash（核�
   /sessions revert /sessions /save /provider /model /thinking /checkpoint
   /sessions fork 等——动作语义与渲染无关
 - **能力命令**（builtin 各模块注册——2026-08-25 分离注册重建）：/tools
-  /skills /persistent /mcp /subagent-cancel——随工具合一注册（CommandDef）
+  /skills /persistent /mcp /subagent——随工具合一注册（CommandDef）
 - **展示本地命令**（cli/tui 各自保留）：纯 UI 操作——/quit /clear
   /display /t /N（TUI 将来按自身特性实现）。`/verbose` 已于 2026-10-17 收编进
   注册表（与 `/cost-display` 同批），不再是本地命令——`--exec` 亦可执行；
@@ -139,6 +139,10 @@ def _grammars() -> dict[str, object]:
                                             required=True),
                                          A("none", name="name",
                                            free_text=True, required=True))),
+                "tag": G(positionals=(
+                    A("sessions", name="session", required=True),
+                    A("none", name="kind", choices=("main", "subagent"),
+                      required=True))),
                 "copy": G(positionals=(A("sessions", name="session"),),
                           flags=(F("--to", takes_value=True,
                                    value_source="workspaces", required=True),
@@ -453,6 +457,9 @@ def command_context_from(
     # 有 journal ⇒ 非 pending）。CLI/--exec/API 不各自判断。
     _pending = (getattr(getattr(assembly, "context", None),
                         "event_journal", None) is None)
+    _overrides = dict(overrides)
+    _overrides.setdefault(
+        "writer_owner", str(getattr(assembly, "writer_owner", "") or ""))
     return CommandContext(
         loop=assembly.loop,
         context=assembly.context,
@@ -490,7 +497,7 @@ def command_context_from(
         _confirm_impl=confirm or (lambda prompt, command, args: False),
         select=select or (lambda title, options: None),
         render_history=render_history or (lambda msgs: None),
-        **overrides,
+        **_overrides,
     )
 
 
@@ -553,7 +560,7 @@ def register_commands(registry: ToolRegistry) -> None:
 
     2026-08-25（分离注册重建）：命令数据结构下沉 core（CommandDef）——
     本函数只做业务命令装配（add_command）——能力命令（/tools /skills
-    /persistent /mcp /subagent-cancel）由 builtin 注册函数合一注册——
+    /persistent /mcp /subagent）由 builtin 注册函数合一注册——
     同一注册表——无优先级概念（同名冲突 = 装配顺序决定——固定顺序）。
     2026-08-26：handler 实现引用 orch/actions.py（re-export 别名）。
     """
@@ -574,6 +581,7 @@ def register_commands(registry: ToolRegistry) -> None:
         "[--tree|--flat] [--ids] | "
         "resume <main|subagent|all> [<完整id>] [--detach|--promote] | "
         "show <完整id> [--limit N] | rename <完整id> <名称> | "
+        "tag <完整id> <main|subagent> | "
         "copy [<完整id>] --to <工作区> [--move] | delete <完整id> | "
         "fork [event <user_event_id>] | "
         "revert status | undo [n|all] | "

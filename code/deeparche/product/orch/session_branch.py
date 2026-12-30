@@ -4,11 +4,13 @@
 
 - **单坐标**：一切以 EventLog 的 `event_id` / `seq` 为准；不读
   `messages_log` / `view_count` 反推坐标。
-- **fork**：物理复制会话存储（PLAN-000449）——head 整库/整文件克隆；
+- **fork（方案 A）**：物理复制会话存储（PLAN-000449）——head 整库/整文件克隆；
   event 只复制 `seq <= boundary` 前缀（`SessionStore.clone_session_storage`
   + 隐藏 staging 改写 + `finalize_cloned_session` 原子发布；生产路径无
   logical 重建 fallback）；同时复制会话目录内状态（attachments/uploads、
-  .state），终止 task 子会话递归物理复制并 remap；源会话与工作区不变
+  `.state` 完整复制、不裁剪——含 subagent.json 名单/total_calls/adopted 快照）；
+  **不克隆/不 remap 子代理会话**：父子共享原 subagent 会话 id，写入由
+  SessionStore writer lease 串行（第二方 busy）；源会话与工作区不变
   （lease/.locks/附件锁/临时文件不复制）；源并行变更 stale fail-visible。
   不操作工作区文件；不提供 files/after/include-target。
 - **revert**：scope = context / both / files；文件恢复沿用
@@ -705,51 +707,6 @@ def _cut_checkpoint(checkpoint: dict | None, boundary_seq: int) -> dict:
     return cp
 
 
-def _task_child_refs(events: Iterable[dict]) -> list[str]:
-    """事件中的 task 子会话引用（sys_subagent_result payload）。"""
-    refs: list[str] = []
-    for ev in events:
-        if str(ev.get("kind") or "") != "sys_subagent_result":
-            continue
-        payload = ev.get("payload") or {}
-        if not isinstance(payload, dict):
-            continue
-        for key in ("session_id", "subagent_id"):
-            value = str(payload.get(key) or "")
-            if value and value not in refs:
-                refs.append(value)
-    return refs
-
-
-def _rewrite_task_refs(event: dict, remap: dict[str, str]) -> dict:
-    """复制事件并把 task 子会话引用重映射到新会话 id。"""
-    out = copy.deepcopy(event)
-    if not remap:
-        return out
-    payload = out.get("payload")
-    if not isinstance(payload, dict):
-        return out
-    for key in ("session_id", "subagent_id"):
-        value = payload.get(key)
-        if value is not None and str(value) in remap:
-            payload[key] = remap[str(value)]
-    turn = payload.get("turn")
-    if isinstance(turn, dict):
-        for part in turn.get("parts") or []:
-            if not isinstance(part, dict):
-                continue
-            if part.get("type") != "tool_result":
-                continue
-            text = part.get("tool_result")
-            if not isinstance(text, str):
-                continue
-            for old, new in remap.items():
-                text = text.replace(f'session="{old}"',
-                                    f'session="{new}"')
-            part["tool_result"] = text
-    return out
-
-
 def _new_hidden_staging_id() -> str:
     """产品 head 物理 fork 的隐藏 staging sid（`.` 前缀不被 list/scan 看见）。"""
     return f".staging-{uuid.uuid4().hex}"
@@ -831,23 +788,6 @@ def _fork_snapshot(captured: dict[str, Any], target_id: str) -> Any:
     )
 
 
-def _task_ref_transform(remap: dict[str, str]) -> Any:
-    """task 子会话引用定向重映射（staging 事件 transform 回调）。"""
-    if not remap:
-        return None
-    from deeparche.orch.session import EventTransform
-
-    def _rewrite(_kind: str, payload: dict) -> dict | None:
-        rewritten = _rewrite_task_refs({"payload": payload}, remap)
-        new_payload = rewritten.get("payload")
-        return new_payload if isinstance(new_payload, dict) else None
-
-    return EventTransform(
-        rewrite=_rewrite,
-        prefilter_tokens=tuple(str(old) for old in remap),
-    )
-
-
 def _epoch_event_writes(epoch_event: Any) -> tuple[Any, ...]:
     """空前缀 fork 的规范 epoch 事件（平台 append_events 写入）。"""
     if not isinstance(epoch_event, dict):
@@ -865,9 +805,8 @@ def _epoch_event_writes(epoch_event: Any) -> tuple[Any, ...]:
 
 
 def _apply_staged_fork(store: Any, staging_id: str, target_id: str, *,
-                       captured: dict[str, Any],
-                       remap: dict[str, str]) -> None:
-    """产品 fork 语义 → 平台 staging typed mutation（A/B/D + 定向事件）。"""
+                       captured: dict[str, Any]) -> None:
+    """产品 fork 语义 → 平台 staging typed mutation（A/B/D；方案 A 不重映射子会话）。"""
     rewrite = getattr(store, "rewrite_staged_session", None)
     if not callable(rewrite):
         raise BranchSessionInactive(
@@ -877,7 +816,6 @@ def _apply_staged_fork(store: Any, staging_id: str, target_id: str, *,
         str(staging_id),
         target_id=str(target_id),
         snapshot=_fork_snapshot(captured, str(target_id)),
-        event_transform=_task_ref_transform(remap),
         append_events=_epoch_event_writes(captured.get("epoch_event")),
     )
 
@@ -910,6 +848,16 @@ class SessionBranchService:
         self.work_dir = str(getattr(host, "work_dir", "") or "")
         self.session_ref = str(
             getattr(host, "current_session_id", "") or "")
+        # 活根运行实例 root owner（会话写租约归属；由命令/根上下文注入）。
+        self.writer_owner = str(getattr(host, "writer_owner", "") or "")
+
+    def _require_writer_owner(self) -> str:
+        owner = str(self.writer_owner or "").strip()
+        if not owner:
+            raise BranchError(
+                "缺少运行实例 writer owner（root owner）——无法取得/释放"
+                "会话写租约")
+        return owner
 
     # ------------------------------------------------------------ 基础
     def _require_session(self, session_ref: str) -> None:
@@ -1339,33 +1287,6 @@ class SessionBranchService:
         raw = loaded.get("cost_data")
         return copy.deepcopy(raw) if isinstance(raw, dict) else {}
 
-    def _active_task_ids(self) -> set[str]:
-        active: set[str] = set()
-        manager = getattr(self.host, "subagent_mgr", None)
-        lister = getattr(manager, "list_active", None)
-        if not callable(lister):
-            return active
-        for item in list(lister() or []):
-            if isinstance(item, dict):
-                sid = str(item.get("subagent_id") or "")
-                if sid:
-                    active.add(sid)
-        return active
-
-    def _allocate_child_session_id(self, parent_sid: str) -> str:
-        base = f"sub-{str(parent_sid)[:8] or 'nosess'}-"
-        reserve = getattr(self.session_mgr, "reserve_sid", None)
-        if callable(reserve):
-            for n in range(1, 10000):
-                candidate = f"{base}{n}"
-                try:
-                    if reserve(candidate):
-                        return candidate
-                except Exception:                       # noqa: BLE001
-                    break
-        from deeparche.orch.session import new_session_id
-        return new_session_id()
-
     def _delete_session_products(self, session_id: str) -> None:
         """尽力删除会话产物（失败 cleanup；不掩盖原始异常）。"""
         if not session_id:
@@ -1489,101 +1410,6 @@ class SessionBranchService:
             journal.close()
         except Exception:                               # noqa: BLE001
             pass
-
-    def _copy_task_children_physical(
-            self, refs: list[str], *, new_parent: str, root: str,
-            lineage: list[str], active: set[str], cleanup_ids: list[str],
-            sessions_dir: Any, seen: set[str] | None = None,
-            ) -> tuple[dict[str, str], int]:
-        """terminal task 子会话物理 clone + remap（active/in-flight 跳过）。"""
-        from deeparche.product.orch.session_store import fork_session_state
-
-        remap: dict[str, str] = {}
-        sidecars = 0
-        seen = set(seen or ())
-        clone = getattr(self.session_mgr, "clone_session_storage", None)
-        finalize = getattr(self.session_mgr, "finalize_cloned_session", None)
-        if not callable(clone) or not callable(finalize):
-            raise BranchSessionInactive(
-                "会话存储缺少 clone/finalize（SessionStore 契约）——"
-                "拒绝复制任务子会话")
-        open_journal = getattr(self.session_mgr, "open_journal", None)
-        if not callable(open_journal):
-            raise BranchSessionInactive(
-                "会话存储缺少 open_journal（SessionStore 契约）——"
-                "拒绝复制任务子会话")
-        load_detail = getattr(self.session_mgr, "load_detail", None)
-        for old_child in refs:
-            if old_child in remap or old_child in seen:
-                continue
-            if old_child in active:
-                continue
-            detail = (load_detail(old_child)
-                      if callable(load_detail) else None)
-            if not isinstance(detail, dict):
-                continue
-            cp = detail.get("checkpoint")
-            if not isinstance(cp, dict) or cp.get("agent_type") != "subagent":
-                continue
-            if str(cp.get("status") or "") in (
-                    "running", "pending", "in_progress"):
-                continue
-            old_journal = open_journal(old_child, read_only=True)
-            try:
-                nested_refs = _task_child_refs(
-                    old_journal.iter_events_by_kinds(
-                        ("sys_subagent_result",)))
-            finally:
-                self._close_journal_quiet(old_journal)
-            new_child = self._allocate_child_session_id(new_parent)
-            child_remap, child_sidecars = (
-                self._copy_task_children_physical(
-                    nested_refs, new_parent=new_child, root=root,
-                    lineage=[*lineage, new_child], active=active,
-                    cleanup_ids=cleanup_ids, sessions_dir=sessions_dir,
-                    seen=seen | {old_child}))
-            staging_child = _new_hidden_staging_id()
-            cleanup_ids.append(staging_child)
-            clone(old_child, staging_child, through_seq=None)
-            state_copied = int(fork_session_state(
-                str(sessions_dir), old_child, staging_child, strict=True,
-                metadata_session_id=new_child))
-            durable = _staged_snapshot_values(
-                self.session_mgr, staging_child, old_child)
-            cp_new = copy.deepcopy(cp)
-            cp_new.update({
-                "parent": new_parent, "root": root,
-                "lineage": list(lineage), "agent_type": "subagent",
-            })
-            detail_meta = detail.get("meta")
-            count_val = (getattr(detail_meta, "message_count", None)
-                         if detail_meta is not None else None)
-            if count_val is None:
-                count_val = durable.get("message_count") or 0
-            estimate_val = (getattr(detail_meta, "count_is_estimate", None)
-                            if detail_meta is not None else None)
-            if estimate_val is None:
-                estimate_val = durable.get("count_is_estimate", True)
-            captured_child = {
-                "name": (durable.get("name")
-                         or str(getattr(detail_meta, "name", "") or "")),
-                "created_at": durable.get("created_at") or None,
-                "system_prompt": durable.get("system_prompt") or "",
-                "system_spec": durable.get("system_spec"),
-                "cost_data": copy.deepcopy(durable.get("cost_data") or {}),
-                "checkpoint": cp_new,
-                "message_count": max(0, int(count_val)),
-                "count_is_estimate": bool(estimate_val),
-                "fork": copy.deepcopy(durable.get("fork") or {}),
-            }
-            _apply_staged_fork(
-                self.session_mgr, staging_child, new_child,
-                captured=captured_child, remap=child_remap)
-            finalize(staging_child, new_child)
-            cleanup_ids.append(new_child)
-            sidecars += state_copied + child_sidecars
-            remap[old_child] = new_child
-        return remap, sidecars
 
     def _cost_data_totals(self, cost_data: dict) -> dict[str, float]:
         from deeparche.llm.pricing import CostTracker, SessionCostReport
@@ -1811,7 +1637,6 @@ class SessionBranchService:
                     spec = copy.deepcopy(ctx_spec)
         message_count = int(scan.get("message_count") or 0)
         count_is_estimate = bool(scan.get("count_is_estimate"))
-        active_tasks = self._active_task_ids()
         from deeparche.orch.session import new_session_id
         new_sid = new_session_id()
         clone = getattr(self.session_mgr, "clone_session_storage", None)
@@ -1825,6 +1650,10 @@ class SessionBranchService:
             raise BranchSessionInactive(
                 "会话存储缺少 sessions_dir——拒绝分叉")
         from deeparche.product.orch.session_store import fork_session_state
+        _acq = getattr(self.session_mgr, "acquire_writer", None)
+        _rel = getattr(self.session_mgr, "release_writer", None)
+        owner = (self._require_writer_owner()
+                 if (callable(_acq) or callable(_rel)) else "")
 
         cleanup_ids: list[str] = []
         new_lease = None
@@ -1835,7 +1664,6 @@ class SessionBranchService:
         old_context = self.context
         old_loop = self.loop
         state_copied = 0
-        child_sidecars = 0
         cursor = 0
         try:
             staging_id = _new_hidden_staging_id()
@@ -1853,13 +1681,7 @@ class SessionBranchService:
             state_copied = int(fork_session_state(
                 str(sessions_dir), old_sid, staging_id, strict=True,
                 metadata_session_id=new_sid))
-            refs = _task_child_refs(journal.iter_events_by_kinds(
-                ("sys_subagent_result",), after_seq=0,
-                upto_seq=int(boundary_seq)))
-            remap, child_sidecars = self._copy_task_children_physical(
-                refs, new_parent=new_sid, root=root, lineage=[new_sid],
-                active=active_tasks, cleanup_ids=cleanup_ids,
-                sessions_dir=sessions_dir, seen={old_sid})
+            # 方案 A：不克隆/不 remap 子代理会话；.state 名单已整份复制（不裁剪）
             epoch_event = None
             if events_copied == 0:
                 import time as _time
@@ -1893,7 +1715,7 @@ class SessionBranchService:
             }
             _apply_staged_fork(
                 self.session_mgr, staging_id, new_sid,
-                captured=captured_parent, remap=remap)
+                captured=captured_parent)
             finalize(staging_id, new_sid)
             cleanup_ids.append(new_sid)
             acquire = getattr(self.session_mgr, "acquire_writer", None)
@@ -1901,7 +1723,7 @@ class SessionBranchService:
                 held = getattr(self.session_mgr, "writer_lease", None)
                 already = (bool(held(new_sid) is not None)
                            if callable(held) else False)
-                new_lease = acquire(new_sid)
+                new_lease = acquire(new_sid, owner)
                 acquired_new = not already
             loader_at = getattr(self.session_mgr, "load_window_at", None)
             if not callable(loader_at):
@@ -2027,7 +1849,7 @@ class SessionBranchService:
                     self.session_mgr, "release_writer", None)
                 if callable(release):
                     try:
-                        release(new_sid)
+                        release(new_sid, owner)
                     except Exception:                   # noqa: BLE001
                         pass
             for sid in reversed(list(dict.fromkeys(cleanup_ids))):
@@ -2041,7 +1863,7 @@ class SessionBranchService:
             release_old = getattr(self.session_mgr, "release_writer", None)
             if callable(release_old):
                 try:
-                    release_old(old_sid)
+                    release_old(old_sid, owner)
                 except Exception:                       # noqa: BLE001
                     pass
         totals = self._cost_data_totals(fork_cost)
@@ -2053,7 +1875,7 @@ class SessionBranchService:
             forked_from_event_id=forked_from,
             forked_at_seq=int(fork_seq), fork_name=parent_name,
             inherited_cost=dict(totals), branch_cost=dict(totals),
-            sidecars_copied=int(state_copied + child_sidecars),
+            sidecars_copied=int(state_copied),
             cost_policy="own")
 
     def _commit_fork_head(self, plan: BranchPlan, timeline: Any,
@@ -2079,7 +1901,6 @@ class SessionBranchService:
             "from_seq": fork_seq,
             "name": parent_name,
         }
-        active_tasks = self._active_task_ids()
         captured = self._capture_head_runtime()
         runtime_cost_raw = captured["cost_data"]
         fork_cost = runtime_cost_raw
@@ -2096,6 +1917,10 @@ class SessionBranchService:
             raise BranchSessionInactive(
                 "会话存储缺少 sessions_dir——拒绝分叉")
         from deeparche.product.orch.session_store import fork_session_state
+        _acq = getattr(self.session_mgr, "acquire_writer", None)
+        _rel = getattr(self.session_mgr, "release_writer", None)
+        owner = (self._require_writer_owner()
+                 if (callable(_acq) or callable(_rel)) else "")
 
         cleanup_ids: list[str] = []
         new_lease = None
@@ -2106,7 +1931,6 @@ class SessionBranchService:
         old_context = self.context
         old_loop = self.loop
         state_copied = 0
-        child_sidecars = 0
         try:
             staging_id = _new_hidden_staging_id()
             cleanup_ids.append(staging_id)
@@ -2125,13 +1949,7 @@ class SessionBranchService:
                     self.session_mgr, staging_id, old_sid)
                 if isinstance(durable.get("cost_data"), dict):
                     fork_cost = durable["cost_data"]
-            refs = _task_child_refs(journal.iter_events_by_kinds(
-                ("sys_subagent_result",), after_seq=0,
-                upto_seq=expected_head))
-            remap, child_sidecars = self._copy_task_children_physical(
-                refs, new_parent=new_sid, root=root, lineage=[new_sid],
-                active=active_tasks, cleanup_ids=cleanup_ids,
-                sessions_dir=sessions_dir, seen={old_sid})
+            # 方案 A：不克隆/不 remap 子代理会话；.state 名单已整份复制
             captured_parent = {
                 "name": parent_name,
                 "created_at": (parent_created if parent_created > 0
@@ -2146,7 +1964,7 @@ class SessionBranchService:
             }
             _apply_staged_fork(
                 self.session_mgr, staging_id, new_sid,
-                captured=captured_parent, remap=remap)
+                captured=captured_parent)
             finalize(staging_id, new_sid)
             cleanup_ids.append(new_sid)
             acquire = getattr(self.session_mgr, "acquire_writer", None)
@@ -2154,7 +1972,7 @@ class SessionBranchService:
                 held = getattr(self.session_mgr, "writer_lease", None)
                 already = (bool(held(new_sid) is not None)
                            if callable(held) else False)
-                new_lease = acquire(new_sid)
+                new_lease = acquire(new_sid, owner)
                 acquired_new = not already
             loader = getattr(self.session_mgr, "load_window", None)
             if not callable(loader):
@@ -2221,7 +2039,7 @@ class SessionBranchService:
                     self.session_mgr, "release_writer", None)
                 if callable(release):
                     try:
-                        release(new_sid)
+                        release(new_sid, owner)
                     except Exception:                   # noqa: BLE001
                         pass
             for sid in reversed(list(dict.fromkeys(cleanup_ids))):
@@ -2235,7 +2053,7 @@ class SessionBranchService:
             release_old = getattr(self.session_mgr, "release_writer", None)
             if callable(release_old):
                 try:
-                    release_old(old_sid)
+                    release_old(old_sid, owner)
                 except Exception:                       # noqa: BLE001
                     pass
         totals = self._cost_data_totals(fork_cost)
@@ -2248,7 +2066,7 @@ class SessionBranchService:
             forked_from_event_id=None,
             forked_at_seq=int(fork_seq), fork_name=parent_name,
             inherited_cost=dict(totals), branch_cost=dict(totals),
-            sidecars_copied=int(state_copied + child_sidecars),
+            sidecars_copied=int(state_copied),
             cost_policy="own")
 
     def _parent_fork_meta(self, session_id: str) -> dict:

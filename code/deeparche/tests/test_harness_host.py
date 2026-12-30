@@ -448,6 +448,123 @@ def test_open_factory_failure_cleans_inflight():
     print("✅ factory 失败清理 in-flight，等待者同错，可重试")
 
 
+def test_live_feed_registry_replace_stale_close_outside_lock_and_concurrency():
+    """2.4: Host 替换旧活跃 feed 锁外 stale close、旧高 gen 拒绝、并发无幽灵。"""
+    from deeparche.orch.service.live_feed import (
+        LiveFeedError,
+        LiveSessionFeed,
+    )
+
+    class _ProbeFeed(LiveSessionFeed):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.host = None
+            self.close_calls: list = []
+
+        def close(self, reason="closed"):
+            host = self.host
+            if host is not None:
+                owned = getattr(host._feed_lock, "_is_owned", None)
+                self.close_calls.append(
+                    (reason, bool(owned()) if callable(owned) else None))
+            super().close(reason)
+
+    with tempfile.TemporaryDirectory() as t:
+        host = HarnessHost()
+        sid = "ses-feed-replace"
+        ref0 = SessionRef(t, sid, 0)
+        key = host._feed_key(t, sid)
+        old = _ProbeFeed(sid, generation=3)
+        old.host = host
+        old_sub = old.subscribe(after_live_seq=0)
+        assert host._register_live_feed(old, work_dir=t) is True
+        assert host._lookup_live_feed(ref0) is old
+        # 同 feed 幂等：不 close、不改 registry entry
+        assert host._register_live_feed(old, work_dir=t) is True
+        assert old.closed is False
+        assert old.close_calls == []
+        assert host._lookup_live_feed(ref0) is old
+        # 旧活跃 generation 更高：拒绝替换/不误关
+        lower = LiveSessionFeed(sid, generation=2)
+        assert host._register_live_feed(lower, work_dir=t) is False
+        assert old.closed is False
+        assert lower.closed is False
+        assert host._lookup_live_feed(ref0) is old
+        assert host._live_feeds[key].feed is old
+        assert host._live_feed_identity.get(id(lower)) is None
+        # 新更高 generation 接受替换：锁外 close(stale_generation)
+        new = _ProbeFeed(sid, generation=4)
+        new.host = host
+        assert host._register_live_feed(new, work_dir=t) is True
+        assert old.closed is True
+        assert old.close_reason == "stale_generation"
+        assert old.close_calls == [("stale_generation", False)]
+        assert lower.closed is False
+        assert host._lookup_live_feed(ref0) is new
+        assert host._live_feeds[key].feed is new
+        assert host._live_feed_identity.get(id(old)) is None
+        assert host._live_feed_identity.get(id(new)) == (key, new)
+        try:
+            old_sub.next_event()
+            raise AssertionError("旧订阅应收到 stale_generation")
+        except LiveFeedError as exc:
+            assert exc.code == "stale_generation"
+            assert exc.details["generation"] == 3
+        old_sub.close()
+        assert old_sub.next_event() is None
+        new_sub = new.subscribe(after_live_seq=0)
+        new.publish_ephemeral("text_delta", {"delta": "new"})
+        assert new_sub.next_event().payload == {"delta": "new"}
+        # 旧 feed 已关闭时替换：close 幂等且不改旧 close_reason
+        new_sub.close()
+        new.close("closed")
+        assert new.close_reason == "closed"
+        newer = LiveSessionFeed(sid, generation=5)
+        assert host._register_live_feed(newer, work_dir=t) is True
+        assert new.closed is True and new.close_reason == "closed"
+        assert new.close_calls[-1] == ("stale_generation", False)
+        assert host._lookup_live_feed(ref0) is newer
+        assert host._unregister_live_feed(newer) is True
+        newer.close("closed")
+        assert host._live_feeds == {} and host._live_feed_identity == {}
+        assert host._lookup_live_feed(ref0) is None
+
+        # 并发 register/lookup/unregister（同 key 替换）：无异常/无死锁/无幽灵
+        created: list = []
+        errors: list = []
+
+        def _worker():
+            try:
+                for _ in range(25):
+                    feed_obj = LiveSessionFeed(sid, generation=1)
+                    created.append(feed_obj)
+                    if host._register_live_feed(feed_obj, work_dir=t):
+                        got = host._lookup_live_feed(ref0)
+                        if got is not None:
+                            assert got.session_id == sid
+                            assert got.generation == 1
+                    host._unregister_live_feed(feed_obj)
+            except Exception as worker_exc:                # noqa: BLE001
+                errors.append(worker_exc)
+
+        threads = [
+            threading.Thread(target=_worker, name=f"replace-{i}")
+            for i in range(4)
+        ]
+        _run(threads)
+        assert not errors, errors
+        entry = host._live_feeds.get(key)
+        if entry is not None:
+            host._unregister_live_feed(entry.feed)
+        for feed_obj in created:
+            if not feed_obj.closed:
+                feed_obj.close("closed")
+        assert host._live_feeds == {} and host._live_feed_identity == {}
+        assert host._lookup_live_feed(ref0) is None
+    print("✅ 2.4 Host 替换旧 live feed：旧订阅 stale_generation/旧 feed 关闭/"
+          "锁外 close/旧高 generation 拒绝/同 feed 幂等/已关闭幂等/并发无幽灵")
+
+
 if __name__ == "__main__":
     tests = [
         test_harness_host_reuses_runtime_owner,
@@ -459,6 +576,7 @@ if __name__ == "__main__":
         test_close_idempotent_and_reopen_generation,
         test_close_waits_for_inflight_open,
         test_open_factory_failure_cleans_inflight,
+        test_live_feed_registry_replace_stale_close_outside_lock_and_concurrency,
     ]
     failed = 0
     for fn in tests:

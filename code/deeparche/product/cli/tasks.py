@@ -128,6 +128,28 @@ def _cleanup_task_env(env: Any) -> None:
     control = getattr(env, "control", None)
     sid = _durable_session_id(control)
     try:
+        if control is not None:
+            try:
+                state = control.turn_driver_state()
+            except Exception:                                  # noqa: BLE001
+                state = None
+            if state == "running":
+                try:
+                    control.cancel()
+                except Exception:                              # noqa: BLE001
+                    pass
+                state = "retiring"
+            if state == "retiring":
+                print(f"{YELLOW}  ⌛ 取消收尾中"
+                      f"（等待收尾完成后退出）…{RESET}")
+                while True:
+                    if getattr(env, "executing", {}).get("force_exit"):
+                        break
+                    try:
+                        if control.wait_turn_settled(timeout=0.25):
+                            break
+                    except KeyboardInterrupt:
+                        break
         env.control.close()
     except BaseException:                                      # noqa: BLE001
         pass

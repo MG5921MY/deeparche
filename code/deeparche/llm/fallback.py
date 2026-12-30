@@ -27,6 +27,10 @@ from __future__ import annotations
 
 from typing import Any, Generator
 
+from deeparche.core.turn_token import (
+    TurnCancelled, accepts_cancel_token, iter_with_cancel,
+)
+
 
 class FallbackLLM:
     """多 provider 故障转移客户端。
@@ -57,13 +61,16 @@ class FallbackLLM:
         return getattr(self, "_active", None)
 
     def complete(self, messages: list[dict], tools: list[dict] | None = None,
-             capabilities: dict | None = None, *, max_tokens: int | None = None):
+             capabilities: dict | None = None, *, max_tokens: int | None = None,
+             cancel_token=None):
         """非流式调用——依次尝试 provider。
 
         Args:
             messages: 消息列表
             tools: 工具列表
             capabilities: 模型能力（2026-08-05 契约修复——透传）
+            cancel_token: 可选取消源；仅前后检查（非流式不可硬中止）——
+                取消时不切换下一个 provider。
 
         Returns:
             LLMClient.complete 的结果 (content, tool_calls, usage, reasoning_content)
@@ -71,15 +78,28 @@ class FallbackLLM:
         Raises:
             全部 provider 失败时抛出最后一个异常
         """
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         last_error = None
         for provider in self.providers:
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
             try:
                 extra = {} if max_tokens is None else {"max_tokens": max_tokens}
+                if (cancel_token is not None
+                        and accepts_cancel_token(provider.complete)):
+                    extra["cancel_token"] = cancel_token
                 result = provider.complete(
                     messages, tools=tools, capabilities=capabilities, **extra)
+                if cancel_token is not None:
+                    cancel_token.raise_if_cancelled()
                 self._active = provider
                 return result
+            except TurnCancelled:
+                raise
             except Exception as exc:
+                if cancel_token is not None and cancel_token.cancelled:
+                    cancel_token.raise_if_cancelled()
                 last_error = exc
                 continue
         if last_error is not None:
@@ -88,7 +108,8 @@ class FallbackLLM:
 
     def stream(self, messages: list[dict], tools: list[dict] | None = None,
            capabilities: dict | None = None, *,
-           no_response_timeout_s: float | None = None) -> Generator:
+           no_response_timeout_s: float | None = None,
+           cancel_token=None) -> Generator:
         """流式调用——依次尝试 provider。
 
         建立期失败才切换；流中途异常不切换（由 provider 自身重试处理）。
@@ -99,11 +120,16 @@ class FallbackLLM:
         真实失败路径失效）。全部 provider 建立失败时交付**末位** error 事件
         （与无 Fallback 时 LLMClient 事件语义一致——loop 错误路径/回收分类不变）。
 
+        取消（T1）：取消源传递到声明 `cancel_token` 的 provider；未声明的
+        provider 由本层取消竞态包装兜底。取消不切换 provider、不交付 error，
+        直接停止（上层按取消语义收口）。
+
         Args:
             messages: 消息列表
             tools: 工具列表
             no_response_timeout_s: 转发给 provider 的 inactivity 阈值
                 （侧调用；None = 旧行为）
+            cancel_token: 可选取消源（TurnToken/兼容对象）
 
         Yields:
             StreamEvent 事件流
@@ -111,18 +137,34 @@ class FallbackLLM:
         Raises:
             全部 provider 调用/迭代直抛失败时抛出最后一个异常
         """
+        if cancel_token is not None and cancel_token.cancelled:
+            return
         last_error = None
         last_event = None
         extra = {}
         if no_response_timeout_s is not None:
             extra["no_response_timeout_s"] = no_response_timeout_s
         for provider in self.providers:
+            if cancel_token is not None and cancel_token.cancelled:
+                return
             try:
+                provider_extra = dict(extra)
+                provider_cancel_aware = False
+                if cancel_token is not None:
+                    provider_cancel_aware = accepts_cancel_token(provider.stream)
+                    if provider_cancel_aware:
+                        provider_extra["cancel_token"] = cancel_token
                 gen = provider.stream(
-                    messages, tools=tools, capabilities=capabilities, **extra)
+                    messages, tools=tools, capabilities=capabilities,
+                    **provider_extra)
             except Exception as exc:
+                if cancel_token is not None and cancel_token.cancelled:
+                    return
                 last_error = exc
                 continue
+            if cancel_token is not None and not provider_cancel_aware:
+                gen = iter_with_cancel(
+                    gen, cancel_token, thread_name="fallback-stream")
             # 试探第一项：仅"首项产出前"的失败才切换 provider
             # （含空流 StopIteration）。首项已交付后（self._active 已定），
             # 流中途异常向调用方传播——不切换、不重发（与 docstring 承诺
@@ -132,11 +174,23 @@ class FallbackLLM:
             try:
                 first = next(gen)
             except StopIteration:
+                if cancel_token is not None and cancel_token.cancelled:
+                    return
                 # provider 无事件产出：尝试下一个
                 continue
             except Exception as exc:
+                if cancel_token is not None and cancel_token.cancelled:
+                    return
                 last_error = exc
                 continue
+            if cancel_token is not None and cancel_token.cancelled:
+                close = getattr(gen, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                return
             if isinstance(first, dict) and first.get("type") == "error":
                 # 建立期失败（首项即 error 事件——LLMClient 的建立异常转事件）
                 # → 不绑定、尝试下一个；记录末位 error 事件供全失败交付

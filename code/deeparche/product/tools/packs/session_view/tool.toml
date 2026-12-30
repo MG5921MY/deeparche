@@ -1,0 +1,15 @@
+# session_view —— 产品包 manifest（PLAN-000531）
+# 约定（product/tools/registry.py::_load_product_packs）：
+# - name 必须等于目录名（session_view）
+# - prefix=false：最终工具名 = session_view
+# - tools 非空；commands 为空
+# - config_requires 为空（自身 [tools.session_view] 由 scoped 视图自带）
+[tool]
+name = "session_view"
+prefix = false
+tools = ["session_view"]
+commands = []
+config_requires = []
+description = "只读会话查看：list_workspaces/list_sessions/read/search；scope 仅来自配置真源。"
+entry = "entry.py:register"
+enabled = true

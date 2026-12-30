@@ -18,7 +18,7 @@
 - `checkpoints`   ：会话检查点 labels + 常用轮数（`checkpoint`）
 - `revert_undo`   ：可撤销次数 = 撤销栈深（`checkpoint`；有栈时追加 `all`）
 - `event_ids`     ：可见 user turn start event_id（CLI/API 从当前 loop/context 派生）
-- `subagent_tasks`：活跃后台子任务 id（`subagent_tasks`）
+- `subagent_roster`：子代理名单条目（subagent_id + label/type/status/mode）
 - `display_modes`：固定词表（可被调用方覆盖）
 - `*_args`（approval/thinking/sandbox/workspace/config/goal/mcp/persistent/
   sessions）：固定词表（**子命令位**的候选）；`thinking_args` 在调用方给出
@@ -40,7 +40,7 @@ from deeparche.core.sandbox import SANDBOX_MODE_DESCRIPTIONS, SANDBOX_MODES
 #: 0.46：prompt_mode 已删除（身份固定 system）——不再有该候选源。
 
 SOURCES = ("none", "sessions", "models", "providers", "agents",
-           "checkpoints", "revert_undo", "subagent_tasks",
+           "checkpoints", "revert_undo", "subagent_roster",
            "display_modes", "event_ids",
            "approval_args", "approval_mode_args", "approval_presenter_args",
            "thinking_args", "sandbox_args", "sandbox_modes",
@@ -51,6 +51,7 @@ SOURCES = ("none", "sessions", "models", "providers", "agents",
            # 子菜单补齐（2026-10-17）：原先「设计有/应设计但无候选」的位置
            "approval_ids", "skill_names", "command_names", "transcript_args",
            "max_turns_args", "onoff_status", "skills_args",
+            "subagent_args",
             "todo_args", "todo_ids", "todo_statuses",
             # `/sessions fork|revert` 的显式词表（2026-12-06 时间线分支）
             "revert_scopes", "revert_args", "revert_turn_counts",
@@ -102,6 +103,15 @@ STATIC_ARGS: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("main", "main", "主会话（agent_kind=primary）"),
         ("subagent", "subagent", "子代理会话（agent_kind=subagent）"),
         ("all", "all", "全部会话（不按身份过滤）"),
+    ),
+
+    "subagent_args": (
+        ("list", "list [--status <status>] [--type <type>] [--limit N] [--offset N]",
+         "列出当前名单子代理（含 adopted）"),
+        ("add", "add <session_id> [--label <label>]",
+         "加入当前名单（中性 adopted 条目）"),
+        ("remove", "remove <subagent_id>", "从当前名单移出（非破坏）"),
+        ("cancel", "cancel <subagent_id> [--flush]", "取消名单子代理"),
     ),
 
     "auth_args": AUTH_SUBCOMMANDS,
@@ -162,8 +172,10 @@ STATIC_ARGS: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("tree", "tree [n] [--limit N] [--cursor C]",
          "按工作区展示会话摘要（工作区分页）"),
         ("list", "list [--ids] [--limit N] [--cursor C]", "分页列出登记条目"),
-        ("add", "add [路径]", "登记工作区（缺省 = 当前工作目录；写用户级）"),
-        ("remove", "remove <路径>", "移除登记（仅用户级声明可删）"),
+        ("add", "add [路径]",
+         "登记工作区（缺省 = 当前工作目录；写当前 work_dir 真源配置）"),
+        ("remove", "remove <路径>",
+         "移除登记（当前真源声明；保留会话文件）"),
         ("use", "use <路径|别名|名称>", "切换工作区"),
         ("rename", "rename <路径> <别名>", "设置别名"),
     ),
@@ -208,6 +220,8 @@ STATIC_ARGS: dict[str, tuple[tuple[str, str, str], ...]] = {
          "恢复会话（第一位置必须是视图）"),
         ("show", "show <完整id> [--limit N]", "只读查看会话（不切换/不重建）"),
         ("rename", "rename <完整id> <名称>", "命名指定会话"),
+        ("tag", "tag <完整id> <main|subagent>",
+         "身份标签转换（非切换；main→primary / subagent→subagent）"),
         ("copy", "copy [<完整会话id>] --to <工作区> [--move]",
          "跨工作区复制会话"),
         ("delete", "delete <完整会话id>",
@@ -371,7 +385,7 @@ def resolve_args(source: str, *, session_mgr: Any = None,
                  agents: list | None = None,
                  efforts: list | None = None,
                  checkpoint: dict | None = None,
-                 subagent_tasks: list | None = None,
+                 subagent_roster: list | None = None,
                  event_ids: list | None = None,
                  display_modes: list | None = None,
                  mcp_servers: list | None = None,
@@ -410,7 +424,7 @@ def resolve_args(source: str, *, session_mgr: Any = None,
         agents: [(名称, 描述), …]（agents——**含内置默认**，由调用方决定清单）
         efforts: 当前模型可用档位（thinking_args——给了就用它，否则用全局词表）
         checkpoint: 会话检查点字典（checkpoints/revert_undo——points/revert_stack）
-        subagent_tasks: 活跃后台任务 id（subagent_tasks）
+        subagent_roster: 名单条目列表（dict：subagent_id/label/type/display_status/mode）
         display_modes: 显示模式词表（display_modes——单源在 cli/display_state）
     """
     # `/feishu` 子命令感知（Task 3）：targets/pair 分支 + 动态 target 名称
@@ -488,9 +502,21 @@ def resolve_args(source: str, *, session_mgr: Any = None,
         if stack:
             out.append(("all", "all", "撤销当前栈内全部回退"))
         return out
-    if source == "subagent_tasks":
-        return [(str(t), str(t), "活跃后台子代理任务")
-                for t in (subagent_tasks or []) if str(t or "").strip()]
+    if source == "subagent_roster":
+        out: list[tuple[str, str, str]] = []
+        for e in (subagent_roster or []):
+            if not isinstance(e, dict):
+                continue
+            sid = str(e.get("subagent_id") or "").strip()
+            if not sid:
+                continue
+            label = str(e.get("label") or "").strip()
+            shown = label or sid
+            footer = (f"{e.get('type') or '?'} · "
+                      f"{e.get('display_status') or e.get('status') or '?'} · "
+                      f"{e.get('mode') or '-'}")
+            out.append((sid, shown, footer))
+        return out
     if source == "display_modes":
         # 纯数据源：词表的**单源**在显示域（cli/display_state.DISPLAY_MODES）——
         # 这里不写第二份默认，缺数据即无候选（与其它数据源同语义）

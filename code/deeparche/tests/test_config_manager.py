@@ -13,6 +13,7 @@
 运行：python tests/test_config_manager.py
 """
 
+import hashlib
 import os
 import pathlib
 import shutil
@@ -99,6 +100,92 @@ def test_c3_unset_only_that_key():
         assert 'demo_key = "normal"' in out and "# 用户注释（必须保留）" in out
         assert "# 行内注释" in out
         print("✅ C3 unset 只删该键行（注释/它键保留）")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_c20_unset_preserves_newline_bytes_mode_backup_restore():
+    """C20：unset 保留原换行/字节/注释/键序/未知键/mode；backup/restore 往返；缺失不写。"""
+    d = _ws()
+    try:
+        for label, nl in (("crlf", "\r\n"), ("lf", "\n")):
+            p = d / f"unset_{label}.toml"
+            original = _BASE.replace("\n", nl).encode("utf-8")
+            p.write_bytes(original)
+            if os.name == "posix":
+                os.chmod(p, 0o600)
+            before_mode = stat.S_IMODE(p.stat().st_mode)
+            m = ConfigManager(p)
+            res = m.unset("demo.demo_key")
+            assert res["removed"] is True and res["changed"] is True, res
+            assert res["backup"], "改前必须备份"
+            target_line = 'demo_key = "normal"'
+            expected = original.replace((target_line + nl).encode("utf-8"), b"", 1)
+            assert expected != original
+            after = p.read_bytes()
+            assert after == expected, f"{label} unset 字节应只少目标键行"
+            assert after != original
+            assert (hashlib.sha256(after).hexdigest()
+                    == hashlib.sha256(expected).hexdigest())
+            assert (hashlib.sha256(after).hexdigest()
+                    != hashlib.sha256(original).hexdigest())
+            assert b"[approval]" in after and b"unknown_key = 1" in after
+            assert "# 用户注释（必须保留）".encode("utf-8") in after
+            assert "# 未知键".encode("utf-8") in after
+            assert (after.index(b"[approval]")
+                    < after.index(b"[model_calls.reviewer]")
+                    < after.index(b"[demo]"))
+            if nl == "\r\n":
+                assert after.count(b"\r\n") == original.count(b"\r\n") - 1 > 0
+                assert after.count(b"\n") == after.count(b"\r\n")
+                assert after.count(b"\r") == after.count(b"\r\n")
+            else:
+                assert b"\r" not in after
+                assert after.count(b"\n") == original.count(b"\n") - 1 > 0
+            assert stat.S_IMODE(p.stat().st_mode) == before_mode, "unset 改了 mode"
+            bp = pathlib.Path(res["backup"])
+            assert bp.is_file() and bp.read_bytes() == original
+            if os.name == "posix":
+                assert before_mode == 0o600
+                assert stat.S_IMODE(bp.stat().st_mode) == 0o600, "备份未继承源 mode"
+
+            restored_res = m.restore(bp)
+            assert restored_res["verified"] is True, restored_res
+            restored = p.read_bytes()
+            assert restored == original, f"{label} restore 往返字节不一致"
+            assert (hashlib.sha256(restored).hexdigest()
+                    == hashlib.sha256(original).hexdigest())
+            assert pathlib.Path(restored_res["pre_backup"]).read_bytes() == after
+            assert m.load() == tomllib.loads(
+                original.decode("utf-8").replace("\r\n", "\n"))
+            assert stat.S_IMODE(p.stat().st_mode) == before_mode, "restore 改了 mode"
+            if nl == "\r\n":
+                assert restored.count(b"\r\n") == original.count(b"\r\n") > 0
+                assert restored.count(b"\n") == restored.count(b"\r\n")
+            else:
+                assert b"\r" not in restored
+                assert restored.count(b"\n") == original.count(b"\n") > 0
+
+            p_missing = d / f"missing_{label}.toml"
+            p_missing.write_bytes(original)
+            m_missing = ConfigManager(p_missing)
+            missing_mode = stat.S_IMODE(p_missing.stat().st_mode)
+            before_mtime = p_missing.stat().st_mtime_ns
+            res_missing = m_missing.unset("demo.not_present")
+            assert (res_missing["removed"] is False
+                    and res_missing["changed"] is False), res_missing
+            assert res_missing["backup"] is None
+            assert p_missing.read_bytes() == original
+            assert p_missing.stat().st_mtime_ns == before_mtime, "缺失键不得写盘"
+            assert stat.S_IMODE(p_missing.stat().st_mode) == missing_mode
+            assert not (p_missing.parent / "config_backup"
+                        / p_missing.stem).exists(), "缺失键不得产生备份"
+            assert m_missing._remove_key_line("demo", "not_present") is False
+            assert p_missing.read_bytes() == original
+            assert p_missing.stat().st_mtime_ns == before_mtime, \
+                "空 section/缺失键不得写盘"
+        print("✅ C20 unset 保留 CRLF/LF 字节/换行/mode + 注释/键序/未知键 + "
+              "backup/restore 往返 + 缺失键不写不备份")
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -252,6 +339,87 @@ def test_c13_restore_valid_verified():
         assert res["pre_backup"], res
         assert 'demo_key = "normal"' in p.read_text(encoding="utf-8")
         print("✅ C13 合法 restore verified=True")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_c19_restore_preserves_newline_and_bytes():
+    """C19：restore 保留备份原文换行/字节（CRLF/LF 回读语义一致）。"""
+    d = _ws()
+    try:
+        for label, nl in (("crlf", "\r\n"), ("lf", "\n")):
+            p = d / f"{label}.toml"
+            original = _BASE.replace("\n", nl).encode("utf-8")
+            p.write_bytes(original)
+            m = ConfigManager(p)
+            bp = m.backup()
+            assert bp is not None, "应有备份"
+            backup_bytes = bp.read_bytes()
+            assert backup_bytes == original, "备份应为字节级原文 copy2"
+
+            other_nl = "\n" if nl == "\r\n" else "\r\n"
+            changed = _BASE.replace("normal", "changed").replace(
+                "\n", other_nl).encode("utf-8")
+            p.write_bytes(changed)
+            res = m.restore(bp)
+            assert res["verified"] is True, res
+            pre = pathlib.Path(res["pre_backup"])
+            assert pre.is_file() and pre.read_bytes() == changed, res
+
+            restored = p.read_bytes()
+            assert restored == backup_bytes, f"{label} restore 字节应与备份一致"
+            assert (hashlib.sha256(restored).hexdigest()
+                    == hashlib.sha256(backup_bytes).hexdigest()), label
+            if nl == "\r\n":
+                assert restored.count(b"\r\n") == backup_bytes.count(b"\r\n") > 0
+                assert restored.count(b"\n") == restored.count(b"\r\n"), \
+                    f"{label} 仍有 LF 行"
+                assert restored.count(b"\r") == restored.count(b"\r\n"), \
+                    f"{label} 仍有孤立 CR"
+            else:
+                assert b"\r" not in restored, f"{label} 出现 CR"
+                assert restored.count(b"\n") == backup_bytes.count(b"\n") > 0
+            expected = tomllib.loads(backup_bytes.decode("utf-8").replace(
+                "\r\n", "\n"))
+            assert m.load() == expected, f"{label} 语义回读不一致"
+            assert bp.read_bytes() == backup_bytes, "备份文件本身不得被改动"
+
+        # 非法 CRLF TOML 仍在写前拒绝（不写目标、不产生新备份）。
+        p_bad = d / "bad_crlf.toml"
+        p_bad.write_text(_BASE, encoding="utf-8")
+        m_bad = ConfigManager(p_bad)
+        bad_bp = backup_path(p_bad)
+        bad_bp.parent.mkdir(parents=True, exist_ok=True)
+        bad_bp.write_bytes(b"[approval\r\ntool_confirmation = tru\r\n")
+        before_bad = p_bad.read_bytes()
+        count_before = len(list(bad_bp.parent.parent.rglob("*.bak.*")))
+        try:
+            m_bad.restore(bad_bp)
+            raise AssertionError("非法 CRLF TOML 不应恢复")
+        except ConfigWriteError as exc:
+            assert "TOML" in str(exc) or "非法" in str(exc), exc
+        assert p_bad.read_bytes() == before_bad, "非法恢复不得改动目标"
+        assert len(list(bad_bp.parent.parent.rglob("*.bak.*"))) == count_before, \
+            "非法恢复不得产生新备份"
+
+        # 非法 UTF-8 仍拒绝且不写盘。
+        p_utf8 = d / "bad_utf8.toml"
+        p_utf8.write_text(_BASE, encoding="utf-8")
+        m_utf8 = ConfigManager(p_utf8)
+        utf8_bp = backup_path(p_utf8)
+        utf8_bp.parent.mkdir(parents=True, exist_ok=True)
+        utf8_bp.write_bytes(b"[approval]\r\nk = \"\xff\"\r\n")
+        before_utf8 = p_utf8.read_bytes()
+        count_before_utf8 = len(list(utf8_bp.parent.parent.rglob("*.bak.*")))
+        try:
+            m_utf8.restore(utf8_bp)
+            raise AssertionError("非法 UTF-8 不应恢复")
+        except UnicodeDecodeError:
+            pass
+        assert p_utf8.read_bytes() == before_utf8, "非法 UTF-8 恢复不得改动目标"
+        assert len(list(utf8_bp.parent.parent.rglob("*.bak.*"))) == count_before_utf8, \
+            "非法 UTF-8 恢复不得产生新备份"
+        print("✅ C19 restore 保留 CRLF/LF 原文换行/字节/hash + 语义回读 + 非法仍拒绝")
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -531,11 +699,13 @@ def test_c17_display_page_keys_roundtrip():
 if __name__ == "__main__":
     tests = [test_c1_backup_naming, test_c2_set_preserves_and_verifies,
              test_c3_unset_only_that_key, test_c4_new_file_no_empty_backup,
+             test_c20_unset_preserves_newline_bytes_mode_backup_restore,
              test_c5_invalid_toml_refused, test_c6_restore_and_pre_backup,
              test_c10_restore_rejects_outside_backup,
              test_c11_restore_rejects_nested_or_traversal,
              test_c12_restore_rejects_invalid_toml,
              test_c13_restore_valid_verified,
+             test_c19_restore_preserves_newline_and_bytes,
              test_c8_set_unset_restore_preserve_mode,
              test_c9_write_sections_backup_and_verify,
              test_c14_explicit_empty_list_roundtrip,

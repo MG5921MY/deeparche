@@ -41,6 +41,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import tempfile
 import threading
@@ -864,8 +865,8 @@ class SessionStore(Protocol):
     def load_window(self, session_id: str) -> dict | None: ...
     def load_window_at(self, session_id: str, target_seq: int) -> dict | None: ...
     def recover_window(self, session_id: str) -> dict | None: ...
-    def acquire_writer(self, session_id: str) -> Any: ...
-    def release_writer(self, session_id: str) -> None: ...
+    def acquire_writer(self, session_id: str, owner_id: str) -> Any: ...
+    def release_writer(self, session_id: str, owner_id: str) -> None: ...
     def writer_lease(self, session_id: str) -> Any: ...
     def delete(self, session_id: str) -> bool: ...
     def reserve_sid(self, session_id: str) -> bool: ...
@@ -1584,40 +1585,70 @@ class FileSessionStore:
         # RES-089：本 store 进程内持有的 writable 租约（每 session 至多一个；
         # 跨进程互斥由 OS 锁保证；子代理会话与主会话可同时持有不同 sid）。
         self._writer_leases: dict[str, Any] = {}
+        self._writer_owners: dict[str, str] = {}
         self._writer_leases_lock = threading.Lock()
 
     # ---- 写者租约（RES-089：acquire 后才 load） -----------------------
-    def acquire_writer(self, session_id: str) -> Any:
+    def acquire_writer(self, session_id: str, owner_id: str) -> Any:
         """获取（或复用）本 store 对 ``session_id`` 的 writable OS 租约。
 
-        同 store 同 session 重入返回同一租约；其他进程已持有 ⇒
-        ``SessionBusy``（fail-visible）。调用方必须先 acquire 再读取会话。
+        ``owner_id`` 必填非空：同 store 同 session 同 owner 重入幂等返回同一
+        租约（不重取 OS 锁、不递增 writer_epoch、不重复计租）；不同 owner
+        或他进程已持有 ⇒ ``SessionBusy``（fail-visible）。调用方必须先
+        acquire 再读取会话。
         """
-        from deeparche.orch.session_lock import SessionLease
+        from deeparche.orch.session_lock import (
+            SessionLease, SessionOwnerBusy, require_writer_owner)
         sid = str(session_id or "")
         if not sid:
             raise ValueError("session_id 不能为空")
+        owner = require_writer_owner(owner_id)
         with self._writer_leases_lock:
             existing = self._writer_leases.get(sid)
             if existing is not None and getattr(existing, "active", False):
-                return existing
+                held_owner = self._writer_owners.get(sid)
+                if held_owner == owner:
+                    return existing
+                raise SessionOwnerBusy(
+                    sid, owner, held_owner if held_owner is not None else "<unknown>")
+            if existing is not None:
+                self._writer_leases.pop(sid, None)
+                self._writer_owners.pop(sid, None)
             lease = SessionLease.acquire(self.sessions_dir, sid)
             self._writer_leases[sid] = lease
+            self._writer_owners[sid] = owner
             return lease
 
-    def release_writer(self, session_id: str) -> None:
-        """释放本 store 持有的租约（未持有时 no-op——幂等）。"""
+    def release_writer(self, session_id: str, owner_id: str) -> None:
+        """按匹配 owner 释放本 store 持有的租约（幂等）。"""
+        from deeparche.orch.session_lock import (
+            WriterOwnerMismatch, require_writer_owner)
         sid = str(session_id or "")
+        if not sid:
+            raise ValueError("session_id 不能为空")
+        owner = require_writer_owner(owner_id)
         with self._writer_leases_lock:
-            lease = self._writer_leases.pop(sid, None)
-        if lease is not None:
-            lease.release()
+            lease = self._writer_leases.get(sid)
+            held_owner = self._writer_owners.get(sid)
+            if lease is None or not getattr(lease, "active", False):
+                self._writer_leases.pop(sid, None)
+                self._writer_owners.pop(sid, None)
+                return
+            if held_owner != owner:
+                raise WriterOwnerMismatch(
+                    sid, owner, held_owner if held_owner is not None else "<unknown>")
+            self._writer_leases.pop(sid, None)
+            self._writer_owners.pop(sid, None)
+        lease.release()
 
     def writer_lease(self, session_id: str) -> Any:
-        """本 store 当前持有的该 session 租约（None = 未持有）。"""
+        """本 store 当前持有的该 session 活跃租约（None = 未持有）。"""
+        sid = str(session_id or "")
         with self._writer_leases_lock:
-            lease = self._writer_leases.get(str(session_id or ""))
-        if lease is not None and getattr(lease, "active", False):
+            lease = self._writer_leases.get(sid)
+            owner = self._writer_owners.get(sid)
+        if (lease is not None and owner is not None
+                and getattr(lease, "active", False)):
             return lease
         return None
 
@@ -3046,6 +3077,7 @@ class FileSessionStore:
         with self._writer_leases_lock:
             leases = list(self._writer_leases.values())
             self._writer_leases.clear()
+            self._writer_owners.clear()
         for lease in leases:
             try:
                 lease.release()
@@ -3272,17 +3304,37 @@ class FileSessionStore:
 
 
 # ------------------------------------------------------------------
-def new_session_id() -> str:
-    """生成新会话 ID。
+_SESSION_ID_PREFIX_RE = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def new_session_id(prefix: str = "") -> str:
+    """生成新会话 ID（主会话/子代理统一生成器）。
 
     2026-09-16（F7——加熵）：此前 md5(str(time.time()))——同一时钟刻度
     （Windows 计时器粒度）内连续创建可产生相同 ID → 会话文件互相覆盖。
     改用 uuid4（hex[:12]——格式/长度与既有会话 ID 一致）。
 
+    2026-12-29：增加可选类别前缀（子代理 `sub-`）——同一生成器单路，
+    前缀仅作可读类别标识，不参与解析/授权。
+
+    参数：
+        prefix: 可选前缀；空字符串 = 主会话（输出仍为 12 位 lowercase hex）；
+            非空只允许安全字符 `[A-Za-z0-9_-]+`（禁止路径分隔符/空白/
+            控制字符/点号等）；非 str 抛 TypeError，非法字符抛 ValueError
+            （fail-visible，不静默清理/忽略）。
+
     返回：
-        会话 ID（12 位 hex）
+        会话 ID（prefix + 12 位 lowercase hex，48bit 随机）
     """
-    return uuid4().hex[:12]
+    if not isinstance(prefix, str):
+        raise TypeError(
+            "new_session_id(prefix=...) 必须是 str，实际 "
+            f"{type(prefix).__name__}")
+    if prefix and not _SESSION_ID_PREFIX_RE.fullmatch(prefix):
+        raise ValueError(
+            "new_session_id(prefix=...) 仅允许安全字符 [A-Za-z0-9_-]+，"
+            f"实际 {prefix!r}")
+    return f"{prefix}{uuid4().hex[:12]}"
 
 
 # ============================================================

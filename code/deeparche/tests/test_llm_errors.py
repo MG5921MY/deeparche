@@ -14,6 +14,8 @@ LLM 错误闭环测试（2026-08-06——第三轮行为验证固化：不完整
 
 import os
 import sys
+import threading
+import time
 
 code_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, code_dir)
@@ -455,6 +457,513 @@ def test_except_path_usage_carried():
 
 
 # ============================================================
+# T1：LLM 取消信号/主动 close（全部 streaming 协议）
+# ============================================================
+
+class _HangingCancelStream:
+    """首事件后永久阻塞（Event）的伪 SDK 流；close 可解除/不解除阻塞。"""
+
+    def __init__(self, first_event, entered, release, *,
+                 close_unblocks=True, close_error=None, abort_error=None):
+        self._first_event = first_event
+        self._yielded = False
+        self.entered = entered
+        self.release = release
+        self.close_unblocks = close_unblocks
+        self.close_error = close_error
+        self.abort_error = abort_error
+        self.closed = threading.Event()
+        self.close_calls = 0
+        self.order = []
+        self._lock = threading.Lock()
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if not self._yielded:
+            self._yielded = True
+            self.order.append("first")
+            return self._first_event
+        self.order.append("waiting")
+        self.entered.set()
+        self.release.wait(timeout=10.0)
+        if self.abort_error is not None:
+            raise self.abort_error
+        raise StopIteration
+
+    def close(self):
+        self.order.append("close")
+        with self._lock:
+            self.close_calls += 1
+            self.closed.set()
+        if self.close_unblocks:
+            self.release.set()
+        if self.close_error is not None:
+            raise self.close_error
+
+
+class _CancelFakeSDK:
+    """三协议通用伪 SDK：chat.completions / responses / messages.create 链。"""
+
+    def __init__(self, stream):
+        self._stream = stream
+        self.create_calls = 0
+
+    def __getattr__(self, name):
+        if name == "create":
+            def _create(**_kw):
+                self.create_calls += 1
+                return self._stream
+            return _create
+        return self
+
+
+def _protocol_first_event(protocol):
+    from types import SimpleNamespace
+    if protocol == "compatible":
+        delta = SimpleNamespace(content="部分", reasoning_content=None,
+                                tool_calls=[])
+        return SimpleNamespace(
+            choices=[SimpleNamespace(delta=delta, finish_reason=None)],
+            usage=None)
+    if protocol == "responses":
+        return SimpleNamespace(type="response.output_text.delta", delta="部分")
+    return SimpleNamespace(
+        type="content_block_delta",
+        delta=SimpleNamespace(type="text_delta", text="部分"))
+
+
+def _make_cancel_adapter(protocol, sdk):
+    from deeparche.llm.adapter import ProtocolAdapter, ThinkingConfig
+    adapter = ProtocolAdapter(protocol=protocol, base_url="x", api_key="k",
+                              model="m", thinking=ThinkingConfig(enabled=False))
+    adapter._sdk = lambda: sdk
+    return adapter
+
+
+def _start_direct_stream(client, token):
+    events = []
+    errs = []
+    finished = threading.Event()
+
+    def consume():
+        try:
+            for ev in client.stream(
+                    [{"role": "user", "content": "hi"}],
+                    cancel_token=token):
+                events.append(ev)
+        except BaseException as exc:
+            errs.append(exc)
+        finally:
+            finished.set()
+
+    th = threading.Thread(target=consume, daemon=True)
+    th.start()
+    return th, events, errs, finished
+
+
+def _consumed_types(events):
+    return [e.type for e in events]
+
+
+def test_llm_client_cancel_all_stream_protocols():
+    """T1：compatible/responses/claude 挂起流取消有界返回 + 主动 close。"""
+    from deeparche.core.turn_token import TurnToken
+    from deeparche.llm.client import LLMClient
+
+    for protocol in ("compatible", "responses", "claude"):
+        entered = threading.Event()
+        release = threading.Event()
+        stream = _HangingCancelStream(
+            _protocol_first_event(protocol), entered, release)
+        sdk = _CancelFakeSDK(stream)
+        adapter = _make_cancel_adapter(protocol, sdk)
+        client = LLMClient(adapter)
+        token = TurnToken(f"stream-{protocol}")
+        th, events, errs, finished = _start_direct_stream(client, token)
+        assert entered.wait(3.0), f"{protocol}: provider 未进入阻塞"
+        t0 = time.monotonic()
+        token.cancel("user")
+        cancel_call = time.monotonic() - t0
+        assert finished.wait(1.0), f"{protocol}: 取消未在有界时间内结束"
+        elapsed = time.monotonic() - t0
+        assert cancel_call < 0.5 and elapsed < 1.0, (protocol, cancel_call, elapsed)
+        th.join(timeout=2.0)
+        assert errs == [], (protocol, errs)
+        assert _consumed_types(events) == ["text"], \
+            (protocol, _consumed_types(events))
+        assert events[0].delta == "部分"
+        assert stream.closed.wait(1.0), f"{protocol}: 底层流 close 未调用"
+        assert stream.close_calls == 1, (protocol, stream.close_calls)
+        assert "first" in stream.order and "close" in stream.order
+        assert stream.order.index("first") < stream.order.index("close")
+        assert sdk.create_calls == 1
+        assert token.cancelled and token.reason == "user"
+    print("✅ LLMClient 取消竞态：三协议挂起流有界返回 + close 一次（无 error/done）")
+
+
+def test_llm_client_cancel_noncooperative_and_close_failure_visible():
+    """T1：close 不解除阻塞仍即时返回；close 失败可见（warning）但不伪装 error。"""
+    import warnings
+    from deeparche.core.turn_token import TurnToken
+    from deeparche.llm.client import LLMClient
+
+    # ① 非合作 provider：close 只记录不解除 next 阻塞 → consumer 仍即时返回
+    entered = threading.Event()
+    release = threading.Event()
+    stream = _HangingCancelStream(
+        _protocol_first_event("compatible"), entered, release,
+        close_unblocks=False)
+    sdk = _CancelFakeSDK(stream)
+    client = LLMClient(_make_cancel_adapter("compatible", sdk))
+    token = TurnToken("noncoop")
+    th, events, errs, finished = _start_direct_stream(client, token)
+    assert entered.wait(3.0)
+    t0 = time.monotonic()
+    token.cancel("user")
+    assert finished.wait(1.0), "非合作 close 不得拖住取消返回"
+    assert time.monotonic() - t0 < 1.0
+    assert errs == [] and _consumed_types(events) == ["text"]
+    assert stream.closed.wait(1.0), "close 必须被调用（后台）"
+    assert stream.close_calls == 1
+    release.set()  # 测试收尾：释放后台 reader 阻塞（不参与取消关键路径）
+    th.join(timeout=2.0)
+    assert not th.is_alive()
+
+    # ② close 抛错：warning 可见、取消仍无 error/done
+    entered2 = threading.Event()
+    release2 = threading.Event()
+    stream2 = _HangingCancelStream(
+        _protocol_first_event("compatible"), entered2, release2,
+        close_unblocks=True, close_error=RuntimeError("close boom"))
+    client2 = LLMClient(_make_cancel_adapter("compatible", _CancelFakeSDK(stream2)))
+    token2 = TurnToken("close-fail")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        th2, events2, errs2, finished2 = _start_direct_stream(client2, token2)
+        assert entered2.wait(3.0)
+        token2.cancel("user")
+        assert finished2.wait(1.0)
+        assert stream2.closed.wait(1.0)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and not any(
+                "stream close failed" in str(w.message) for w in caught):
+            time.sleep(0.01)
+        assert any("close boom" in str(w.message) for w in caught), \
+            [str(w.message) for w in caught]
+        th2.join(timeout=2.0)
+    assert errs2 == [] and _consumed_types(events2) == ["text"]
+    print("✅ 非合作 close 不阻塞取消返回；close 失败 warning 可见（不伪装 error）")
+
+
+def test_llm_client_pre_cancel_and_complete_boundary():
+    """T1：前置取消零请求；非流式 complete 前后检查（在途不可硬中断边界）。"""
+    from deeparche.core.turn_token import TurnCancelled, TurnToken
+    from deeparche.llm.client import LLMClient
+
+    entered = threading.Event()
+    release = threading.Event()
+    stream = _HangingCancelStream(
+        _protocol_first_event("compatible"), entered, release)
+    sdk = _CancelFakeSDK(stream)
+    client = LLMClient(_make_cancel_adapter("compatible", sdk))
+    token = TurnToken("pre")
+    token.cancel("user")
+    token.cancel("second")  # 重复取消幂等/首因
+    assert token.reason == "user"
+    assert list(client.stream(
+        [{"role": "user", "content": "hi"}], cancel_token=token)) == []
+    assert sdk.create_calls == 0, "前置取消不得创建/发送请求"
+    assert stream.close_calls == 0
+
+    class _CompleteAdapter:
+        model = "m"
+        timeout = 120.0
+        max_retries = 3
+        _client = None
+
+        def __init__(self, cancel_on_chat=None):
+            self.chat_calls = 0
+            self._cancel_on_chat = cancel_on_chat
+
+        def chat(self, messages, tools=None, capabilities=None,
+                 format=None, *, max_tokens=None):
+            self.chat_calls += 1
+            if self._cancel_on_chat is not None:
+                self._cancel_on_chat.cancel("user")
+            return "ok", None, None, None, "stop"
+
+    # 预取消 → 不调用 adapter、抛 TurnCancelled
+    a_pre = _CompleteAdapter()
+    c_pre = LLMClient(a_pre, max_retries=3, read_timeout=120.0)
+    try:
+        c_pre.complete([{"role": "user", "content": "hi"}],
+                       cancel_token=token)
+        raise AssertionError("预取消 complete 应抛 TurnCancelled")
+    except TurnCancelled:
+        pass
+    assert a_pre.chat_calls == 0
+
+    # 在途取消：同步 SDK 无中断句柄——完成后检查发现已取消 → 丢弃结果抛取消
+    t_mid = TurnToken("mid")
+    a_mid = _CompleteAdapter(cancel_on_chat=t_mid)
+    c_mid = LLMClient(a_mid, max_retries=3, read_timeout=120.0)
+    try:
+        c_mid.complete([{"role": "user", "content": "hi"}],
+                       cancel_token=t_mid)
+        raise AssertionError("在途取消完成后应抛 TurnCancelled")
+    except TurnCancelled:
+        pass
+    assert a_mid.chat_calls == 1 and t_mid.cancelled
+
+    # FallbackLLM：complete 取消不切换下一 provider（TurnCancelled 直抛）
+    from deeparche.llm.fallback import FallbackLLM
+    t_fb = TurnToken("fb-complete")
+    a_fb1 = _CompleteAdapter(cancel_on_chat=t_fb)
+    a_fb2 = _CompleteAdapter()
+    p_fb1 = LLMClient(a_fb1, max_retries=3, read_timeout=120.0)
+    p_fb2 = LLMClient(a_fb2, max_retries=3, read_timeout=120.0)
+    fb = FallbackLLM([p_fb1, p_fb2])
+    try:
+        fb.complete([{"role": "user", "content": "hi"}],
+                    cancel_token=t_fb)
+        raise AssertionError("Fallback complete 取消应抛 TurnCancelled")
+    except TurnCancelled:
+        pass
+    assert a_fb1.chat_calls == 1 and a_fb2.chat_calls == 0, \
+        "取消不得切换备用 provider"
+
+    # 未取消：正常返回且 token 保持未取消
+    t_ok = TurnToken("ok")
+    a_ok = _CompleteAdapter()
+    c_ok = LLMClient(a_ok, max_retries=3, read_timeout=120.0)
+    out = c_ok.complete([{"role": "user", "content": "hi"}],
+                        cancel_token=t_ok)
+    assert out[0] == "ok" and a_ok.chat_calls == 1 and not t_ok.cancelled
+    print("✅ 前置取消零请求；complete 前后检查（在途不可硬中断边界明确）")
+
+
+def test_llm_client_cancel_vs_provider_exception():
+    """T1：取消关闭引发的异常归为 cancelled；非取消 provider 异常仍可见 error。"""
+    from deeparche.core.turn_token import TurnToken
+    from deeparche.llm.client import LLMClient
+
+    # ① 取消触发 close → next 抛 RuntimeError：必须静默收敛（无 error 事件）
+    entered = threading.Event()
+    release = threading.Event()
+    stream = _HangingCancelStream(
+        _protocol_first_event("compatible"), entered, release,
+        close_unblocks=True,
+        abort_error=RuntimeError("connection aborted during close"))
+    token = TurnToken("cancel-race")
+    client = LLMClient(_make_cancel_adapter(
+        "compatible", _CancelFakeSDK(stream)))
+    th, events, errs, finished = _start_direct_stream(client, token)
+    assert entered.wait(3.0)
+    token.cancel("user")
+    assert finished.wait(1.0)
+    th.join(timeout=2.0)
+    assert errs == []
+    assert _consumed_types(events) == ["text"], _consumed_types(events)
+    assert stream.closed.wait(1.0) and stream.close_calls == 1
+
+    # ② 未取消的真实 provider 异常：error 事件仍可见（不因取消机制被吞）
+    class _RaisesAfterFirstStream:
+        def __init__(self):
+            self.n = 0
+            self.close_calls = 0
+            self.closed = threading.Event()
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            self.n += 1
+            if self.n == 1:
+                return _protocol_first_event("compatible")
+            raise RuntimeError("provider boom")
+
+        def close(self):
+            self.close_calls += 1
+            self.closed.set()
+
+    stream2 = _RaisesAfterFirstStream()
+    token2 = TurnToken("provider-error")
+    client2 = LLMClient(_make_cancel_adapter(
+        "compatible", _CancelFakeSDK(stream2)))
+    th2, events2, errs2, finished2 = _start_direct_stream(client2, token2)
+    assert finished2.wait(2.0)
+    th2.join(timeout=2.0)
+    assert errs2 == []
+    types2 = _consumed_types(events2)
+    assert types2 == ["text", "error"], types2
+    err = [e for e in events2 if e.type == "error"][0]
+    assert "provider boom" in str(err.delta), err.delta
+    assert not token2.cancelled, "真实 provider 异常不得误标取消"
+    assert stream2.closed.wait(1.0) and stream2.close_calls == 1
+    print("✅ 取消引发的异常归 cancelled；真实 provider 异常仍显式 error")
+
+
+def test_llm_client_cancel_legacy_fake_adapter_fallback():
+    """T1：未声明 cancel_token 的 fake adapter 由 LLMClient 竞态兜底立即退出。"""
+    from deeparche.core.turn_token import TurnToken
+    from deeparche.llm.client import LLMClient
+
+    class _LegacyAdapter:
+        model = "m"
+        timeout = 120.0
+        max_retries = 3
+        _client = None
+
+        def __init__(self, entered, release):
+            self.entered = entered
+            self.release = release
+            self.seen_kwargs = {}
+            self.calls = 0
+
+        def chat_stream(self, messages, tools=None, capabilities=None,
+                        format=None, **kwargs):
+            self.calls += 1
+            self.seen_kwargs = dict(kwargs)
+            yield {"type": "text", "delta": "部分"}
+            self.entered.set()
+            self.release.wait(timeout=10.0)
+            yield {"type": "done", "usage": None}
+
+    entered = threading.Event()
+    release = threading.Event()
+    adapter = _LegacyAdapter(entered, release)
+    client = LLMClient(adapter, max_retries=3, read_timeout=120.0)
+    token = TurnToken("legacy")
+    th, events, errs, finished = _start_direct_stream(client, token)
+    assert entered.wait(3.0)
+    t0 = time.monotonic()
+    token.cancel("user")
+    assert finished.wait(1.0), "LLMClient 兜底竞态未立即退出"
+    assert time.monotonic() - t0 < 1.0
+    release.set()
+    th.join(timeout=2.0)
+    assert errs == []
+    assert _consumed_types(events) == ["text"], _consumed_types(events)
+    assert adapter.calls == 1
+    assert "cancel_token" not in adapter.seen_kwargs
+    print("✅ 未声明取消契约的 fake adapter：LLMClient 竞态兜底有界退出")
+
+
+def test_loop_cancel_hanging_llm_client_no_provider_error():
+    """T1：AgentLoop + LLMClient + 伪 SDK 挂起流：取消有界、无 provider error。"""
+    from deeparche.core.turn_token import TurnToken
+    from deeparche.llm.client import LLMClient
+
+    entered = threading.Event()
+    release = threading.Event()
+    stream = _HangingCancelStream(
+        _protocol_first_event("compatible"), entered, release)
+    sdk = _CancelFakeSDK(stream)
+    client = LLMClient(_make_cancel_adapter("compatible", sdk))
+    ctx = ContextManager(system_message="S")
+    loop = AgentLoop(llm=client, context=ctx, tools=ToolRegistry())
+    events = []
+    errs = []
+    finished = threading.Event()
+
+    def consume():
+        try:
+            for ev in loop.run_stream("任务"):
+                events.append(ev)
+        except BaseException as exc:
+            errs.append(exc)
+        finally:
+            finished.set()
+
+    th = threading.Thread(target=consume, daemon=True)
+    th.start()
+    assert entered.wait(3.0), "伪 provider 未进入阻塞"
+    t0 = time.monotonic()
+    loop.cancel("user")
+    cancel_call = time.monotonic() - t0
+    assert finished.wait(1.0), "loop 取消未在有界时间内结束"
+    elapsed = time.monotonic() - t0
+    assert cancel_call < 0.5 and elapsed < 1.0, (cancel_call, elapsed)
+    th.join(timeout=2.0)
+    assert errs == []
+    assert not any(e.type == "error" for e in events)
+    dones = [e for e in events if e.type == "done"]
+    assert len(dones) == 1 and dones[0].content == CANCELLED_MARKER
+    assert stream.closed.wait(1.0) and stream.close_calls == 1
+    assert not [e for e in ctx.events if e.kind == "sys_provider_error"]
+    assists = [e for e in ctx.events if e.kind == "turn"
+               and (e.payload.get("turn") or {}).get("role") == "assistant"]
+    assert assists and "部分" in str(assists[-1].payload)
+    ends = [e for e in ctx.events if e.kind == "sys_turn_end"]
+    assert len(ends) == 1 and ends[0].payload["status"] == "cancelled"
+    print(f"✅ Loop+LLMClient 挂起取消（取消 {cancel_call*1000:.1f}ms / "
+          f"收口 {elapsed*1000:.1f}ms）：无 provider error，partial 保留")
+
+
+def test_fallback_cancel_no_switch_no_error():
+    """T1：FallbackLLM 取消有界返回、不切换下一 provider、不产 error。"""
+    from deeparche.core.turn_token import TurnToken
+    from deeparche.llm.fallback import FallbackLLM
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _HangingProvider:
+        def __init__(self):
+            self.calls = 0
+
+        def stream(self, messages, tools=None, capabilities=None):
+            self.calls += 1
+            yield StreamEvent(type="text", delta="主部分")
+            entered.set()
+            release.wait(timeout=10.0)
+            yield StreamEvent(type="done", content="never")
+
+    class _BackupProvider:
+        def __init__(self):
+            self.calls = 0
+
+        def stream(self, messages, tools=None, capabilities=None):
+            self.calls += 1
+            yield StreamEvent(type="done", content="backup")
+
+    p1 = _HangingProvider()
+    p2 = _BackupProvider()
+    llm = FallbackLLM([p1, p2])
+    token = TurnToken("fallback")
+    events = []
+    errs = []
+    finished = threading.Event()
+
+    def consume():
+        try:
+            for ev in llm.stream(
+                    [{"role": "user", "content": "hi"}], cancel_token=token):
+                events.append(ev)
+        except BaseException as exc:
+            errs.append(exc)
+        finally:
+            finished.set()
+
+    th = threading.Thread(target=consume, daemon=True)
+    th.start()
+    assert entered.wait(3.0)
+    t0 = time.monotonic()
+    token.cancel("user")
+    assert finished.wait(1.0), "Fallback 取消未在有界时间内结束"
+    assert time.monotonic() - t0 < 1.0
+    release.set()
+    th.join(timeout=2.0)
+    assert errs == []
+    assert _consumed_types(events) == ["text"], _consumed_types(events)
+    assert p1.calls == 1 and p2.calls == 0, "取消不得切换备用 provider"
+    assert llm.active_provider is p1
+    print("✅ FallbackLLM 取消：有界停止、不切换 provider、不产 error")
+
+
+# ============================================================
 # 运行
 # ============================================================
 
@@ -468,6 +977,13 @@ if __name__ == "__main__":
         test_normal_turn_control,
         test_error_event_usage_carried,
         test_except_path_usage_carried,
+        test_llm_client_cancel_all_stream_protocols,
+        test_llm_client_cancel_noncooperative_and_close_failure_visible,
+        test_llm_client_pre_cancel_and_complete_boundary,
+        test_llm_client_cancel_vs_provider_exception,
+        test_llm_client_cancel_legacy_fake_adapter_fallback,
+        test_loop_cancel_hanging_llm_client_no_provider_error,
+        test_fallback_cancel_no_switch_no_error,
     ]
     failed = 0
     for fn in tests:

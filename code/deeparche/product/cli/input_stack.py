@@ -160,7 +160,6 @@ class DeepArcheCompleter(Completer):
     def __init__(self, session_mgr, providers, get_current_id, *,
                  checkpoint_getter=None, work_dir=".", efforts=None, efforts_getter=None,
                  agents_getter=None,
-                 subagent_getter=None,
                  mcp_servers_getter=None,
                  workspaces_getter=None,
                  approval_ids_getter=None,
@@ -184,8 +183,6 @@ class DeepArcheCompleter(Completer):
         self._efforts_getter = efforts_getter
         # 智能体预设名（/agent 参数补全；动态获取——命令边界刷新后生效）
         self._agents_getter = agents_getter or (lambda: [])
-        # 活跃后台任务（/subagent-cancel 参数补全；动态获取）
-        self._subagent_getter = subagent_getter or (lambda: [])
         # MCP 服务器名（`/mcp restart <名称>` 的**第二位**候选；动态获取）
         self._mcp_servers_getter = mcp_servers_getter or (lambda: [])
         # 已登记工作区（`/workspace` 的**第二位**候选；装配方注入
@@ -316,8 +313,6 @@ class DeepArcheCompleter(Completer):
             return {"checkpoint": self._checkpoint_getter() or {}}
         if source == "event_ids":
             return {"event_ids": self._safe(self._event_ids_getter)}
-        if source == "subagent_tasks":
-            return {"subagent_tasks": list(self._subagent_getter() or [])}
         if source == "display_modes":
             return {"display_modes": list(DISPLAY_MODES)}
         if source == "mcp_servers":

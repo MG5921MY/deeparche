@@ -29,11 +29,11 @@ from deeparche.product.orch import paths
 
 
 def permission_paths(work_dir: str | Path, include_user: bool = True) -> list[Path]:
-    """permissions.toml 的**全层**路径（低 → 高优先级）——**仅展示/诊断**用。
+    """permissions.toml 的**诊断候选**路径（低 → 高优先级）——仅展示/诊断。
 
     加载与写入都只走 `permission_write_target()`（**来源唯一**，见
-    `config-authority.md` §S2.2）。本函数保留是给"授权可见"望去：门禁展示
-    "将考虑哪些位置"（知情的授权前提）。
+    `config-authority.md` §S2.2）；本函数不参与加载。展示调用方须标注：
+    仅生效配置真源被加载，未生效层（被 local 遮蔽）不加载。
 
     项目仓库级（`{work_dir}/permissions.toml`）已于 2026-10-03 移除。
     """

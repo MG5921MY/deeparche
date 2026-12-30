@@ -7,12 +7,11 @@
 - 概念：**登记 = 信任 = 允许 harness 操作该精确目录**（定稿 3·终·3：
   workspace = "该目录允许被 harness 操作"——受益方是 harness，目录自声明
   合法、非提权；子目录不继承，需独立登记）；
-- 消费者① **门禁**（`require_trusted` / `/cd`——目标目录的声明 + 用户级）；
+- 消费者① **门禁**（`require_trusted` / `/cd`——目标目录自身生效真源的声明）；
 - 消费者② **审批 fs:\\*\\* 展开**（根 = work_dir ∪ 登记条目——
   `permissions.toml [workspace] roots` 键**已废除**，信任与展开同集）。
 
-**声明形态**（键控映射——**数组会触发整替陷阱**：仓库层声明会抹掉用户层
-清单，故禁数组）：
+**声明形态**（键控映射——形状即键控，禁数组）：
 ```toml
 [workspace."D:/proj/app"]     # 键 = **绝对路径**（N1 定案——信任路径不做
                               # 相对解析；相对键 fail-closed 跳过 + 告警）
@@ -21,20 +20,20 @@ alias = "主项目"               # 输入简称（可选——casefold 匹配�
 pinned = true                 # 置顶（可选——手写声明，非机写状态）
 ```
 
-**加载**：两级（本地 > 用户）逐层展开后按**归一路径**合并（同一路径
-多层声明逐字段覆盖——与全局 deep_merge 同语义，仅键先归一）；键**只认
-绝对路径**（N1 定案——存储/判定面零基准多义；用户**输入**侧可写相对
-路径，登记前经 `normalize_path` 解析为绝对）。
-声明可见性 = **用户级 + 目标目录自身的本地层**（无向上扫描——
-定稿 3·终·3"不新增任何跨层特殊规则 ⇒ 复杂度为零"；子目录不继承，
-未登记路径进门禁问一次）。
+**加载（配置单一真源）**：只读 `work_dir` 当前生效配置真源
+（`resolve_config_source`：local 遮蔽 user；无来源 = DEFAULTS/权威无条目）的
+`deeparche.toml [workspace."<绝对路径>"]`——**不读第二层、不合并、不 dual
+read**。键**只认绝对路径**（N1 定案——存储/判定面零基准多义；用户**输入**侧
+可写相对路径，登记前经 `normalize_path` 解析为绝对）。声明可见性 = 当前
+`work_dir` 的生效真源（无向上扫描——子目录不继承，未登记路径进门禁问一次）。
 
 **引用解析**（与 `resolve_model_ref` 同构）：**路径精确 > alias（casefold）>
 name（casefold）**；歧义 ⇒ ValueError 列候选（可见拒绝——不静默择一）。
 
-**写操作**（`/workspace add|remove|rename`）只写**用户级**
-`~/.deeparche/deeparche.toml`（config_write 单源——行级手术保注释 +
-改前备份）；条目来自本地层 ⇒ `remove` 可见拒绝并**指向声明文件**。
+**写操作**（`/workspace add|remove|rename`）：写**当前 `work_dir` 的
+`config_write_target`**（读写同址——来源 local 写 local，否则 user，无来源写
+user 创建点；config_write 单源——行级手术保注释 + 改前备份）；不手写
+local/user 分支、不跨工作区写、不合并层；写入后同源回读校验。
 
 **零状态字段**（2026-10-02 用户裁决）：session_pins/ui/last_seen/added_at
 的唯一消费者是已归档 webui 侧栏——对 CLI 是纯拖累；会话树（`/workspace
@@ -85,7 +84,7 @@ class WorkspaceEntry:
     name: str = ""
     alias: str = ""
     pinned: bool = False
-    # 声明来源层（"local"/"user"——诊断与写保护判定；合并后=最高优先层）
+    # 声明来源层（"local"/"user"——唯一生效配置真源层；不合并）
     source: str = ""
 
     @property
@@ -94,30 +93,11 @@ class WorkspaceEntry:
         return self.name or os.path.basename(self.path.rstrip("\\/")) or "-"
 
 
-def user_toml_path() -> Path | None:
-    """用户级 deeparche.toml（写目标/声明源——config 发现单源）。"""
-    from deeparche.product.orch.config import find_user_config
-    return find_user_config()
+def _entries_from_toml(toml_path: Path | None, *, env=None,
+                       missing: str = "warn") -> dict[str, dict]:
+    """单文件 `[workspace]` 展开：键=**绝对路径**声明 → {归一键: 字段表}。
 
-
-def _layer_tomls(work_dir: str) -> list[tuple[str, Path | None]]:
-    """两级声明源（user → local——读取顺序即优先级递增）。
-
-    项目**仓库级**（`./deeparche.toml`）已于 2026-10-03 移除（配置来源统一：
-    见 docs/private/compose/spec/config-authority.md §S2a）——目录自声明能力保留，
-    落到项目**本地级** `./.deeparche/deeparche.toml`。
-    """
-    from deeparche.product.orch.config import local_config_path
-    return [
-        ("user", user_toml_path()),
-        ("local", local_config_path(work_dir)),
-    ]
-
-
-def _layer_entries(toml_path: Path | None, *, env=None,
-                   missing: str = "warn") -> dict[str, dict]:
-    """单层 `[workspace]` 展开：键=**绝对路径**声明 → {归一键: 字段表}。
-
+    调用方只传当前生效配置真源选中的那一个文件（不合并层、不 dual read）。
     **只认绝对路径**（2026-10-02 用户定案 N1——信任路径不做相对解析：
     存储/判定面零基准多义，与主流 harness 的工作区信任存储一致）。
     相对键 ⇒ **fail-closed 跳过 + 可见告警**（不静默信任、不静默丢弃）。
@@ -164,34 +144,28 @@ def _layer_entries(toml_path: Path | None, *, env=None,
 
 
 def entries_for(work_dir: str, *, include_user: bool = True) -> list[WorkspaceEntry]:
-    """合并视图的登记条目（本地 > 用户——同路径逐字段覆盖）。
+    """当前 `work_dir` 唯一生效配置真源的登记条目（不合并层、不 dual read）。
 
-    字段覆盖只认**非空声明**（`name`/`alias` 非空串、`pinned` 为 True 才覆盖）
-    ——空值不抹除更具体层的声明；数组陷阱不存在（形态即键控映射）。
-    字段值统一用当前 source 的有效 env（source `.env` 覆盖 `os.environ`）。
+    真源由 `config.resolve_config_source(work_dir)` 选择（local 遮蔽 user；
+    无来源 = DEFAULTS/无条目）；只读该真源的一个 `deeparche.toml` 的
+    `[workspace."<绝对路径>"]`。字段值统一用当前 source 的有效 env
+    （来源层 `.env` 覆盖 `os.environ`）。
     """
+    from deeparche.product.orch.config import resolve_config_source
     from deeparche.product.orch.env import effective_env
+    src = resolve_config_source(str(work_dir), include_user=include_user)
+    if src.config_path is None or not Path(src.config_path).is_file():
+        return []
     env = effective_env(str(work_dir), include_user=include_user)
-    merged: dict[str, dict] = {}
-    for layer, toml_path in _layer_tomls(str(work_dir)):
-        if layer == "user" and not include_user:
-            continue
-        for key, rec in _layer_entries(toml_path, env=env).items():
-            cur = merged.get(key, {"path": rec["path"], "fields": {}, "source": ""})
-            f = rec["fields"]
-            cur["fields"] = {
-                "name": f.get("name") or cur["fields"].get("name", ""),
-                "alias": f.get("alias") or cur["fields"].get("alias", ""),
-                "pinned": bool(f.get("pinned")) or cur["fields"].get("pinned", False),
-            }
-            cur["source"] = layer          # 更具体层胜（读取序即优先级递增）
-            merged[key] = cur
     return [
         WorkspaceEntry(
-            path=rec["path"], name=str(rec["fields"].get("name") or ""),
+            path=rec["path"],
+            name=str(rec["fields"].get("name") or ""),
             alias=str(rec["fields"].get("alias") or ""),
-            pinned=bool(rec["fields"].get("pinned")), source=rec["source"])
-        for rec in merged.values()
+            pinned=bool(rec["fields"].get("pinned")),
+            source=str(src.layer))
+        for rec in _entries_from_toml(
+            Path(src.config_path), env=env).values()
     ]
 
 
@@ -250,9 +224,10 @@ def match_workspace(path: str | os.PathLike[str],
                     *, include_user: bool = True) -> tuple[WorkspaceEntry | None, bool]:
     """路径是否**精确**命中登记条目（子目录不继承）。
 
-    声明可见性（朴素——无向上扫描）：用户级 + **目标目录自身**的仓库/本地层。
-    目标必须与声明路径完全一致才可信；子目录要独立登记（或在自身本地层
-    自声明）。返回值第二项保留为“是否精确命中”，当前只可能为 True/False。
+    声明可见性（配置真源单一——无向上扫描）：只看**目标目录自身**的生效
+    配置真源（local 遮蔽 user；local 存在时 user 条目不可见）。目标必须与
+    声明路径完全一致才可信；子目录要独立登记（在自身真源自声明）。
+    返回值第二项保留为“是否精确命中”，当前只可能为 True/False。
     """
     target = normalize_path(path)
     tkey = path_key(target)
@@ -269,18 +244,12 @@ def is_trusted_workspace(path: str | os.PathLike[str]) -> bool:
 
 
 # ============================================================
-# 写操作（只写用户级——行级手术保注释 + 改前备份）
+# 写操作（写当前 work_dir 的 config_write_target——读写同址 + 改前备份）
 # ============================================================
 
-def _user_toml_write_target() -> Path:
-    """写目标（用户级 deeparche.toml——不存在则创建于用户配置目录）。"""
-    p = user_toml_path()
-    if p is not None:
-        return Path(p)
-    from deeparche.product.orch.config import config_filename, user_config_dir
-    d = user_config_dir()
-    d.mkdir(parents=True, exist_ok=True)
-    return d / config_filename()
+def _write_context(work_dir: str | None, norm: str) -> str:
+    """写/读上下文：显式 work_dir（当前工作区）优先；否则目标自身目录。"""
+    return str(work_dir) if work_dir is not None else norm
 
 
 def _entry_section(norm_path: str) -> str:
@@ -290,21 +259,36 @@ def _entry_section(norm_path: str) -> str:
     return f"workspace.{json.dumps(key, ensure_ascii=False)}"
 
 
-def add_workspace(path: str, *, name: str = "", alias: str = "") -> WorkspaceEntry:
-    """登记工作区（写**用户级**声明——幂等 upsert；不改他人层声明）。
+def _readback_entry(context: str, norm: str) -> WorkspaceEntry | None:
+    key = path_key(norm)
+    return next((e for e in entries_for(context)
+                 if path_key(e.path) == key), None)
 
-    写盘纪律：**改前备份**（ConfigManager 同款命名 `config_backup/`）→
-    行级手术保注释（config_write 单源）。
+
+def add_workspace(path: str, *, name: str = "", alias: str = "",
+                  work_dir: str | None = None) -> WorkspaceEntry:
+    """登记工作区（写当前 `work_dir` 的 `config_write_target`——读写同址）。
+
+    context 规则：显式 `work_dir`（`/workspace add` 的当前工作区）优先；
+    `add_workspace(path)` 直调缺省按目标自身目录（同一 config 真源规则自然
+    决定 local 或 user，不手写分支）。写盘纪律：**改前备份** → 行级手术保
+    注释（config_write 单源）→ 同源回读校验。
     """
+    from deeparche.product.orch.config import config_write_target
     from deeparche.product.orch.config_manager import ConfigManager
     norm = normalize_path(path)
+    context = _write_context(work_dir, norm)
     fields: dict[str, Any] = {"name": name or os.path.basename(norm.rstrip("\\/"))}
     if alias:
         fields["alias"] = alias
-    target = _user_toml_write_target()
+    target = config_write_target(context)
     ConfigManager(target, kind="deeparche", new_mode=0o600).write_sections(
         {_entry_section(norm): fields}, readback=False)
-    return WorkspaceEntry(path=norm, name=fields["name"], alias=alias, source="user")
+    entry = _readback_entry(context, norm)
+    if entry is None:
+        raise RuntimeError(
+            f"登记写入后回读不一致：{norm} 不在当前生效配置真源 {target}")
+    return entry
 
 
 
@@ -327,61 +311,52 @@ def resolve_workspace_ref(ref: str, *, work_dir: str) -> WorkspaceEntry | None:
 
 
 def set_alias(path: str, alias: str, *, work_dir: str | None = None) -> WorkspaceEntry:
-    """设/清别名；写**条目所在层**，不让 local 声明下的别名静默失效。"""
+    """设/清别名；写当前 `work_dir` 的 `config_write_target`（读写同址）。
+
+    条目不在当前生效配置真源 ⇒ ValueError 可见拒绝（不静默写用户级）。
+    """
+    from deeparche.product.orch.config import config_write_target
     from deeparche.product.orch.config_manager import ConfigManager
-    from deeparche.product.orch.config import local_config_path
     norm = normalize_path(path)
-    entries = entries_for(str(work_dir or os.getcwd()))
-    entry = next((e for e in entries if path_key(e.path) == path_key(norm)), None)
-    source = entry.source if entry is not None else "user"
-    if source == "local":
-        target = local_config_path(str(work_dir or os.getcwd()))
-        if target is None:
-            raise ValueError("本地层配置路径不可用——拒绝静默写用户级别名")
-    elif source == "user":
-        target = _user_toml_write_target()
-    else:
+    context = _write_context(work_dir, norm)
+    entry = _readback_entry(context, norm)
+    if entry is None:
         raise ValueError(
-            f"该条目由{source}层声明——请直接编辑其声明文件设别名")
+            f"工作区未在当前生效配置真源中声明：{norm}"
+            f"（{config_write_target(context)}）")
+    target = config_write_target(context)
     ConfigManager(target, kind="deeparche", new_mode=0o600).write_sections(
         {_entry_section(norm): {"alias": str(alias or "")}},
         readback=False)
-    return WorkspaceEntry(path=norm, alias=str(alias or ""), source=source)
+    updated = _readback_entry(context, norm)
+    if updated is None or str(updated.alias or "") != str(alias or ""):
+        raise RuntimeError(
+            f"别名写入后回读不一致：{norm}（{target}）")
+    return updated
 
 
-def remove_workspace(path: str) -> dict:
-    """移除**用户级**声明（不删会话文件——仅摘登记）。
+def remove_workspace(path: str, *, work_dir: str | None = None) -> dict:
+    """移除当前 `work_dir` 生效配置真源中的声明（不删会话文件——仅摘登记）。
 
-    条目仅由本地层声明 ⇒ **可见拒绝**并指向声明文件（不静默改他人文件）；
-    用户级删除成功但本地层仍声明 ⇒ 可见提示"信任保留"。
+    条目不在当前生效配置真源 ⇒ ValueError 可见拒绝；写当前 `work_dir` 的
+    `config_write_target` 并回读校验（不再有跨层保留提示）。
     """
+    from deeparche.product.orch.config import config_write_target
     from deeparche.product.orch.config_manager import ConfigManager
     from deeparche.product.orch.config_write import remove_toml_section
     norm = normalize_path(path)
-    others = [e for e in entries_for(norm)
-              if e.source != "user" and path_key(e.path) == path_key(norm)]
-    target = user_toml_path()
-    user_declared = (
-        target is not None and
-        path_key(norm) in _layer_entries(Path(target)))
-    if not user_declared:
-        layer = others[0].source if others else ""
-        src_file = ""
-        for lay, toml_path in _layer_tomls(norm):
-            if lay == layer and toml_path is not None:
-                src_file = f"（{toml_path}）"
-        if layer:
-            detail = f"该条目由{layer}层声明{src_file}——非用户级"
-        else:
-            detail = "该条目不是用户级声明（用户级配置中未找到对应条目）"
+    context = _write_context(work_dir, norm)
+    entry = _readback_entry(context, norm)
+    target = config_write_target(context)
+    if entry is None:
         raise ValueError(
-            f"{detail}，请直接编辑其声明文件移除"
-            "（写操作只维护用户级登记）")
-    ConfigManager(_user_toml_write_target(), kind="deeparche",
-                  new_mode=0o600).backup()
-    remove_toml_section(_user_toml_write_target(), _entry_section(norm))
-    return {"path": norm, "removed": True,
-            "still_declared": [e.source for e in others]}
+            f"工作区未在当前生效配置真源中声明：{norm}（{target}）")
+    ConfigManager(target, kind="deeparche", new_mode=0o600).backup()
+    remove_toml_section(target, _entry_section(norm))
+    if _readback_entry(context, norm) is not None:
+        raise RuntimeError(
+            f"移除后回读仍存在：{norm}（{target}）")
+    return {"path": norm, "removed": True}
 
 
 # ============================================================
@@ -442,10 +417,11 @@ class ConfigPath:
 
 
 def config_paths(work_dir: str) -> list[ConfigPath]:
-    """将考虑的配置 / 权限 / .env 位置（**本地级在前**——与来源优先级一致）。
+    """可见的配置 / 权限 / .env 候选位置（**本地级在前**——来源优先级）。
 
-    两级（本地 > 用户），与 `resolve_config_source` 同源；项目**仓库级**已移除，
-    故不再列出（`permission_paths` 也只给两级——展示与判定同一份模型）。
+    返回 6 行兼容数据（local/user 各三类）；实际加载只取首个"有任一配置文件"
+    的**生效配置真源**（`resolve_config_source` 同源，不合并），其余层仅作
+    可见性诊断（未生效、不加载）。`permission_paths` 同为低→高诊断视图。
     """
     from deeparche.product.orch.approval import permission_paths
     from deeparche.product.orch.config import (
@@ -502,21 +478,35 @@ def render_trust_display(decision: TrustDecision, *, detail: bool = True,
     if decision.paths:
         out.append(_paint(
             style, STYLE_TITLE,
-            "  信任与授权将考虑的位置（≠ 配置来源；配置读取仅来源层）："))
+            "  信任与授权将考虑的位置（仅生效配置真源被加载；未生效层不加载）："))
         tiers: list[str] = []
         for cp in decision.paths:
             if cp.tier not in tiers:
                 tiers.append(cp.tier)
+        effective_tier = next(
+            (tier for tier in tiers
+             if any(cp.exists for cp in decision.paths if cp.tier == tier)),
+            "")
         for tier in tiers:
             rows = [cp for cp in decision.paths if cp.tier == tier]
             head = _paint(style, STYLE_TIER, tier)
+            has_files = any(cp.exists for cp in rows)
+            if tier == effective_tier:
+                tier_note = "生效配置真源"
+            elif has_files and effective_tier == "本地级":
+                tier_note = "未生效（被本地级遮蔽，不加载）"
+            elif has_files:
+                tier_note = "未生效（不加载）"
+            else:
+                tier_note = "未生效（无配置，不加载）"
             if not detail:
-                out.append(f"    {head}  " + "  ".join(
+                out.append(f"    {head}  {tier_note}  " + "  ".join(
                     f"{cp.label} {mark[cp.exists]}" for cp in rows))
                 continue
             dirs = [cp.root for cp in rows if cp.root is not None]
             where = _paint(style, STYLE_PATH, str(dirs[0])) if dirs else ""
-            out.append(f"    {head}" + (f"  {where}" if where else ""))
+            out.append(f"    {head}  {tier_note}"
+                       + (f"  {where}" if where else ""))
             out.append("      " + "  ".join(
                 f"{cp.name} {mark[cp.exists]}" for cp in rows))
     if decision.mode == "trusted" and decision.entry is not None:
@@ -554,7 +544,8 @@ def require_trusted(path: str | os.PathLike[str], *,
     1. **精确**命中 ⇒ 放行（`trusted`）——含展示；子目录不继承；
     2. `allow_flag`（`--allow-workdir` 显式授权）⇒ 放行（`allow-flag`）；
     3. 未命中 + 交互式 ⇒ 展示后 `confirm`（"加入工作区？"）：
-       确认 ⇒ 登记（用户级）后放行（`joined`）；拒绝 ⇒ 不进入（`refused`）；
+       确认 ⇒ 登记（写目标自身 `config_write_target` 真源）后放行
+       （`joined`）；拒绝 ⇒ 不进入（`refused`）；
     4. 未命中 + 非交互 ⇒ **显式拒绝** + 可执行修复指引（不静默降级）。
     """
     paths = tuple(config_paths(str(path)))
@@ -573,7 +564,7 @@ def require_trusted(path: str | os.PathLike[str], *,
             TrustDecision(False, "refused", None, paths=paths), detail=True)
         if confirm(f"当前目录不在工作区清单，加入工作区？{os.linesep}"
                    + os.linesep.join(preview) + os.linesep + "加入？(Y/n) "):
-            entry = add_workspace(str(path))
+            entry = add_workspace(str(path), work_dir=str(path))
             return _finish(TrustDecision(True, "joined", entry, paths=paths))
         return _finish(TrustDecision(False, "refused", None, paths=paths),
                        fix_hint=fix)

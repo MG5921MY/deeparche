@@ -21,6 +21,26 @@ This repository is the official public repository for DeepArche; code, documenta
 Versions are represented by Git tags / GitHub Releases; this document does not pin the current version number.
 PyPI release status is governed by the [PyPI project page](https://pypi.org/project/deeparche/); the installed version is determined by that page and Git tags.
 
+## Installation
+
+Install with pip without pinning a version (installs the latest published release):
+
+```bash
+# Product package (product facade / official CLI; pulls in the matching foundation)
+pip install deeparche
+
+# Foundation only (zero-convention harness: core / llm / orch / builtin)
+pip install deeparche-platform
+```
+
+- `deeparche`: the product package (`product/*` + the official CLI / product facade); installing it brings in the matching `deeparche-platform` foundation.
+- `deeparche-platform`: the zero-convention foundation (`core` / `llm` / `orch` / `builtin`) for custom harnesses, embedding, and teaching; it does not include the product layer.
+- The commands intentionally omit version pins so the README does not need updating on every release; see the PyPI project page and Git tags for released versions.
+
+## Preview
+
+![DeepArche CLI startup preview](docs/public/assets/cli-startup.png)
+
 ## What DeepArche Is Not
 
 - Not a competing general-purpose Agent framework (no platform competition in the LangChain / PydanticAI direction).

@@ -316,6 +316,11 @@ def _resolve_completion(text: str, cursor: int | None, registry: Any,
                                       filter_text, rows))
         if pos_count < len(node.positionals):
             arg = node.positionals[pos_count]
+            if arg.choices and (not arg.source or arg.source in ("", "none")):
+                rows = [(str(c), str(c), str(arg.footer or ""))
+                        for c in arg.choices]
+                return CompletionResult(
+                    "args", head.value, pos_count, "", tuple(rows), False)
             if ((arg.free_text and arg.source != "paths")
                     or not arg.source or arg.source in ("", "none")):
                 # 自由文本位显式无边：不把 flags 混进自由文本候选。
@@ -352,6 +357,12 @@ def _resolve_completion(text: str, cursor: int | None, registry: Any,
                                   filter_text, filtered))
     if pos_count < len(node.positionals):
         arg = node.positionals[pos_count]
+        if arg.choices and (not arg.source or arg.source in ("", "none")):
+            rows = [(str(c), str(c), str(arg.footer or ""))
+                    for c in arg.choices]
+            return CompletionResult(
+                "args", head.value, pos_count, prefix,
+                tuple(_filter(rows, prefix)), False)
         if ((arg.free_text and arg.source != "paths")
                 or not arg.source or arg.source in ("", "none")):
             return CompletionResult("args", head.value, pos_count, prefix, (), False)

@@ -1,12 +1,11 @@
-"""新增能力测试（2026-08-03 全量执行）——todo/recall/webfetch/结构化输出/plan 视图。
+"""新增能力测试（2026-08-03 全量执行）——todo/webfetch/结构化输出/plan 视图。
 
 覆盖：
 1. todo 工具（add/update/list/过滤/错误路径）
-2. recall 工具（记忆检索/无匹配/空 query）
-3. webfetch 工具（scheme 校验/安全边界——不真实请求）
-4. extract_json（结构化输出客户端校验——围栏/嵌套/无/非法）
-5. format 透传（compatible 请求含 response_format；claude 忽略）
-6. agent_tools_view / apply_preset（装配收敛——identity 固定 system）
+2. webfetch 工具（scheme 校验/安全边界——不真实请求）
+3. extract_json（结构化输出客户端校验——围栏/嵌套/无/非法）
+4. format 透传（compatible 请求含 response_format；claude 忽略）
+5. agent_tools_view / apply_preset（装配收敛——identity 固定 system）
 """
 
 import json
@@ -43,7 +42,6 @@ def _wd() -> str:
     return scratch_path("feat_wd_")
 
 from deeparche.builtin.todo_tool import register_todo_tool
-from deeparche.builtin.recall_tool import register_recall_tool
 from deeparche.builtin.webfetch_tool import register_webfetch_tool
 from deeparche.llm.adapter import extract_json
 from deeparche.product.orch.agents import AgentPreset, agent_tools_view, apply_preset
@@ -87,7 +85,7 @@ def test_todo_tool():
 
 
 # ============================================================
-# 2. recall 工具
+# 2. todo 命令与会话切换
 # ============================================================
 
 def test_todo_command():
@@ -176,25 +174,6 @@ def test_todo_state_switch_session_scope():
     current["id"] = "s2"
     assert "会话二" in fn(action="list") and "会话一" not in fn(action="list")
     print("✅ todo 会话切换：/new /fork /sessions resume 状态不串")
-
-
-def test_recall_tool():
-    with tempfile.TemporaryDirectory() as tmp:
-        mem = Path(tmp) / ".deeparche" / "memory"
-        (mem / "project").mkdir(parents=True)
-        (mem / "project" / "decisions.md").write_text(
-            "# 决策\n约定：优先复用既有模块。\n", encoding="utf-8")
-        (mem / "timeline").mkdir()
-        reg = ToolRegistry()
-        register_recall_tool(reg, mem)
-        fn = reg.get("recall").fn
-        r1 = fn(query="复用")
-        assert "decisions.md" in r1 and "复用" in r1
-        assert "无匹配" in fn(query="不存在的词xyz")
-        assert "错误" in fn(query="")
-        # 子目录过滤（timeline 空 → 无匹配）
-        assert "无匹配" in fn(query="复用", dir="timeline")
-    print("✅ recall 工具（检索/无匹配/空 query/子目录）")
 
 
 # ============================================================
@@ -1491,7 +1470,6 @@ if __name__ == "__main__":
     test_todo_command()
     test_todo_completion_subcommand_aware()
     test_todo_state_switch_session_scope()
-    test_recall_tool()
     test_webfetch_scheme_guard()
     test_batch_b_webfetch_config_defaults_and_clamp()
     test_webfetch_max_body_zero_semantics()

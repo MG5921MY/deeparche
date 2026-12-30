@@ -19,9 +19,10 @@ CLI 交互 · CLI `--exec "/workspace add ."` 全部同源到达；与列表/信
   （置顶为**手写声明**字段，非机写状态）
 - `add [路径]`：登记路径（缺省 = 当前工作目录 `ctx.work_dir`）——**去重**
   （realpath + Windows 大小写归一；已存在 → 不重复登记，可见提示）。
-  写**用户级** deeparche.toml（config_write 单源——行级手术保注释）
-- `remove <路径|名称|别名>`：摘除**用户级**声明（**不删会话文件**）；
-  条目由本地层声明 ⇒ **可见拒绝**并指向声明文件（fail-visible）
+  写当前 `ctx.work_dir` 的 `config_write_target`（读写同址——local 有配置
+  写 local，否则 user；config_write 单源——行级手术保注释）
+- `remove <路径|名称|别名>`：摘除当前真源声明（**不删会话文件**；同样写
+  当前 `ctx.work_dir` 的 `config_write_target`，写后回读校验）
 - `use <路径|别名|名称>`：查登记 ⇒ **切工作区**（与 `/cd` **同一实现**——
   `actions/cwd.py::switch_and_report`；序列单源 `product/orch/reload.py`）；
   未登记 ⇒ 可见拒绝（不静默）
@@ -260,8 +261,8 @@ def cmd_workspace(ctx: CommandContext, arg: str) -> CommandResult:
                 ctx.emit("（未登记工作区）——用 `/workspace add [路径]` 登记"
                          "（缺省 = 当前目录）", L_DIM)
             return CommandResult.ok_result()
-        ctx.emit(f"工作区 {len(rows)} 个（声明：deeparche.toml [workspace] "
-                 "两级——本地 > 用户）", L_DIM)
+        ctx.emit(f"工作区 {len(rows)} 个（声明：当前生效配置真源 "
+                 "deeparche.toml [workspace]）", L_DIM)
         for e in rows:
             mark = _current_mark(service, e)
             flags = []
@@ -311,14 +312,10 @@ def cmd_workspace(ctx: CommandContext, arg: str) -> CommandResult:
         try:
             result = service.delete(ws)
         except ValueError as exc:
-            # 可见拒绝（条目由其它层声明——指向声明文件；不静默改他人文件）
+            # 可见错误（条目未在当前生效配置真源中声明或回读不一致）
             ctx.emit(f"  {exc}", L_ERR)
-            return CommandResult.user_error("declared_elsewhere", "")
-        layers = [str(x) for x in (result.get("still_declared") or []) if x]
-        tail = ""
-        if layers:
-            tail = f"（注意：仍由 {','.join(layers)} 层声明——信任保留）"
-        ctx.emit(f"已移除工作区：{result['path']}  **会话文件保留**{tail}", L_OK)
+            return CommandResult.user_error("not_found", "")
+        ctx.emit(f"已移除工作区：{result['path']}  **会话文件保留**", L_OK)
         return CommandResult.ok_result()
 
     if action == "use":

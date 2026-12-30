@@ -6,7 +6,7 @@
 RegistrationUnit 并执行统一 admission。
 
 平台零约定（S3 2026-09-12）：本模块不注册任何依赖本地级目录约定的工具
-（recall/persistent/skills 等由装配方经产品注册器或回调查询注入——见
+（memory/persistent/skills 等由装配方经产品注册器或回调查询注入——见
 product/tools/registry.py）。工具输出落盘目录（dump_dir）与工具默认值
 （limits）经装配方显式传入（None = 可见截断/单源默认——平台不发明目录）。
 
@@ -46,18 +46,18 @@ BUILTIN_PACKAGES: tuple[BuiltinPackageSpec, ...] = (
         config_requires=("webfetch", "websearch")),
     BuiltinPackageSpec("repo_map", ("repo_map",)),
     BuiltinPackageSpec("todo", ("todo",), commands=("/todo",)),
-    BuiltinPackageSpec("memory", ("memory",)),
-    BuiltinPackageSpec("recall", ("recall",)),
+    BuiltinPackageSpec("memory", ("memory", "memory_docs")),
     BuiltinPackageSpec(
         "persistent",
         ("persistent_list", "persistent_add", "persistent_remove"),
         commands=("/persistent",)),
     BuiltinPackageSpec(
         "subagent",
-        ("subagent", "subagent_steer", "subagent_session", "subagent_list",
-         "subagent_cancel_all", "subagent_wait", "subagent_status",
-         "subagent_cancel"),
-        commands=("/subagent-cancel",)),
+        ("subagent", "subagent_list", "subagent_status", "subagent_session",
+         "subagent_wait", "subagent_steer", "subagent_cancel",
+         "subagent_cancel_all", "subagent_update", "subagent_remove",
+         "subagent_delete"),
+        commands=("/subagent",)),
     BuiltinPackageSpec(
         "skills",
         ("skill_list", "skill_search", "skill_get", "skill_count",
@@ -99,10 +99,10 @@ def register_builtin_package(
     dump_dir: str | None = None,
     limits: ToolLimits | None = None,
     state_getter: Any = None,
-    memory_state_getter: Any = None,
+    memory_backends: Any = None,
+    memory_doc_roots: Any = None,
     process_owner: str | Callable[[], str] | None = None,
     permission_rules: Any = (),
-    memory_dir: str | None = None,
     persistent_context_getter: Any = None,
     emit: Any = None,
     subagent_registrar: Callable[..., Any] | None = None,
@@ -110,6 +110,7 @@ def register_builtin_package(
     mcp_registrar: Callable[..., Any] | None = None,
     model_info_registrar: Callable[..., Any] | None = None,
     subagent_manager: Any = None,
+    subagent_state_getter: Any = None,
     skill_manager: Any = None,
     mcp_manager: Any = None,
     model_catalog: Any = None,
@@ -173,15 +174,12 @@ def register_builtin_package(
         register_todo_tool(registry, state_getter=state_getter, limits=lim)
         return
     if name == "memory":
+        from deeparche.builtin.memory_docs_tool import register_memory_docs_tool
         from deeparche.builtin.memory_tool import register_memory_tool
-        register_memory_tool(registry, state_getter=memory_state_getter,
+        register_memory_tool(registry, record_backends=memory_backends,
                              limits=lim)
-        return
-    if name == "recall":
-        from deeparche.builtin.recall_tool import register_recall_tool
-        if memory_dir is None:
-            return
-        register_recall_tool(registry, memory_dir, limits=lim)
+        register_memory_docs_tool(registry, doc_roots=memory_doc_roots,
+                                  limits=lim)
         return
     if name == "persistent":
         from deeparche.builtin.persistent_tool import register_persistent_tools
@@ -200,8 +198,15 @@ def register_builtin_package(
             return
         if subagent_manager is None:
             return
+        # base-only 路径：无 product 时以 per-scope InMemoryStateStore 运行
+        # 11 工具 + 4 原生命令（不共享全局 store）。
+        if subagent_state_getter is None:
+            from deeparche.core.state import InMemoryStateStore
+            _scope_state = InMemoryStateStore()
+            subagent_state_getter = lambda: _scope_state  # noqa: E731
         register_subagent_tool(
-            registry, subagent_manager, limits=lim,
+            registry, subagent_manager,
+            state_getter=subagent_state_getter, limits=lim,
             snippet_fn=snippet_fn, inject_messages=inject_messages)
         return
     if name == "skills":
@@ -244,12 +249,11 @@ def register_generic_tools(
     dump_dir: str | None = None,
     limits: ToolLimits | None = None,
     state_getter: Any = None,
-    memory_state_getter: Any = None,
     process_owner: str | Callable[[], str] | None = None,
     permission_rules: Any = (),
     text_encodings: tuple[str, ...] = (),
 ) -> None:
-    """注册通用内置工具（file/shell/process/web/repo_map/todo/memory）。
+    """注册通用内置工具（file/shell/process/web/repo_map/todo/memory/memory_docs）。
 
     参数形式（2026-09-10 放宽）：work_dir 为位置或关键字参数
     （register_generic_tools(registry, work_dir) 与 work_dir=... 等价）；
@@ -273,7 +277,6 @@ def register_generic_tools(
         dump_dir=dump_dir,
         limits=limits,
         state_getter=state_getter,
-        memory_state_getter=memory_state_getter,
         process_owner=process_owner,
         permission_rules=permission_rules,
         text_encodings=text_encodings,

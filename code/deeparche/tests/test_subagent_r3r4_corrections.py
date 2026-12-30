@@ -34,7 +34,7 @@ _STEER_TOOL = "subagent_steer"
 _PARTIAL = "R3-PARTIAL-MARKER"
 _PREFIX = "[已取消——以下为部分产出]"
 _CANCEL_REASON = "已由用户取消"
-_NO_FLUSH_TEXT = "已取消后台子代理任务: {tid} （软取消——结果丢弃）"
+_NO_FLUSH_TEXT = "已取消后台子代理任务: {tid}（软取消——结果丢弃）"
 
 
 class PartialLLM:
@@ -85,12 +85,15 @@ def _start(reg):
     import re
     out = reg.get("subagent").fn(task="长任务", subagent_type="all",
                                  background=True)
-    return re.search(r'<background_task id="([^"]+)"', out).group(1)
+    return re.search(r'<background_task subagent_id="([^"]+)"', out).group(1)
 
 
-def _wait_partial(mgr, tid, timeout=8.0):
+def _tid(mgr, sid):
+    return str(mgr.subagent_status(sid).get("task_id") or "")
+
+
+def _wait_partial(mgr, sid, timeout=8.0):
     """等第 1 轮正文入库（`context.turns` 出现 assistant）——此刻必有残值。"""
-    sid = mgr._bg_sids.get(tid, "")
     for _ in range(int(timeout / 0.05)):
         info = mgr._active.get(sid)
         ctx = info.get("context") if info else None
@@ -105,11 +108,12 @@ def test_r3_reason_carries_no_residual():
     """R3：残值不经取消原因交付（同一产出不重复呈现）。"""
     gate = threading.Event()
     reg, mgr, _llm = _make(gate)
-    tid = _start(reg)
-    assert _wait_partial(mgr, tid), "第 1 轮正文未入库"
+    sid = _start(reg)
+    tid = _tid(mgr, sid)
+    assert _wait_partial(mgr, sid), "第 1 轮正文未入库"
     from deeparche.core.errors import ToolError
     try:
-        out = reg.get(_CANCEL_TOOL).fn(task_id=tid, flush=True)
+        out = reg.get(_CANCEL_TOOL).fn(subagent_id=sid, flush=True)
     except ToolError as _e:      # D06：信封失败面已迁哨兵（文案不变）
         out = str(_e)
     assert _PREFIX in out and _PARTIAL in out, out          # T4 语义不变：工具返回含残值
@@ -117,9 +121,9 @@ def test_r3_reason_carries_no_residual():
     assert task is not None and task.status == "error", task
     assert task.error == _CANCEL_REASON, \
         f"取消原因不得混入残值：{task.error!r}"
-    joined = mgr.wait_background(tid, timeout_ms=2000)
+    joined = mgr.subagent_wait(sid, 2000)
     assert _PARTIAL not in joined and _PREFIX not in joined, \
-        f"同一产出不得二次呈现（wait/claim 路径）：{joined!r}"
+        f"同一产出不得二次呈现（wait 路径）：{joined!r}"
     gate.set()
     print(f"✅ R3：取消原因 = {task.error!r}；wait 呈现 = {joined!r}")
 
@@ -128,8 +132,9 @@ def test_r3_residual_read_once_then_gone():
     """R3：残值读一次即删（不累积、不二次交付）。"""
     gate = threading.Event()
     reg, mgr, _llm = _make(gate)
-    tid = _start(reg)
-    assert _wait_partial(mgr, tid), "第 1 轮正文未入库"
+    sid = _start(reg)
+    tid = _tid(mgr, sid)
+    assert _wait_partial(mgr, sid), "第 1 轮正文未入库"
     assert mgr.cancel_background(tid, flush=True) is True
     first = mgr.cancel_residual(tid)
     assert first and _PARTIAL in first, f"首次应取到残值：{first!r}"
@@ -142,10 +147,10 @@ def test_r3_close_keeps_unread_residual():
     """R3：`close(sid)` 不清未读残值（close↔读取窄竞态不丢数据）。"""
     gate = threading.Event()
     reg, mgr, _llm = _make(gate)
-    tid = _start(reg)
-    assert _wait_partial(mgr, tid), "第 1 轮正文未入库"
-    sid = mgr._bg_sids.get(tid, "")
-    assert sid, "_bg_sids 未登记"
+    sid = _start(reg)
+    tid = _tid(mgr, sid)
+    assert _wait_partial(mgr, sid), "第 1 轮正文未入库"
+    assert sid in mgr._active, "活动条目应在活跃表"
     assert mgr.cancel_background(tid, flush=True) is True
     mgr.close(sid)
     assert sid not in mgr._active, "close 应摘除活跃表"
@@ -160,33 +165,35 @@ def test_r3_default_path_bytes_unchanged():
     """G5：`flush` 缺省路径文本 + 取消原因逐字节不变，且不产残值。"""
     gate = threading.Event()
     reg, mgr, _llm = _make(gate)
-    tid = _start(reg)
-    assert _wait_partial(mgr, tid), "第 1 轮正文未入库"
-    out = reg.get(_CANCEL_TOOL).fn(task_id=tid)
-    assert out == _NO_FLUSH_TEXT.format(tid=tid), out
+    sid = _start(reg)
+    tid = _tid(mgr, sid)
+    assert _wait_partial(mgr, sid), "第 1 轮正文未入库"
+    out = reg.get(_CANCEL_TOOL).fn(subagent_id=sid)
+    assert out == _NO_FLUSH_TEXT.format(tid=sid), out
     task = mgr._deps.background_runner.get(tid)
     assert task is not None and task.error == _CANCEL_REASON, \
         f"缺省路径取消原因必须逐字节不变：{getattr(task, 'error', None)!r}"
     assert mgr.cancel_residual(tid) is None, "缺省路径不产残值"
     gate.set()
-    print(f"✅ G5：缺省文本逐字节不变 {out!r} / error={task.error!r} / 残值 None")
+    print(f"✅ G5：缺省取消原因不变 {task.error!r} / 残值 None")
 
 
 def test_r4_steer_receipt_non_committal():
-    """R4：转向回执不承诺"下一轮生效"（窄窗下不成立）。"""
+    """R4：转向回执带条件（若仍在运行），不无条件承诺下一轮生效。"""
     gate = threading.Event()
     reg, _mgr, llm = _make(gate)
-    tid = _start(reg)
+    sid = _start(reg)
     for _ in range(100):                       # 等进入第 2 轮（阻塞中 ⇒ 运行中）
         if len(llm.seen) >= 2:
             break
         threading.Event().wait(0.05)
     assert len(llm.seen) >= 2, f"应已到第 2 轮：{len(llm.seen)}"
-    r = reg.get(_STEER_TOOL).fn(task_id=tid, message="改看 X")
-    assert r == f"已投递（若子代理仍在运行，下一轮生效）: {tid}", r
+    r = reg.get(_STEER_TOOL).fn(subagent_id=sid, message="改看 X")
+    assert r == (f"已投递转向指令: {sid}"
+                 f"（若子代理仍在运行，将在下一模型轮次生效）"), r
     assert "已投递转向指令（子代理下一轮生效）" not in r, r
     gate.set()
-    print(f"✅ R4：回执不承诺 {r!r}")
+    print(f"✅ R4：回执带条件 {r!r}")
 
 
 if __name__ == "__main__":

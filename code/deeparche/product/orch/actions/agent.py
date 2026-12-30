@@ -16,6 +16,7 @@ from deeparche.product.orch.actions.base import (
     L_DIM,
     rebuild_context_for_resume,
     rebind_hot_reload,
+    require_writer_owner,
     save_session,
 )
 from deeparche.product.orch.model_state import (
@@ -110,8 +111,6 @@ def cmd_agent(ctx: CommandContext, arg: str) -> CommandResult:
         # 2026-08-24（工具化——注入移除）：Skill 目录无需重注入——技能
         # 工具族常驻 tools 参数——重建 context 自动可用
         pass
-    if ctx.subagent_mgr is not None:
-        ctx.subagent_mgr.rebind(ctx.loop)
     # 配置级 hook（[hooks].paths）：预设 hook 与全局 `[hooks].paths` 合并
     # （extend=追加 / replace=覆盖；加载失败显式报错——用户声明的代码资产，
     # 静默失效最坏）。
@@ -248,6 +247,20 @@ def _switch_provider_model(ctx: CommandContext, spec, model: str) -> bool:
     return True
 
 
+def _reject_non_dialogue_protocol(ctx: CommandContext, spec) -> CommandResult | None:
+    """非对话协议（如 systemone）不得经 /provider /model 切换。"""
+    from deeparche.llm.adapter import DIALOGUE_PROTOCOLS
+
+    protocol = str(getattr(spec, "protocol", "") or "")
+    if protocol in DIALOGUE_PROTOCOLS:
+        return None
+    ctx.emit(
+        f"  供应商 {spec.id} 的协议 {protocol} 不是对话协议，"
+        "不能用于 /provider 或 /model 对话切换；"
+        "仅可用于判别/reviewer 配置", L_ERR)
+    return CommandResult.user_error("invalid_provider", "")
+
+
 def cmd_provider(ctx: CommandContext, arg: str) -> CommandResult:
     """/provider [id] —— 切换供应商（只切端点与凭证——会话零重建）。"""
     from deeparche.orch.providers import resolve_api_key, select_model
@@ -270,6 +283,9 @@ def cmd_provider(ctx: CommandContext, arg: str) -> CommandResult:
             ctx.emit("  已取消", L_DIM)
             return CommandResult.ok_result()
         spec = ctx.providers[pid]
+    rejected = _reject_non_dialogue_protocol(ctx, spec)
+    if rejected is not None:
+        return rejected
     if not resolve_api_key(spec):
         ctx.emit(f"  凭证缺失: 请设置环境变量 {api_key_env_name(spec.api_key)}", L_ERR)
         return CommandResult.user_error("missing_credential", "")
@@ -278,7 +294,12 @@ def cmd_provider(ctx: CommandContext, arg: str) -> CommandResult:
     except ValueError as exc:
         ctx.emit(f"  {exc}", L_ERR)
         return CommandResult.user_error("invalid_model", "")
-    if _switch_provider_model(ctx, spec, model):
+    try:
+        switched = _switch_provider_model(ctx, spec, model)
+    except ValueError as exc:
+        ctx.emit(f"  {exc}", L_ERR)
+        return CommandResult.user_error("invalid_provider", "")
+    if switched:
         ctx.provider = spec.id
         return CommandResult.ok_result()
     return CommandResult.internal_error("switch_failed", "")
@@ -309,6 +330,9 @@ def cmd_model(ctx: CommandContext, arg: str) -> CommandResult:
     if spec is None:
         ctx.emit("  无活动供应商（先用 /provider 切换）", L_ERR)
         return CommandResult.user_error("unavailable", "")
+    rejected = _reject_non_dialogue_protocol(ctx, spec)
+    if rejected is not None:
+        return rejected
     if mname is None:
         if spec.models:
             options = [(m, m, "") for m in spec.models]
@@ -340,7 +364,12 @@ def cmd_model(ctx: CommandContext, arg: str) -> CommandResult:
     except ValueError as exc:
         ctx.emit(f"  {exc}", L_ERR)
         return CommandResult.user_error("invalid_model", "")
-    if _switch_provider_model(ctx, spec, model):
+    try:
+        switched = _switch_provider_model(ctx, spec, model)
+    except ValueError as exc:
+        ctx.emit(f"  {exc}", L_ERR)
+        return CommandResult.user_error("invalid_model", "")
+    if switched:
         ctx.provider = spec.id
         return CommandResult.ok_result()
     return CommandResult.internal_error("switch_failed", "")
@@ -368,24 +397,31 @@ def cmd_resume(ctx: CommandContext, arg: str) -> CommandResult:
     # acquire 成功后才读取/修复 events/checkpoint（不复用 acquire 前缓存）。
     from deeparche.orch.session_lock import SessionBusy
     old_sid = str(getattr(ctx, "current_session_id", "") or "")
+    acquire = getattr(ctx.session_mgr, "acquire_writer", None)
+    release_fn = getattr(ctx.session_mgr, "release_writer", None)
+    owner = ""
+    if callable(acquire) or callable(release_fn):
+        try:
+            owner = require_writer_owner(ctx)
+        except RuntimeError as exc:
+            ctx.emit(f"  {exc}", L_ERR)
+            return CommandResult.internal_error(
+                "missing_writer_owner", str(exc))
     lease = None
     acquired_here = False
-    acquire = getattr(ctx.session_mgr, "acquire_writer", None)
     if callable(acquire):
         held = getattr(ctx.session_mgr, "writer_lease", None)
         already = (held(sid) is not None) if callable(held) else False
         try:
-            lease = acquire(sid)
+            lease = acquire(sid, owner)
         except SessionBusy as exc:
             ctx.emit(f"  {exc}", L_ERR)
             return CommandResult.user_error("session_busy", "")
         acquired_here = not already
 
     def _release_new_lease() -> None:
-        if lease is not None and acquired_here:
-            release = getattr(ctx.session_mgr, "release_writer", None)
-            if callable(release):
-                release(sid)
+        if lease is not None and acquired_here and callable(release_fn):
+            release_fn(sid, owner)
 
     # P4 2026-10-22：主路径只读 events.jsonl（唯一真源，无 manifest 回退）。
     # Phase A：唯一恢复入口 = recover_window；缺接口 fail-visible。
@@ -556,11 +592,7 @@ def cmd_resume(ctx: CommandContext, arg: str) -> CommandResult:
         ctx.emit(_goal_hint, L_WARN)
     # 软回退截断：revert 未永久化时，恢复视图/上下文到回退点（对齐 Kilo 隐藏语义）
     view_count = plan.view_count
-    # 子代理所有权基准跟随（2026-08-16 有状态子代理：/sessions resume 切换父会话后
-    # manager 的 parent id 需同步——否则续接判定错位）
-    if ctx.subagent_mgr is not None and hasattr(ctx.subagent_mgr, "set_parent_session_id"):
-        ctx.subagent_mgr.set_parent_session_id(sid)
-    # resume 核心恢复（统一编排层——CLI/TUI 共用）
+    # resume 核心恢复（统一编排层——CLI/TUI 共用；父会话 id 经动态 getter 跟随）
     context, loop = rebuild_context_for_resume(
         loaded, plan.transcript, view_count,
         loop=ctx.loop, components=ctx.components, tools=ctx.tools,
@@ -569,7 +601,8 @@ def cmd_resume(ctx: CommandContext, arg: str) -> CommandResult:
         scope=_new_scope, session_id=sid, work_dir=ctx.work_dir,
         workspace_checkpoint=ctx.session.checkpoint,
         tools_config=(ctx.toml_config or {}).get("tools"),
-        writer_lease=lease, session_store=ctx.session_mgr)
+        writer_lease=lease, owner_id=owner,
+        session_store=ctx.session_mgr)
     # 0.45.8：Session 只读投影从 Context 规格同步（不单边写）。
     _bind = getattr(ctx.session, "_bind_system_spec", None)
     if _bind is not None and context.spec is not None:
@@ -593,9 +626,8 @@ def cmd_resume(ctx: CommandContext, arg: str) -> CommandResult:
     # RES-089：旧会话 journal 已在 rebuild 内收口 ⇒ 释放其 writable 租约
     # （目标租约保持到会话关闭）。
     if old_sid and old_sid != sid:
-        release_old = getattr(ctx.session_mgr, "release_writer", None)
-        if callable(release_old):
-            release_old(old_sid)
+        if callable(release_fn):
+            release_fn(old_sid, owner)
     # 恢复后的目标投影由 `rebuild_context_for_resume` 的同一原语完成
     # （CLI /sessions resume、--task 同源；避免在本动作重复接线）。
     # B4：resume 重建 loop 后立即重绑 hot-reload 句柄（current loop）。

@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import time
+import uuid
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -169,11 +170,16 @@ class AssemblyConfig:
     # 会话管理器（2026-08-16 有状态子代理——展示层传入；None = 子代理
     # 持久化不可用（persistent=true 请求被显式拒绝））
     session_mgr: Any = None
+    # 动态当前主会话 id getter（/sessions resume、/new、fork 切换后
+    # 子代理管理名单 created_by/默认上下文无需 rebind 补丁；None = 静态装配值）
+    session_id_getter: Callable[[], str] | None = None
     #: 2026-12-05（统一延迟会话物化）：装配返回前是否绑定新会话 journal。
     #: 默认 False——启动 /new /cd 的新会话都只是内存 pending；
     #: 首次对话由 run_turn 通用 ensure、首次非生命周期命令由产品命令分发层
     #: materialize。resume 路径由恢复原语自行 attach 目标会话 journal。
     bind_new_session_journal: bool = False
+    #: 活根运行实例 root owner（会话写租约归属；None/空 = 装配自建一枚）。
+    writer_owner: str = ""
     # 凭证（展示层 resolve_api_key 解析传入——密钥不跨层；有默认值组）
     api_key: str = ""
     # 供应商注册表（2026-08-19 P3'——模型选择能力：双段 "provider/model"
@@ -251,6 +257,9 @@ class AssemblyConfig:
     # provider/model 用运行时取值函数接入）；供应商 headers 含占位符时
     # 装配点接入请求前渲染器（静态头零变化）
     render_ctx: RenderContext | None = None
+    # P1 R2：子代理 live feed 注册 sink（产品 runtime 注入；orch 仅鸭子类型
+    # 调用 register/unregister——不 import product；None = 子代理不注册 Host）
+    subagent_live_feed_sink: Any = None
 
 
 # ============================================================
@@ -305,6 +314,8 @@ class AssemblyResult:
     #: 给消费点——**面侧不得自己读 toml**（toml 是原始全局节，装配用的是
     #: 并层结果 ⇒ 自读 = 第二条读取路径 + 口径不一致）。
     inject_messages: dict = field(default_factory=dict)
+    #: 活根运行实例 root owner（会话写租约归属；scope 亦登记同名资源）。
+    writer_owner: str = ""
 
 
 # ============================================================
@@ -375,7 +386,8 @@ def build_tools_description(base: str, subagent_configs: dict[str, SubAgentConfi
         inject_messages, "subagent_guide",
         "\n\n可用子代理（subagent 工具 subagent_type 可选值）: {types}"
         "\n异步协作指引：独立任务可并行（同轮多次调 subagent）；启动后台子代理后"
-        "做非重叠工作，需要结果时调 subagent_wait(task_id) 显式等待（像同步调用）；",
+        "做非重叠工作，需要结果时调 subagent_wait(subagent_id) 显式等待（像同步调用；"
+        "后台任务不会自动阻塞当前回合结束，未等待不要当已完成）；",
     ).format(types=", ".join(type_desc))
     if allow_model_change:
         # 模型选择指引（2026-08-19 P3'——装配期按开关生成——缓存安全）
@@ -731,6 +743,10 @@ def _assemble_session_impl(cfg: AssemblyConfig,
     from deeparche.product.orch.config_compose import (
         resolve_agent_directory_settings,
     )
+    # 活根运行实例 root owner：root 装配（含 bind_new_session_journal）承载
+    # 一枚；调用方（ProductRuntime/CLI 根上下文）显式传入则沿用同一枚。
+    _root_owner = (str(getattr(cfg, "writer_owner", "") or "").strip()
+                   or f"root-{uuid.uuid4().hex}")
     _agent_settings = resolve_agent_directory_settings(cfg.toml_config)
     # 未显式提供 presets 的嵌入方/示例：从**唯一真实来源**发现（项目/用户/
     # product/agents）——不合成伪 code 预设（D18）。
@@ -942,14 +958,15 @@ def _assemble_session_impl(cfg: AssemblyConfig,
         cfg.work_dir, extra_files=list(_instr_settings.values),
         include_anchors=_instr_settings.include_anchors)
     memory_path = paths.memory_dir(cfg.work_dir)
-    for sub in ("project", "timeline"):
-        (memory_path / sub).mkdir(parents=True, exist_ok=True)
+    memory_docs_path = paths.memory_docs_dir(cfg.work_dir)
+    global_memory_path = paths.global_memory_dir()
     memory_note = render_memory_note(
-        memory_path, cfg.prompts_cfg.get("memory_note_template"))
+        memory_path, cfg.prompts_cfg.get("memory_note_template"),
+        global_memory_dir=global_memory_path)
     workspace_state = WorkspaceContextState(
         work_dir=str(cfg.work_dir),
         files=instruction_candidates,
-        memory_dir=memory_path,
+        memory_docs_dir=memory_docs_path,
         memory_note=memory_note,
         global_rules=str(cfg.prompts_cfg.get("global_rules", "") or ""),
         instructions_template=cfg.prompts_cfg.get("instructions_template"),
@@ -1203,6 +1220,7 @@ def _assemble_session_impl(cfg: AssemblyConfig,
     workspace_state.inject_initial(context, session.checkpoint)
     # M1.1：一个会话一个 scope（owner 容器；不是内核原语）
     scope = SessionScope(session_id=current_session_id)
+    scope.own("writer_owner", _root_owner)
     # 缓存保活（2026-10-21 TTL-002）：默认 off；只观察主 loop，不碰系统调用。
     from deeparche.product.orch.cache_keeper import (
         CacheKeeper, resolve_cache_config)
@@ -1560,6 +1578,10 @@ def _assemble_session_impl(cfg: AssemblyConfig,
         subagent_mgr = SubAgentManager(
             SubAgentDeps(
                 parent_loop=loop,
+                # 动态当前上下文（resume/new//agent 切换后无需 rebind 补丁）
+                parent_loop_getter=lambda: getattr(components, "loop", None) or loop,
+                session_id_getter=cfg.session_id_getter,
+                root_session_id_getter=cfg.session_id_getter,
                 parent_registry=master_tools,
                 # 0.50.0 Phase 4（I6）：子能力底 = 定义池；parent view 不参与。
                 definition_pool=master_tools,
@@ -1621,6 +1643,9 @@ def _assemble_session_impl(cfg: AssemblyConfig,
                 session_id=current_session_id,
                 root_session_id=current_session_id,
                 lineage=(),
+                # P1 R2：子代理 live feed 注册 sink（产品注入；嵌套经
+                # dataclasses.replace 原样继承同一 sink）
+                live_feed_sink=cfg.subagent_live_feed_sink,
             ),
             SubAgentPolicy(
                 configs=subagent_configs,
@@ -1822,7 +1847,8 @@ def _assemble_session_impl(cfg: AssemblyConfig,
         try:
             from deeparche.orch.session_journal import ensure_session_journal
             _journal = ensure_session_journal(
-                context, cfg.session_mgr, current_session_id, sync=True)
+                context, cfg.session_mgr, current_session_id, sync=True,
+                owner_id=_root_owner)
         except BaseException:
             # 装配失败不留下半构造资源；新 journal 已由 helper 自行关闭。
             try:
@@ -1897,6 +1923,7 @@ def _assemble_session_impl(cfg: AssemblyConfig,
         # 0.45.8：未合并的全局 [prompts] 基线（/agent 切换回退；防串味）
         global_prompts=dict(_base_global_prompts),
         scope=scope,
+        writer_owner=_root_owner,
     )
 
 
@@ -1951,6 +1978,10 @@ class ProductSessionAssembler:
                 "subagent payload 必须是 SubAgentAssemblyPayload"
                 f"（实际 {type(payload).__name__}）")
         deps = payload.deps
+        # 每次子运行实例一枚 owner（orch run_subagent 显式注入；直接
+        # _phase_build_child/装配调用缺省时本次构建自建一枚，不复用）。
+        _writer_owner = (str(getattr(payload, "writer_owner", "") or "").strip()
+                         or f"child-{uuid.uuid4().hex}")
         if not spec.session_id and deps.session_mgr is not None:
             raise ValueError(
                 "subagent spec 缺少 session_id（持久化子代理必须有自己"
@@ -1961,6 +1992,7 @@ class ProductSessionAssembler:
         # M1.1：子代理独立 scope（owner 链 = 父 scope；关闭不波及父/兄弟）
         scope = SessionScope(session_id=spec.session_id,
                              parent=spec.parent_scope)
+        scope.own("writer_owner", _writer_owner)
 
         # hooks 配置链（不继承父运行值）；加载失败显式报错
         sub_hooks = None
@@ -2066,25 +2098,31 @@ class ProductSessionAssembler:
             # 自己的 sid 租约（与主会话不同 sid；跨进程仍互斥）。
             lease = None
             acquire = getattr(deps.session_mgr, "acquire_writer", None)
+            release_fn = getattr(deps.session_mgr, "release_writer", None)
             if callable(acquire):
-                lease = acquire(spec.session_id)
+                if not callable(release_fn):
+                    raise RuntimeError(
+                        "子会话存储缺少 release_writer（SessionStore 契约）"
+                        "——拒绝建立无 owner 释放路径的写租约")
+                lease = acquire(spec.session_id, _writer_owner)
             try:
                 event_journal = open_journal(spec.session_id, lease=lease)
             except BaseException:
                 if lease is not None:
-                    release = getattr(deps.session_mgr, "release_writer", None)
-                    if callable(release):
-                        release(spec.session_id)
+                    release_fn(spec.session_id, _writer_owner)
                 raise
             sub_ctx.attach_event_journal(event_journal)
             # S3 TreeScope：scope 关闭时兜底关闭 journal（manager close 已关；
-            # EventJournal.close 幂等）。租约在 journal 之后登记 ⇒ closers
-            # 逆序执行时先释放租约、再 close（close 幂等）。
+            # EventJournal.close 幂等）。租约按同 owner 经 SessionStore 端口
+            # 释放（不裸 lease.release()——owner 表同步清理）。
             scope.own("event_journal", event_journal,
                       closer=lambda j: j.close())
             if lease is not None:
+                def _release_child_lease(_lease: Any) -> None:
+                    release_fn(spec.session_id, _writer_owner)
+
                 scope.own("session_lease", lease,
-                          closer=lambda item: item.release())
+                          closer=_release_child_lease)
         sub_watcher = None
         if _instr_watched:
             from deeparche.orch.watcher import FileWatcher

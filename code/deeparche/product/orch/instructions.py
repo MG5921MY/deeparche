@@ -137,36 +137,48 @@ def render_instructions(files: list[Path], format_template: str | None = None,
     return "\n\n".join(sections)
 
 
-def render_memory_note(memory_dir: Path, template: str | None = None) -> str:
-    """渲染记忆目录约定提示（注入 system，静态）。
+def render_memory_note(memory_dir: Path, template: str | None = None, *,
+                       global_memory_dir: Path | None = None) -> str:
+    """渲染记忆约定提示（workspace context，静态；模型主动调用，不自动注入）。
 
-    两级结构（对齐生产实践 + 用户决策）：
-    - project/          项目全局记忆：跨会话稳定的项目事实与约定
-      （用户偏好、项目约定、架构决策）
-    - timeline/YYYY-MM-DD/  时间流记忆：当日工作记录（任务进展、结论），
-      按日期组织，方便检索与回溯
+    统一记忆工具（两工具 × 三平面 × 两形态）：
+    - `memory`：结构化 record（session/project/global；search/read/save/forget）
+    - `memory_docs`：project/global 的 documents/ Markdown 只读检索/读取
+      （文档由 file 工具维护）
+    - 落点：session `<sessions>/<sid>/.state/memory.json`；project
+      `<workdir>/.deeparche/memory/`（`memory.json` + `documents/`）；global
+      `<user_root>/.deeparche/global/memory/`（同上）
+    - 旧 `project/`、`timeline/` 文档不自动读取、不自动迁移（需手工移入
+      documents/）
 
     参数：
-        memory_dir: 记忆目录路径
-        template: 自定义提示模板（占位符 {memory_dir}；None = 默认文案）
-
-    返回：
-        提示文本
+        memory_dir: 项目记忆根路径
+        template: 自定义提示模板（占位符 {memory_dir} / {global_memory_dir}；
+            None = 默认文案）
+        global_memory_dir: 用户级记忆根（None = 经 paths 单源解析）
     """
+    if global_memory_dir is None:
+        from deeparche.product.orch import paths
+        global_memory_dir = paths.global_memory_dir()
     if template is not None:
-        # P0-4：模板缺占位符时 KeyError 防御（自定义模板可能缺 {memory_dir}）
+        # P0-4：模板缺占位符时 KeyError 防御（自定义模板可能缺占位符）
         try:
-            return template.format(memory_dir=memory_dir)
+            return template.format(memory_dir=memory_dir,
+                                   global_memory_dir=global_memory_dir)
         except (KeyError, IndexError):
             return template
     return (
-        f"Memory: 记忆目录位于 {memory_dir}（跨会话持久，人类可读，两级结构）：\n"
-        f"- project/ 项目全局记忆：跨会话稳定的项目事实与约定（用户偏好、项目约定、架构决策）\n"
-        f"- timeline/YYYY-MM-DD/ 时间流记忆：当日工作记录（任务进展、结论），按日期检索\n"
-        "维护方式：用 write 创建文件、edit 更新、read 读取、"
-        "shell ls 列出目录；记忆文件变更时会收到提醒（内容不自动注入）。\n"
-        "会话结构化记忆：用 memory 工具主动 search/read/save/forget"
-        "（scope=session；内容不自动注入）。"
+        "Memory 记忆（主动调用，不自动注入）：\n"
+        "- memory 工具：结构化 record（search/read/save/forget；"
+        "scope=session/project/global，search 缺省 all，read/save/forget 显式单一 scope）\n"
+        "- memory_docs 工具：只读 Markdown 文档（search/read；"
+        "scope=project/global；文档用 file 工具维护）\n"
+        f"- 落点：session=<sessions>/<sid>/.state/memory.json；"
+        f"project={memory_dir}/（record memory.json + documents/）；"
+        f"global={global_memory_dir}/（record memory.json + documents/）\n"
+        "- 旧 project/、timeline/ 文档不自动读取、不自动迁移；"
+        "需要保留请手工移入对应 documents/ 根\n"
+        "- 记忆内容不自动注入；项目 documents/ Markdown 变更会收到文件提醒"
     )
 
 
@@ -212,7 +224,7 @@ class WorkspaceContextState:
 
     work_dir: str
     files: list[Path]
-    memory_dir: Path
+    memory_docs_dir: Path
     memory_note: str = ""
     global_rules: str = ""
     instructions_template: str | None = None
@@ -242,7 +254,8 @@ class WorkspaceContextState:
         return {"digest": digest, "files": hashes}
 
     def watch_paths(self) -> list[Path]:
-        return list(self.files) + [self.memory_dir]
+        # 只监视 project documents/ Markdown（不监视 record/旧目录）
+        return list(self.files) + [self.memory_docs_dir]
 
     def inject_initial(self, context, checkpoint: dict) -> dict:
         """新会话：注入完整工作区上下文（一条 user 消息）。"""

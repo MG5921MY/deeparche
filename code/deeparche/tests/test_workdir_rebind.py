@@ -64,12 +64,24 @@ _PROV = ('[providers.fake]\nbase_url = "https://fake.invalid/v1"\n'
          'api_key = "${RELOAD_TEST_KEY}"\nprotocol = "compatible"\nmodels = ["m"]\n')
 
 
-def _isolated_registry(regfile: pathlib.Path):
-    """用户级工作区声明指向隔离 toml（不碰真实 `~/.deeparche/deeparche.toml`）。"""
-    import deeparche.product.orch.workspaces as ws_mod
-    orig = ws_mod.user_toml_path
-    ws_mod.user_toml_path = lambda: regfile
-    return orig
+_USER_ENV_KEYS = ("HOME", "USERPROFILE", "APPDATA")
+
+
+def _isolated_registry(target):
+    """用户级配置指向隔离 HOME（不碰真实 `~/.deeparche/deeparche.toml`）。"""
+    if isinstance(target, pathlib.Path):
+        home = target.parent / "user_home"
+        home.mkdir(parents=True, exist_ok=True)
+        saved = {k: os.environ.get(k) for k in _USER_ENV_KEYS}
+        for key in saved:
+            os.environ[key] = str(home)
+        return saved
+    for key, value in target.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+    return None
 
 
 def _ws() -> pathlib.Path:

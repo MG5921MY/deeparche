@@ -27,11 +27,27 @@ from deeparche.product.orch.actions.session import cmd_sessions
 from deeparche.tests._test_bootstrap import setup_stdout  # noqa: F401
 
 
-def _isolated_user(toml_path: Path):
-    import deeparche.product.orch.workspaces as ws_mod
-    orig = ws_mod.user_toml_path
-    ws_mod.user_toml_path = lambda: toml_path
-    return orig
+_USER_ENV_KEYS = ("HOME", "USERPROFILE", "APPDATA")
+
+
+def _user_toml(root: Path) -> Path:
+    return root / "user_home" / ".deeparche" / "deeparche.toml"
+
+
+def _isolated_user(target):
+    if isinstance(target, Path):
+        home = target.parent.parent
+        home.mkdir(parents=True, exist_ok=True)
+        saved = {k: os.environ.get(k) for k in _USER_ENV_KEYS}
+        for key in saved:
+            os.environ[key] = str(home)
+        return saved
+    for key, value in target.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+    return None
 
 
 def _ctx(work_dir: Path, store: FileSessionStore, sid: str = ""):
@@ -60,7 +76,7 @@ def test_copy_keeps_source_and_hash_equal():
         ws_b.mkdir()
         src = FileSessionStore(ws_a / ".deeparche" / "sessions")
         _make_session(src, "s1")
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             from deeparche.product.orch.workspaces import add_workspace
             add_workspace(str(ws_a))
@@ -85,8 +101,7 @@ def test_copy_keeps_source_and_hash_equal():
             assert dst.load_window("s1") is not None, "目标可 resume"
             print("✅ sessions copy：sha256 一致 + 目标可 resume + 原会话保留")
         finally:
-            ws_mod = __import__("deeparche.product.orch.workspaces", fromlist=["x"])
-            ws_mod.user_toml_path = orig
+            _isolated_user(orig)
 
 
 def test_move_removes_source():
@@ -97,7 +112,7 @@ def test_move_removes_source():
         ws_b.mkdir()
         src = FileSessionStore(ws_a / ".deeparche" / "sessions")
         _make_session(src, "s2")
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             from deeparche.product.orch.workspaces import add_workspace
             add_workspace(str(ws_a))
@@ -111,8 +126,7 @@ def test_move_removes_source():
             assert dst.load_window("s2") is not None, "目标存在"
             print("✅ sessions copy --move：显式移动（源移除）")
         finally:
-            ws_mod = __import__("deeparche.product.orch.workspaces", fromlist=["x"])
-            ws_mod.user_toml_path = orig
+            _isolated_user(orig)
 
 
 def test_refuse_same_name_and_unregistered():
@@ -123,7 +137,7 @@ def test_refuse_same_name_and_unregistered():
         ws_b.mkdir()
         src = FileSessionStore(ws_a / ".deeparche" / "sessions")
         _make_session(src, "s3")
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             from deeparche.product.orch.workspaces import add_workspace
             add_workspace(str(ws_a))
@@ -144,8 +158,7 @@ def test_refuse_same_name_and_unregistered():
             assert "未登记" in text3, text3
             print("✅ sessions copy：同名拒绝（不覆盖）+ 未登记目标拒绝")
         finally:
-            ws_mod = __import__("deeparche.product.orch.workspaces", fromlist=["x"])
-            ws_mod.user_toml_path = orig
+            _isolated_user(orig)
 
 
 def test_missing_session_refused():
@@ -155,7 +168,7 @@ def test_missing_session_refused():
         (ws_a / ".deeparche").mkdir(parents=True)
         ws_b.mkdir()
         src = FileSessionStore(ws_a / ".deeparche" / "sessions")
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             from deeparche.product.orch.workspaces import add_workspace
             add_workspace(str(ws_a))
@@ -165,8 +178,7 @@ def test_missing_session_refused():
             assert "会话不存在" in _text(out), out
             print("✅ sessions copy：会话缺失 ⇒ 拒绝并提示")
         finally:
-            ws_mod = __import__("deeparche.product.orch.workspaces", fromlist=["x"])
-            ws_mod.user_toml_path = orig
+            _isolated_user(orig)
 
 
 def test_exact_id_and_prefix_candidates():
@@ -179,7 +191,7 @@ def test_exact_id_and_prefix_candidates():
         _make_session(src, "abc")
         _make_session(src, "abc.def")          # 同前缀 id（隔离验证）
         _make_session(src, "zzz")
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             from deeparche.product.orch.workspaces import add_workspace
             add_workspace(str(ws_a))
@@ -215,8 +227,7 @@ def test_exact_id_and_prefix_candidates():
             assert "批量选择已移除" in _text(out4), _text(out4)
             print("✅ sessions copy：完整 id 精确复制 + 前缀候选拒绝 + recent 移除")
         finally:
-            ws_mod = __import__("deeparche.product.orch.workspaces", fromlist=["x"])
-            ws_mod.user_toml_path = orig
+            _isolated_user(orig)
 
 
 def test_copy_to_quoted_workspace_with_space():
@@ -228,7 +239,7 @@ def test_copy_to_quoted_workspace_with_space():
         ws_b.mkdir()
         src = FileSessionStore(ws_a / ".deeparche" / "sessions")
         _make_session(src, "s-space")
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             from deeparche.product.orch.workspaces import (
                 add_workspace, set_alias,
@@ -243,8 +254,7 @@ def test_copy_to_quoted_workspace_with_space():
             dst = FileSessionStore(ws_b / ".deeparche" / "sessions")
             assert dst.load_window("s-space") is not None
         finally:
-            ws_mod = __import__("deeparche.product.orch.workspaces", fromlist=["x"])
-            ws_mod.user_toml_path = orig
+            _isolated_user(orig)
     print("✅ sessions copy --to 含空格别名（quoted token）")
 
 
@@ -257,7 +267,7 @@ def test_copy_to_relative_target_uses_ctx_work_dir():
         target.mkdir(parents=True)
         src = FileSessionStore(ws_a / ".deeparche" / "sessions")
         _make_session(src, "s-rel")
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             from deeparche.product.orch.workspaces import add_workspace
             add_workspace(str(ws_a))
@@ -268,8 +278,7 @@ def test_copy_to_relative_target_uses_ctx_work_dir():
             dst = FileSessionStore(target / ".deeparche" / "sessions")
             assert dst.load_window("s-rel") is not None
         finally:
-            ws_mod = __import__("deeparche.product.orch.workspaces", fromlist=["x"])
-            ws_mod.user_toml_path = orig
+            _isolated_user(orig)
     print("✅ sessions copy --to 相对路径按 ctx.work_dir")
 
 

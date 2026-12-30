@@ -23,9 +23,9 @@ WORKSPACE
   Path         <WORKDIR>
 
 CONFIG
-  Priority     local > user · highest existing wins
-  local        active   <WORKDIR>\.deeparche
-  user         inactive <HOME>\.deeparche
+  Priority     config source: local > user · only first existing layer loaded
+  local        effective (loaded)    <WORKDIR>\.deeparche
+  user         shadowed (not loaded) <HOME>\.deeparche
   Trusted      local config ✓ · permission — · .env ✓
                user  config ✓ · permission — · .env —
 
@@ -64,9 +64,9 @@ WORKSPACE
   Path         <WORKDIR>
 
 CONFIG
-  Priority     local > user · highest existing wins
-  local        active   <WORKDIR>\.deeparche
-  user         inactive <HOME>\.deeparche
+  Priority     config source: local > user · only first existing layer loaded
+  local        effective (loaded)    <WORKDIR>\.deeparche
+  user         shadowed (not loaded) <HOME>\.deeparche
   Trusted      local config ✓ · permission — · .env ✓
                user  config ✓ · permission — · .env —
 

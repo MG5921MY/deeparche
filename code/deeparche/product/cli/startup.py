@@ -310,13 +310,15 @@ def print_startup(report: StartupReport, *, density: str = "normal",
 # ============================================================
 
 def _config_rows(work_dir: str, trust_paths: tuple[Any, ...]) -> tuple[Row, ...]:
-    """CONFIG 分区：来源层 / 各层状态 / 信任摘要（harness 投影单源）。
+    """CONFIG 分区：生效配置真源 / 各层状态 / 信任摘要（harness 投影单源）。
 
     各层根目录/存在性取自 Harness 投影的 `trust_paths`（= `config_paths`
-    同源数据）；生效层 = 首个"有任一配置文件"的层（本地级 > 用户级）——
-    与来源判定同一优先级，不重新读盘、不新增第二配置源。
+    同源数据）；生效配置真源 = 首个"有任一配置文件"的层（本地级 > 用户级）——
+    与来源判定同一优先级，不重新读盘、不新增第二配置源。未生效层标注
+    shadowed/absent（不加载），避免把候选位置误读为加载合并。
     """
-    rows: list[Row] = [Row("Priority", "local > user · highest existing wins")]
+    rows: list[Row] = [Row(
+        "Priority", "config source: local > user · only first existing layer loaded")]
     tiers: list[str] = []
     for cp in trust_paths:
         if cp.tier not in tiers:
@@ -333,8 +335,10 @@ def _config_rows(work_dir: str, trust_paths: tuple[Any, ...]) -> tuple[Row, ...]
             continue
         active = tier == active_tier
         exists = any(cp.exists for cp in cps)
-        status = "active" if active else ("inactive" if exists else "absent")
-        rows.append(Row(label, f"{status:<9}{cps[0].root}",
+        status = ("effective (loaded)" if active
+                  else ("shadowed (not loaded)" if exists
+                        else "absent (not loaded)"))
+        rows.append(Row(label, f"{status:<22}{cps[0].root}",
                         "ok" if active else "dim"))
 
     # 信任摘要（数据 = TrustDecision.paths；不是重新判定）

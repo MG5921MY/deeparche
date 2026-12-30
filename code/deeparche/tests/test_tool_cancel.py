@@ -12,6 +12,7 @@
 
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -33,11 +34,12 @@ from deeparche.core.call_grant import (
 def test_cancel_check_fills_pairing():
     """cancel_check 触发 → 未完成调用补 TOOL_CANCELLED（配对完整）。"""
     reg = ToolRegistry()
+    release = threading.Event()
 
     @reg.register(name="slow", description="慢工具",
                   parameters={"type": "object", "properties": {}})
     def slow(**kw):
-        time.sleep(5)
+        release.wait(5)
         return "不应返回"
 
     calls = [{"id": "c1", "name": "slow", "arguments": {}}]
@@ -47,7 +49,10 @@ def test_cancel_check_fills_pairing():
         flag["cancelled"] = True  # 立即取消
         return True
 
-    results = reg.execute_parallel(calls, 2, cancel_check=cancel_check)
+    try:
+        results = reg.execute_parallel(calls, 2, cancel_check=cancel_check)
+    finally:
+        release.set()
     assert len(results) == 1, "结果应含取消项（配对完整）"
     call_id, name, result, is_error = results[0]
     assert call_id == "c1" and name == "slow"
@@ -61,6 +66,7 @@ def test_cancel_check_fills_pairing():
 def test_cancel_preserves_completed():
     """取消时已完成调用保留结果——未完成补取消（混合批次）。"""
     reg = ToolRegistry()
+    release = threading.Event()
 
     @reg.register(name="fast", description="快工具",
                   parameters={"type": "object", "properties": {}})
@@ -70,7 +76,7 @@ def test_cancel_preserves_completed():
     @reg.register(name="slow", description="慢工具",
                   parameters={"type": "object", "properties": {}})
     def slow(**kw):
-        time.sleep(5)
+        release.wait(5)
         return "不应返回"
 
     calls = [{"id": "c1", "name": "fast", "arguments": {}},
@@ -82,7 +88,10 @@ def test_cancel_preserves_completed():
         return time.time() - started["t"] > 0.5
 
     started["t"] = time.time()
-    results = reg.execute_parallel(calls, 2, cancel_check=cancel_check)
+    try:
+        results = reg.execute_parallel(calls, 2, cancel_check=cancel_check)
+    finally:
+        release.set()
     by_id = {r[0]: r for r in results}
     assert len(by_id) == 2, "配对完整（fast 完成 + slow 取消）"
     assert by_id["c1"][2] == "ok" and by_id["c1"][3] is False
@@ -101,6 +110,7 @@ def test_registry_callable_invoked():
     reg = ToolRegistry()
     invoked = {"n": 0}
     started = {"v": False}
+    release = threading.Event()
 
     @reg.register(name="coop", description="协作工具",
                   parameters={"type": "object", "properties": {}})
@@ -109,12 +119,15 @@ def test_registry_callable_invoked():
         assert r is not None, "工具线程应可访问注册集（contextvar 快照传播）"
         r.add(lambda: invoked.__setitem__("n", invoked["n"] + 1))
         started["v"] = True
-        time.sleep(5)
+        release.wait(5)
         return "不应返回"
 
-    results = reg.execute_parallel(
-        [{"id": "c1", "name": "coop", "arguments": {}}], 1,
-        cancel_check=lambda: started["v"])
+    try:
+        results = reg.execute_parallel(
+            [{"id": "c1", "name": "coop", "arguments": {}}], 1,
+            cancel_check=lambda: started["v"])
+    finally:
+        release.set()
     assert invoked["n"] == 1, f"取消应调用 callable 回调: {invoked}"
     assert results[0][3] is True
     print("✅ 注册集 callable 回调（协作式中断被调用）")
@@ -226,6 +239,199 @@ def test_webfetch_cooperative_cancel():
     finally:
         wf_mod.urllib.request.urlopen = real_urlopen
     print("✅ webfetch 协作式取消（close 中断 read——TOOL_CANCELLED 配对）")
+
+
+# ============================================================
+# OUT-000883 T2：非阻塞取消 / 登记窗口竞态
+# ============================================================
+
+def test_cancel_blocked_tool_returns_bounded():
+    """Event.wait 阻塞工具：取消有界返回，不等 worker/固定 2s/with shutdown。"""
+    reg = ToolRegistry()
+    started = threading.Event()
+    release = threading.Event()
+
+    @reg.register(name="blocked", description="阻塞工具",
+                  parameters={"type": "object", "properties": {}})
+    def blocked(**kw):
+        started.set()
+        release.wait(10)
+        return "LATE_MUST_NOT_ACCEPT"
+
+    def cancel_check():
+        return started.is_set()
+
+    t0 = time.perf_counter()
+    try:
+        results = reg.execute_parallel(
+            [{"id": "c1", "name": "blocked", "arguments": {}}], 1,
+            cancel_check=cancel_check)
+    finally:
+        release.set()
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 1.0, f"取消返回仍被 worker 阻塞: {elapsed:.3f}s"
+    assert len(results) == 1 and results[0][3] is True
+    assert results[0][2]["error_code"] == TOOL_CANCELLED, results[0]
+    assert "LATE_MUST_NOT_ACCEPT" not in str(results)
+    assert reg.lease_registry.active() == []
+    print(f"✅ 阻塞工具取消有界返回（{elapsed * 1000:.1f}ms；迟到结果不采信）")
+
+
+def test_cancel_time_sleep_tool_returns_bounded():
+    """不可取消 time.sleep 工具：取消仍快速返回（线程留在后台，结果丢弃）。"""
+    reg = ToolRegistry()
+    started = threading.Event()
+
+    @reg.register(name="sleeper", description="sleep 工具",
+                  parameters={"type": "object", "properties": {}})
+    def sleeper(**kw):
+        started.set()
+        time.sleep(0.8)
+        return "LATE_SLEEP_RESULT"
+
+    t0 = time.perf_counter()
+    results = reg.execute_parallel(
+        [{"id": "c1", "name": "sleeper", "arguments": {}}], 1,
+        cancel_check=started.is_set)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.5, f"sleep 工具取消返回过慢: {elapsed:.3f}s"
+    assert results[0][3] is True
+    assert results[0][2]["error_code"] == TOOL_CANCELLED, results[0]
+    assert "LATE_SLEEP_RESULT" not in str(results)
+    print(f"✅ time.sleep 工具取消有界返回（{elapsed * 1000:.1f}ms）")
+
+
+def test_cancel_unstarted_future_attempt_status():
+    """有界池排队未启动 future：cancel=True ⇒ cancelled；运行中 ⇒ leaked。"""
+    reg = ToolRegistry()
+    started = threading.Event()
+    release = threading.Event()
+    ends = {}
+
+    @reg.register(name="blocker", description="阻塞",
+                  parameters={"type": "object", "properties": {}})
+    def blocker(**kw):
+        started.set()
+        release.wait(5)
+        return "LATE"
+
+    @reg.register(name="queued", description="排队",
+                  parameters={"type": "object", "properties": {}})
+    def queued(**kw):
+        return "SHOULD_NOT_RUN"
+
+    def lifecycle(phase, call, grant, tool_def, result=None,
+                  is_error=False, attempt_status=None, **kw):
+        if phase == "end":
+            ends[call["id"]] = attempt_status
+
+    t0 = time.perf_counter()
+    try:
+        results = reg.execute_parallel(
+            [{"id": "c1", "name": "blocker", "arguments": {}},
+             {"id": "c2", "name": "queued", "arguments": {}}],
+            1, cancel_check=started.is_set, lifecycle=lifecycle)
+    finally:
+        release.set()
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 1.0, f"取消返回过慢: {elapsed:.3f}s"
+    assert [r[0] for r in results] == ["c1", "c2"], results
+    assert all(r[3] is True and r[2]["error_code"] == TOOL_CANCELLED
+               for r in results), results
+    assert ends == {"c1": "leaked", "c2": "cancelled"}, ends
+    assert "SHOULD_NOT_RUN" not in str(results)
+    print("✅ 未启动 future=cancelled；运行中=leaked（attempt 状态真实）")
+
+
+def test_cancel_late_callable_registration_reclaimed():
+    """取消早于工具登记 callable：关闭后登记立即回收，不落孤儿。"""
+    reg = ToolRegistry()
+    entered = threading.Event()
+    gate = threading.Event()
+    reclaimed = threading.Event()
+    box = {}
+
+    @reg.register(name="late_callable", description="晚登记 callable",
+                  parameters={"type": "object", "properties": {}})
+    def late_callable(**kw):
+        r = get_active_cancellables()
+        assert r is not None
+        box["reg"] = r
+        entered.set()
+        gate.wait(5)
+        r.add(lambda: reclaimed.set())
+        return "LATE"
+
+    results = reg.execute_parallel(
+        [{"id": "c1", "name": "late_callable", "arguments": {}}], 1,
+        cancel_check=entered.is_set)
+    gate.set()
+    assert reclaimed.wait(2.0), "关闭 lease 后迟到的 callable 未被回收（孤儿）"
+    assert len(box["reg"]) == 0, "迟到 callable 不应留在已关闭 lease 注册集"
+    assert results[0][2]["error_code"] == TOOL_CANCELLED, results[0]
+    assert reg.lease_registry.active() == []
+    print("✅ 注册窗口：取消早于登记 ⇒ 关闭后迟到 callable 立即回收")
+
+
+def test_cancel_late_popen_registration_reclaimed():
+    """取消早于工具登记 Popen：关闭后迟到 Popen 立即杀树（真实进程）。"""
+    reg = ToolRegistry()
+    entered = threading.Event()
+    gate = threading.Event()
+    box = {}
+
+    @reg.register(name="late_popen", description="晚登记进程",
+                  parameters={"type": "object", "properties": {}})
+    def late_popen(**kw):
+        r = get_active_cancellables()
+        assert r is not None
+        entered.set()
+        gate.wait(5)
+        if sys.platform == "win32":
+            from deeparche.core.environment import NO_WINDOW_FLAGS
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP
+                               | NO_WINDOW_FLAGS))
+        else:
+            proc = subprocess.Popen(  # no-window-exempt: 仅 POSIX 分支
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True)
+        box["proc"] = proc
+        r.add(proc)
+        try:
+            proc.wait(timeout=10)
+        finally:
+            r.discard(proc)
+        return "LATE"
+
+    try:
+        results = reg.execute_parallel(
+            [{"id": "c1", "name": "late_popen", "arguments": {}}], 1,
+            cancel_check=entered.is_set)
+        assert results[0][2]["error_code"] == TOOL_CANCELLED, results[0]
+        gate.set()
+        deadline = time.time() + 4.0
+        while time.time() < deadline and "proc" not in box:
+            time.sleep(0.02)
+        assert "proc" in box, "工具未执行到晚登记点"
+        proc = box["proc"]
+        deadline = time.time() + 4.0
+        while time.time() < deadline and proc.poll() is None:
+            time.sleep(0.02)
+        assert proc.poll() is not None, "关闭后迟到登记的 Popen 未被杀（孤儿进程）"
+    finally:
+        gate.set()
+        proc = box.get("proc")
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+    print("✅ 注册窗口：取消早于登记 ⇒ 关闭后迟到 Popen 被内核杀树")
 
 
 # ============================================================
@@ -418,6 +624,11 @@ if __name__ == "__main__":
     test_registry_popen_killed()
     test_shell_direct_registration()
     test_webfetch_cooperative_cancel()
+    test_cancel_blocked_tool_returns_bounded()
+    test_cancel_time_sleep_tool_returns_bounded()
+    test_cancel_unstarted_future_attempt_status()
+    test_cancel_late_callable_registration_reclaimed()
+    test_cancel_late_popen_registration_reclaimed()
     test_call_grant_identity_and_generation()
     test_cancel_revokes_before_resource_and_drops_late()
     test_cancel_before_dispatch_never_executes()

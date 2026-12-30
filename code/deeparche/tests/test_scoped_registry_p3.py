@@ -126,7 +126,7 @@ def _builder(master, *, factory=None, always=()):
         _tool(reg, "subagent")
         _tool(reg, "model_info")
         reg.add_command(CommandDef(
-            "/subagent-cancel", "取消", lambda ctx, arg: None))
+            "/subagent", "名单", lambda ctx, arg: None))
 
     def _help(reg):
         reg.add_command(CommandDef("/help", "帮助", lambda ctx, arg: None))
@@ -199,7 +199,7 @@ def test_runtime_package_denied_does_not_materialize_or_connect():
     assert cap.mcp_manager is None
     for name in ("mcp_list", "skill_list", "subagent", "model_info"):
         assert name not in cap.registry.names, name
-    for command in ("/mcp", "/skills", "/subagent-cancel"):
+    for command in ("/mcp", "/skills", "/subagent"):
         assert cap.registry.find_command(command) is None, command
     print("✅ 运行时包拒绝 -> 不物化、无工具/命令、MCP 零连接")
 
@@ -219,7 +219,7 @@ def test_runtime_package_admitted_is_complete():
     assert cap.mcp_manager is not None
     for name in ("mcp_list", "skill_list", "subagent", "model_info"):
         assert name in cap.registry.names, (name, cap.registry.names)
-    for command in ("/mcp", "/skills", "/subagent-cancel", "/help"):
+    for command in ("/mcp", "/skills", "/subagent", "/help"):
         assert cap.registry.find_command(command) is not None, command
     # MCP 服务器随 agent scope 物化
     assert cap.mcp_manager._owners.get("agent:probe") == [{"name": "s1"}], \

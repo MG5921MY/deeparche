@@ -16,10 +16,12 @@ from __future__ import annotations
 
 from typing import Any
 
+import warnings
+
 
 def ensure_session_journal(context: Any, session_mgr: Any,
                            session_id: str, *, sync: bool = True,
-                           lease: Any = None) -> Any:
+                           lease: Any = None, owner_id: Any = None) -> Any:
     """确保 ``context`` 挂载与 ``session_id`` 匹配的可写 EventJournal。
 
     语义：
@@ -32,6 +34,8 @@ def ensure_session_journal(context: Any, session_mgr: Any,
       ``sync`` 强制为 False：旧会话事件不得复制进新会话。
     - 创建/attach 失败 ⇒ 关闭新建 journal；若旧 journal 仍在，恢复旧 journal，
       不把 Context 留在半构造状态。
+    - lease=None 且需创建/挂接可写 journal ⇒ 必须提供显式非空 ``owner_id``
+      （调用 ``acquire_writer(sid, owner_id)``）；失败清理按同 owner 释放。
     """
     if context is None:
         return None
@@ -51,6 +55,16 @@ def ensure_session_journal(context: Any, session_mgr: Any,
             and not bool(getattr(current, "read_only", False))):
         return current
 
+    acquire = getattr(session_mgr, "acquire_writer", None)
+    owner = ""
+    if lease is None:
+        from deeparche.orch.session_lock import require_writer_owner
+        owner = require_writer_owner(owner_id)
+        if not callable(acquire):
+            raise RuntimeError(
+                "会话存储缺少 acquire_writer（SessionStore 契约）——"
+                "lease=None 分支必须用显式 owner 获取写租约")
+
     old = current
     if old is not None:
         context.detach_event_journal()
@@ -59,10 +73,8 @@ def ensure_session_journal(context: Any, session_mgr: Any,
     acquired_here = False
     try:
         if lease is None:
-            acquire = getattr(session_mgr, "acquire_writer", None)
-            if callable(acquire):
-                lease = acquire(sid)
-                acquired_here = True
+            lease = acquire(sid, owner)
+            acquired_here = True
         journal = open_journal(sid, lease=lease)
         # 旧 journal 存在 = 这是会话切换；事件属于旧 session，不能 sync 进新
         # journal。新装配/裸 Context 才允许把内存中已有事件同步到新 journal。
@@ -71,27 +83,35 @@ def ensure_session_journal(context: Any, session_mgr: Any,
         if journal is not None:
             try:
                 journal.close()
-            except Exception:  # noqa: BLE001 —— 清理路径不掩盖主异常
-                pass
+            except Exception as close_exc:  # noqa: BLE001 —— 清理路径不掩盖主异常
+                warnings.warn(
+                    f"[session-journal] 清理新建 journal 失败：{close_exc}",
+                    RuntimeWarning, stacklevel=2)
         if acquired_here:
             release = getattr(session_mgr, "release_writer", None)
             if callable(release):
                 try:
-                    release(sid)
-                except Exception:  # noqa: BLE001
-                    pass
+                    release(sid, owner)
+                except Exception as rel_exc:  # noqa: BLE001
+                    warnings.warn(
+                        f"[session-journal] 清理释放写租约失败（{sid}）：{rel_exc}",
+                        RuntimeWarning, stacklevel=2)
         if old is not None and getattr(context, "event_journal", None) is None:
             try:
                 context.attach_event_journal(old, sync=False)
-            except Exception:  # noqa: BLE001 —— 恢复旧 journal 失败时保留主异常
-                pass
+            except Exception as restore_exc:  # noqa: BLE001 —— 保留主异常
+                warnings.warn(
+                    f"[session-journal] 恢复旧 journal 失败：{restore_exc}",
+                    RuntimeWarning, stacklevel=2)
         raise
 
     if old is not None:
         try:
             old.close()
-        except Exception:  # noqa: BLE001 —— 新 journal 已生效；旧句柄尽力收口
-            pass
+        except Exception as close_exc:  # noqa: BLE001 —— 新 journal 已生效
+            warnings.warn(
+                f"[session-journal] 关闭旧 journal 失败：{close_exc}",
+                RuntimeWarning, stacklevel=2)
     return journal
 
 

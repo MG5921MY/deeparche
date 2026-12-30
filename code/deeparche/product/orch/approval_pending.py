@@ -419,14 +419,19 @@ class ScopedApprovalPending:
                 f"审批 {request_id} 不在本 scope 的 local pending 中")
         return self.resolve(_ticket_for(req), decision, decider=decider)
 
-    def close(self) -> None:
-        """scope close：只取消本 scope pending；已有首答用首答。"""
+    def cancel_pending(self, *, decider: str = "turn_cancel") -> int:
+        """取消本 scope 的全部未决审批（取消/停机路径；已有首答用首答）。
+
+        `resolve`（及若请求已发布到总线则先 `bus.decide(CANCELLED)` 唤醒
+        总线等待方）走唯一 terminal 写者；返回本 scope 收口的 pending 数。
+        """
         with self._lock:
             timers = list(self._timers.values())
             self._timers.clear()
             items = list(self._pending.values())
         for timer in timers:
             timer.cancel()
+        count = 0
         for req in items:
             try:
                 dec = self.bus.get_decision(req.request_id)
@@ -435,16 +440,22 @@ class ScopedApprovalPending:
                     # 本地 TTY 的 port request 不经过 bus（无第二份 pending）。
                     if self.bus.get(req.request_id) is not None:
                         self.bus.decide(req.request_id, CANCELLED,
-                                        decider="scope_close")
+                                        decider=decider)
                     self.resolve(_ticket_for(req), CANCELLED,
-                                 decider="scope_close")
+                                 decider=decider)
                 else:
                     self.resolve(_ticket_for(req), dec.decision,
-                                 decider=dec.decider or "scope_close")
+                                 decider=dec.decider or decider)
+                count += 1
             except Exception as exc:  # noqa: BLE001
                 warnings.warn(
-                    f"[approval] scope close 终态失败（{req.request_id}）: {exc}",
+                    f"[approval] {decider} 终态失败（{req.request_id}）: {exc}",
                     RuntimeWarning, stacklevel=2)
+        return count
+
+    def close(self) -> None:
+        """scope close：只取消本 scope pending；已有首答用首答。"""
+        self.cancel_pending(decider="scope_close")
 
     # ---- outbox -------------------------------------------------------
     def _outbox_path(self) -> Path:

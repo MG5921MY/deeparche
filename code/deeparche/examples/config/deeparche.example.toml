@@ -29,7 +29,7 @@
 # api_key = "${MINE_API_KEY}" # 密钥放 .env：MINE_API_KEY=sk-...
 # default_model = "my-model"
 # 配置事实只允许：本配置文件 + 运行期命令。
-# 模型参数/展示/压缩/沙箱/approval 不再有 CLI 覆盖 flag：
+# 模型参数/展示/压缩/沙箱/approval 由配置设置（CLI 无覆盖 flag）：
 #   [models."<模型>"] thinking_effort/max_output_tokens/context_window
 #   [display] verbose/history_max
 #   [compaction] soft_ratio/hard_ratio/force_ratio/tail_tokens/tail_turns
@@ -42,7 +42,7 @@
 # /checkpoints /cleanup /code_index /compact /config /cost /cost-display
 # /decide /diff /feishu /goal /help /max-turns /mcp /model
 # /name /new /notices /pending /persistent /provider /pwd
-# /sandbox /save /sessions（含 fork 与 revert 子命令） /skills /subagent-cancel
+# /sandbox /save /sessions（含 list、resume、show、rename、tag、copy、delete、fork、revert 子命令） /skills /subagent
 # /thinking /todo /tools /verbose /workspace
 # /reload [tools|mcp]（全局 always-on；无源返回 no sources；不随 product:hot_reload 包或 policy 消失）
 # CLI 本地（不入注册表）：/clear /display /exit /q /quit /t（/N 为 /t N 快捷）
@@ -161,22 +161,25 @@ context_window = 1048576
 # 语义：**登记 = 信任 = 允许 harness 操作该目录树**（一个概念一份清单）：
 # 消费者① 门禁（启动/`/cd`——未登记拒绝或询问）；② 审批 fs:** 展开根
 # （= 工作目录 ∪ 登记条目——`roots` 键已废除）。
-# 形态（**键控映射**——数组会整替合并、本地层声明会抹掉用户层清单，故禁数组）：
+# 形态（**键控映射**——形状即键控，禁数组）：
 # [workspace."<绝对路径>"] # 键 = **绝对路径**（信任路径不做相对解析；
 # 相对键 fail-closed 跳过+告警；用户**输入**可写相对路径，登记前解析为绝对）
 # name = "app" # 展示名（可选；缺省 = 目录名）
 # alias = "主项目" # 输入简称（可选——casefold 匹配；唯一）
 # pinned = true # 置顶（可选——手写声明）
-# 加载：两级（本地 > 用户）合并，同路径逐字段覆盖；引用解析：路径 >
-# 别名 > 名称（歧义可见拒绝）。目录自声明 = 本地级写**本目录绝对路径**
-# 写操作（`/workspace add|remove|rename`）只写**用户级**；本地层条目
-# remove 会可见拒绝并指向声明文件。
+# 加载：只读当前 work_dir 的生效配置真源（resolve_config_source：local 遮蔽
+# user；无来源则无声明）的 [workspace]；不合并两层、不 dual read。引用解析：
+# 路径 > 别名 > 名称（歧义可见拒绝）。目录自声明 = 在生效配置真源写
+# **本目录绝对路径**键。
+# 写操作（`/workspace add|remove|rename`）统一写当前 work_dir 的
+# config_write_target（local 有配置写 local，否则 user；无来源写 user 创建点）；
+# 读写同址、写入后回读校验、不跨工作区写。
 # 保留键（不是路径条目，不进入 entries_for / trust / alias / pinned）：
 # [workspace]
 # default = "D:/projects/app" # 启动默认工作区（绝对路径指针；无 alias/相对路径）
 #   # 只读取当前生效配置源（local > user；local 存在时 user default 不生效）。
 #   # 不授予 trust（目标仍须登记或 --allow-workdir）；无效/未登记 fail-visible。
-# 示例（用户级——`/workspace add` 自动写入绝对路径键）：
+# 示例（生效配置真源——`/workspace add` 自动写入当前 work_dir 的读写目标）：
 # 默认关闭：不要默认登记示例路径；需要时取消注释或使用 `/workspace add`。
 # [workspace."D:/projects/app"]
 # name = "app"
@@ -906,7 +909,7 @@ event_page_cache_pages = 3
 [tools]
 # 全局工具配置（只放跨工具键）；工具级配置在 [tools.<tool>] 子表。
 # default_async = false
-# result_truncate_limit = 50000
+# result_truncate_limit = 50000 # 整数；默认 50000；正整数=输出字符预算；0=禁用裁剪（不收敛/不报预算不足）；负数/非整数注册报错
 # output_dump_dir = ".deeparche/tmp"
 # change_log_max = 0
 # config_scope = "scoped" # scoped（默认）| all（警告：完整 [tools] 含 secret）
@@ -1032,6 +1035,24 @@ media_exts = []
 # inject_text_max = 2000 # 注入里目标正文的最大**字数**（可配——避免固定值限制能力）
 # audit_page_size = 200 # tools_audit 默认页大小（0 = 不限；header 给总量/页位/剩余）
 
+[tools.session_view]
+# 只读会话查看能力配置（全部 15 键；默认值与范围如下；模型参数不可覆盖）
+# scope = "self" # str；默认 "self"；可选 self | workspace | all（只来自当前配置真源）
+# list_limit = 50 # int；默认 50；范围 1..max_list_limit（list_workspaces/list_sessions 默认页大小）
+# max_list_limit = 500 # int；默认 500；范围 list_limit..500（list 接受上限；500 为 SessionService 硬上限）
+# read_limit = 20 # int；默认 20；范围 >=1（read 默认单元数）
+# max_read_limit = 100 # int；默认 100；范围 read_limit..（read 接受上限）
+# search_limit = 10 # int；默认 10；范围 >=1（search 默认命中数）
+# max_search_limit = 100 # int；默认 100；范围 search_limit..（search 接受上限）
+# max_chars = 2000 # int；默认 2000；范围 1..max_chars_limit（read 单条/单元内容文本预算）
+# max_chars_limit = 20000 # int；默认 20000；范围 max_chars..（max_chars 接受上限）
+# max_around = 50 # int；默认 50；范围 >=0（read around 上限）
+# search_snippet_chars = 240 # int；默认 240；范围 >=1（search snippet 字符数）
+# search_scan_units = 2000 # int；默认 2000；范围 >=1（search 有界扫描单元上限）
+# search_timeout_s = 2.0 # float；默认 2.0；范围 有限正数（search 扫描超时秒）
+# read_scan_units = 5000 # int；默认 5000；范围 >=1（read 有界扫描单元上限）
+# read_timeout_s = 5.0 # float；默认 5.0；范围 有限正数（read 扫描超时秒）
+
 [tools.webfetch]
 # timeout_s = 60
 # max_bytes = 10485760
@@ -1052,7 +1073,7 @@ media_exts = []
 # snippet_chars = 500
 
 [tools.repo_map]
-# 发现扫描策略（与 code_index 共用 WorkspaceScanPolicy；read/recall 不套用）
+# 发现扫描策略（与 code_index 共用 WorkspaceScanPolicy；read/memory_docs 不套用）
 # skip_dirs = []                 # extend：固定 SKIP_DIRS + 本列表；replace：仅本列表
 # skip_dirs_mode = "extend"
 # skip_files = []
@@ -1068,12 +1089,6 @@ media_exts = []
 # default_timeout_s = 600
 # error_detail_chars = 2000
 
-[tools.recall]
-# max_hits = 50
-# snippet_chars = 1000
-# file_max_bytes = 2097152 # 单文件读取上限（字节；0=不限）
-# footer_reserve = 512 # 输出预算中给页脚预留的字符数（页脚不被截断）
-
 [tools.model_info]
 # page_size = 200 # 模型目录默认页大小（0 = 不限；分页时 JSONL 追加 _page）
 
@@ -1081,8 +1096,11 @@ media_exts = []
 # list_limit = 200 # todo list 默认页大小（0 = 不限；页脚给 total/剩余）
 
 [tools.memory]
-# search_limit = 10 # memory search 默认条数（0 = 不限；页脚给剩余条数）
-# snippet_chars = 400 # 命中片段字符上限
+# 统一记忆能力表：四键服务 memory / memory_docs 两工具。
+# search_limit = 10 # memory / memory_docs search 默认条数（0 = 不限；页脚给总数/已显示）
+# snippet_chars = 400 # memory / memory_docs 命中片段字符上限
+# file_max_bytes = 2097152 # memory_docs 单 Markdown 文档字节上限（0 = 不限；默认 2MiB）
+# footer_reserve = 512 # 结果预算保留给总数页脚的字符数（<0 按 0；配合 [tools] result_truncate_limit）
 
 [tools.persistent]
 # max_tokens = 8192 # 单条注入上限（tokens）
@@ -1199,7 +1217,7 @@ media_exts = []
 # subagent_approval_timeout = "[子代理审批超时] 审批等待超时（父代理未处理弹窗）——工具调用被拒绝。这是可恢复错误：父代理稍后重试即可。",
 # subagent_approval_unavailable = "[子代理审批不可用] 子代理审批通道未开启，工具调用被默认拒绝——审批未弹出（不是用户拒绝）。这是可恢复错误：父代理改用 background=true 调用重试即可启用审批弹窗。",
 # subagent_wait_timeout = "[子代理等待超时] 任务 {task_id} 在 {shown} 内未完成——任务仍在运行（超时 ≠ 失败）：可再次 subagent_wait（更长 timeout_ms）继续等待，或 subagent_status 查询；仅确认卡死才 subagent_cancel",
-# subagent_background_started = "子代理后台执行中——完成后将自动注入结果，不要轮询或重复此任务", # 只写标签**内部**文字（<background_task id="…"> 标签由框架硬编码、不可配）
+# subagent_background_started = "子代理后台执行中——完成后结果在后续边界可取回；若最终答复需要结果先调用 subagent_wait(subagent_id)，不要轮询或重复此任务", # 只写标签**内部**文字（<background_task subagent_id="…"> 标签由框架硬编码、不可配）
 # subagent_guide = "\n\n可用子代理（subagent 工具 subagent_type 可选值）: {types}\n异步协作指引：……",
 # subagent_model_guide = "\n模型选择：给子代理指定模型/思考档位前，先调 model_info 查询目录……",
 # skills_updated = "技能库已更新：{summary}——需要时用 skill_search / skill_list 查看",
@@ -1254,14 +1272,19 @@ media_exts = []
 
 # ============================================================
 # 子代理类型（唯一来源 = 智能体预设目录中 mode = "all" 的预设）
-# 模型视角：subagent 工具（task 必填 + subagent_type/background 可选）——
+# 模型视角：subagent 工具（task 必填 + subagent_type/background/subagent_id/depends_on 等可选）——
 # "将独立子任务委托给子代理执行（子代理有独立上下文与工具集）"
 # 内置 code 预设（mode = "all"）无需额外配置即可作子代理；
 # 审批恒上浮用户（同步执行同样弹窗）。
 # 子代理结果附带 [子代理实际调用] 摘要（防幻觉可追溯）。
-# 智能体管理工具族（零配置自动注册）：
-#   subagent / subagent_wait / subagent_status / subagent_cancel /
-#   subagent_session / subagent_list / subagent_cancel_all
+# 智能体管理工具族（零配置自动注册，统一 subagent_id 名单）：
+#   subagent / subagent_list / subagent_status / subagent_session /
+#   subagent_wait / subagent_steer / subagent_cancel / subagent_cancel_all /
+#   subagent_update / subagent_remove / subagent_delete
+# 原生命令：/subagent list|add|remove|cancel（无 release/delete/rename）
+# 身份标签转换：/sessions tag <完整id> <main|subagent>（非切换，不改名单/事件/成本）
+# 异步已知边界（RES-090）：后台不自动阻塞回合结束；需要结果先 subagent_wait(subagent_id)；
+#   不要轮询；未等待勿当已完成；关闭/--task 取消；stale interrupted/unknown 不自动续跑。
 # ============================================================
 
 # ============================================================
@@ -1326,17 +1349,17 @@ media_exts = []
 
 # 能力补充（均为当前内置）：
 # 工具（模型可见——零配置自动注册）：
-#   recall    记忆检索（.deeparche/memory/ 关键词匹配——跨会话回顾）
-#   todo      任务清单跟踪（add/update/list——多步骤任务分解）
-#   memory    会话记忆（search/read/save/forget——会话级结构化记忆）
-#   webfetch  URL 抓取（http/https；超时 60s / 响应 10MiB / 文本不限）
+#   memory      结构化记忆（search/read/save/forget；scope=session/project/global）
+#   memory_docs 只读 Markdown 文档记忆（search/read；scope=project/global）
+#   todo        任务清单跟踪（add/update/list——多步骤任务分解）
+#   webfetch    URL 抓取（http/https；超时 60s / 响应 10MiB / 文本不限）
 # 命令：/diff 最近变更 diff 渲染（快照仓库 unified diff）。
 # 结构化输出（编程 API——llm.complete(format={...})）：
 #   compatible/responses 透传 response_format；
 #   claude 无原生 → 提示词 + extract_json 客户端校验（协议降级）。
 
 # ============================================================
-# supervisor（仅 --supervise 运行模式；CLI 不再提供调参 flag）
+# supervisor（仅 --supervise 运行模式；CLI 无调参 flag）
 # timeout_s: turn 心跳超时；startup_grace_s: 装配/启动宽限；
 # max_restarts: 窗口内重启上限；backoff_base_s: 重启指数退避基数。
 # [supervisor]

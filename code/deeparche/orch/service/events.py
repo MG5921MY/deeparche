@@ -103,3 +103,108 @@ class DisplayEvent:
     args_hash: str = ""
     first_chunk: bool = False
     extra: dict = field(default_factory=dict)
+
+
+def _plain_dict(value: Any) -> dict:
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def ephemeral_from_event(ev: Any) -> tuple[str, dict] | None:
+    """core StreamEvent / DisplayEvent → live feed ephemeral 唯一映射。
+
+    同时兼容父路径 DisplayEvent 与 child 原始 core StreamEvent；父输出保持
+    既有字段/值（text 的 first_chunk 仅源具备该属性时输出，reasoning_end
+    仅由 DisplayEvent 规范化产生）。
+    """
+    event_type = str(getattr(ev, "type", "") or "")
+    if event_type == TYPE_TEXT:
+        payload: dict[str, Any] = {
+            "delta": str(getattr(ev, "delta", "") or ""),
+        }
+        if hasattr(ev, "first_chunk"):
+            payload["first_chunk"] = bool(
+                getattr(ev, "first_chunk", False))
+        return "text_delta", payload
+    if event_type == TYPE_REASONING:
+        return "reasoning_delta", {
+            "delta": str(getattr(ev, "delta", "") or ""),
+        }
+    if event_type == TYPE_REASONING_END:
+        if not hasattr(ev, "first_chunk"):
+            return None
+        return "reasoning_end", {}
+    if event_type == TYPE_TOOL_CALL:
+        return "tool_progress", {
+            "phase": "call",
+            "tool_name": str(getattr(ev, "tool_name", "") or ""),
+            "tool_call_id": str(getattr(ev, "tool_call_id", "") or ""),
+            "tool_arguments": _plain_dict(
+                getattr(ev, "tool_arguments", None)),
+        }
+    if event_type == TYPE_TOOL_RESULT:
+        duration = getattr(ev, "duration_ms", None)
+        return "tool_progress", {
+            "phase": "result",
+            "tool_name": str(getattr(ev, "tool_name", "") or ""),
+            "tool_call_id": str(getattr(ev, "tool_call_id", "") or ""),
+            "tool_result": str(getattr(ev, "tool_result", "") or ""),
+            "tool_status": str(getattr(ev, "tool_status", "") or ""),
+            "error_code": str(getattr(ev, "error_code", "") or ""),
+            "duration_ms": (None if duration is None else int(duration)),
+        }
+    if event_type == TYPE_CONFIRM_REQUEST:
+        return "approval_request", {
+            "request_id": str(getattr(ev, "request_id", "") or ""),
+            "tool_name": str(getattr(ev, "tool_name", "") or ""),
+            "tool_call_id": str(getattr(ev, "tool_call_id", "") or ""),
+            "args_hash": str(getattr(ev, "args_hash", "") or ""),
+            "reason": str(getattr(ev, "reason", "") or ""),
+            "tool_arguments": _plain_dict(
+                getattr(ev, "tool_arguments", None)),
+        }
+    if event_type == TYPE_COMPACTION:
+        return "compaction", {
+            "stage": str(getattr(ev, "delta", "") or ""),
+            "extra": _plain_dict(getattr(ev, "extra", None)),
+        }
+    if event_type == TYPE_WARN:
+        return "warn", {
+            "message": str(getattr(ev, "delta", "") or ""),
+            "extra": _plain_dict(getattr(ev, "extra", None)),
+        }
+    if event_type == TYPE_ERROR:
+        return "error", {
+            "message": str(getattr(ev, "delta", "") or ""),
+        }
+    if event_type == TYPE_DONE:
+        extra = _plain_dict(getattr(ev, "extra", None))
+        return "done", {
+            "finish_reason": str(
+                extra.get("finish_reason")
+                or getattr(ev, "finish_reason", "") or ""),
+            "abort_reason": str(
+                extra.get("abort_reason")
+                or getattr(ev, "abort_reason", "") or ""),
+        }
+    if event_type == TYPE_STEP_READY:
+        if hasattr(ev, "step_id"):
+            return "step_ready", {
+                "step_id": str(getattr(ev, "step_id", "") or ""),
+                "step_index": getattr(ev, "step_index", None),
+                "assistant_event_id": str(
+                    getattr(ev, "assistant_event_id", "") or ""),
+                "turn_id": getattr(ev, "turn_id", None),
+            }
+        extra = _plain_dict(getattr(ev, "extra", None))
+        step_index = extra.get("step_index")
+        return "step_ready", {
+            "step_id": str(extra.get("step_id") or ""),
+            "step_index": (int(step_index)
+                           if isinstance(step_index, int)
+                           and not isinstance(step_index, bool) else None),
+            "assistant_event_id": str(
+                extra.get("assistant_event_id") or ""),
+            "turn_id": (str(extra["turn_id"])
+                        if extra.get("turn_id") else None),
+        }
+    return None

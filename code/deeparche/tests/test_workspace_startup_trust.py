@@ -79,7 +79,7 @@ def test_startup_trust_delegates_canonical_require_trusted():
 
 
 def test_interactive_confirm_joins_and_is_idempotent():
-    """y ⇒ joined 并写用户级声明；再次调用 trusted 不再询问。"""
+    """y ⇒ joined 并写目标真源（此处无 local ⇒ user）；再次 trusted 不再询问。"""
     with scoped_user_config(prefix="startup_trust_home_"):
         proj = scratch_path("startup_trust_proj_")
         asked: list[str] = []

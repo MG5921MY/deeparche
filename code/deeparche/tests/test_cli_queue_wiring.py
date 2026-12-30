@@ -21,6 +21,8 @@ import io
 import os
 import sys
 import tempfile
+import threading
+import time
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
@@ -35,6 +37,7 @@ from deeparche.tests._test_bootstrap import setup_stdout  # noqa: E402
 from deeparche.product.harness import (  # noqa: E402
     CommandOutcome,
     CommandResultInfo,
+    HarnessError,
     MediaBuildInfo,
     MediaCapabilities,
 )
@@ -362,6 +365,215 @@ def test_task_runner_uses_task_source_and_notice() -> None:
     print("✅ task 回合 source=task + notice 即时通道（不进续跑队列）")
 
 
+def test_cli_first_ctrl_c_fast_cancel_and_prompt_return() -> None:
+    """T3：首次 Ctrl+C 立即取消并返回提示符（新文案、无旧‘轮次结束后返回’）。"""
+    from deeparche.product.cli.history import OutputHistory
+    from deeparche.product.cli.consume import consume_turn
+
+    class _BlockingStream:
+        def __init__(self) -> None:
+            self._wake = threading.Event()
+            self._cancel = False
+            self.closed = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            self._wake.wait(5.0)
+            if self._cancel:
+                raise StopIteration
+            raise StopIteration
+
+        def request_cancel(self) -> None:
+            self._cancel = True
+            self._wake.set()
+
+        def close(self) -> None:
+            self.closed += 1
+            self._wake.set()
+
+        @property
+        def cancelled(self) -> bool:
+            return self._cancel
+
+        @property
+        def retiring(self) -> bool:
+            return True
+
+    class _Ctl:
+        def __init__(self) -> None:
+            self.stream: _BlockingStream | None = None
+            self.cancel_calls = 0
+            self.wait_calls: list = []
+            self.service = SimpleNamespace(
+                media=SimpleNamespace(
+                    build=lambda **_kwargs: MediaBuildInfo()))
+
+        def turn_stream(self, text, **kwargs):
+            self.stream = _BlockingStream()
+            return self.stream
+
+        def capabilities(self):
+            return SimpleNamespace(media=MediaCapabilities())
+
+        def cancel(self) -> None:
+            self.cancel_calls += 1
+            if self.stream is not None:
+                self.stream.request_cancel()
+
+        def wait_turn_settled(self, timeout=None) -> bool:
+            self.wait_calls.append(timeout)
+            return True
+
+        def cost_summary(self, **_kwargs) -> str:
+            return ""
+
+    ctl = _Ctl()
+    executing = {"flag": False, "force_exit": False, "cancel_sent": False}
+    env = SimpleNamespace(
+        control=ctl, args=SimpleNamespace(verbose=False),
+        work_dir=tempfile.mkdtemp(prefix="cli_fast_cancel_"),
+        history=None, executing=executing, context_window=None,
+        confirm_handler=None, _paste_parts=[])
+    handler = repl._make_sigint_handler(executing, lambda: ctl)
+    timings: dict = {}
+
+    def _fire():
+        timings["t0"] = time.perf_counter()
+        handler(2, None)
+
+    timer = threading.Timer(0.03, _fire)
+    timer.daemon = True
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        timer.start()
+        result = repl._run_user_turn(env, "请继续")
+    elapsed_ms = (time.perf_counter() - timings["t0"]) * 1000.0
+    assert result == "continue", result
+    assert elapsed_ms < 500.0, f"first Ctrl+C return ack {elapsed_ms:.1f}ms"
+    assert ctl.cancel_calls == 1
+    assert executing["flag"] is False and executing["cancel_sent"] is False
+    assert ctl.stream is not None and ctl.stream.closed >= 1
+    assert ctl.wait_calls == [], "首次取消返回提示符不得等待 settle"
+    out = buf.getvalue()
+    assert "取消收尾中" in out, out
+    assert "当前轮次结束后返回" not in out, out
+
+    # consume_turn 直接早停：提前取消（cancelled 属性）不伪报 completed。
+    stream = _BlockingStream()
+    timer2 = threading.Timer(0.03, stream.request_cancel)
+    timer2.daemon = True
+    t1 = time.perf_counter()
+    timer2.start()
+    with redirect_stdout(io.StringIO()):
+        meta = consume_turn(stream, "x", verbose=False,
+                            history=OutputHistory())
+    assert (time.perf_counter() - t1) * 1000.0 < 500.0
+    assert meta["cancelled"] is True and meta["error"] == "", meta
+    assert stream.closed == 1
+
+    # signal 文案（POSIX handler）不含旧文案；取消收尾可见。
+    msg_buf = io.StringIO()
+    executing2 = {"flag": True, "force_exit": False, "cancel_sent": False}
+    ctl2 = SimpleNamespace(cancel=lambda: None)
+    with redirect_stdout(msg_buf):
+        repl._make_sigint_handler(executing2, lambda: ctl2)(2, None)
+    msg = msg_buf.getvalue()
+    assert "取消收尾中" in msg and "当前轮次结束后返回" not in msg, msg
+    print("✅ T3 CLI 首次 Ctrl+C：取消收尾可见、快速回到可输入（保留输入）、"
+          "不伪报完成")
+
+
+def test_cli_retiring_new_input_auto_retries_after_settle() -> None:
+    """T3：retiring 的 turn_busy 时 CLI 本地保留输入、可见等待、settle 后自动重试。"""
+    calls: list[dict] = []
+    waits: list = []
+
+    class _Ctl:
+        def __init__(self) -> None:
+            self.service = SimpleNamespace(
+                media=SimpleNamespace(
+                    build=lambda **_kwargs: MediaBuildInfo()))
+
+        def turn_stream(self, text, **kwargs):
+            calls.append({"text": text, **kwargs})
+            if len(calls) == 1:
+                raise HarnessError(
+                    "turn_busy", "cancel retiring",
+                    details={"state": "retiring", "reason": "retiring",
+                             "retiring": True})
+            return iter(())
+
+        def capabilities(self):
+            return SimpleNamespace(media=MediaCapabilities())
+
+        def wait_turn_settled(self, timeout=None) -> bool:
+            waits.append(timeout)
+            return True
+
+        def cost_summary(self, **_kwargs) -> str:
+            return ""
+
+    executing = {"flag": False, "force_exit": False, "cancel_sent": False}
+    env = SimpleNamespace(
+        control=_Ctl(), args=SimpleNamespace(verbose=False),
+        work_dir=tempfile.mkdtemp(prefix="cli_retrying_retry_"),
+        history=None, executing=executing, context_window=None,
+        confirm_handler=None, _paste_parts=[])
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        result = repl._run_user_turn(env, "RETRY-ME")
+    assert result == "continue", result
+    assert len(calls) == 2, calls
+    assert calls[0]["text"] == calls[1]["text"] == "RETRY-ME", calls
+    assert waits, "自动重试前必须等待 settle（Condition，不忙等）"
+    out = buf.getvalue()
+    assert "取消收尾中" in out and "自动重试提交" in out, out
+    assert executing["cancel_sent"] is False
+    print("✅ T3 CLI retiring 新输入：本地保留 + 可见等待 + settle 后自动重试一次")
+
+
+def test_cli_exit_waits_retiring_settle_and_force_skips_wait() -> None:
+    """T3：正常 /exit 等待 retiring settle；强退跳过等待保留恢复语义。"""
+    calls: list[str] = []
+
+    class _Ctl:
+        def __init__(self) -> None:
+            self.session_id = ""
+
+        def iter_sessions(self, *, view: str = "all"):
+            return iter(())
+
+        def turn_driver_state(self):
+            calls.append("state")
+            return "retiring"
+
+        def wait_turn_settled(self, timeout=None) -> bool:
+            calls.append("wait")
+            return True
+
+        def close(self) -> None:
+            calls.append("close")
+
+    env = SimpleNamespace(
+        control=_Ctl(), executing={"flag": False, "force_exit": False},
+        work_dir=tempfile.mkdtemp(prefix="cli_exit_retiring_"))
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        repl._shutdown_session(env)
+    assert calls == ["state", "wait", "close"], calls
+    assert "取消收尾中" in buf.getvalue(), buf.getvalue()
+
+    calls.clear()
+    buf2 = io.StringIO()
+    with redirect_stdout(buf2):
+        repl._shutdown_session(env, force=True)
+    assert calls == ["close"], calls
+    assert "取消收尾中" not in buf2.getvalue(), buf2.getvalue()
+    print("✅ T3 CLI 正常 /exit 等 retiring settle；强退跳过等待（保留恢复）")
+
+
 def main() -> None:
     setup_stdout()
     tests = [
@@ -372,6 +584,9 @@ def main() -> None:
         test_repl_drains_boundary_before_prompt,
         test_repl_notifies_user_activity_once_before_dispatch,
         test_task_runner_uses_task_source_and_notice,
+        test_cli_first_ctrl_c_fast_cancel_and_prompt_return,
+        test_cli_retiring_new_input_auto_retries_after_settle,
+        test_cli_exit_waits_retiring_settle_and_force_skips_wait,
     ]
     failed = 0
     for fn in tests:

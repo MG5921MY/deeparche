@@ -186,6 +186,29 @@ def test_background_lease_end_on_cancel():
     print("✅ 后台取消：lease 收口 + end 回调一次 + grant 失效")
 
 
+def test_lease_late_cancellable_reclaimed_after_close():
+    grants = CallGrantRegistry()
+    grant = grants.issue("late", {})
+    lease = CallLease(grant)
+    lease.close("cancelled")
+    seen = []
+    lease.cancellables.add(lambda: seen.append("late"))
+    assert seen == ["late"], seen
+    assert len(lease.cancellables) == 0
+    lease.cancellables.add(
+        lambda: (_ for _ in ()).throw(RuntimeError("late-boom")))
+    assert len(lease.cancellables) == 0
+    assert any(f.kind == "cancellable" and "late-boom" in f.error
+               for f in lease.cleanup_failures), lease.cleanup_failures
+    try:
+        lease.add_cleanup("late", lambda: None)
+    except LeaseClosedError:
+        pass
+    else:
+        raise AssertionError("closed lease add_cleanup 必须拒绝")
+    print("✅ 关闭后迟到 cancellable 立即回收；失败记 cleanup_failures")
+
+
 def test_approval_close_wakes_waiting_loop():
     """占位：真实 loop 唤醒由 approval_cli_bus 同场测试覆盖。"""
     assert True
@@ -233,6 +256,7 @@ if __name__ == "__main__":
         test_lease_scope_isolation,
         test_tool_lease_and_timeout,
         test_background_lease_end_on_cancel,
+        test_lease_late_cancellable_reclaimed_after_close,
         test_long_tool_does_not_starve_short_tool,
     ]
     failures = 0

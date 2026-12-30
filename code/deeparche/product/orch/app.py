@@ -45,7 +45,8 @@ def _make_emitter(emit: Any) -> Any:
 
 
 def register_subagent_tool(registry, manager, providers, toml_config: dict,
-                            cost_presets: dict) -> None:
+                            cost_presets: dict, *, state_getter=None,
+                            work_dir=None) -> None:
     """subagent 工具注册回调（2026-08-05——展示层注入：
     orch/assembly 零依赖 builtin——builtin 注册由展示层提供）。
 
@@ -77,9 +78,43 @@ def register_subagent_tool(registry, manager, providers, toml_config: dict,
     _policy = PolicySpec.from_tools_config((toml_config or {}).get("tools"))
     _inject_messages = getattr(manager, "inject_messages", None)
     if _policy.admit_package("builtin:subagent"):
-        register_subagent_tool(registry, manager, limits=_lim,
-                               snippet_fn=render_config_snippet,
-                               inject_messages=_inject_messages)
+        # 阶段2：产品 backend/持久化 StateStore 注入（per-scoped-registry
+        # late-bound；根 manager 复用同一 backend 实例供工具/命令/补全共享；
+        # 子 scope（SubAgentManagerRef）每次按当前子 manager/session 解析）。
+        from deeparche.product.orch.subagent_backend import (
+            build_product_subagent_backend,
+        )
+        from deeparche.product.tools._state import register_tool_state
+        _is_ref = False
+        try:
+            _is_ref = callable(getattr(manager, "_bound", None))
+        except Exception:                                      # noqa: BLE001
+            _is_ref = False
+        if _is_ref:
+            _backend = build_product_subagent_backend(
+                manager, work_dir=work_dir)
+        else:
+            _backend = getattr(manager, "_product_subagent_backend", None)
+            if _backend is None:
+                _backend = build_product_subagent_backend(
+                    manager, work_dir=work_dir)
+                try:
+                    manager._product_subagent_backend = _backend
+                except Exception:                              # noqa: BLE001
+                    pass
+        if not _is_ref:
+            # P1-2：root manager 注册期立即绑定持久化 state_getter（不等首次工具/
+            # backend 调用；直接 manager 名单读取也命中产品 StateStore，不落底座
+            # 默认 InMemory）。child/ref 保持调用期 per-scoped 解析绑定。
+            _binder = getattr(manager, "bind_state_getter", None)
+            if callable(_binder):
+                _binder(_backend.state_getter)
+        register_tool_state(registry, "subagent", _backend.state_getter)
+        _effective_state_getter = state_getter or _backend.state_getter
+        register_subagent_tool(
+            registry, _backend, state_getter=_effective_state_getter,
+            limits=_lim, snippet_fn=render_config_snippet,
+            inject_messages=_inject_messages)
     _allow_change = bool(getattr(manager, "allow_model_change", False))
 
     def _catalog_provider(provider: str = "", top: int | None = None,

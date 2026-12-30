@@ -10,6 +10,7 @@ EventLog / FileApprovalBus：启动、工作区信任、新会话、恢复、关
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 from deeparche.product.harness import (
@@ -44,6 +45,7 @@ class CliControl:
         self.work_dir = str(self.service.work_dir)
         self.owner_id = str(owner_id or "cli")
         self.handle: SessionHandle | None = None
+        self._cancel_event = threading.Event()
 
     # ---- 生命周期 -------------------------------------------------
 
@@ -224,6 +226,7 @@ class CliControl:
         `notice`：即时展示回调（节奏提示 `⏱ …` 在 interval 睡眠**之前**
         下发——`emit` 供回合边界行，可能延迟到回合收尾）。
         """
+        self._cancel_event.clear()
         return self.service.turn.stream(
             self.require_handle(), str(text),
             media_parts=media_parts,
@@ -245,10 +248,34 @@ class CliControl:
     def cancel(self) -> None:
         if self.handle is None:
             return
+        self._cancel_event.set()
         try:
             self.service.turn.cancel(self.handle)
         except HarnessError:
             pass
+
+    def turn_driver_state(self) -> str | None:
+        """当前 driver 可见状态（None/running/retiring；只读投影）。"""
+        if self.handle is None:
+            return None
+        try:
+            status = self.service.turn.status(self.handle)
+        except HarnessError:
+            return None
+        driver = getattr(status, "driver", None)
+        if not driver:
+            return None
+        return str(driver.get("state") or "") or None
+
+    def wait_turn_settled(self, timeout: float | None = None) -> bool:
+        """等待当前 driver lease settle（Condition 唤醒，不忙等）。"""
+        if self.handle is None:
+            return True
+        try:
+            return bool(self.service.turn.wait_settled(
+                self.handle, timeout=timeout))
+        except HarnessError:
+            return False
 
     def command(self, text: str, *, emit: Any = None, confirm: Any = None,
                 select: Any = None, render_history: Any = None) -> Any:

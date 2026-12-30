@@ -45,9 +45,32 @@ POINTER = "# 历史/迁移/旧键说明：见同目录 HISTORY.md"
 DATE_RE = re.compile(r"\b20\d{2}-[01]\d-[0-3]\d\b")
 OLD_SECTION_RE = re.compile(r"\[(?:profiles|global|runtime|safety)(?:\.[^\]]*)?\]")
 OLD_FIELD_RE = re.compile(r"builtin_deny|permissions\.local|\b[a-z0-9_]+_(?:extend|replace)\b")
-NARRATIVE_RE = re.compile(r"此前|已删除|已废弃|迁移|兼容|旧")
+NARRATIVE_RE = re.compile(r"此前|已删除|已废弃|已移除|迁移|兼容|旧|无别名")
+RECALL_NARRATIVE_RE = re.compile(r"\[tools\.recall\]|\brecall\b", re.IGNORECASE)
+OLD_DEFAULT_NARRATIVE_RE = re.compile(
+    r"原[^\n]{0,24}(?:recall|memory|memory_docs)[^\n]{0,16}默认"
+    r"|原[^\n]{0,12}默认[^\n]{0,24}(?:recall|memory|memory_docs)"
+    r"|原[^\n]{0,12}默认[^\n]{0,16}\d+\s*/\s*\d+",
+    re.IGNORECASE)
+NARRATIVE_PATTERNS = (
+    ("历史叙事", NARRATIVE_RE),
+    ("recall 旧键", RECALL_NARRATIVE_RE),
+    ("旧默认对比", OLD_DEFAULT_NARRATIVE_RE),
+)
 OLD_FILE_TOOL_RE = re.compile(
     r"file_(?:read|write|edit|grep|glob)\b|\bfile_\*")
+V1_ORIGINAL = (
+    "# 统一记忆能力表：四键服务 memory / memory_docs 两工具；原 [tools.recall] 节与键\n"
+    "# 已移除，作为未知键忽略（不告警、无别名）；共享默认 10/400（原 recall 默认\n"
+    "# 50/1000）。"
+)
+
+
+def _narrative_hits(text: str) -> list[str]:
+    hits: list[str] = []
+    for label, pattern in NARRATIVE_PATTERNS:
+        hits.extend(f"{label}:{m}" for m in pattern.findall(text))
+    return hits
 
 
 def _body(text: str) -> str:
@@ -66,8 +89,39 @@ def test_templates_parse_current_only():
         assert not DATE_RE.search(body), f"{p.name} 含 ISO 日期"
         assert not OLD_SECTION_RE.search(body), f"{p.name} 含旧 section"
         assert not OLD_FIELD_RE.search(body), f"{p.name} 含旧权限字段"
-        assert not NARRATIVE_RE.search(body), (
-            f"{p.name} 含历史叙事标记: {NARRATIVE_RE.findall(body)}")
+        hits = _narrative_hits(body)
+        assert not hits, f"{p.name} 含历史叙事标记: {hits}"
+
+
+def test_history_narrative_guard_rejects_v1_and_passes_current():
+    """历史叙事守卫负向自测：V1 原文必须命中；当前模板/历史功能语义放行。"""
+    assert _narrative_hits(V1_ORIGINAL), "守卫未捕获 V1 历史叙事原文"
+    for sample in (
+        "原 [tools.recall] 节与键已移除",
+        "已移除",
+        "无别名",
+        "共享默认 10/400（原 recall 默认 50/1000）",
+        "原默认 50/1000",
+    ):
+        assert _narrative_hits(sample), f"负向样例未命中：{sample!r}"
+    for sample in (
+        "输出历史最大条目数",
+        "请求投影历史与事件历史",
+        "费用历史快照",
+        "历史展示",
+    ):
+        assert not _narrative_hits(sample), f"当前历史功能语义被误伤：{sample!r}"
+
+    deeparche = (CONFIG_DIR / "deeparche.example.toml").read_text(encoding="utf-8")
+    memory_block = deeparche.split("[tools.memory]", 1)[1].split("\n[", 1)[0]
+    assert not _narrative_hits(memory_block), _narrative_hits(memory_block)
+    for key in ("search_limit", "snippet_chars", "file_max_bytes",
+                "footer_reserve"):
+        assert key in memory_block, key
+    assert "recall" not in memory_block.casefold()
+    for p in TEMPLATES:
+        assert not _narrative_hits(_body(p.read_text(encoding="utf-8"))), p.name
+    print("✅ 历史叙事守卫：V1 原文负向命中；当前模板/历史功能语义放行")
 
 
 ACTIVE_KEY_FLOORS = {
@@ -256,15 +310,20 @@ def test_history_entries_and_public_boundary():
     text = (CONFIG_DIR / "HISTORY.md").read_text(encoding="utf-8")
     assert "2026-11-17" in text
     assert "2026-12-19" in text
+    assert "2026-12-29" in text
+    assert "[tools.memory]\n# 统一记忆能力表" not in text, "HISTORY 不得复制当前模板"
     for mapping in ("`file_read` → `read`", "`file_write` → `write`",
                     "`file_edit` → `edit`", "`file_grep` → `grep`",
                     "`file_glob` → `glob`"):
         assert mapping in text, mapping
-    for needle in ("media_exts_mode", "ignore_files_mode", "replace"):
+    for needle in ("media_exts_mode", "ignore_files_mode", "replace",
+                   "[tools.recall]", "[tools.memory]", "search_limit",
+                   "snippet_chars", "file_max_bytes", "footer_reserve",
+                   "documents/", ".state/memory.json"):
         assert needle in text, needle
     for internal in ("OUT-", "PLAN-", "REVIEW-", "DEC-", "REPORT-"):
         assert internal not in text, internal
-    print("✅ HISTORY 含 11-17 / 12-19 变更；无内部工单 ID")
+    print("✅ HISTORY 含 11-17 / 12-19 / 2026-12-29 变更；无内部工单 ID")
 
 
 RETIRED_COMMENT_RE = re.compile(
@@ -442,6 +501,7 @@ def test_config_info_current_has_no_history():
 if __name__ == "__main__":
     setup_stdout()
     test_templates_parse_current_only()
+    test_history_narrative_guard_rejects_v1_and_passes_current()
     test_current_keys_and_no_pseudo_keys()
     test_optional_external_side_effects_default_off()
     test_default_example_has_no_active_shell_allow()

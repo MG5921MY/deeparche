@@ -42,13 +42,13 @@ LEGACY = TESTS_DIR / "fixtures" / "legacy_cli"
 #: 不允许为了让迁移通过而悄悄更新。
 FROZEN_SHA256 = {
     "current_startup.json":
-        "01f40c25245cebe945ea21b1ed40adb564f292bb01b32068d8ec9c513b93add9",
+        "adfddd3dc452f1cb49c69169bdb68e19d90247d41582da5f4efee067e4896076",
     "current_commands.json":
         "46dabb61634765e052fa6a32b24e2e6913c01d79284ef53ffed1e8d77df35897",
     "current_behaviors.json":
         "c408ba61362a0cecdc582665431dcc684edc845c513065c284f05f00cb1eeea0",
     "current_display_golden.txt":
-        "0f9d28895bad123a36542dd4983eeab774ce562f4b3ff20b30a69085634e6011",
+        "b0f54835259245df38d8072cd67e377dba597e5fb6de58a886c45533d535446e",
 }
 
 FROZEN_NORMALIZED = [

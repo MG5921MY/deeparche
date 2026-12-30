@@ -201,7 +201,7 @@ def test_command_completion_no_double_slash():
 
 
 def _master_registry():
-    """含内置命令的装配级注册表（/subagent-cancel 等随内置工具族注册）。"""
+    """含内置命令的装配级注册表（/subagent 等随内置工具族注册）。"""
     from deeparche.core.tools import ToolRegistry
     from deeparche.product.api.commands import register_commands
     from deeparche.product.orch.app import register_subagent_tool
@@ -209,9 +209,6 @@ def _master_registry():
     class _Mgr:
         def list_active(self):
             return []
-
-        def list_background_tasks(self):
-            return ["bg-1", "bg-2"]
 
     reg = ToolRegistry()
     register_subagent_tool(reg, _Mgr(), providers={}, toml_config={},
@@ -272,7 +269,6 @@ def test_declared_args_source_all_have_candidates():
         event_ids_getter=lambda: [
             ("evt-1", "evt-1 user hi", "seq 1 · user")],
         agents_getter=lambda: [("build", "内置")],
-        subagent_getter=lambda: ["bg-1"],
         # `/mcp restart <名称>` 与 `/workspace <子命令> <路径>` 第二位的数据源
         mcp_servers_getter=lambda: [{"name": "mock-server", "tools": 3}],
         workspaces_getter=lambda: [WorkspaceEntry(path="/tmp/ws-demo", alias="demo")],
@@ -322,8 +318,25 @@ def test_declared_args_source_all_have_candidates():
     # check_command_completion 的用户场景继续覆盖）。
     from deeparche.product.orch.completion_view import CompletionView
     _view = CompletionView(data_for=c._arg_data)
-    missing = [row for row in declared if not _view.source_rows(row[2])]
+    # 阶段2：subagent_roster 是运行时候选面（ProductRuntime/Harness 注入
+    # 产品 backend 只读数据）；CLI 本地回退不读取名单（无名单读取），
+    # 因此该源在本地补全器为空候选属于设计内，不按死声明处理。
+    runtime_only_sources = {"subagent_roster"}
+    missing = [row for row in declared
+               if row[2] not in runtime_only_sources
+               and not _view.source_rows(row[2])]
     assert not missing, f"grammar 声明了候选源却没有候选（死声明）：{missing}"
+    assert _view.source_rows("subagent_roster") == [], \
+        "CLI 本地回退不得读取/注入子代理名单"
+    Document = __import__("prompt_toolkit.document", fromlist=["Document"]).Document  # noqa: E501
+    assert [it.text for it in
+            c.get_completions(Document("/subagent remove "), None)] == [], \
+        "CLI 本地回退 /subagent remove 应无候选（无名单读取）"
+    assert [it.text for it in
+            c.get_completions(Document("/sessions tag "), None)] == ["ses_src111"]
+    assert [it.text for it in
+            c.get_completions(Document("/sessions tag ses_src111 "), None)] \
+        == ["main", "subagent"]
     # 用户实测的那几条，逐条点名（含过滤）。`presenter` 也含 "re"
     # （OUT-000240 新增第二位子命令），过滤结果按词表顺序。
     assert [it.text for it in c.get_completions(Document("/approval "), None)] \
@@ -1443,7 +1456,7 @@ def test_command_directory_runtime_single_source():
 
     旧实现有**第二份** display registry（`_build_display_registry` 自建
     `ToolRegistry` + `register_commands`）⇒ 启动台标语/补全清单**看不到**
-    随工具族注册的命令（`/tools` `/skills` `/persistent` `/subagent-cancel`
+    随工具族注册的命令（`/tools` `/skills` `/persistent` `/subagent`
     `/goal` `/todo` `/notices` `/mcp` `/code_index` `/feishu`）。
 
     现单源：`CommandDirectory.from_capabilities(control.capabilities())`，
@@ -1460,7 +1473,7 @@ def test_command_directory_runtime_single_source():
     from deeparche.product.cli.input_stack import CommandDirectory
     from deeparche.tests._config_fixture import write_config
 
-    tool_owned = ("/tools", "/skills", "/persistent", "/subagent-cancel",
+    tool_owned = ("/tools", "/skills", "/persistent", "/subagent",
                   "/goal", "/todo", "/notices", "/mcp", "/code_index",
                   "/feishu")
     work = tempfile.mkdtemp(prefix="cmd_dir_")

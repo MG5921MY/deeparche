@@ -201,7 +201,7 @@ def test_subagent_disabled_keeps_manager_and_tools():
         assert result.subagent_policy["enabled"] is False
         assert "subagent" in result.loop.tools.names, result.loop.tools.names
         assert "subagent_list" in result.loop.tools.names, result.loop.tools.names
-        assert "/subagent-cancel" in result.loop.tools.command_names(), \
+        assert "/subagent" in result.loop.tools.command_names(), \
             "包命令应随包注册"
     finally:
         shutil.rmtree(work, ignore_errors=True)

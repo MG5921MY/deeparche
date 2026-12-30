@@ -319,7 +319,9 @@ class ConfigManager:
                 f"备份必须是 {allowed} 下的直接文件: {backup_file!r}")
 
         # **先把源内容读进内存**——否则"恢复前备份"可能与 src 同路径而被覆盖（见上）
-        payload = src.read_text(encoding="utf-8")
+        # 读取用 bytes + UTF-8 解码，保留原文换行（`read_text()` 通用换行会把
+        # CRLF 归一成 LF，写回丢失原换行风格/字节）。
+        payload = src.read_bytes().decode("utf-8")
         try:
             parsed = tomllib.loads(payload.replace("\r\n", "\n"))
         except tomllib.TOMLDecodeError as exc:
@@ -774,8 +776,12 @@ class ConfigManager:
                 "conflict": None}
 
     def _remove_key_line(self, section: str, key: str) -> bool:
-        """行级删除指定节键（保留注释/同节其它键/顺序；返回是否删除）。"""
-        text = self.path.read_text(encoding="utf-8")
+        """行级删除指定节键（保留注释/同节其它键/顺序/换行风格；返回是否删除）。
+
+        读取用 bytes + UTF-8 解码（与 restore 同源），保留原文 CRLF/LF
+        换行风格与既有 mode；无目标键时保持不写盘。
+        """
+        text = self.path.read_bytes().decode("utf-8")
         nl = "\r\n" if "\r\n" in text else "\n"
         plain = text.replace("\r\n", "\n")
         cur_section = ""
@@ -791,9 +797,11 @@ class ConfigManager:
                 removed = True
                 continue
             keep.append(line)
+        if not removed:
+            return False
         atomic_write_text(self.path, nl.join(keep), new_mode=self.new_mode,
                           preserve_mode=self.preserve_mode)
-        return removed
+        return True
 
 
 class _Missing:

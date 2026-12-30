@@ -52,7 +52,7 @@ LOCAL_SPECS: dict[str, LocalCommandSpec] = {
         "/display", "切换显示模式（compact/normal/verbose）",
         G(positionals=(A("display_modes", name="mode"),))),
     "/t": LocalCommandSpec(
-        "/t", "查看输出转录（/t N | /t all | /N 快捷）",
+        "/t", "查看输出转录（0 基编号 #N；/t N | /t all | /N 快捷）",
         G(positionals=(A("transcript_args", name="entry"),))),
 }
 
@@ -93,9 +93,11 @@ def handle_transcript(args: str, history: OutputHistory) -> None:
             if entry:
                 _print_transcript_entry(entry)
             else:
-                print(f"{RED}  输出 #{entry_id} 不存在{RESET}")
+                print(f"{RED}  输出 #{entry_id} 不存在"
+                      f"（N 为 0 基编号 #N；/t | /t <N> | /t all）{RESET}")
         except ValueError:
-            print(f"{RED}  用法: /t | /t <N> | /t all{RESET}")
+            print(f"{RED}  用法: /t | /t <N> | /t all"
+                  f"（N 为 0 基编号 #N；/t 0 或 /0 查第一条）{RESET}")
 
 
 def _print_transcript_entry(entry, brief: bool = False) -> None:

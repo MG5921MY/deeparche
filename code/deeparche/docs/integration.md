@@ -16,7 +16,8 @@ pip install deeparche
 ```
 
 在工作目录准备配置（**两级来源·来源唯一**：本地级 `./.deeparche/` → 用户级
-`~/.deeparche/`——首个“有配置”的层即工作区，读与写都只指向它；下例用本地级）：
+`~/.deeparche/`——首个“有配置”的层即工作区，读与写都只指向它；`[workspace]`
+信任清单与 `/workspace add|rename|remove` 同走该真源、不合并层；下例用本地级）：
 
 ```toml
 # ./.deeparche/deeparche.toml（本地级——个人配置，不入库）
@@ -103,7 +104,7 @@ rt2.close()
   `/sandbox` `/save` `/sessions`（含 resume/show/fork/revert）
   `/thinking` `/verbose` `/workspace`；
 - **能力命令随工具族注册**：`/tools` `/notices` `/code_index` `/todo`
-  `/skills` `/persistent` `/mcp` `/subagent-cancel` `/goal` `/feishu`；
+  `/skills` `/persistent` `/mcp` `/subagent` `/goal` `/feishu`；
   `/reload [tools|mcp]` 是全局 always-on 命令（无源返回 no sources；
   不随 `product:hot_reload` pack/policy 消失）；
 - `/exit` `/quit` `/q` 为 **REPL 展示层专属**（不在注册表——服务面不提供）；
@@ -246,8 +247,10 @@ owner="main") -> PageResult[TurnCostInfo, CostPageMeta]` 按派生账本轮次
 4. 会话持久化用默认文件存储或注入自定义 `SessionStore`（协议实现；
    必须提供 `open_journal()` → `EventJournalPort`；product/第三方不得
    直接 import/构造 concrete `EventJournal`）；
-5. `close()` 幂等收尾：子代理/MCP/常驻进程 → 会话可写 writer journal →
-   只读 display journal → SessionStore；释放后 `session.db` 不再被本进程占用。
+5. `close()` 幂等收尾：若仍有 active/retiring 回合先请求取消并等待 worker
+   settle（不带着在途 finalize 关闭）→ 子代理/MCP/常驻进程 → 会话可写 writer
+   journal → 只读 display journal → SessionStore；释放后 `session.db` 不再被
+   本进程占用。
 
 完整可运行示例：`examples/dev/product/quickstart_headless.py`（零 CLI 依赖）。
 
@@ -269,6 +272,56 @@ service.session.delete(session_ref) # 会话已关闭/未运行
 - 下游 WebUI/宿主应展示删除失败并在 `session.close` 后重试；
   `_close_state` 静默吞错或仅做 UI 重试属于下游加固，不是根因修复——
   根因是 writer journal 生命周期（上游已收口）。
+
+### 只读会话查看工具（`session_view`）
+
+`ProductRuntime` 装配的产品包 `product:session_view` 提供服务端/CLI 同一
+固定 schema 工具 `session_view`（`action=list_workspaces|list_sessions|
+read|search`，默认 `read`）：
+
+- 只读：不写盘、不建 `.deeparche`/索引/缓存、不 open runtime、不订阅 live；
+  复用 `SessionService`/`TranscriptWindow`/只读 EventJournal。
+- 范围与能力预算只来自当前 work_dir 唯一生效配置真源的
+  `[tools.session_view]` 15 键（`scope` 默认 `self`/`workspace`/`all`、
+  list/read/search limit 与上限、`max_chars`/`max_chars_limit`、`max_around`、
+  `search_snippet_chars`、search/read 扫描单元与超时；`local` 遮蔽 `user`；
+  不合并；模型不可覆盖）。注册时解析唯一配置快照生成 schema 并注入每次调用，
+  配置变更经 reload 生效；非法配置在注册/重载 fail-visible（默认 strict=false
+  记录错误通知并跳过该 pack，strict=true 抛出；直接构造服务抛
+  `invalid_scope`/`invalid_config`）。`all` 工作区清单 = 当前真源 `[workspace]`
+  声明信任工作区 + 当前执行工作区；不读取其他工作区自身配置。
+- 参数按四动作白名单校验（显式传入不适用参数返回 `invalid_argument`，不静默
+  忽略或改动作；`limit` schema 无单一 maximum，描述分列三动作默认/上限）；
+  `offset` 仅带 anchor 合法（显式 0 也需 anchor）。
+- `list_workspaces` 返回完整工作区元数据与 `session_count_state`
+  （`known|unreadable|not_requested`，不伪造 0）；`list_sessions` 返回完整
+  `SessionInfo` 全字段与 diagnostics；`read` 支持 `view=dialogue|full`、
+  `labels`、`include_tool_outputs`/`include_thinking`、稳定 anchor、`around`、
+  `offset` 续读、`max_chars` 与游标分页，概览含完整 `session`/`workspace`
+  对象与最小顶层 `session_id`/`workspace_id`（不重复扁平字段）；tool_call
+  block 固定含 canonical `arguments` + 布尔 `arguments_truncated`（超单条
+  预算转为有界 JSON 字符串预览，text 同步受预算约束）；`search` 在目标会话
+  整个可见投影内（含参数文本）有界检索（`capped`/`scan_limited` 显式；命中
+  保留 anchor、无重复 `unit_anchor`）。历史内容标注不可信历史数据，不是指令；
+  无关键词/隐私过滤。
+- 输出预算受 `[tools] result_truncate_limit` 约束（缺省 50000；正整数=字符
+  预算；0=禁用裁剪；bool/非 int/负值注册 fail-visible）：预算>0 时所有出口
+  `len<=budget`，超预算收敛 limit/max_chars、分级页脚保留续读 cursor/anchor，
+  仍放不下返回可见预算不足错误（含 `limit_chars`）。
+- `scope=self` 隔离：仅当前会话/当前工作区，不扫描/枚举/打开其他会话目录，
+  不调用 `SessionService.scan`；`list_workspaces` 恒返回 `session_count=null`、
+  `session_count_state="not_requested"`（`last_used_at` 仅当前会话直接元数据或
+  null；`readable/readable_error` 仍按工作区目录语义，不因其他损坏会话改变）；
+  `list_sessions`/`read`/`search` 经现有 store 单会话只读 API 访问当前会话。
+  正常当前会话仅一条完整 `SessionInfo` 且 diagnostics 全空；当前 legacy →
+  `migration_required`、损坏/不可读 → `session_unreadable`、不存在 → 统一
+  `session_not_accessible`。
+- 寻址：`workspace` 精确 canonical `workspace_id`；`session_id` 精确完整 ID；
+  省略仅当前会话，跨工作区必须显式 `session_id`；未授权/不存在统一不可访问
+  错误不泄露存在性；legacy/损坏 fail-visible；游标绑定 scope+目标+动作+
+  参数；`offset` 仅带 `anchor` 合法。
+- 不做：跨会话/跨工作区混合 list/search、raw event detail、lineage/trace、
+  写/恢复/删除/分支/回退/压缩、live follow、LLM 摘要、更细范围。
 
 ## 6. 能力边界（自建装配的显式项——X1 2026-09-16）
 
@@ -307,40 +360,162 @@ finally:
   可只读诊断恢复来源（`checkpoint` / `fallback` / `none`）。
 - `turn.stream` / `turn.drive` / `turn.run` 同会话单 driver——第二个 driver
   显式 `HarnessError("turn_busy")`；渠道不自建第二 queue/审批/事件总线。
+- **快速取消/retiring（T3）**：`turn.cancel(handle)` 或流/驱动 `close()`
+  立即请求取消并返回（不 join worker）；driver lease 保留至 worker 真正
+  settle 后释放，期间 `turn.status().driver.state == "retiring"`，
+  `turn.stream`/`turn.drive` 暴露 `cancelled`/`retiring` 属性；此前第二
+  driver、`session.close/fork/delete/revert`、`workspace.use(handle=...)`、
+  命令驱动会话 rebind 与 `command.execute` 统一 fail-visible
+  `turn_busy`（details 含 `state`/`reason`/`retiring`/`method`）。
+  `turn.wait_settled(handle, *, timeout=None)` 以 Condition 等待 settle（不忙等）；
+  `turn.run` 仍同步等 finalize 返回取消结果。`ProductRuntime.stream` 弃流
+  同样立即返回、后台 finalize；`ProductRuntime.cancel()` 取消根审批 pending
+  并级联子代理；`ProductRuntime.close()` teardown 等待 active/retiring settle。
+  审批回调若是应用自持同步阻塞需自行响应取消（内置总线/本地面板已接入唤醒）。
+  CLI 首次 Ctrl+C 立即返回可输入、显示“取消收尾中”，retiring 期间新输入
+  本地保留并 settle 后自动重试；正常 `/exit` 等 settle，二次 Ctrl+C 强退
+  保留恢复语义（不伪造 completed）。
+- **取消/取得序列化根修（REPORT-001063）**：HarnessService 以 per-runtime
+  driver gate 串行化同 runtime 的 driver acquire、token 定向/`token=None`
+  取消与生命周期 mutation（锁序固定 gate → `_driver_lock`；`runtime.cancel()`
+  在 gate 内、waiter 锁外）；旧 token 在取消期间释放后新 driver 必须等
+  `runtime.cancel()` 完成才能 acquire，不被旧取消误伤；慢取消只阻塞同一
+  runtime，不阻塞其他会话；`session.close/fork/delete/revert/workspace.use`
+  等与 cancel 串行化（retiring 时 fail-visible `turn_busy(retiring)`，cancel
+  完成前不得关闭/重建 runtime）。`turn.wait_settled`/`turn.run`/异步 close
+  既有语义不变。
+- **同步退出 helper（`turn.cancel_and_wait`）**：controller-only
+  `turn.cancel_and_wait(handle, *, timeout=None) -> bool`（timeout 同
+  `wait_settled` 校验：None/非负数字，bool/负值/非数字 `invalid_argument`；
+  只读/observer/伪造句柄 fail-visible）。语义 A：有 driver holder 时按该 token
+  取消（`runtime.cancel()` 在 gate 内完成）并 **token-scoped** 等待该 token
+  settle——True 表示前景 driver 已 settle，timeout 到期返回 False（仍
+  retiring，不伪造）；旧 token 释放后新 driver 不被误等/误取消。无活跃
+  holder 时仍在 gate 内调用 `runtime.cancel()`（同 `turn.cancel` 清理后台
+  任务/子代理/审批）后返回 True；**只等前景 driver lease，不等待后台任务
+  完成**。渠道收尾推荐流程：
+  - 异步快速取消（UI 不阻塞）：`turn.cancel(handle)` 或流/驱动 `close()`
+    立即 ack → 展示“取消收尾中”/`turn.status().driver.state=="retiring"` →
+    以状态投影或 `wait_settled` 等待；不提前把队列项置 consumed、不提前发布
+    `busy=false`/终态。
+  - 同步退出（流收尾/生命周期操作前）：`turn.cancel_and_wait(handle,
+    timeout=...)` 返回 True（前景 driver 已 settle）后再结束流/发布终态或执行
+    `session.close/fork/delete/revert/workspace.use`；返回 False 表示仍
+    retiring（可见等待/重试，不并发）。
+  - 取得 driver/受理成功后再发布 UI start；流结束 ≠ completed，结果看
+    `stream.result`/durable 终态；`turn_busy(retiring)` 可见等待/重试，不并发
+    第二 driver/生命周期操作；settle 后再读取结果或 durable。
+- **残余边界（不因本次消除）**：不可杀线程/慢 cleanup/永不返回的
+  `on_approval` 仍可能使 `cancel_and_wait` 长期阻塞；`timeout=None` 可能
+  长期等待；硬退出须强退/进程隔离；无活跃语义 A 的 `runtime.cancel()` 不等待
+  后台任务完成；不得以流结束无 done 推断异常/完成。
 - 渠道工具（`channel.toml [channel].tools`）的解析/安装/卸载归
   `product.process`（经 runtime_factory/宿主装配落地），`harness` 只消费已
   初始化 runtime。
-- **只读会话视图（Layer A durable / Layer B live observer）**：
-  `handle = service.session.read(SessionRef(...))`
-  - Host 未打开该会话 runtime：返回 Layer A durable `SessionReadHandle`
-    （`mode="read_only"`、`live=False`、`runtime_attached=False`，无
+- **只读会话视图（三档：durable `(F,F)` / feed-live `(T,F)` / runtime-live `(T,T)`）**：
+  `handle = service.session.read(SessionRef(...))`（沿用既有两布尔字段，
+  不新增字段）
+  - Host 未打开该会话 runtime：返回 durable `(live=False,
+    runtime_attached=False)` `SessionReadHandle`（`mode="read_only"`，无
     lease/attachment，不是 `SessionHandle`）。无需/不会打开 runtime 或加载
     工具与模型，`service.session.state(handle).runtime is None`；仅支持
-    `service.session.state(handle)`、`service.session.show(handle, ...)` 与
-    `service.event.snapshot/history/since/detail(handle)`；与现有展示
-    投影/事件端口同源（展示记录为完整 unit，大 media 以 `media_ref` 表示，
-    原始完整 payload 走 `event.detail`；`event.since/detail` 保留完整
-    payload）。
-  - **能力矩阵**：durable（`live=False`）对 runtime-only 读（`startup/
-    capabilities`、`turn.status`、`queue.get/list/list_items`、`approval.list/
-    get`、`config.source/get/list/sections/keys/backups`、`cost.summary/full/
-    report/turns/steps`、`input.storage`、`input_history.list`、`attachment.get`、
+    `service.session.state/show` 与 `service.event.snapshot/history/since/
+    detail`；与现有展示投影/事件端口同源（展示记录为完整 unit，大 media 以
+    `media_ref` 表示，原始完整 payload 走 `event.detail`；`event.since/detail`
+    保留完整 payload）。`event.stream` 保持原样（有限/轮询/EventLog 单源），
+    在 durable 句柄上仍 `read_only_live_unavailable`。
+  - **能力矩阵**（细节见 CONTRACT）：runtime-only 读（`startup/capabilities`、
+    `turn.status`、`queue.get/list/list_items`、`approval.list/get`、
+    `config.source/get/list/sections/keys/backups`、`cost.summary/full/report/
+    turns/steps`、`input.storage`、`input_history.list`、`attachment.get`、
     `event.targets/stream`、`command.candidates`、`session.restore_info/
-    branch_info`、controller-only 的 `turn.user_activity/boundary`）统一返回
-    `HarnessError("read_only_live_unavailable")`（details 含 `method` / `live` /
-    `runtime_attached`，不伪造 queue/in_flight/approvals/空对象）；mutation
-    统一 `read_only`；`session.get(read_handle)` 为 `read_only_unsupported`；
-    `session.close(read_handle)` durable 为 `read_only`；不支持的
-    `attachment.list/storage/cleanup` 为 `unsupported_capability`。
-    Host 已打开该会话 runtime（含同进程已注册的子代理 session）：返回
-    Layer B live `SessionReadHandle`（`live=True`、`runtime_attached=True`）
-    并复用现有 `Attachment.role="observer"`（无 writer lease/controller，
-    不新增工具/模型/runtime 装配）。支持上述 durable 方法与能力矩阵中的
-    只读 API（按 observer 权限）；mutation/controller-only 统一 `read_only`
-    拒绝；`service.session.close(read_handle)` 只释放自身 observer
-    attachment，不影响 writer/runtime；底层 attachment 若不再为 observer
-    （如 controller 转移）读取 fail-closed `permission_denied`。未注册/
-    跨进程会话仍返回 durable `live=False`。
+    branch_info`）在 durable 上返回 `HarnessError("read_only_live_unavailable")`
+    （details 含 `method` / `live` / `runtime_attached`）；feed-live `(T,F)`
+    额外带 `feed_only=True`；runtime-live `(T,T)` 复用现有
+    `Attachment.role="observer"`（无 writer lease/controller，不新增工具/
+    模型/runtime 装配）按 observer 权限支持这些只读 API。controller-only
+    （`turn.user_activity/boundary`）在 live 档（T,F/T,T）为 `read_only`；
+    mutation 统一 `read_only`；`session.get` 恒 `read_only_unsupported`；
+    `session.close(read_handle)`：durable `read_only`，feed-live 只关闭自身
+    feed 订阅并移除登记（不影响 feed/writer/runtime），runtime-live 关闭自身
+    订阅并只 detach 自身 observer attachment；`attachment.list/storage/cleanup`
+    为 `unsupported_capability`。
+  - **feed-live `(T,F)`（R2 共享 Host/child 公开路径）**：
+    `event.follow(handle, *, after_live_seq=0, include_ephemeral=True) ->
+    Iterator[LiveEvent]` 实时读取；durable 方法可用且 `session.state(...).
+    runtime` 仍为 `None`；runtime-only API 统一 `read_only_live_unavailable`
+    （details `live=True` / `runtime_attached=False` / `feed_only=True`）。
+    进程级共享入口为公开导出的 `HarnessHost`：
+
+    ```python
+    from deeparche.product.harness import HarnessHost, HarnessService, SessionRef
+
+    shared = HarnessHost()
+    writer = HarnessService(work_dir, host=shared)
+    reader = HarnessService(work_dir, host=shared)   # 同 Host 可见 runtime/feed
+    child = reader.session.read(SessionRef(work_dir, child_session_id, 0))
+    ```
+
+    同 Host 已打开 runtime ⇒ `(T,T)` 优先；同 Host 仅注册 feed（运行中
+    child / 仅 feed 来源）⇒ `(T,F)`；未共享 Host 隔离回退 durable `(F,F)`。
+    Host feed 注册表键 = `(canonical_work_dir, session_id)`，精确查找、不枚举/
+    不跨 root 猜测/不提供公开列表；registry 只定位不授权（合法 canonical
+    `SessionRef` 即进程内访问凭据；无新增用户 ACL/认证；多租户拆 Host/service/
+    进程）；旧 generation 查 active feed ⇒ `stale_generation`；关闭/结束/异常
+    注销无幽灵 feed；同 key 新 feed 替换旧活跃 feed 时锁外对旧 feed
+    `close("stale_generation")`（旧订阅 stale；旧更高 generation 拒绝/同
+    feed 幂等/旧已关闭幂等）；仅同进程（无 IPC/daemon/HTTP/SSE/Auth）。
+  - **child 启动最小 meta/feed（R2）**：所有子代理 `run_subagent` 路径
+    （background/nested/fork/resume/无状态）启动即注册 `LiveSessionFeed`
+    （注入 sink → Host，orch 不 import product）并发布实时事件
+    （text_delta/reasoning_delta/tool_progress/approval_request/error/done/
+    turn_status running/retiring/settled 等）；结束/取消/失败/异常 close 并
+    注销。持久子代理在 reserve_sid/build 成功后、实际运行前经既有
+    SessionStore 写最小 session meta/index（复用当前格式；status=running、
+    parent/root/lineage/agent_type/agent）并追加 `sys_subagent_start`
+    控制事件（seq=1），fresh running child durable 可解析、可读已提交事件；
+    终态按真实 result（ok/error/cancelled，不伪造 completed；崩溃保留
+    running 并按现有恢复语义续接）；writer lease/roster/reserve_sid/fork/
+    delete/cleanup/root provenance 不回归，旧格式 0 兼容。
+    child `turn_status` 受锁单调生命周期：合法序列 `running→settled` /
+    `running→retiring→settled` / `retiring→settled`（预取消直入 retiring，
+    不要求 running 前置；禁止 `retiring→running`；重复取消/cancel_all/
+    cancel_subagent 幂等不重复 retiring；`settled` 唯一且终态后无状态）；
+    `_drive`/`_drive_finalize` 不发布 settled，唯一 settled 发布点在 `_run`
+    持久化/roster 终态确定后，payload 含真实 `status` 与 `cancelled`；
+    异常时 `_final_persisted=True` 采用已持久化 result.status（不被
+    error/cancelled 覆盖），未持久化按 `is_cancelled` 判 cancelled/error，
+    非持久按 result.status/取消凭据，live/durable/result/roster 口径一致
+    （roster 保持既有单调/映射）；不伪造 completed。2.5c：启动 meta/index
+    与 `sys_subagent_start` 之间微窗口保留既有恢复路径（不做强原子性）；
+    2.5d：child generation 固定 1，结束/resume 后重新 `session.read`；
+    2.5e：`AgentLoop.cancel()` 只作用于当前/初始 token，新 `run_stream` 新
+    回合 token 不污染未来回合，预取消由 runtime/subagent 取消旗标/
+    `_cancelled_sids` 处理，渠道/产品走 Harness PyAPI。
+  - **event.follow / LiveEvent**：`LiveEvent` 为 `deeparche.product.harness`
+    导出的冻结 DTO：`ephemeral` / `live_seq` / `kind` / `payload`，durable 附
+    `event: EventEnvelope`（原 EventLog seq 不变），ephemeral 附
+    `durable_anchor_seq: int`（最近已提交 EventLog seq；尚无时 0，
+    `event is None`）。ephemeral 不落盘，EventLog/`session.db` 仍是唯一持久
+    真源；`event.follow` 支持 controller/observer `SessionHandle` 与 live
+    `SessionReadHandle`（T,F/T,T），durable `(F,F)` 报
+    `read_only_live_unavailable`。`after_live_seq` 必须在当前 feed ring 覆盖
+    范围内（ring 512 events / 2 MiB；游标过期/缺口/未来游标 ⇒ 调用时
+    `resync_required`，details 含 `live_seq`/范围/generation/`after_live_seq`/
+    现状）；generation 切换 ⇒ `stale_generation`；`include_ephemeral=False`
+    只交付 durable。合法满 ring 重放接受（恰好满订阅事件/字节预算合法），
+    重放后下一事件仍受订阅队列预算约束；payload 发布/每订阅交付/LiveEvent
+    投影深拷贝隔离（不可拷贝 fail-visible，超大按字节预算裁剪/慢消费）；
+    显式订阅 `close()` 幂等清 terminal/队列后 next 为 None/迭代
+    `StopIteration`（未显式 close 的慢消费/stale terminal 仍可见；
+    `delivered_live_seq` 不因 close 改变）。迭代器 `close()` 只释放自身
+    订阅；正常结束/句柄关闭先 drain 队列再 `StopIteration`；慢订阅有界
+    队列溢出丢队列并标 `lagged`/`resync_required`，发布者永不等待/阻塞
+    writer。ephemeral 事件
+    kind：`text_delta` / `reasoning_delta` / `reasoning_end` / `tool_progress`
+    （phase call|result）/ `approval_request` / `approval_state` /
+    `turn_status`（running/retiring/settled）/ `queue_state` / `compaction` /
+    `warn` / `error` / `done` / `step_ready`。
   - 跨进程与错误边界：SQLite 后端经 WAL 只读连接（`mode=ro`）读取已提交事务
     （writer 活跃/未提交不阻塞、不可见；提交后可增量轮询；writer 崩溃遗留的
     未提交 WAL 帧不可见；不持/不抢 lease；缺失 meta 缓存不重建）。File 后端
@@ -350,12 +525,15 @@ finally:
     读取异常（`session_corrupt`）或重连（新 `HarnessService` / 新 read handle）
     后即可无重无漏续读。非法 `limit`/cursor（bool/float/字符串/负数）统一
     `invalid_argument`；不新增 activity persistence/schema、Host daemon/IPC、
-    第二 runtime 或第二真源。
+    第二 runtime 或第二真源；`event.follow`/feed 为同进程实时流（不做
+    HTTP/SSE/Auth/跨进程）。
   - 子代理示例（按 child id 读取；parent/child 各自 writer lease 不受读取
     影响）：
 
     ```python
-    from deeparche.product.harness import HarnessService, SessionReadHandle, SessionRef
+    from deeparche.product.harness import (
+        HarnessService, LiveEvent, SessionReadHandle, SessionRef,
+    )
 
     service = HarnessService(work)
     child = service.session.read(SessionRef(work, child_session_id, 0))
@@ -365,6 +543,15 @@ finally:
     assert state.info.parent_session_id == parent_session_id
     cursor = service.event.since(child, 0, limit=500).next_cursor
     delta = service.event.since(child, cursor, limit=500)
+    if child.live:                      # runtime-live (T,T) 或 feed-live (T,F)
+        with service.event.follow(child, after_live_seq=0) as events:
+            live_event: LiveEvent = next(events)
+            if live_event.ephemeral:
+                print(live_event.kind, live_event.payload,
+                      live_event.durable_anchor_seq)
+            else:
+                print(live_event.kind, live_event.event.seq,
+                      live_event.payload)
     ```
 
   - CLI `/sessions show` 与 `--session` 预检继续使用同一 durable 只读服务；
@@ -374,7 +561,18 @@ finally:
 
 WebUI/渠道要展示工具自持状态（如 todo/memory）时，用 `service.state`，不要与
 `service.session.state` 混淆：后者是会话运行态/索引投影，前者只读
-`<sessions>/<sid>/.state/` 的工具 JSON。
+`<sessions>/<sid>/.state/` 的工具 JSON。`memory` 仅 session record 位于
+`.state/memory.json`（顶层 namespace `memory` 不变）；project/global record
+（`<workdir>/.deeparche/memory/memory.json`、用户级
+`<user_root>/.deeparche/global/memory/memory.json`）与文档根（各自
+`documents/`）不属于 `.state`，不经 `service.state` 暴露；两个记忆工具
+`memory` / `memory_docs` 均主动调用、不自动注入内容。
+
+记忆配置为单 `[tools.memory]` 四键（`search_limit=10`、`snippet_chars=400`、
+`file_max_bytes=2MiB`（`memory_docs` 单文档，0=不限）、`footer_reserve=512`
+（<0 按 0））。两工具 search 共用页脚预算保护：`[tools] result_truncate_limit`
+为 0 时保持原输出，否则预算内先裁条目并保留总数/已显示/裁剪提示页脚，极端返回
+可见“结果预算不足”错误；旧 `[tools.recall]` 键按未知键忽略（不告警、无 alias）。
 
 ```python
 from deeparche.product.harness import HarnessService, SessionRef

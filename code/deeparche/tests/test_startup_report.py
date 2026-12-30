@@ -154,7 +154,10 @@ def test_build_report_maps_and_splits_notices():
         assert "NOTICES" in out and "某引用未设置" in out, out
         local = next(ln for ln in out.splitlines()
                      if ln.strip().startswith("local"))
-        assert "active" in local, local
+        user = next(ln for ln in out.splitlines()
+                    if ln.strip().startswith("user"))
+        assert "effective (loaded)" in local, local
+        assert "absent (not loaded)" in user, user
         assert "config ✓" in out and "permission" in out, out
     print("✅ build_startup_report：pricing/沙箱提示/CONFIG 来源/信任摘要/NOTICES")
 

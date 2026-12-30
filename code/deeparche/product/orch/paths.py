@@ -9,7 +9,10 @@ from pathlib import Path
 
 LOCAL_DIR = ".deeparche"                       # 本地级目录名（项目/工作区内）
 SESSIONS_DIR = Path(LOCAL_DIR) / "sessions"    # FileSessionStore 默认目录
-MEMORY_DIRNAME = "memory"                      # 记忆目录（见 instructions/工具注册）
+MEMORY_DIRNAME = "memory"                      # 记忆根目录（record + documents）
+MEMORY_RECORD_FILENAME = "memory.json"         # 结构化 record（ToolStateStore(tool="memory")）
+MEMORY_DOCUMENTS_DIRNAME = "documents"         # Markdown 文档根（memory_docs）
+MEMORY_LOCK_FILENAME = "memory.lock"           # record 跨进程锁（存在不代表占用）
 SNAPSHOT_DIRNAME = "snapshot"                  # git 快照仓库目录
 AUDIT_FILENAME = "audit.log"                   # 权限审计日志文件名
 INPUT_HISTORY_FILENAME = "input_history"       # 输入历史（workspace-scoped，JSONL）
@@ -65,8 +68,48 @@ def session_uploads_dir(work_dir: str | Path, session_id: str) -> Path:
 
 
 def memory_dir(work_dir: str | Path) -> Path:
-    """记忆目录（<work_dir>/<本地级>/memory）。"""
+    """项目记忆根目录（<work_dir>/<本地级>/memory：record + documents）。"""
     return local_path(work_dir, MEMORY_DIRNAME)
+
+
+def memory_record_path(work_dir: str | Path) -> Path:
+    """项目结构化 record 文件（<work_dir>/.deeparche/memory/memory.json）。"""
+    return memory_dir(work_dir) / MEMORY_RECORD_FILENAME
+
+
+def memory_docs_dir(work_dir: str | Path) -> Path:
+    """项目 Markdown 文档根（<work_dir>/.deeparche/memory/documents）。"""
+    return memory_dir(work_dir) / MEMORY_DOCUMENTS_DIRNAME
+
+
+def memory_lock_path(work_dir: str | Path) -> Path:
+    """项目 record 跨进程锁文件（<work_dir>/.deeparche/memory/memory.lock）。"""
+    return memory_dir(work_dir) / MEMORY_LOCK_FILENAME
+
+
+def global_memory_dir() -> Path:
+    """用户级（global）记忆根：`<user_root>/.deeparche/global/memory`。
+
+    复用 `product.orch.config.user_config_dir()` 单源（`Path.home()/.deeparche`）；
+    位于工作区外，与项目 `memory_dir(work_dir)` 不重叠（即使 work_dir=HOME）。
+    """
+    from deeparche.product.orch.config import user_config_dir
+    return user_config_dir() / "global" / MEMORY_DIRNAME
+
+
+def global_memory_record_path() -> Path:
+    """全局结构化 record 文件（`<user_root>/.deeparche/global/memory/memory.json`）。"""
+    return global_memory_dir() / MEMORY_RECORD_FILENAME
+
+
+def global_memory_docs_dir() -> Path:
+    """全局 Markdown 文档根（`<user_root>/.deeparche/global/memory/documents`）。"""
+    return global_memory_dir() / MEMORY_DOCUMENTS_DIRNAME
+
+
+def global_memory_lock_path() -> Path:
+    """全局 record 跨进程锁文件。"""
+    return global_memory_dir() / MEMORY_LOCK_FILENAME
 
 
 def tools_tmp_dir(work_dir: str | Path) -> Path:

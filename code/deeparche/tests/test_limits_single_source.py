@@ -79,25 +79,37 @@ def test_subagent_limits_honored():
     calls: list = []
 
     class _Mgr:
-        def session_info(self, sid, q, limit, offset=0):
-            calls.append(("session", limit, offset))
-            return "ok"
+        def subagent_session(self, sid, query="", limit=200, offset=0, *,
+                             before=None, max_chars=300,
+                             include_tool_outputs=False):
+            calls.append(("session", sid, limit, offset, before,
+                          max_chars, include_tool_outputs))
+            return {
+                "subagent_id": sid, "entry": {"type": "x",
+                                              "display_status": "completed"},
+                "meta": {"name": "", "count": "0", "scope": "full",
+                         "compaction_index": 0, "usage": {}},
+                "messages": [], "query": query, "next_cursor": None,
+            }
 
-        def list_subagents(self, filter_, type_, limit, offset=0,
-                           view="flat"):
-            calls.append(("list", limit, offset, view))
-            return "ok"
+        def subagent_list(self, status=None, subagent_type="", limit=100,
+                          offset=0):
+            calls.append(("list", status, subagent_type, limit, offset))
+            return {"entries": [], "total": 0, "roster_total": 0,
+                    "active": 0, "max_concurrent": 0, "max_total": 0,
+                    "total_calls": 0, "offset": offset}
 
     reg = ToolRegistry()
     register_subagent_tool(reg, _Mgr(), limits=ToolLimits(
         subagent_session_limit=5, subagent_list_limit=7))
     reg.execute("subagent_session", {"subagent_id": "s1"})
     reg.execute("subagent_list", {})
-    assert calls == [("session", 5, 0), ("list", 7, 0, "flat")], \
+    assert calls == [("session", "s1", 5, 0, None, 300, False),
+                     ("list", None, "", 7, 0)], \
         f"默认条数应经 limits: {calls}"
-    # OUT-000233：offset 透传（分页参数不丢失）
+    # offset 透传（分页参数不丢失）
     reg.execute("subagent_session", {"subagent_id": "s2", "offset": 3})
-    assert calls[-1] == ("session", 5, 3), calls[-1]
+    assert calls[-1] == ("session", "s2", 5, 3, None, 300, False), calls[-1]
     print("✅ subagent 默认条数经 limits（5/7——F12）")
 
 
@@ -369,6 +381,29 @@ def test_webfetch_ssrf_limits_mapping_and_fallbacks():
     print("✅ webfetch SSRF 两键：默认单源 + bool/tuple 映射 + 非法回退")
 
 
+def test_memory_limits_mapping_and_defaults():
+    """统一记忆四键：[tools.memory] 映射/默认单源/0 语义/<0 按 0。"""
+    from deeparche.builtin.limits import ToolLimits
+    from deeparche.product.tools.registry import build_tool_limits
+
+    defaults = ToolLimits()
+    assert (defaults.memory_search_limit, defaults.memory_snippet_chars,
+            defaults.memory_docs_file_max_bytes,
+            defaults.memory_footer_reserve) == (10, 400, 2 * 1024 * 1024, 512)
+    built = build_tool_limits({"memory": {
+        "search_limit": 7, "snippet_chars": 123,
+        "file_max_bytes": 4096, "footer_reserve": 64}})
+    assert (built.memory_search_limit, built.memory_snippet_chars,
+            built.memory_docs_file_max_bytes,
+            built.memory_footer_reserve) == (7, 123, 4096, 64)
+    assert build_tool_limits(
+        {"memory": {"file_max_bytes": 0}}).memory_docs_file_max_bytes == 0
+    assert build_tool_limits(
+        {"memory": {"footer_reserve": -1}}).memory_footer_reserve == 0
+    assert ToolLimits(memory_footer_reserve=-1).memory_footer_reserve == 0
+    print("✅ memory 四键映射/默认/0 语义/<0 按 0 单源")
+
+
 if __name__ == "__main__":
     tests = [test_limits_mapping, test_persistent_limit_honored,
              test_subagent_limits_honored,
@@ -382,7 +417,8 @@ if __name__ == "__main__":
              test_mcp_reconnect_backoff_single_source,
              test_legacy_flat_tools_keys_ignored,
              test_batch_b_missing_keys_mapping,
-             test_webfetch_ssrf_limits_mapping_and_fallbacks]
+             test_webfetch_ssrf_limits_mapping_and_fallbacks,
+             test_memory_limits_mapping_and_defaults]
     failed = 0
     for fn in tests:
         try:

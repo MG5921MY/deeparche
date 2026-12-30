@@ -7,9 +7,9 @@ from typing import Any, Callable, Iterator, Mapping
 
 from deeparche.llm.protocols import register_protocol
 from deeparche.llm.protocols.common import (  # noqa: F401
-    Usage, _CLAUDE_FALLBACK_MAX_TOKENS, _SAMPLING_WIRE,
+    StreamCloser, Usage, _CLAUDE_FALLBACK_MAX_TOKENS, _SAMPLING_WIRE,
     _claude_thinking_tokens, _normalize_anthropic_usage, extract_json,
-    iter_with_close, media_block, parse_compatible_usage,
+    iter_sdk_stream, media_block, parse_compatible_usage,
     parse_responses_usage, placeholder,
 )
 
@@ -93,15 +93,20 @@ def _chat_responses(adapter, messages, tools, capabilities=None,
 
 def _stream_responses(adapter, messages, tools, capabilities=None,
                       response_format=None, *, timeout=None,
-                      max_retries: int | None = None):
+                      max_retries: int | None = None,
+                      cancel_token=None):
+    if cancel_token is not None and cancel_token.cancelled:
+        return
     client = adapter._stream_client(timeout, max_retries=max_retries)
     # R2 2026-09-16：请求 kwargs 经公共构建（与 _chat_responses 同源）
     kwargs = adapter._kwargs_responses(messages, tools, capabilities,
                                     response_format, stream=True,
                                     timeout=timeout)
-
+    if cancel_token is not None and cancel_token.cancelled:
+        return
     stream = client.responses.create(**kwargs)
 
+    closer = StreamCloser(stream)
     finish_reason = ""
     # 2026-08-13（生产就绪）：静默断流检测三协议对齐——responses 流
     # 正常结束必以 response.completed/incomplete 终态收尾（此前只在
@@ -109,46 +114,57 @@ def _stream_responses(adapter, messages, tools, capabilities=None,
     # 会被当完整入库且零提示）
     terminal_seen = False
     content_produced = False
-    for event in iter_with_close(stream):
-        etype = event.type
-        if etype == "response.output_text.delta":
-            content_produced = True
-            yield {"type": "text", "delta": event.delta}
-        elif etype in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
-            content_produced = True
-            yield {"type": "reasoning", "delta": event.delta}
-        elif etype == "response.output_item.done":
-            item = event.item
-            if item.type == "function_call":
+    try:
+        for event in iter_sdk_stream(
+                stream, closer, cancel_token,
+                thread_name="llm-stream-responses"):
+            # 取消即时中断：取消后不再消费/产出任何事件（不伪造成 error/done）
+            if cancel_token is not None and cancel_token.cancelled:
+                return
+            etype = event.type
+            if etype == "response.output_text.delta":
                 content_produced = True
-                try:
-                    args = json.loads(item.arguments or "{}")
-                except json.JSONDecodeError:
-                    args = {}
-                yield {"type": "tool_call_done", "tool_call": {
-                    "id": item.call_id, "name": item.name, "arguments": args}}
-        elif etype in ("response.completed", "response.incomplete"):
-            terminal_seen = True
-            # 终态事件（completed / incomplete 都携带 usage——对齐 kilocode
-            # TERMINAL_TYPES 与 MiMo-Code isResponseFinishedChunk）：
-            # 截断时（max_output_tokens 触发）终态是 response.incomplete，
-            # 此前只处理 completed → deepseek/mimo 流式 usage 丢失（实测 2026-08-02）
-            # openai SDK 2.x：usage 嵌套在 event.response.usage
-            # （兼容部分端点直接放 event.usage）
-            usage_data = getattr(event, "usage", None)
-            if usage_data is None:
-                resp = getattr(event, "response", None)
-                usage_data = getattr(resp, "usage", None) if resp is not None else None
-            usage = parse_responses_usage(usage_data.model_dump() if usage_data else {})
-            # 截断原因（P4）：incomplete_details.reason（max_output_tokens/content_filter）
-            resp_obj = getattr(event, "response", None)
-            if resp_obj is not None:
-                details = getattr(resp_obj, "incomplete_details", None)
-                if details is not None:
-                    finish_reason = getattr(details, "reason", "") or ""
-            if etype == "response.incomplete" and not finish_reason:
-                finish_reason = "length"
-            yield {"type": "done", "usage": usage, "finish_reason": finish_reason}
+                yield {"type": "text", "delta": event.delta}
+            elif etype in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
+                content_produced = True
+                yield {"type": "reasoning", "delta": event.delta}
+            elif etype == "response.output_item.done":
+                item = event.item
+                if item.type == "function_call":
+                    content_produced = True
+                    try:
+                        args = json.loads(item.arguments or "{}")
+                    except json.JSONDecodeError:
+                        args = {}
+                    yield {"type": "tool_call_done", "tool_call": {
+                        "id": item.call_id, "name": item.name, "arguments": args}}
+            elif etype in ("response.completed", "response.incomplete"):
+                terminal_seen = True
+                # 终态事件（completed / incomplete 都携带 usage——对齐 kilocode
+                # TERMINAL_TYPES 与 MiMo-Code isResponseFinishedChunk）：
+                # 截断时（max_output_tokens 触发）终态是 response.incomplete，
+                # 此前只处理 completed → deepseek/mimo 流式 usage 丢失（实测 2026-08-02）
+                # openai SDK 2.x：usage 嵌套在 event.response.usage
+                # （兼容部分端点直接放 event.usage）
+                usage_data = getattr(event, "usage", None)
+                if usage_data is None:
+                    resp = getattr(event, "response", None)
+                    usage_data = getattr(resp, "usage", None) if resp is not None else None
+                usage = parse_responses_usage(usage_data.model_dump() if usage_data else {})
+                # 截断原因（P4）：incomplete_details.reason（max_output_tokens/content_filter）
+                resp_obj = getattr(event, "response", None)
+                if resp_obj is not None:
+                    details = getattr(resp_obj, "incomplete_details", None)
+                    if details is not None:
+                        finish_reason = getattr(details, "reason", "") or ""
+                if etype == "response.incomplete" and not finish_reason:
+                    finish_reason = "length"
+                yield {"type": "done", "usage": usage, "finish_reason": finish_reason}
+    finally:
+        if cancel_token is None or not cancel_token.cancelled:
+            closer.close()
+    if cancel_token is not None and cancel_token.cancelled:
+        return
     # 静默断流检测（2026-08-13）：流自然结束但无终态事件——有内容产出
     # 判 error（部分回答不入库）；空回复放行（与 compatible 判定对齐）
     if not terminal_seen and content_produced:
@@ -268,10 +284,12 @@ class ResponsesStrategy:
 
     @staticmethod
     def stream(adapter, messages, tools=None, capabilities=None, response_format=None,
-               *, reasoning=(), timeout=None, max_retries=None):
+               *, reasoning=(), timeout=None, max_retries=None,
+               cancel_token=None):
         return _stream_responses(adapter, messages, tools, capabilities,
                                  response_format, timeout=timeout,
-                                 max_retries=max_retries)
+                                 max_retries=max_retries,
+                                 cancel_token=cancel_token)
 
     @staticmethod
     def text_block(adapter, text):

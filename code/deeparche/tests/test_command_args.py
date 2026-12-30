@@ -52,7 +52,7 @@ def test_resolve_args_silent_degrade():
     # 动态源缺数据 ⇒ 空（不得抛——补全链路不能因缺数据崩）
     # 注：`checkpoints` / `thinking_args` 是"动态 + 字面量兜底"源（缺数据时仍给
     # 常用轮数 / 全局档位）⇒ 不在此列，见 `test_static_args_shape` 之外的行为约定。
-    for src in ("agents", "subagent_tasks", "display_modes", "sessions"):
+    for src in ("agents", "subagent_roster", "display_modes", "sessions"):
         assert resolve_args(src) == [], f"{src} 缺数据应给空列表"
     # 兜底型动态源：缺数据仍给字面量（设计如此——不是静默失效）
     # `checkpoints` = 1-5 轮兜底（检查点 labels 由数据注入；2026-12-01 层级命令

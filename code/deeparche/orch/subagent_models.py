@@ -14,6 +14,25 @@ from typing import Any, Callable
 from deeparche.llm.constants import DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT_S
 from deeparche.orch import providers as _providers
 from deeparche.orch.providers import api_key_env_name, resolve_api_key, resolve_headers, select_model
+def _effective_parent_loop(deps: Any) -> Any:
+    getter = getattr(deps, "parent_loop_getter", None)
+    if callable(getter):
+        loop = getter()
+        if loop is not None:
+            return loop
+    return deps.parent_loop
+
+
+def _effective_parent_session_id(deps: Any) -> str:
+    getter = getattr(deps, "session_id_getter", None)
+    if callable(getter):
+        sid = getter()
+        if sid:
+            return str(sid)
+    return str(getattr(deps, "session_id", "")
+               or getattr(deps, "parent_session_id", "") or "")
+
+
 from deeparche.orch.subagent_config import (
     SubAgentConfig,
     SubAgentResult,
@@ -190,7 +209,7 @@ class SubAgentModelService:
         if not pid or not mname:
             return None
         # 继承父免检（父自身用着的模型不被误拒）
-        _pa = getattr(getattr(self._deps.parent_loop, "llm", None),
+        _pa = getattr(getattr(_effective_parent_loop(self._deps), "llm", None),
                       "adapter", None)
         _pm = getattr(_pa, "model", None)
         if _pm and mname == _pm:
@@ -288,7 +307,8 @@ class SubAgentModelService:
                 return model or getattr(_spec, "default_model", "") or None
         if model:
             return model.split("/", 1)[1] if "/" in model else model
-        _pa = getattr(getattr(self._deps.parent_loop, "llm", None), "adapter", None)
+        _pa = getattr(getattr(_effective_parent_loop(self._deps), "llm", None),
+                      "adapter", None)
         return getattr(_pa, "model", None) if _pa else None
 
     def _validate_effort(self, target_model: str | None,
@@ -386,7 +406,8 @@ class SubAgentModelService:
         factory = getattr(pa, "headers_render_child", None)
         if factory is None or not child_session_id:
             return None, None
-        return (factory(child_session_id, self._deps.parent_session_id), factory)
+        return (factory(child_session_id,
+                        _effective_parent_session_id(self._deps)), factory)
 
     def _bind_child_headers(self, llm: Any, pa: Any,
                             child_session_id: str | None) -> Any:
@@ -401,7 +422,8 @@ class SubAgentModelService:
             return llm
         if getattr(llm, "providers", None) is not None:   # FallbackLLM——不克隆
             return llm
-        render = factory(child_session_id, self._deps.parent_session_id)
+        render = factory(child_session_id,
+                         _effective_parent_session_id(self._deps))
         return self._build_override_llm(
             llm,
             protocol=pa.protocol, base_url=pa.base_url, api_key=pa.api_key,

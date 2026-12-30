@@ -237,7 +237,7 @@ def test_i11_kernel_zero_subagent_cognition():
     from deeparche.orch.tool_families import SUBAGENT_TOOL_NAMES as names
     # I11 意图 = "内核零认知"（core.tools 无该符号）；计数只是附带钉死
     # （T5 新增 subagent_steer ⇒ 7 → 8）
-    assert "subagent" in names and len(names) == 8, names
+    assert "subagent" in names and len(names) == 11, names
     print("✅ I11 内核零认知（管理族名单在 orch，core 无该符号）")
 
 

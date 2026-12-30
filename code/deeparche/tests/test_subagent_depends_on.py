@@ -136,15 +136,19 @@ def _make(llm, *, wait_timeout_ms: int = 20000, parent_llm=None):
 
 
 def _start_bg(reg, task: str, **kw) -> str:
-    """经**工具面**启动后台子代理，返回 task_id（断言占位文本形态）。"""
+    """经**工具面**启动后台子代理，返回 subagent_id（断言占位文本形态）。"""
     from deeparche.core.errors import ToolError
     try:
         out = reg.get("subagent").fn(task=task, subagent_type="all", background=True, **kw)
     except ToolError as _e:      # D06：信封失败面已迁哨兵（文案不变）
         out = str(_e)
-    m = re.search(r'<background_task id="([^"]+)"', out)
+    m = re.search(r'<background_task subagent_id="([^"]+)"', out)
     assert m is not None, f"应返回后台占位文本，实际: {out}"
     return m.group(1)
+
+
+def _tid(mgr, sid: str) -> str:
+    return str(mgr.subagent_status(sid).get("task_id") or "")
 
 
 def _poll(pred, timeout: float, msg: str) -> None:
@@ -182,8 +186,9 @@ def test_dependent_starts_only_after_dependency_completes():
     reg, mgr = _make(llm)
     runner = mgr._deps.background_runner
 
-    a_tid = _start_bg(reg, "TASK-A")
-    b_tid = _start_bg(reg, "TASK-B", depends_on=a_tid)
+    a_sid = _start_bg(reg, "TASK-A")
+    a_tid = _tid(mgr, a_sid)
+    b_sid = _start_bg(reg, "TASK-B", depends_on=a_sid)
     llm.dep_probe = lambda tag: (runner.get(a_tid).status if tag == "B" else None)
 
     _poll(lambda: ev.has("A", "llm_call"), 20, "A 未启动（前置条件失败）")
@@ -191,8 +196,8 @@ def test_dependent_starts_only_after_dependency_completes():
 
     a_gate.set()                                       # 放行依赖
     _poll(lambda: ev.has("B", "llm_call"), 20, "依赖完成后 B 未自动启动（疑似死锁）")
-    out_b = mgr.wait_background(b_tid, timeout_ms=20000)
-    out_a = mgr.wait_background(a_tid, timeout_ms=20000)
+    out_b = mgr.subagent_wait(b_sid, 20000)
+    out_a = mgr.subagent_wait(a_sid, 20000)
 
     assert ev.has("B", "dep_status=done"), \
         f"B 首次 LLM 调用时依赖应为 done：{ev.dump()}"
@@ -212,13 +217,13 @@ def test_failed_dependency_blocks_dependent():
     llm = ScriptedLLM(ev, fail={"A": "A 内部炸了"})
     reg, mgr = _make(llm)
 
-    a_tid = _start_bg(reg, "TASK-A")
-    b_tid = _start_bg(reg, "TASK-B", depends_on=a_tid)
-    out_a = mgr.wait_background(a_tid, timeout_ms=20000)
-    out_b = mgr.wait_background(b_tid, timeout_ms=20000)
+    a_sid = _start_bg(reg, "TASK-A")
+    b_sid = _start_bg(reg, "TASK-B", depends_on=a_sid)
+    out_a = mgr.subagent_wait(a_sid, 20000)
+    out_b = mgr.subagent_wait(b_sid, 20000)
 
     assert '<subagent_result status="error"' in out_b, out_b
-    assert "未成功完成" in out_b and a_tid in out_b, out_b
+    assert "未成功完成" in out_b and a_sid in out_b, out_b
     assert not ev.has("B", "llm_call"), f"依赖失败时 B 不得启动：{ev.dump()}"
     print(f"✅ A 失败 ⇒ B 不启动（B 未调 LLM）")
     print(f"   A 结果: {out_a.splitlines()[0]}")
@@ -232,14 +237,14 @@ def test_cancelled_dependency_blocks_dependent():
     llm = ScriptedLLM(ev, block={"A": a_gate})
     reg, mgr = _make(llm)
 
-    a_tid = _start_bg(reg, "TASK-A")
+    a_sid = _start_bg(reg, "TASK-A")
     _poll(lambda: ev.has("A", "llm_call"), 20, "A 未启动（前置条件失败）")
-    b_tid = _start_bg(reg, "TASK-B", depends_on=a_tid)
-    assert mgr.cancel_background(a_tid) is True, "取消运行中的 A 应成功"
-    out_b = mgr.wait_background(b_tid, timeout_ms=20000)
+    b_sid = _start_bg(reg, "TASK-B", depends_on=a_sid)
+    assert mgr.subagent_cancel(a_sid)["cancelled"] is True, "取消运行中的 A 应成功"
+    out_b = mgr.subagent_wait(b_sid, 20000)
 
     assert '<subagent_result status="error"' in out_b, out_b
-    assert a_tid in out_b and "未成功完成" in out_b, out_b
+    assert a_sid in out_b and "未成功完成" in out_b, out_b
     assert "已由用户取消" in out_b, f"说明应点明依赖的状态原因：{out_b}"
     assert not ev.has("B", "llm_call"), f"依赖被取消时 B 不得启动：{ev.dump()}"
     a_gate.set()                                       # 收尾：放行 A 线程退出
@@ -255,17 +260,17 @@ def test_dependency_wait_timeout_visible_failure():
     ev = Events()
     llm = ScriptedLLM(ev, block={"A": a_gate})
     reg, mgr = _make(llm, wait_timeout_ms=300)         # 策略小值（0.3s）
-    a_tid = _start_bg(reg, "TASK-A")
+    a_sid = _start_bg(reg, "TASK-A")
     _poll(lambda: ev.has("A", "llm_call"), 20, "A 未启动（前置条件失败）")
-    b_tid = _start_bg(reg, "TASK-B", depends_on=a_tid)
+    b_sid = _start_bg(reg, "TASK-B", depends_on=a_sid)
 
     t0 = time.time()
-    out_b = mgr.wait_background(b_tid, timeout_ms=20000)
+    out_b = mgr.subagent_wait(b_sid, 20000)
     dt = time.time() - t0
 
     assert '<subagent_result status="error"' in out_b, out_b
     assert "依赖等待超时" in out_b and "超时上限" in out_b, out_b
-    assert a_tid in out_b and "wait_timeout_ms=300" in out_b, out_b
+    assert a_sid in out_b and "wait_timeout_ms=300" in out_b, out_b
     assert not ev.has("B", "llm_call"), f"超时后 B 不得启动：{ev.dump()}"
     assert dt < 10, f"等待应被 0.3s 上限截断（实际 {dt:.2f}s）"
     a_gate.set()                                       # 收尾
@@ -276,12 +281,11 @@ def test_dependency_wait_timeout_visible_failure():
 # ---- 5. 环依赖 ⇒ 提交期 fail-visible 拒绝 -------------------------------
 
 def test_self_dependency_rejected_at_submit():
-    """判据 5a：自依赖（depends_on == 本任务 id）⇒ 拒绝，不建任务、不起线程。"""
+    """判据 5a：depends_on 非当前名单后台条目 ⇒ 提交期拒绝（不建任务/不起线程）。"""
     ev = Events()
     reg, mgr = _make(ScriptedLLM(ev))
     runner = mgr._deps.background_runner
 
-    # 全新 runner ⇒ 首个后台任务 id 必为 bg-1 ⇒ depends_on="bg-1" = 自依赖
     from deeparche.core.errors import ToolError
     try:
         out = reg.get("subagent").fn(task="TASK-A", subagent_type="all",
@@ -290,59 +294,42 @@ def test_self_dependency_rejected_at_submit():
         out = str(_e)
 
     assert '<subagent_result status="error"' in out, out
-    assert "依赖环拒绝" in out and "bg-1 → bg-1" in out, out
+    assert "depends_on" in out and "当前名单" in out, out
     assert runner.get("bg-1") is None, "拒绝时不得创建任务"
     assert mgr.list_background_tasks() == [], "拒绝时不得有运行中任务"
     assert mgr._bg_progress == {}, "提交前登记的进度对象应被回收（无悬挂簿记）"
     assert not ev.has("A", "llm_call"), "拒绝后不得启动子代理"
-    print("✅ 自依赖 ⇒ 提交期 fail-visible 拒绝（未建任务、未起线程、无悬挂簿记）")
+    print("✅ depends_on 非名单后台条目 ⇒ 提交期 fail-visible 拒绝（未建任务/无悬挂簿记）")
     print(f"   工具返回: {out}")
 
 
 def test_mutual_dependency_rejected_at_submit():
-    """判据 5b：A→B 且 B→A ⇒ 第二次提交期拒绝（链路可见）；A 依赖不存在 ⇒ 即刻失败。"""
+    """判据 5b：depends_on 只接受当前名单后台条目（未来 task_id/环不可构造）；
+    core 层自依赖/互依环检测由 test_core_edge_recorded_and_cycle_bounded 守卫。"""
     ev = Events()
     reg, mgr = _make(ScriptedLLM(ev))
     runner = mgr._deps.background_runner
 
-    # A 依赖"尚不存在"的 bg-2：提交期无从判定 ⇒ 接受（依赖可晚于本任务出现）
     from deeparche.core.errors import ToolError
     try:
         out_a = reg.get("subagent").fn(task="TASK-A", subagent_type="all",
                                        background=True, depends_on="bg-2")
     except ToolError as _e:      # D06：信封失败面已迁哨兵（文案不变）
         out_a = str(_e)
-    a_tid = re.search(r'<background_task id="([^"]+)"', out_a).group(1)
-    assert a_tid == "bg-1", a_tid
-
-    # B 依赖 bg-1 ⇒ 待建边 bg-2→bg-1 与既有边 bg-1→bg-2 成环 ⇒ 提交期拒绝
-    from deeparche.core.errors import ToolError
-    try:
-        out_b = reg.get("subagent").fn(task="TASK-B", subagent_type="all",
-                                       background=True, depends_on=a_tid)
-    except ToolError as _e:      # D06：信封失败面已迁哨兵（文案不变）
-        out_b = str(_e)
-    assert '<subagent_result status="error"' in out_b, out_b
-    assert "依赖环拒绝" in out_b and "bg-2 → bg-1 → bg-2" in out_b, out_b
-    assert runner.get("bg-2") is None, "环拒绝时不得创建任务"
-
-    # A 的依赖 id 从未提交 ⇒ **即刻**可见失败（不空等整个超时窗口）
-    t0 = time.time()
-    out_a_done = mgr.wait_background(a_tid, timeout_ms=20000)
-    dt = time.time() - t0
-    assert '<subagent_result status="error"' in out_a_done, out_a_done
-    assert "依赖任务不存在" in out_a_done and "bg-2" in out_a_done, out_a_done
-    assert dt < 10, f"依赖不存在应即刻失败（实际 {dt:.2f}s）"
-    assert not ev.has("A", "llm_call") and not ev.has("B", "llm_call")
-    print(f"✅ 互依 ⇒ 提交期拒绝（{dt:.2f}s）；A 因依赖不存在即刻可见失败")
-    print(f"   B 工具返回: {out_b}")
-    print(f"   A 结果: {out_a_done}")
+    assert '<subagent_result status="error"' in out_a, out_a
+    assert "当前名单" in out_a, out_a
+    assert runner.get("bg-1") is None and runner.get("bg-2") is None
+    assert mgr.list_background_tasks() == []
+    assert mgr._bg_progress == {}
+    assert not ev.has("A", "llm_call")
+    print("✅ depends_on 不可指向未入名单/未来任务（即刻拒绝，无悬挂簿记）")
 
 
 # ---- 6. 缺省路径逐字节不变 ---------------------------------------------
 
-_GOLD_PLACEHOLDER = ('<background_task id="bg-1">子代理后台执行中——完成后将自动'
-                     "注入结果，不要轮询或重复此任务</background_task>")
+_GOLD_BG_TEXT = (
+    "子代理后台执行中——完成后结果在后续边界可取回；"
+    "若最终答复需要结果先调用 subagent_wait(subagent_id)，不要轮询或重复此任务")
 _GOLD_RESULT = ('<subagent_result status="ok" depth="1" label="L1">\n'
                 "<summary>结果正文-ABC</summary>\n"
                 "结果正文-ABC\n</subagent_result>")
@@ -385,16 +372,18 @@ def test_default_path_byte_identical_to_pre_change():
             task="TASK-默认路径", subagent_type="all", background=True, label="L1")
     except ToolError as _e:      # D06：信封失败面已迁哨兵（文案不变）
         placeholder = str(_e)
-    tid = re.search(r'<background_task id="([^"]+)"', placeholder).group(1)
-    result = mgr.wait_background(tid, timeout_ms=10000)
-    task = mgr._deps.background_runner.get(tid)
+    sid = re.search(
+        r'<background_task subagent_id="([^"]+)"', placeholder).group(1)
+    result = mgr.subagent_wait(sid, 10000)
+    task = mgr._deps.background_runner.get(_tid(mgr, sid))
 
-    assert placeholder == _GOLD_PLACEHOLDER, f"缺省占位文本变化: {placeholder!r}"
+    assert placeholder == (f'<background_task subagent_id="{sid}">'
+                           f"{_GOLD_BG_TEXT}</background_task>"), placeholder
     assert result == _GOLD_RESULT, f"缺省结果文本变化: {result!r}"
     assert task.status == "done", task.status
     assert task.wait_for is None, f"缺省不得建依赖边: {task.wait_for!r}"
-    print("✅ 缺省路径逐字节等于改动前（占位/结果/状态；无依赖边）")
-    print(f"   placeholder == {_GOLD_PLACEHOLDER!r}")
+    print("✅ 缺省路径（占位使用 subagent_id；结果/状态不变；无依赖边）")
+    print(f"   placeholder == {placeholder!r}")
     print(f"   result      == {_GOLD_RESULT!r}")
 
 
@@ -403,10 +392,10 @@ def test_blank_depends_on_means_no_dependency():
     ev = Events()
     llm = ScriptedLLM(ev)
     reg, mgr = _make(llm)
-    tid = _start_bg(reg, "TASK-A", depends_on="   ")
-    out = mgr.wait_background(tid, timeout_ms=20000)
+    sid = _start_bg(reg, "TASK-A", depends_on="   ")
+    out = mgr.subagent_wait(sid, 20000)
     assert 'status="ok"' in out, out
-    assert mgr._deps.background_runner.get(tid).wait_for is None
+    assert mgr._deps.background_runner.get(_tid(mgr, sid)).wait_for is None
     print("✅ 空白 depends_on = 无依赖（结果 ok、无依赖边）")
 
 
@@ -444,18 +433,18 @@ def test_chain_advances_no_deadlock():
     reg, mgr = _make(llm)
     runner = mgr._deps.background_runner
 
-    # 全新 runner ⇒ id 可预测（bg-1/2/3）——**提交前**注册探针，避免与
-    # "A 秒完 ⇒ B 立刻启动"竞态（探针读的是 B/C 首次调用 LLM 时依赖的状态）
+    # 全新 runner ⇒ 内部 task id 可预测（bg-1/2/3）——**提交前**注册探针
     _ids = {"B": "bg-1", "C": "bg-2"}
     llm.dep_probe = lambda tag: (runner.get(_ids[tag]).status
                                  if tag in _ids else None)
 
-    a_tid = _start_bg(reg, "TASK-A")
-    b_tid = _start_bg(reg, "TASK-B", depends_on=a_tid)
-    c_tid = _start_bg(reg, "TASK-C", depends_on=b_tid)
-    assert (a_tid, b_tid, c_tid) == ("bg-1", "bg-2", "bg-3"), (a_tid, b_tid, c_tid)
+    a_sid = _start_bg(reg, "TASK-A")
+    b_sid = _start_bg(reg, "TASK-B", depends_on=a_sid)
+    c_sid = _start_bg(reg, "TASK-C", depends_on=b_sid)
+    assert (_tid(mgr, a_sid), _tid(mgr, b_sid), _tid(mgr, c_sid)) \
+        == ("bg-1", "bg-2", "bg-3"), (a_sid, b_sid, c_sid)
 
-    outs = {t: mgr.wait_background(t, timeout_ms=20000) for t in (a_tid, b_tid, c_tid)}
+    outs = {s: mgr.subagent_wait(s, 20000) for s in (a_sid, b_sid, c_sid)}
     for t, o in outs.items():
         assert 'status="ok"' in o, (t, o)
     assert ev.has("B", "dep_status=done") and ev.has("C", "dep_status=done"), ev.dump()
@@ -490,18 +479,19 @@ class ParentScriptedLLM:
                 "arguments": {"task": "TASK-A", "subagent_type": "all",
                               "background": True}})
         elif self.turn == 2:
-            m = re.search(r'<background_task id="(bg-\d+)"', text)
+            m = re.search(r'<background_task subagent_id="([^"]+)"', text)
             assert m is not None, f"轮 2 输入应含轮 1 的后台占位文本: {text[-400:]}"
-            a_tid = m.group(1)
-            self._holder["a"] = a_tid
+            a_sid = m.group(1)
+            self._holder["a"] = a_sid
             # 探针**此刻**注册（B 的依赖门保证 B 尚未启动——确定性）
             runner = self._holder["runner"]
+            a_tid = self._holder["mgr"].subagent_status(a_sid)["task_id"]
             self._sub_llm.dep_probe = lambda tag: (
                 runner.get(a_tid).status if tag == "B" else None)
             yield SE(type="tool_call", tool_call={
                 "id": "c2", "name": "subagent",
                 "arguments": {"task": "TASK-B", "subagent_type": "all",
-                              "background": True, "depends_on": a_tid}})
+                              "background": True, "depends_on": a_sid}})
         else:
             yield SE(type="text", delta="父代理完成")
         yield SE(type="done", usage=Usage(input_tokens=1, output_tokens=1))
@@ -516,6 +506,7 @@ def test_real_loop_dependency_chain():
     parent = ParentScriptedLLM(ev, sub_llm, holder)
     reg, mgr = _make(sub_llm, parent_llm=parent)
     holder["runner"] = mgr._deps.background_runner
+    holder["mgr"] = mgr
 
     tools_used: list[str] = []
     for evt in mgr._deps.parent_loop.run_stream("父任务：先 A 后 B"):
@@ -524,8 +515,8 @@ def test_real_loop_dependency_chain():
         if evt.type == "error":
             raise AssertionError(f"父 loop 报错: {evt.delta}")
 
-    a_tid = holder.get("a")
-    assert a_tid is not None, "父 loop 未成功提交 A"
+    a_sid = holder.get("a")
+    assert a_sid is not None, "父 loop 未成功提交 A"
     assert parent.turn >= 4, f"父 loop 未按预期推进（turn={parent.turn}）"
     assert ev.has("B", "dep_status=done"), f"B 启动时依赖应为 done: {ev.dump()}"
     assert (ev.seq_of("A", "llm_call") < ev.seq_of("B", "llm_call")), ev.dump()
@@ -537,12 +528,12 @@ def test_real_loop_dependency_chain():
                    for p in (getattr(t, "parts", ()) or [])
                    if getattr(p, "tool_result", None)]
     assert len(_tool_parts) == 2, _tool_parts
-    assert f'id="{a_tid}"' in _tool_parts[0], _tool_parts[0]
+    assert f'subagent_id="{a_sid}"' in _tool_parts[0], _tool_parts[0]
     # 收口注入：loop 的 wait_all 把 A/B 完成结果注入父上下文（LLM 实收可见）
     _last = parent.seen[-1]
     assert _last.count('<subagent_result status="ok"') >= 2, _last[-800:]
-    for _tid in (a_tid, "bg-2"):
-        assert f"[后台任务 {_tid} 完成]" in _last, (_tid, _last[-800:])
+    for _task_id in (_tid(mgr, a_sid), "bg-2"):
+        assert f"[后台任务 {_task_id} 完成]" in _last, (_task_id, _last[-800:])
     print("✅ 真实 loop 驱动链路：A/B 经真实工具分派提交；B 依赖门生效")
     print(f"   父 loop 轮数={parent.turn}；工具结果={tools_used}")
     print(f"   事件序: {ev.dump()}")
@@ -565,7 +556,7 @@ def test_sync_depends_on_rejected():
     except ToolError as _e:      # D06：信封失败面已迁哨兵（文案不变）
         out = str(_e)
     assert '<subagent_result status="error"' in out, out
-    assert "depends_on 仅对**后台执行**有效" in out, out
+    assert "depends_on 仅对后台执行有效" in out, out
     assert mgr.list_background_tasks() == [], "拒绝时不得提交后台任务"
     assert not ev.has("A", "llm_call"), "拒绝后不得启动子代理"
     print("✅ 同步 + depends_on ⇒ 可见拒绝（未提交后台任务、未启动子代理）")

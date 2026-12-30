@@ -153,15 +153,21 @@ def test_label_session_and_envelope():
     assert 'label="调研-登录模块"' in env, env
     saved = sm.load_window(result.subagent_id)
     assert saved is not None, "持久会话应落盘"
-    assert saved["meta"].name == "调研-登录模块", saved["meta"]
-    # 非法：超长 / 空 / 控制字符
-    r1 = mgr.run_subagent("任务", label="x" * 65)
+    # 阶段1：label 与 session meta.name 解耦（只写名单标签，不作会话名）
+    assert saved["meta"].name != "调研-登录模块", saved["meta"]
+    assert result.subagent_id in {
+        e["subagent_id"] for e in mgr.subagent_list()["entries"]}
+    entry = next(e for e in mgr.subagent_list()["entries"]
+                 if e["subagent_id"] == result.subagent_id)
+    assert entry["label"] == "调研-登录模块", entry
+    # 非法：>128 / 控制字符拒绝；空/纯空白规整为无标签（不写标签）
+    r1 = mgr.run_subagent("任务", label="x" * 129)
     assert r1.status == "denied" and "label 非法" in r1.output, r1.output
     r2 = mgr.run_subagent("任务", label="  ")
-    assert r2.status == "denied", r2.output
+    assert r2.status == "ok" and r2.label is None, r2.output
     r3 = mgr.run_subagent("任务", label="bad\nlabel")
     assert r3.status == "denied", r3.output
-    print("✅ label（会话名 + 信封属性 + 非法拒绝）")
+    print("✅ label（名单标签解耦 + 信封属性 + 合法边界/非法拒绝）")
 
 
 def test_label_background_status():

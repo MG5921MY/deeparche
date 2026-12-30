@@ -13,12 +13,16 @@ from deeparche.product.orch.paths import sessions_dir
 from deeparche.product.tools._state import (
     StateStoreError,
     ToolStateStore,
+    get_tool_state,
     session_state_dir,
+    session_tool_state,
 )
 
 __all__ = [
     "StateStoreError",
     "ToolStateStore",
+    "get_tool_state",
+    "session_tool_state",
     "state_dir_for",
     "state_store_for",
 ]

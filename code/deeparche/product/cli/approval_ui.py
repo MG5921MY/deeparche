@@ -12,6 +12,8 @@ import json
 from deeparche.core.types import parse_tool_arguments
 import os
 import sys
+import threading
+import time
 from typing import Any
 
 from deeparche.product.cli.colors import DIM, RESET, YELLOW
@@ -93,9 +95,39 @@ def _build_button_dialog(title: str, text: str, buttons: list,
     return app
 
 
+def _run_dialog_cancellable(app: Any, cancel_event: Any = None) -> Any:
+    """运行 prompt_toolkit 弹窗；cancel_event 置位时经 event loop 退出为 deny。"""
+    if cancel_event is None:
+        return app.run()
+    done = threading.Event()
+
+    def _watch() -> None:
+        deadline = time.monotonic() + 5.0
+        while not done.is_set():
+            if not cancel_event.wait(0.05):
+                continue
+            while not done.is_set() and time.monotonic() < deadline:
+                loop = getattr(app, "loop", None)
+                if loop is not None:
+                    try:
+                        loop.call_soon_threadsafe(app.exit, "deny")
+                    except Exception:                 # noqa: BLE001
+                        pass
+                    return
+                done.wait(0.01)
+            return
+
+    watcher = threading.Thread(target=_watch, daemon=True)
+    watcher.start()
+    try:
+        return app.run()
+    finally:
+        done.set()
+
+
 def _approval_dialog(tool_name: str, args_display: str, risk_line: str = "",
                      system_reason: str = "", model_reason: str = "",
-                     source: str = "") -> str:
+                     source: str = "", cancel_event: Any = None) -> str:
     """安全审批交互弹窗（2026-08-03 修复——input() 挂死问题）。
 
     返回 "approve" | "deny" | "remember"（决策给 loop.resolve_confirm）。
@@ -141,7 +173,7 @@ def _approval_dialog(tool_name: str, args_display: str, risk_line: str = "",
             lines.append(f"原因: {system_reason}（系统判定）")
         if model_reason:
             lines.append(f"简述: {model_reason}（模型提供——仅供参考）")
-        result = _build_button_dialog(
+        app = _build_button_dialog(
             title,
             "\n".join(lines),
             [
@@ -150,7 +182,8 @@ def _approval_dialog(tool_name: str, args_display: str, risk_line: str = "",
                 ("记住并允许 (a)", "remember"),
             ],
             {"y": "approve", "n": "deny", "a": "remember"},
-        ).run()
+        )
+        result = _run_dialog_cancellable(app, cancel_event)
         return result if result in ("approve", "deny", "remember") else "deny"
     except (EOFError, KeyboardInterrupt):
         return "deny"
@@ -623,7 +656,8 @@ def _make_turn_confirm(control: Any, work_dir: str) -> Any:
                           system_reason, model_reason, source)
         decision = _approval_dialog(
             tool_name, args_display, risk, system_reason, model_reason,
-            source=source)
+            source=source,
+            cancel_event=getattr(control, "_cancel_event", None))
         return "approve" if decision == "approve" else (
             "remember" if decision == "remember" else "deny")
 

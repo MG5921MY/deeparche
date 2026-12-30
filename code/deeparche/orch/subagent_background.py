@@ -20,7 +20,10 @@ from deeparche.core.inject_texts import inject_text
 
 # T7（2026-10-06）：依赖不满足时的结果信封数据源——与 run_subagent 同类型
 # （`format_result` 是格式化单源）。
-from deeparche.orch.subagent_config import SubAgentResult
+from deeparche.orch.subagent_config import (
+    SubAgentResult,
+    normalize_subagent_label,
+)
 
 # 子代理结果信封的 status 属性（`core/subagent_result.py::format_subagent_result`
 # 是唯一生产方；T7 依赖门据此读"任务虽 done、子代理本身失败"这一态）。
@@ -154,25 +157,46 @@ class SubAgentBackgroundService:
         task: str,
         subagent_type: str | None = None,
         confirm_handler: Callable[[Any], str] | None = None,
-        # 有状态子代理（2026-08-16——透传 run_subagent）
         subagent_id: str | None = None,
         persistent: bool | None = None,
-        # hooks 开关（2026-08-19 P3'——透传 run_subagent——False=不开/
-        # True=配置链加载）
         hooks: bool = True,
-        # 模型选择（2026-08-19 P3'——透传 run_subagent——受全局开关约束）
         provider: str | None = None,
         model: str | None = None,
         thinking_effort: str | None = None,
-        # 白名单补齐（2026-09-10——透传 run_subagent；0.50.0 Phase 4 收窄）
         max_turns: int | None = None,
         label: str | None = None,
         only_tools: list | None = None,
         exclude_tools: list | None = None,
-        # T7（2026-10-06）依赖编排（**最小版——单依赖**）：
-        # 依赖任务完成后本任务才启动；不做列表、不做 DAG。
         depends_on: str | None = None,
     ) -> str:
+        """后台执行子代理（低层 API：返回 task_id；管理协议走 subagent_background）。"""
+        info = self._submit_background(
+            task, subagent_type, confirm_handler=confirm_handler,
+            subagent_id=subagent_id, persistent=persistent, hooks=hooks,
+            provider=provider, model=model, thinking_effort=thinking_effort,
+            max_turns=max_turns, label=label, only_tools=only_tools,
+            exclude_tools=exclude_tools, depends_on=depends_on)
+        return str(info["task_id"])
+
+    def _submit_background(
+        self,
+        task: str,
+        subagent_type: str | None = None,
+        confirm_handler: Callable[[Any], str] | None = None,
+        subagent_id: str | None = None,
+        persistent: bool | None = None,
+        hooks: bool = True,
+        provider: str | None = None,
+        model: str | None = None,
+        thinking_effort: str | None = None,
+        max_turns: int | None = None,
+        label: str | None = None,
+        only_tools: list | None = None,
+        exclude_tools: list | None = None,
+        depends_on: str | None = None,
+        depends_on_task: str | None = None,
+        depends_on_display: str | None = None,
+    ) -> dict:
         """后台执行子代理——立即返回 task_id（不阻塞父循环）。
 
         设计（用户决策 2026-08-03）：异步子代理与工具后台统一容器
@@ -218,7 +242,15 @@ class SubAgentBackgroundService:
             raise PermissionError(denial)
         # T7（2026-10-06）：依赖任务 id（单依赖——空白 = 无依赖；缺省路径
         # 与先前逐字节一致：dep is None ⇒ 不建依赖边、不做任何等待）
-        dep = str(depends_on or "").strip() or None
+        dep = str(depends_on_task or depends_on or "").strip() or None
+        if dep and depends_on_task is None:
+            # 低层 API 兼容：允许传名单 subagent_id（映射 entry.task_id）
+            try:
+                _dep_entry = self._roster_entry_or_raise(dep)
+            except ValueError:
+                _dep_entry = None
+            if _dep_entry is not None and _dep_entry.get("task_id"):
+                dep = str(_dep_entry["task_id"])
         # 2026-08-18（死锁可终止）：提交前确定 sid（None → 自动生成——
         # run_subagent 显式指定保留）——cancel_callback 闭包捕获：取消时
         # 级联该子代理 loop.cancel（LLM 流即时中断——线程收敛——释放
@@ -228,7 +260,7 @@ class SubAgentBackgroundService:
         #
         # 2026-08-18 修复（审查隐含问题 1——persistent id 格式偏差）：
         # persistent 场景预生成 sid 必须对齐 run_subagent 的 do_persist
-        # 命名约定（sub-<parent8>-<n>）——否则 do_persist 分支被
+        # 命名约定（统一 `sub-<12hex>` 随机预留）——否则 do_persist 分支被
         # elif subagent_id 短路——持久 id 格式与同步路径不一致（模型/
         # 用户可见的 id 形态分裂——唯一性/续接不受影响但约定破坏）
         cfg0 = None
@@ -236,14 +268,30 @@ class SubAgentBackgroundService:
             cfg0 = self.resolve(subagent_type)
         elif self._policy.configs:
             cfg0 = next(iter(self._policy.configs.values()))
-        do_persist = bool(persistent or (cfg0.persistent if cfg0 else False))
+        if persistent is None:
+            do_persist = bool(cfg0.persistent if cfg0 else False)
+        else:
+            do_persist = bool(persistent)
         # id 分派单源（2026-09-10——此前本函数复制了同步路径的分派循环）
         sid = self._allocate_subagent_id(subagent_id, loaded=None,
                                          do_persist=do_persist)
+        # label 预归一化（仅用于名单预写；非法交由 run_subagent 校验拒绝）
+        norm_label: str | None = None
+        label_ok = True
+        if label is not None:
+            try:
+                norm_label = normalize_subagent_label(label, allow_none=True) or None
+            except ValueError:
+                label_ok = False
+        _roster_prev: dict | None = None
+        _prewrite = bool(do_persist and cfg0 is not None and label_ok)
 
         def _cancel_cb() -> None:
             with self._active_lock:
+                self._cancelled_sids.add(sid)
                 info = self._active.get(sid)
+            self._publish_child_turn_status(
+                sid, "retiring", {"cancelling": True})
             sub_loop = info.get("loop") if info else None
             if sub_loop is not None:
                 try:
@@ -251,38 +299,59 @@ class SubAgentBackgroundService:
                 except Exception:
                     pass
 
+        def _ensure_roster_terminal(result: Any) -> None:
+            if not do_persist:
+                return
+            try:
+                with self._roster_lock:
+                    _data = self._load_roster()
+                    _entry = _data["entries"].get(sid)
+                    if _entry is None or _entry.get("status") != "background":
+                        return
+                self._roster_on_finish(sid, result)
+            except Exception as exc:                            # noqa: BLE001
+                import warnings
+                warnings.warn(f"[subagent] 后台名单终态写回失败: {exc}",
+                              RuntimeWarning, stacklevel=2)
+
         def _run_and_record() -> str:
             # T7（2026-10-06）：依赖门——**子代理线程开头**等依赖终态；
             # 依赖未成功完成（失败/取消/超时/不存在）⇒ **不启动子代理**，
             # 以可见结果信封返回处置说明（不静默照常启动）。
             if dep is not None:
-                _blocked = self._await_dependency(dep)
+                _blocked = self._await_dependency(
+                    dep, display=depends_on_display or dep)
                 if _blocked is not None:
-                    return self.format_result(SubAgentResult(
+                    _res = SubAgentResult(
                         status="error", output=_blocked,
-                        subagent_id=sid, depth=0, label=label))
-            result = self.run_subagent(
-                task, subagent_type, confirm_handler, allow_pending=True,
-                subagent_id=sid, persistent=persistent,
-                # 2026-08-18 修复（真实测试暴露——续接无记忆）：fresh_id
-                # 仅对**预生成 sid** 场景为 True（新会话——跳过续接加载）；
-                # 用户显式传入 subagent_id（续接）必须为 False——走 loaded
-                # 分支加载历史消息（saved system + turns 重建——记忆恢复）。
-                # 此前无条件 True——续接永远跳过加载——子代理全新上下文
-                # ——"我没有之前的对话记忆"（记忆功能整体失效）
-                fresh_id=subagent_id is None,
-                # hooks 开关透传（2026-08-19 P3'）
-                hooks=hooks,
-                # 模型选择透传（2026-08-19 P3'）
-                provider=provider,
-                model=model,
-                thinking_effort=thinking_effort,
-                # 白名单补齐透传（2026-09-10；0.50.0 Phase 4 invocation 收窄）
-                max_turns=max_turns,
-                label=label,
-                only_tools=only_tools,
-                exclude_tools=exclude_tools,
-            )
+                        subagent_id=sid, depth=0, label=norm_label or label)
+                    _ensure_roster_terminal(_res)
+                    return self.format_result(_res)
+            try:
+                result = self.run_subagent(
+                    task, subagent_type, confirm_handler, allow_pending=True,
+                    subagent_id=sid, persistent=persistent,
+                    # 预生成 sid 新会话 fresh_id=True；显式 subagent_id
+                    # 续接 fresh_id=False（走 loaded 恢复历史消息记忆）。
+                    fresh_id=subagent_id is None,
+                    hooks=hooks,
+                    provider=provider,
+                    model=model,
+                    thinking_effort=thinking_effort,
+                    max_turns=max_turns,
+                    label=label,
+                    only_tools=only_tools,
+                    exclude_tools=exclude_tools,
+                    _entry_mode="background",
+                )
+            except Exception as exc:                            # noqa: BLE001
+                if do_persist:
+                    try:
+                        self._roster_on_error(sid, f"子代理后台执行异常: {exc}")
+                    except Exception:                           # noqa: BLE001
+                        pass
+                raise
+            _ensure_roster_terminal(result)
             return self.format_result(result)
 
         # T2（2026-10-04）：进度对象（**sid 键**——_drive 按 sid 更新；
@@ -292,9 +361,26 @@ class SubAgentBackgroundService:
                                      max_turns=int(max_turns or 0))
         with self._active_lock:
             self._bg_progress[sid] = progress
+        # 后台提交前先写 running/background 名单条目（写失败 → 提交前失败，
+        # 不建任务不耗配额；提交失败回滚快照不留下幽灵条目）。
+        if _prewrite:
+            try:
+                with self._roster_lock:
+                    _roster_prev = self._load_roster()
+                _guess_turns = int(
+                    max_turns or getattr(cfg0, "max_turns", 0)
+                    or getattr(self._policy, "global_max_turns", 0) or 0)
+                self._roster_on_start(
+                    sid, cfg0, mode="background",
+                    depth=self._policy.depth + 1,
+                    max_turns=_guess_turns, label=norm_label)
+            except Exception:
+                with self._active_lock:
+                    self._bg_progress.pop(sid, None)
+                raise
         # M1.3b：子代理后台任务也绑定父 scope 的 grant/lease；不再 grant=None。
         _scope = getattr(self._deps, "scope", None)
-        _parent_tools = getattr(self._deps.parent_loop, "tools", None)
+        _parent_tools = getattr(self._parent_loop(), "tools", None)
         _grants = (getattr(_scope, "call_grants", None)
                    if _scope is not None else None)
         if _grants is None:
@@ -326,16 +412,38 @@ class SubAgentBackgroundService:
             # task_id→sid 反查路径——留驻即悬挂簿记）
             with self._active_lock:
                 self._bg_progress.pop(sid, None)
+            if _roster_prev is not None:
+                try:
+                    with self._roster_lock:
+                        self._save_roster(_roster_prev)
+                except Exception as exc:                       # noqa: BLE001
+                    import warnings
+                    warnings.warn(f"[subagent] 后台名单回滚失败: {exc}",
+                                  RuntimeWarning, stacklevel=2)
             raise
         with self._active_lock:
             self._bg_sids[task_id] = sid
         # 标签登记（2026-09-10——按 bg task_id 记录——status 展示用）
-        if label is not None:
-            _lbl = str(label).strip()
-            if _lbl:
-                with self._active_lock:
-                    self._bg_labels[task_id] = _lbl
-        return task_id
+        if norm_label:
+            with self._active_lock:
+                self._bg_labels[task_id] = norm_label
+        # task_id 回填名单条目（内部映射；模型可见管理 id 仍是 subagent_id）
+        if do_persist:
+            try:
+                with self._roster_lock:
+                    _rdata = self._load_roster()
+                    _rentry = _rdata["entries"].get(sid)
+                    if _rentry is not None:
+                        _rentry["task_id"] = task_id
+                        _rentry["updated_at"] = time.time()
+                        self._save_roster(_rdata)
+            except Exception as exc:                           # noqa: BLE001
+                import warnings
+                warnings.warn(f"[subagent] 后台 task 映射写回失败: {exc}",
+                              RuntimeWarning, stacklevel=2)
+        return {"subagent_id": sid, "task_id": task_id,
+                "label": norm_label or "", "do_persist": do_persist,
+                "depends_on_task": dep}
 
     def _owns_task(self, task_id: str) -> bool:
         runner = self._deps.background_runner
@@ -405,7 +513,8 @@ class SubAgentBackgroundService:
                 return fn(*args, **kwargs)
         return None
 
-    def _await_dependency(self, depends_on: str) -> str | None:
+    def _await_dependency(self, depends_on: str,
+                          display: str | None = None) -> str | None:
         """等依赖任务到终态（T7 2026-10-06——**单依赖**，等待**有界**）。
 
         等待原语 = 既有 `BackgroundRunner.wait_one`（阻塞到终态；超时返回
@@ -425,28 +534,29 @@ class SubAgentBackgroundService:
         """
         timeout_ms = int(self._policy.wait_timeout_ms or 0)
         timeout = (timeout_ms / 1000.0) if timeout_ms else None  # 0 → None=无限
+        shown_dep = str(display or depends_on)
         task = self._deps.background_runner.wait_one(depends_on, timeout)
         if task is None:
             # 依赖 id 从未提交（含"依赖提交被环检测拒绝"）——**立即**失败，
             # 不空等整个超时窗口
-            return (f"依赖任务不存在: {depends_on} ⇒ 本任务不启动"
+            return (f"依赖任务不存在: {shown_dep} ⇒ 本任务不启动"
                     f"（depends_on 处置：不启动 + 可见说明）")
         if task.status == "running":
             shown = "无限等待" if timeout is None else f"{timeout:.1f}s"
             return (f"[依赖等待超时] 已达超时上限 {shown}"
                     f"（[subagent] wait_timeout_ms={timeout_ms}）而依赖 "
-                    f"{depends_on} 仍未完成（状态 running）⇒ 本任务不启动；"
-                    f"可先 subagent_wait({depends_on}) 显式等待后重试")
+                    f"{shown_dep} 仍未完成（状态 running）⇒ 本任务不启动；"
+                    f"可先 subagent_wait({shown_dep}) 显式等待后重试")
         if task.status != "done":
             _why = f"：{task.error}" if task.error else ""
-            return (f"依赖任务未成功完成: {depends_on}（任务状态 {task.status}{_why}）"
+            return (f"依赖任务未成功完成: {shown_dep}（任务状态 {task.status}{_why}）"
                     f"⇒ 本任务不启动（depends_on 处置：不启动 + 可见说明）")
         # 任务虽 done，但子代理**自身**失败（LLM 异常/被拒/取消 ⇒ 结果信封
         # status != "ok"——`_drive` 把执行异常收进信封而**不抛**）⇒ 同样不启动；
         # 无信封（非子代理结果文本）⇒ 无从判定，按成功处理（不猜语义）
         _st = _envelope_status(task.result)
         if _st is not None and _st != "ok":
-            return (f"依赖子代理未成功完成: {depends_on}（结果 status={_st}）"
+            return (f"依赖子代理未成功完成: {shown_dep}（结果 status={_st}）"
                     f"⇒ 本任务不启动（depends_on 处置：不启动 + 可见说明）")
         return None
 
@@ -535,7 +645,8 @@ class SubAgentBackgroundService:
             return f"错误: 子代理已结束，无法转向: {task_id}"
         return f"已投递（若子代理仍在运行，下一轮生效）: {task_id}"
 
-    def wait_background(self, task_id: str, timeout_ms: int | None = None) -> str:
+    def wait_background(self, task_id: str, timeout_ms: int | None = None,
+                        *, display_id: str | None = None) -> str:
         """同步等待指定后台子代理完成（2026-08-04——对齐 MiMo actor wait）。
 
         主 agent 完成自己任务后显式等待需要的子代理——"像同步调用那样"取结果；
@@ -564,7 +675,8 @@ class SubAgentBackgroundService:
             超时/不存在返回明确提示（模型可感知并调整）
         """
         delegated = self._delegate_task(
-            task_id, "wait_background", task_id, timeout_ms)
+            task_id, "wait_background", task_id, timeout_ms,
+            display_id=display_id)
         if delegated is not None:
             return delegated
         if self._deps.background_runner is None:
@@ -575,8 +687,9 @@ class SubAgentBackgroundService:
             timeout_ms = 0  # -1 兼容（映射 0=无限）
         timeout = (timeout_ms / 1000.0) if timeout_ms else None  # 0 → None=无限
         task = self._deps.background_runner.wait_one(task_id, timeout)
+        _shown_id = display_id or task_id
         if task is None:
-            return f"错误: 后台任务不存在: {task_id}"
+            return f"错误: 后台任务不存在: {_shown_id}"
         if task.status == "running":
             shown = "无限等待" if timeout is None else f"{timeout:.0f}s"
             # D2（2026-10-16）：文案可经 `[prompts].inject_messages` 覆盖（键
@@ -588,7 +701,7 @@ class SubAgentBackgroundService:
                 "[子代理等待超时] 任务 {task_id} 在 {shown} 内未完成——"
                 "任务仍在运行（超时 ≠ 失败）：可再次 subagent_wait（更长 timeout_ms）"
                 "继续等待，或 subagent_status 查询；仅确认卡死才 subagent_cancel",
-            ).format(task_id=task_id, shown=shown)
+            ).format(task_id=_shown_id, shown=shown)
         # 取结果（claim_result 原子：notified 置位——防 wait_all 重复注入）
         return self._deps.background_runner.claim_result(task_id) or "(无结果)"
 
@@ -659,6 +772,10 @@ class SubAgentBackgroundService:
         with self._active_lock:
             active = list(self._active.items())
         for sid, info in active:
+            with self._active_lock:
+                self._cancelled_sids.add(sid)
+            self._publish_child_turn_status(
+                sid, "retiring", {"cancelling": True})
             sub_loop = info.get("loop")
             if sub_loop is not None:
                 try:
@@ -694,7 +811,11 @@ class SubAgentBackgroundService:
             return False
         with self._active_lock:
             info = self._active.get(sid)
+            if info is not None:
+                self._cancelled_sids.add(sid)
         if info is not None:
+            self._publish_child_turn_status(
+                sid, "retiring", {"cancelling": True})
             sub_loop = info.get("loop")
             if sub_loop is not None:
                 try:
@@ -790,9 +911,8 @@ class SubAgentBackgroundService:
         # 期间迭代可 RuntimeError）
         with self._active_lock:
             items = list(self._active.items())
-        parent = str(getattr(self._deps, "session_id", "")
-                     or getattr(self._deps, "parent_session_id", "") or "")
-        root = str(getattr(self._deps, "root_session_id", "") or parent)
+        parent = self._parent_session_id()
+        root = self._root_session_id()
         return [
             {
                 "subagent_id": sid,
@@ -806,7 +926,7 @@ class SubAgentBackgroundService:
         ]
 
     def list_background_tasks(self) -> list[str]:
-        """运行中后台任务 id 列表（2026-08-18——/subagent-cancel 补全用：
+        """运行中后台任务 id 列表（2026-08-18——诊断/低层管理用：
         可操作候选——可取消的对象）。"""
         if self._deps.background_runner is None:
             return []

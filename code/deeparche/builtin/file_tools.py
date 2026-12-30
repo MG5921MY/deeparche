@@ -111,7 +111,7 @@ def _expand_braces(pattern: str) -> list[str]:
             break
     return out
 
-# 工作区“发现扫描”统一默认（repo_map / code_index 共用；file_read/recall 不套用）
+# 工作区“发现扫描”统一默认（repo_map / code_index 共用；file_read/memory_docs 不套用）
 SCAN_SKIP_DIRS = frozenset(SKIP_DIRS | {".mypy_cache", ".pytest_cache"})
 SCAN_IGNORE_FILES = (".gitignore",)
 

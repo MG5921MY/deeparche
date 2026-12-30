@@ -251,6 +251,7 @@ def make_ctx() -> CommandContext:
         components=FakeComponents(),
         master_tools=ToolRegistry(), tools=loop.tools,
         cost_tracker=FakeCost(), session_mgr=_mgr,
+        writer_owner="test-root-owner",
         background_runner=None, subagent_mgr=None,
         # 2026-08-24（plan 智能体化）：测试环境提供 plan 预设
         agent_presets={"plan": type("P", (), {
@@ -309,9 +310,8 @@ def test_error_arguments_safe():
     ctx.emit = lambda t, l="info": feedback.append(t)
     reg = ToolRegistry()
     register_commands(reg)
-    # /subagent-cancel 是 builtin 能力命令（2026-08-25 分离注册重建——
-    # 随工具合一注册）——补注册后测错误参数（manager=None → "未启用"提示
-    # 不崩溃）
+    # /subagent 是 builtin 能力命令（随工具合一注册）——补注册后测错误
+    # 参数（manager=None → "未启用"提示不崩溃）
     from deeparche.builtin.subagent_tool import register_subagent_tool
     register_subagent_tool(reg, manager=None)
 
@@ -322,7 +322,7 @@ def test_error_arguments_safe():
         ("/agent", "nonexistent"),        # 预设不存在
         ("/thinking", "bogus"),           # 档位不存在
         ("/max-turns", "-5"),             # 负数
-        ("/subagent-cancel", "bg-999"),   # 任务不存在（builtin 命令）
+        ("/subagent", "cancel bg-999"),   # 子代理命令错误参数（builtin 命令）
         ("/checkpoint", ""),              # 无 git 环境（跳过）
         ("/checkpoints", ""),
     ]
@@ -482,6 +482,7 @@ def _legacy_resume_repl_ref_sync():
         session=type("S", (), {"checkpoint": {}})(),
         components=comp, master_tools=tools, tools=tools,
         cost_tracker=FakeTracker(), session_mgr=sm,
+        writer_owner="test-root-owner",
         agent_presets={}, default_preset=None, start_preset=None,
         agent_prompt_text="",
         current_session_id="s-other", messages_log=[],
@@ -1836,7 +1837,8 @@ def test_main_startup_construction():
     assert "CONFIG" in out, f"启动台应含 CONFIG 分区: {out[-500:]}"
     cfg_line = next((ln for ln in out.splitlines()
                      if ln.strip().startswith("local")), "")
-    assert "active" in cfg_line, f"CONFIG.local 应显示 active: {cfg_line!r}"
+    assert "effective (loaded)" in cfg_line, \
+        f"CONFIG.local 应显示生效配置真源: {cfg_line!r}"
     assert captured, "CLI 应经过 assemble_session"
     _cfg = captured[-1]
     assert _cfg["tools_description_base"] == "", _cfg
@@ -2217,6 +2219,52 @@ def test_f1_local_help_details_repl_and_exec():
           "--exec /quit 拒绝；无参 /help 本地段不重复")
 
 
+def test_transcript_zero_based_numbering_help_and_commands():
+    """C3：/t 与 /N 的 0 基编号 help/提示/命令行为（不改运行语义）。"""
+    import io
+    from types import SimpleNamespace
+
+    from deeparche.product.cli import repl
+    from deeparche.product.cli.commands import LOCAL_SPECS
+    from deeparche.product.cli.history import OutputHistory
+
+    help_text = LOCAL_SPECS["/t"].help
+    assert "0 基" in help_text and "#N" in help_text, help_text
+    assert "/t N" in help_text and "/t all" in help_text and "/N" in help_text
+
+    hist = OutputHistory()
+    hist.add("agent_reply", "零号输出内容")
+    env = SimpleNamespace(history=hist)
+
+    def _run(text: str) -> tuple[str, str]:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            ret = repl._handle_local_command(env, text)
+        return ret, buf.getvalue()
+
+    ret, out = _run("/t")
+    assert ret == "handled" and "#0" in out, (ret, out)
+    ret, out = _run("/t 0")
+    assert ret == "handled" and "#0" in out and "零号输出内容" in out, (ret, out)
+    ret, out = _run("/0")
+    assert ret == "handled" and "#0" in out and "零号输出内容" in out, (ret, out)
+    ret, out = _run("/t 1")
+    assert ret == "handled" and "输出 #1 不存在" in out, (ret, out)
+    assert "0 基" in out and "#N" in out, out
+    ret, out = _run("/t abc")
+    assert ret == "handled" and "用法: /t | /t <N> | /t all" in out, (ret, out)
+    assert "0 基" in out and "#N" in out, out
+    hist.add("tool_result", "一号输出内容")
+    ret, out = _run("/t all")
+    assert ret == "handled" and "所有输出 (2 条)" in out, (ret, out)
+    assert "#0" in out and "#1" in out and "一号输出内容" in out, out
+    ret, out = _run("/help /t")
+    assert ret == "handled" and help_text in out, (ret, out)
+
+    print("✅ C3 /t、/N 0 基编号：help/提示含 0 基 #N；/t #0、/t 0、/0、"
+          "/t 1、/t all、/t abc 行为不回归")
+
+
 def test_p2_help_via_exec_three_face_source():
     """P2（R4 2026-09-25）：`--exec "/help"` 可用（/help 入命令注册表）。
 
@@ -2288,8 +2336,9 @@ def test_banner_config_line_shares_anchor_with_source_line():
     2026-10-20 item 2 改为统一启动台的 CONFIG 行）。
 
     鉴别力来自 **cwd 与 work_dir 落在不同的配置层**：cwd 有本地级配置、work_dir
-    没有（只有用户级）⇒ 若误用 `os.getcwd()` 取来源，`local` 行会显示 active；
-    正确实现必须显示 `user active`。本用例把来源层钉在 work_dir 上。
+    没有（只有用户级）⇒ 若误用 `os.getcwd()` 取来源，`local` 行会显示
+    effective；正确实现必须显示 `user effective (loaded)`。本用例把来源层钉在
+    work_dir 上。
     """
     import builtins
     import contextlib
@@ -2342,8 +2391,11 @@ def test_banner_config_line_shares_anchor_with_source_line():
     user = next((ln for ln in out.splitlines()
                  if ln.strip().startswith("user")), "")
     assert local and user, f"CONFIG 应有 local/user 行：{out[-600:]}"
-    assert "active" in user, f"work_dir 有用户级配置 ⇒ user active: {user!r}"
-    assert "active" not in local, f"cwd 的本地级不得被当来源: {local!r}"
+    assert "effective (loaded)" in user, \
+        f"work_dir 有用户级配置 ⇒ user effective: {user!r}"
+    assert "effective" not in local, \
+        f"cwd 的本地级不得被当来源: {local!r}"
+    assert "absent (not loaded)" in local, local
     print("✅ CONFIG 分区以 work_dir 为锚（cwd≠work_dir 不再各说一层）")
 
 
@@ -2600,6 +2652,73 @@ def _legacy_consume_stream_closes_iterator_on_keyboard_interrupt():
             verbose=False, history=OutputHistory())
     assert closed == [True], "KeyboardInterrupt 必须显式 close 迭代器"
     print("✅ CLI 弃流/取消显式 close（触达核心 turn finalizer）")
+
+
+def test_cli_exec_non_dialogue_provider_user_error_continues():
+    """C5：--exec 非对话协议切换为 user_error（exit2）且后续命令继续。"""
+    import shutil
+    import subprocess
+
+    from deeparche.core.environment import NO_WINDOW_FLAGS
+
+    toml = (
+        '[approval]\n'
+        'tool_confirmation = false\n'
+        '[snapshot]\n'
+        'enabled = false\n'
+        '[agent]\n'
+        'provider = "alpha"\n'
+        'model = "alpha-model"\n'
+        '[providers.alpha]\n'
+        'name = "Alpha"\n'
+        'base_url = "https://alpha.invalid/v1"\n'
+        'api_key = "${ALPHA_KEY}"\n'
+        'protocol = "compatible"\n'
+        'models = ["alpha-model"]\n'
+        'default_model = "alpha-model"\n'
+        '[providers.commandcode_jev]\n'
+        'name = "Jev"\n'
+        'base_url = "https://api.commandcode.ai/provider"\n'
+        'api_key = "${JEV_KEY}"\n'
+        'protocol = "systemone"\n'
+        'models = ["typesafe/jev"]\n'
+        'default_model = "typesafe/jev"\n'
+    )
+    work = tempfile.mkdtemp(prefix="cli_non_dialogue_")
+    write_config(work, "deeparche.toml", toml, encoding="utf-8")
+    home = Path(work) / "home"
+    home.mkdir()
+    env = {
+        **os.environ,
+        "PYTHONPATH": code_dir,
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1",
+        "ALPHA_KEY": "k",
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "APPDATA": str(home),
+    }
+    env.pop("JEV_KEY", None)
+    try:
+        r = subprocess.run(
+            [sys.executable, "-m", "deeparche.product.cli",
+             "--allow-workdir", work,
+             "--exec", "/provider commandcode_jev",
+             "--exec", "/pwd"],
+            cwd=work, env=env, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=180,
+            creationflags=NO_WINDOW_FLAGS)
+        out = r.stdout + r.stderr
+        assert r.returncode == 2, (r.returncode, out[-1200:])
+        assert "不是对话协议" in out and "reviewer" in out, out[-1200:]
+        assert "凭证缺失" not in out, out[-1200:]
+        assert "命令执行失败" not in out, out[-1200:]
+        assert "internal_error" not in out, out[-1200:]
+        assert "工作目录：" in out, out[-1200:]
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    print("✅ C5 CLI --exec：/provider commandcode_jev 为 user_error（exit2/"
+          "无 internal_error/命令执行失败），后续 /pwd 继续")
 
 
 def test_media_missing_files_exit2():
@@ -3153,6 +3272,7 @@ if __name__ == "__main__":
         test_stdio_encoding_hardening,
         test_cli_agent_provider_config_default,
         test_f1_local_help_details_repl_and_exec,
+        test_transcript_zero_based_numbering_help_and_commands,
         test_p2_help_via_exec_three_face_source,
         test_s1_cli_local_timestamp_display,
         test_exit_cleanup_survives_keyboard_interrupt,
@@ -3162,6 +3282,7 @@ if __name__ == "__main__":
         test_consume_stream_closes_iterator_on_keyboard_interrupt,
         test_consume_turn_ignores_step_ready,
         test_cli_prompt_mode_flag_removed,
+        test_cli_exec_non_dialogue_provider_user_error_continues,
         test_media_missing_files_exit2,
         test_cli_exec_delayed_materialization,
         test_exit_saved_session_hint_only_when_durable,

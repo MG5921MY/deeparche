@@ -26,16 +26,32 @@ from deeparche.tests._config_fixture import write_config
 from deeparche.tests._test_bootstrap import setup_stdout  # noqa: F401
 
 
-def _isolated_user(toml_path: Path):
-    import deeparche.product.orch.workspaces as ws_mod
-    orig = ws_mod.user_toml_path
-    ws_mod.user_toml_path = lambda: toml_path
-    return orig
+_USER_ENV_KEYS = ("HOME", "USERPROFILE", "APPDATA")
+
+
+def _user_toml(root: Path) -> Path:
+    return root / "user_home" / ".deeparche" / "deeparche.toml"
+
+
+def _isolated_user(target):
+    """用户级配置指向隔离 HOME（不碰真实 `~/.deeparche/deeparche.toml`）。"""
+    if isinstance(target, Path):
+        home = target.parent.parent
+        home.mkdir(parents=True, exist_ok=True)
+        saved = {k: os.environ.get(k) for k in _USER_ENV_KEYS}
+        for key in saved:
+            os.environ[key] = str(home)
+        return saved
+    for key, value in target.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+    return None
 
 
 def _restore(orig):
-    import deeparche.product.orch.workspaces as ws_mod
-    ws_mod.user_toml_path = orig
+    _isolated_user(orig)
 
 
 def test_trusted_passthrough_and_display():
@@ -43,7 +59,7 @@ def test_trusted_passthrough_and_display():
         root = Path(t)
         proj = root / "projA"
         proj.mkdir()
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             from deeparche.product.orch.workspaces import (
                 add_workspace,
@@ -68,7 +84,7 @@ def test_subdir_not_trusted():
         proj = root / "projA"
         sub = proj / "src" / "pkg"
         sub.mkdir(parents=True)
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             from deeparche.product.orch.workspaces import (
                 add_workspace,
@@ -93,7 +109,7 @@ def test_noninteractive_refused_with_fix_hint():
         root = Path(t)
         proj = root / "stranger"
         proj.mkdir()
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             from deeparche.product.orch.workspaces import require_trusted
             d = require_trusted(str(proj), interactive=False)
@@ -111,7 +127,7 @@ def test_allow_flag_authorizes():
         root = Path(t)
         proj = root / "stranger"
         proj.mkdir()
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             from deeparche.product.orch.workspaces import (
                 is_trusted_workspace, require_trusted)
@@ -119,7 +135,7 @@ def test_allow_flag_authorizes():
             assert d.allowed and d.mode == "allow-flag", d
             assert any("allow-workdir" in line for line in d.display), d.display
             assert not is_trusted_workspace(proj), "--allow-workdir 不写配置"
-            assert not (root / "deeparche.toml").exists(), "--allow-workdir 不得落盘"
+            assert not _user_toml(root).exists(), "--allow-workdir 不得落盘"
             print("✅ 门禁：--allow-workdir 显式授权口生效（一次性）")
         finally:
             _restore(orig)
@@ -130,7 +146,7 @@ def test_interactive_confirm_joins_user_declaration():
         root = Path(t)
         proj = root / "stranger"
         proj.mkdir()
-        toml_path = root / "deeparche.toml"
+        toml_path = _user_toml(root)
         orig = _isolated_user(toml_path)
         try:
             import tomllib
@@ -153,7 +169,7 @@ def test_interactive_refuse_not_registered():
         root = Path(t)
         proj = root / "stranger"
         proj.mkdir()
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             from deeparche.product.orch.workspaces import (
                 is_trusted_workspace,
@@ -180,7 +196,7 @@ def test_repo_self_declaration_trusted():
         proj_fwd = str(proj).replace("\\", "/")
         write_config(proj, "deeparche.toml",
             f'[workspace."{proj_fwd}"]\nname = "自声明仓库"\n', encoding="utf-8")
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             from deeparche.product.orch.workspaces import require_trusted
             d = require_trusted(str(proj), interactive=False)
@@ -204,7 +220,7 @@ def test_display_two_densities_and_style_injection():
         root = Path(t)
         proj = root / "projA"
         proj.mkdir()
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             from deeparche.product.orch.workspaces import (
                 add_workspace,

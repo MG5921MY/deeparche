@@ -119,7 +119,7 @@ class WorkspaceService:
     # ---- 查询 ----
 
     def _all_entries(self) -> list[_workspaces.WorkspaceEntry]:
-        """合并视图全量条目（内部解析/去重严格单源；不暴露为无界公开列表）。"""
+        """当前 work_dir 生效配置真源的单源条目（不合并层；不暴露无界列表）。"""
         return _workspaces.entries_for(self.work_dir)
 
     def list(self, *, limit: int = WORKSPACE_LIST_DEFAULT_LIMIT,
@@ -195,19 +195,20 @@ class WorkspaceService:
         """启动信任决策（canonical `require_trusted` 单源——不复制写逻辑）。
 
         路径按服务 `work_dir` 锚定后交给 `workspaces.require_trusted`：
-        `y` ⇒ `joined`（写用户级声明）；`--allow-workdir` ⇒ `allow-flag`
-        （一次性放行、不写）；`n`/非交互 ⇒ `refused`。返回内部
-        `TrustDecision`，公共 DTO 映射由 Harness facade 单源完成。
+        `y` ⇒ `joined`（写目标自身 `config_write_target` 真源）；
+        `--allow-workdir` ⇒ `allow-flag`（一次性放行、不写）；`n`/非交互 ⇒
+        `refused`。返回内部 `TrustDecision`，公共 DTO 映射由 Harness
+        facade 单源完成。
         """
         target = self.path_candidate(path)
         return _workspaces.require_trusted(
             target, interactive=interactive, allow_flag=allow_flag,
             confirm=confirm)
 
-    # ---- 写操作（只写用户级/条目所在层——复用 workspaces 写纪律）----
+    # ---- 写操作（写当前 work_dir 的 config_write_target——读写同址）----
 
     def create(self, ref: str) -> WorkspaceCreateResult:
-        """登记路径（缺省/空引用 = 当前 work_dir）——去重后写用户级声明。"""
+        """登记路径（缺省/空引用 = 当前 work_dir）——写当前真源并读回。"""
         path = self.path_candidate(ref)
         if not os.path.isdir(path):
             raise WorkspacePathMissing(path)
@@ -216,12 +217,12 @@ class WorkspaceService:
             if _workspaces.path_key(entry.path) == key:
                 return WorkspaceCreateResult(path=path, entry=entry,
                                              created=False)
-        entry = _workspaces.add_workspace(path)
+        entry = _workspaces.add_workspace(path, work_dir=self.work_dir)
         return WorkspaceCreateResult(path=entry.path, entry=entry, created=True)
 
     def update(self, target: str | _workspaces.WorkspaceEntry,
                alias: str) -> _workspaces.WorkspaceEntry | None:
-        """设/清别名（唯一性校验；空别名 = 清除；写条目所在层）。"""
+        """设/清别名（唯一性校验；空别名 = 清除；写当前 work_dir 真源）。"""
         entry = self._entry(target)
         if entry is None:
             return None
@@ -237,11 +238,12 @@ class WorkspaceService:
         return _workspaces.set_alias(entry.path, alias, work_dir=self.work_dir)
 
     def delete(self, target: str | _workspaces.WorkspaceEntry) -> dict | None:
-        """摘除**用户级**登记（不删会话文件；本地层声明 ⇒ ValueError 可见拒绝）。"""
+        """摘除当前真源声明（不删会话文件；写当前 work_dir 的读写目标）。"""
         entry = self._entry(target)
         if entry is None:
             return None
-        return _workspaces.remove_workspace(entry.path)
+        return _workspaces.remove_workspace(
+            entry.path, work_dir=self.work_dir)
 
     # ---- 会话目录（与 Harness 共用 SessionService 单源） ----
 

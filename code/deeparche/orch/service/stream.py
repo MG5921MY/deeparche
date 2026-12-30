@@ -24,6 +24,8 @@ EnvDetailsFilter 过滤、思考→正文转换、工具计时、消息收集、
 
 from __future__ import annotations
 
+from collections import deque
+import threading
 from typing import Any, Iterator
 
 from deeparche.orch.service.events import (
@@ -58,6 +60,46 @@ def register_display_converter(etype: str):
         DISPLAY_CONVERTER_REGISTRY[etype] = fn
         return fn
     return deco
+
+
+class TurnEventMailbox:
+    """可取消事件邮箱：生产者 put、消费者 get 阻塞等待，取消立刻唤醒。
+
+    - ``put(item)``：线程安全追加并唤醒消费者；已取消后丢弃（不积压）。
+    - ``get()``：无事件时阻塞等待；取消后立即返回 ``None``（并非阻塞轮询）。
+    - ``cancel()``：幂等置取消并唤醒；后续 ``get()`` 恒返回 ``None``。
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._items: deque[Any] = deque()
+        self._cancelled = False
+
+    @property
+    def cancelled(self) -> bool:
+        with self._cond:
+            return self._cancelled
+
+    def put(self, item: Any) -> None:
+        with self._cond:
+            if self._cancelled:
+                return
+            self._items.append(item)
+            self._cond.notify_all()
+
+    def cancel(self) -> None:
+        with self._cond:
+            self._cancelled = True
+            self._items.clear()
+            self._cond.notify_all()
+
+    def get(self) -> Any:
+        with self._cond:
+            while not self._items and not self._cancelled:
+                self._cond.wait()
+            if self._cancelled:
+                return None
+            return self._items.popleft()
 
 
 

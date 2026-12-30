@@ -760,9 +760,9 @@ def test_examples_event_only_smoke():
         "change_log_max", "hot_reload_trigger", "hot_reload_sources_mode",
         "hot_reload_sources", "hot_reload_interval",
         "file", "media", "webfetch", "websearch", "repo_map", "shell",
-        "recall", "persistent", "skill", "subagent", "mcp",
+        "persistent", "skill", "subagent", "mcp",
         "code_index", "goal", "feishu_notify", "model_info", "todo",
-        "memory",
+        "memory", "session_view",
     }
     for p in sorted((root / "config").glob("*.toml")):
         data = load_toml(p)

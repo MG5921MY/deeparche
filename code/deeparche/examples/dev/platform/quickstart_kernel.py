@@ -26,7 +26,6 @@ quickstart_core_kb.py——本示例偏"组件逐个讲"，那个偏"一条可�
 import os
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 try:
@@ -201,17 +200,18 @@ class LoggingHook(AgentHook):
 
 
 # ============================================================
-# 6. 记忆 —— 文件式（两级目录，模型用现有文件工具读写）
+# 6. 自定义文件记忆 —— 平台零约定（不是产品 memory/memory_docs 工具）
 # ============================================================
 def make_memory_dir(root: str | None = None) -> str:
-    """准备记忆目录（显式根目录——平台示例零约定）。
+    """准备自定义文件记忆目录（显式根目录——平台示例零约定）。
 
-    两级结构：
-    - project/          项目全局记忆：跨会话稳定的项目事实与约定
-    - timeline/YYYY-MM-DD/  时间流记忆：当日工作记录，按日期检索
+    本演示只用普通 Markdown 文件 + 现有文件工具：
+    - `notes/` 通用笔记目录（偏好/约定等，由调用方自行组织）；
+    - 这是自定义文件记忆演示，不是产品 `memory` / `memory_docs` 工具；
+      产品工具另提供结构化 record 与 `documents/` 文档根。
 
     模型用现有工具维护：write 创建、edit 更新、
-    read 读取、shell ls 列出；变更时收到轻量提醒（内容不注入）。
+    read 读取、shell ls 列出；内容不自动注入。
 
     Args:
         root: 记忆根目录。缺省 = 临时目录（示例安全默认：不触碰任何
@@ -219,15 +219,13 @@ def make_memory_dir(root: str | None = None) -> str:
     """
     mem_dir = Path(root) if root else Path(
         tempfile.mkdtemp(prefix="kernel_memory_"))
-    project_dir = mem_dir / "project"
-    today_dir = mem_dir / "timeline" / time.strftime("%Y-%m-%d")
-    project_dir.mkdir(parents=True, exist_ok=True)
-    today_dir.mkdir(parents=True, exist_ok=True)
+    notes_dir = mem_dir / "notes"
+    notes_dir.mkdir(parents=True, exist_ok=True)
 
-    prefs = project_dir / "preferences.md"
+    prefs = notes_dir / "preferences.md"
     if not prefs.exists():
         prefs.write_text(
-            "# 用户偏好\n\n<!-- 项目全局记忆：模型用 edit/read 维护 -->\n\n"
+            "# 用户偏好\n\n<!-- 自定义文件记忆：模型用 edit/read 维护 -->\n\n"
             "- 回答使用简体中文\n",
             encoding="utf-8")
     return str(mem_dir)
@@ -270,8 +268,9 @@ def build_harness(llm, tools, context, checker, hooks, compaction, loop_messages
     - Doom loop 防护（连续相同工具调用 3 次警告 / 5 次强制停止）
     - confirm 审批（safety 返回 confirm 时发出 confirm_request 事件）
     - 反馈消息可配置（messages 参数覆盖默认，见 DEFAULT_LOOP_MESSAGES）
-    记忆不在此传入——记忆 = 目录（本例显式传入临时目录：project/ + timeline/日期/），
-    模型用现有文件工具（read/edit/shell）主动读写（零注入、零缓存影响）。
+    记忆不在此传入——本示例用显式临时目录 `notes/`（自定义文件记忆演示，
+    非产品 memory/memory_docs 工具），模型用现有文件工具（read/edit/shell）
+    主动读写（零注入、零缓存影响）。
     """
     return AgentLoop(
         llm=llm,
@@ -326,7 +325,7 @@ class MockLLM:
 
     def __init__(self, memory_dir: str):
         self._turn = 0
-        self._prefs = str(Path(memory_dir) / "project" / "preferences.md")
+        self._prefs = str(Path(memory_dir) / "notes" / "preferences.md")
 
     def stream(self, messages, tools=None, capabilities=None):
         self._turn += 1
@@ -378,9 +377,9 @@ def main() -> None:
     # 运行（流式消费演示全部事件：记忆写入 → 记忆读取 → 计算 → 收敛）
     consume_stream(loop, "帮我计算 1+2（先记住我的偏好）")
 
-    # 记忆文件（人类可读；本示例为临时目录——持久化由调用方显式指定根）
-    print("\n--- 记忆目录（人类可读，两级结构） ---")
-    print((Path(memory_dir) / "project" / "preferences.md")
+    # 自定义文件记忆（人类可读；本示例为临时目录——持久化由调用方显式指定根）
+    print("\n--- 自定义文件记忆（notes/） ---")
+    print((Path(memory_dir) / "notes" / "preferences.md")
           .read_text(encoding="utf-8").strip())
 
     # 简单调用方式：run() 直接返回最终文本

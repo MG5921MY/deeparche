@@ -171,7 +171,7 @@ class BackgroundRunner:
             return any(t.status == "running" for t in self._tasks.values())
 
     def list_active_ids(self) -> list[str]:
-        """运行中任务 id 列表（2026-08-18——/subagent-cancel 补全/诊断用）。"""
+        """运行中任务 id 列表（2026-08-18——子代理诊断/低层重置用）。"""
         with self._lock:
             return [t.task_id for t in self._tasks.values()
                     if t.status == "running"]

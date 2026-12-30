@@ -67,8 +67,17 @@ class MemoryStore:
     def reserve_sid(self, session_id: str) -> bool:
         return self._store.reserve_sid(session_id)
 
+    def acquire_writer(self, session_id: str, owner_id: str):
+        return self._store.acquire_writer(session_id, owner_id)
+
+    def release_writer(self, session_id: str, owner_id: str) -> None:
+        return self._store.release_writer(session_id, owner_id)
+
+    def writer_lease(self, session_id: str):
+        return self._store.writer_lease(session_id)
+
     def close(self) -> None:
-        pass
+        self._store.close()
 
 
 class ScriptLLM:
@@ -145,7 +154,9 @@ def test_runtime_resume_single_source():
     cost_before = comp.cost_tracker.total.input_tokens
     msgs_before = len(rt.messages_log)
 
-    # 新组件（模拟新进程）载入
+    # 新组件（模拟新进程）载入：旧运行实例先按自己的 root owner 释放租约
+    # （同会话同时仅一份运行——旧实例不释放则新实例取租约必须 busy）。
+    store.release_writer(sid, rt.root_owner)
     comp2 = make_components(work)
     rt2 = SessionRuntime.open(comp2, store, sid)
     assert rt2.session_id == sid

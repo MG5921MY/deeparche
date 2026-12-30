@@ -9,7 +9,9 @@
 6. 成本（子代理 usage 结构化回传 + 独立记账——子 tracker 累计，不跨层汇总）
 """
 
+import json
 import os
+import re
 import sys
 import threading
 import time
@@ -283,8 +285,13 @@ def test_management_family_is_package_with_child_manager():
 
     fn = child.tools.get("subagent_list").fn
     captured = inspect.getclosurevars(fn).nonlocals.get("manager")
-    assert isinstance(captured, SubAgentManagerRef), captured
-    assert captured._manager is child.manager, "provider 必须绑定当前 child manager"
+    # 阶段2：注入 backend = 产品 backend 包装器（内部包装 late-bound ref；
+    # 执行期解析并绑定当前 child manager，不捕获启动时父 manager）
+    from deeparche.product.orch.subagent_backend import ProductSubAgentBackend
+    assert isinstance(captured, ProductSubAgentBackend), captured
+    assert isinstance(captured._manager, SubAgentManagerRef), captured._manager
+    assert captured._manager._manager is child.manager, \
+        "provider 必须绑定当前 child manager"
 
     # model_info 包被拒绝 -> 只缺 model_info；subagent 包仍在（各自包独立）
     cfg_no_mi = SubAgentConfig(
@@ -523,18 +530,20 @@ def test_usage_structured_and_independent():
     assert trackers[0].total.output_tokens == 45
     assert getattr(manager._deps.parent_loop, "_usage_sink", None) is None, \
         "父 loop 不应挂记账通道（不跨层汇总）"
-    # OUT-393：父**报告**可查询 child entries（owner 分桶），但不是父 tracker
-    # 自动记账；child 成本仍有自己的事实源。
-    child_entries = manager.child_cost_entries()
-    assert child_entries, "父报告必须可查询 child 成本"
-    assert all(e.owner.startswith("subagent:") for e in child_entries)
-
-    # B13：/new 后父 context 无旧摘要 → child 视图为空，不跨会话污染。
+    # 阶段1：不再向父事件流发射 sys_subagent_result（去父身份/父事件依赖）。
+    parent_events = manager._deps.parent_loop.context.events
+    assert not any(getattr(e, "kind", "") == "sys_subagent_result"
+                   or (isinstance(e, dict)
+                       and e.get("kind") == "sys_subagent_result")
+                   for e in parent_events), "不应再发射 sys_subagent_result"
+    # 阶段3/DEC-000130：旧 sys_subagent_result 消费残留已移除（不读不迁移）；
+    # 父不持有 child ledger，child 成本由产品从名单+子会话 cost_data 独立展示。
+    assert not hasattr(manager, "child_cost_entries"), \
+        "旧 sys_subagent_result 消费路径应已移除"
     from dataclasses import replace
     manager._deps.parent_loop.context = ContextManager("new")
-    assert manager.child_cost_entries() == (), "/new 仍带旧 child 成本"
-
-    # /sessions resume：新 manager 从父事件摘要重建 child 视图。
+    assert not hasattr(manager, "child_cost_entries")
+    # 旧事件即使存在也不再被解析/重建（不读不迁移）
     resume_ctx = ContextManager("resume")
     resume_ctx.ensure_epoch("resume", [])
     resume_ctx.append_control("sys_subagent_result", {
@@ -550,8 +559,8 @@ def test_usage_structured_and_independent():
     resumed = SubAgentManager(
         replace(manager._deps, parent_loop=resume_loop),
         manager._policy)
-    assert resumed.child_cost_entries(), "resume 摘要未重建 child 成本"
-    print("✅ 子代理 usage 结构化回传 + 独立记账 + /new /sessions resume child 视图")
+    assert not hasattr(resumed, "child_cost_entries")
+    print("✅ 子代理 usage 结构化回传 + 独立记账（旧 sys_subagent_result 消费残留已移除）")
 
 
 # ============================================================
@@ -837,8 +846,11 @@ def test_subagent_approval_pending_approve():
     aid, ev, source = pending[0]
     assert ev.tool_name == "shell_execute"
     assert ev.reason is not None, "审批应带系统原因"
-    # 来源标注：第 N 个 agent + 类型名（用户可知道主代理在调用谁）
-    assert "第 1 个 agent" in source and "all" in source, f"来源标注: {source!r}"
+    # 来源标注：agent 标识 + 类型名（用户可知道主代理在调用谁；
+    # 新随机 id `sub-<12hex>` 无顺序段——尾部标识为 12hex）
+    assert re.fullmatch(
+        r"subagent:sub-[0-9a-f]{12}（第 [0-9a-f]{12} 个 agent: all）",
+        source), f"来源标注: {source!r}"
 
     # 父侧 approve（tick 弹窗后调用——测试直接 resolve）
     assert manager.resolve_approval(aid, "approve") is True
@@ -1003,27 +1015,33 @@ def test_subagent_lifecycle_tools():
     reg = manager._deps.parent_registry
     assert reg.has("subagent_wait") and reg.has("subagent_status") and reg.has("subagent_cancel")
 
-    tid = manager.run_subagent_background("任务", "research")
+    out = reg.get("subagent").fn(task="任务", subagent_type="research",
+                                 background=True)
+    m = re.search(r'<background_task subagent_id="([^"]+)"', out)
+    assert m, out
+    sid = m.group(1)
     # 显式等待（像同步调用——取回结果）
-    w = reg.get("subagent_wait").fn(task_id=tid, timeout_ms=8000)
+    w = reg.get("subagent_wait").fn(subagent_id=sid, timeout_ms=8000)
     assert "子代理研究完成" in w, w
     # 已取走——自动注入不重复（notified）
     outs = runner.wait_all()
     assert not outs or "子代理研究完成" not in "".join(outs), outs
-    # 状态查询
-    s = reg.get("subagent_status").fn(task_id=tid)
-    assert "完成" in s, s
-    # 取消不存在任务
-    c = reg.get("subagent_cancel").fn(task_id="bg-999")
-    assert "不存在" in c, c
-    # S3：定向取消活跃子代理（subagent_id）——不存在可见，参数二选一
-    c2 = reg.get("subagent_cancel").fn(subagent_id="subagent-none")
-    assert "不存在" in c2, c2
+    # 状态查询（始终结构化 JSON）
+    s = reg.get("subagent_status").fn(subagent_id=sid)
+    detail = json.loads(s)
+    assert detail["display_status"] == "completed", detail
+    assert "完成" in detail["result_summary"], detail
+    # 取消不在名单子代理：可见错误（统一 subagent_id）
+    c = reg.get("subagent_cancel").fn(subagent_id="bg-999")
+    assert "错误" in c and "不在当前名单" in c, c
     assert "subagent_id" in reg.get("subagent_cancel").parameters["properties"]
-    assert "view" in reg.get("subagent_list").parameters["properties"]
-    assert reg.get("subagent_cancel").parameters["required"] == []
+    assert "task_id" not in reg.get("subagent_cancel").parameters["properties"]
+    assert reg.get("subagent_cancel").parameters["required"] == ["subagent_id"]
+    assert "task_id" not in reg.get("subagent_wait").parameters["properties"]
+    assert "status" in reg.get("subagent_list").parameters["properties"]
+    assert "view" not in reg.get("subagent_list").parameters["properties"]
     # 参数缺失错误路径
-    assert "错误" in reg.get("subagent_wait").fn(task_id="")
+    assert "错误" in reg.get("subagent_wait").fn(subagent_id="")
     print("✅ 异步生命周期工具（wait 显式取回 / status / cancel / 错误路径）")
 
 
@@ -1119,13 +1137,15 @@ def test_finish_subagents_cancel():
         time.sleep(0.05)
     assert manager.list_active(), "子代理应已注册"
 
+    # 取消前快照活跃 loop（快速取消后线程可能立即收敛并清空 _active）
+    with manager._active_lock:
+        loops = [info.get("loop") for info in manager._active.values()]
+    assert loops, "活跃表应含子代理 loop"
     # 取消收口：终止全部（级联 loop.cancel——LLM 流恢复即中断）
     outs = manager.finish_subagents("cancel")
     assert outs == []
     # 子代理 loop 已级联取消（死锁可终止——is_cancelled 置位）
-    with manager._active_lock:
-        loops = [info.get("loop") for info in manager._active.values()]
-    assert loops and all(getattr(l, "is_cancelled", False) for l in loops), \
+    assert all(getattr(l, "is_cancelled", False) for l in loops), \
         "cancel 应级联 loop.cancel"
     # 线程收敛（挂起有界 3s）→ 活跃表清空 + 后台任务软取消
     assert _wait_active_empty(manager), "子代理应终止（不空悬）"
@@ -1260,9 +1280,8 @@ def test_wait_background_timeout_three_states():
 
 
 def test_background_persistent_sid_format():
-    """persistent 后台子代理 sid 格式（审查隐含问题 1 修复——2026-08-18）：
-    预生成 sid 对齐 do_persist 命名约定（sub-<parent8>-<n>）——不再走
-    _new_subagent_id 普通格式（id 形态与同步路径一致）。"""
+    """persistent 后台子代理 sid 格式（统一随机 `sub-<12hex>`）：
+    预生成 sid 走统一生成器 + reserve_sid，不再走 plain-id/旧 root 前缀序号。"""
     from deeparche.core.background import BackgroundRunner
 
     class FakeSM:
@@ -1299,18 +1318,224 @@ def test_background_persistent_sid_format():
         return "plain-id-xxx"
 
     manager._new_subagent_id = fake_new
+    ids = []
     try:
-        tid = manager.run_subagent_background("任务", "all", persistent=True)
-        deadline = time.time() + 5
-        while time.time() < deadline and runner.get(tid).status == "running":
-            time.sleep(0.05)
-        result = runner.get(tid).result or ""
-        assert called["n"] == 0, f"persistent 场景不应走普通 id 生成: {called}"
-        assert 'session="sub-' in result, f"结果应含 sub- 格式持久 id: {result[:200]}"
-        assert "plain-id" not in result
+        for _ in range(2):
+            tid = manager.run_subagent_background("任务", "all", persistent=True)
+            deadline = time.time() + 5
+            while time.time() < deadline and runner.get(tid).status == "running":
+                time.sleep(0.05)
+            result = runner.get(tid).result or ""
+            assert called["n"] == 0, f"persistent 场景不应走普通 id 生成: {called}"
+            assert "plain-id" not in result
+            m = re.search(r'session="(sub-[0-9a-f]{12})"', result)
+            assert m, f"结果应含 sub-<12hex> 持久 id: {result[:200]}"
+            ids.append(m.group(1))
+            assert r'status="ok"' in result, result[:200]
+        assert ids[0] != ids[1], f"随机 sid 应唯一: {ids}"
     finally:
         manager._new_subagent_id = orig_new
-    print("✅ persistent 后台子代理 sid 格式（sub-<parent8>-<n> 约定对齐）")
+    print("✅ persistent 后台子代理 sid 格式（统一随机 sub-<12hex> 唯一）")
+
+
+def _fake_uuid_seq(values):
+    """确定性 uuid4 替身序列（hex[:12] 为前 12 位，32 位 hex 总长）。"""
+    return [type("_U", (), {"hex": f"{v:012x}" + "0" * 20})() for v in values]
+
+
+def test_new_session_id_unified_generator():
+    """统一会话 id 生成器：无前缀 12hex / 安全前缀 / 非法 prefix fail-visible。"""
+    from unittest import mock
+
+    from deeparche.orch.session import new_session_id
+
+    u = type("_U", (), {
+        "hex": "0123456789abcdef0123456789abcdef"})()
+    with mock.patch("deeparche.orch.session.uuid4", return_value=u) as p_uuid:
+        assert new_session_id() == "0123456789ab"
+        assert new_session_id(prefix="") == "0123456789ab"
+        assert new_session_id(prefix="sub-") == "sub-0123456789ab"
+        assert new_session_id(prefix="test_1-x") == "test_1-x0123456789ab"
+        assert p_uuid.call_count == 4
+    # 无前缀随机输出仍 12 位 lowercase hex
+    sid = new_session_id()
+    assert re.fullmatch(r"[0-9a-f]{12}", sid), sid
+    # 非 str → TypeError；非法字符 → ValueError（不静默清理/忽略）
+    for bad, exc in ((None, TypeError), (123, TypeError),
+                     (b"sub-", TypeError), ("sub/", ValueError),
+                     ("sub\\", ValueError), ("sub ", ValueError),
+                     (" sub", ValueError), ("sub\n", ValueError),
+                     ("sub.", ValueError), ("sub:", ValueError),
+                     ("sub x", ValueError)):
+        try:
+            new_session_id(prefix=bad)
+        except exc as e:
+            assert "prefix" in str(e), (bad, e)
+        else:
+            raise AssertionError(f"非法 prefix 应 fail-visible: {bad!r}")
+    print("✅ new_session_id(prefix) 安全校验（主会话 12hex 不变 / 非法 fail-visible）")
+
+
+def test_subagent_id_unified_random_and_allocator_removed():
+    """持久/非持久统一 `sub-<12hex>` 随机唯一；旧 allocator 完全移除；
+    非持久不落盘/不 reserve/不返回 session。"""
+    import shutil
+    import tempfile
+    from dataclasses import fields
+    from unittest import mock
+
+    import deeparche.orch.subagent as subagent_mod
+    from deeparche.orch.session import FileSessionStore
+
+    # 旧顺序分配器/字段彻底移除（无残留/dead field/兼容 fallback）
+    assert not hasattr(subagent_mod, "_SubAgentIdAllocator")
+    assert "id_allocator" not in {f.name for f in fields(SubAgentDeps)}
+    manager = make_parent(max_total=0)[3]
+    assert not hasattr(manager, "_id_allocator")
+
+    # 非持久：同生成器随机 `sub-<12hex>`；多线程/多次唯一；无 subagent- 前缀
+    ids: list[str] = []
+    lock = threading.Lock()
+
+    def _gen_np():
+        local = [manager._new_subagent_id() for _ in range(50)]
+        with lock:
+            ids.extend(local)
+
+    threads = [threading.Thread(target=_gen_np) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(ids) == 200 and len(set(ids)) == 200, (len(ids), len(set(ids)))
+    assert all(re.fullmatch(r"sub-[0-9a-f]{12}", s) for s in ids), ids[:5]
+    assert not any(s.startswith("subagent-") for s in ids)
+    other_mgr = make_parent(max_total=0)[3]
+    assert other_mgr._new_subagent_id() not in set(ids)
+
+    # 持久：同格式随机 + reserve_sid 并发唯一
+    work = tempfile.mkdtemp(prefix="sub_alloc_")
+    try:
+        sm = FileSessionStore(sessions_dir=Path(work) / "sessions")
+        _set_deps(manager, session_mgr=sm, parent_session_id="root-12345678-main")
+        pids: list[str] = []
+
+        def _gen_p():
+            local = [manager._allocate_subagent_id(None, None, True)
+                     for _ in range(10)]
+            with lock:
+                pids.extend(local)
+
+        threads = [threading.Thread(target=_gen_p) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert len(pids) == 40 and len(set(pids)) == 40, (len(pids), len(set(pids)))
+        assert all(re.fullmatch(r"sub-[0-9a-f]{12}", s) for s in pids), pids[:5]
+        assert all("root-123" not in s for s in pids), "不得再含 root[:8] 前缀"
+
+        # 非持久真实执行：不落盘 / 不 reserve / 不返回 session 属性
+        work2 = tempfile.mkdtemp(prefix="sub_np_")
+        try:
+            sm2 = FileSessionStore(sessions_dir=Path(work2) / "sessions")
+            calls = []
+            orig_reserve = sm2.reserve_sid
+            sm2.reserve_sid = lambda sid: (calls.append(sid) or orig_reserve(sid))
+            _, _, _, mgr2, _ = make_parent(
+                llm_factory=lambda: ScriptedLLM([[("text", "完成")]]),
+                max_total=0)
+            _set_deps(mgr2, session_mgr=sm2)
+            mgr2._policy.configs["np"] = SubAgentConfig(
+                name="np", description="无状态", persistent=False)
+            r = mgr2.run_subagent("无状态任务", "np")
+            assert r.status == "ok", r.output
+            assert re.fullmatch(r"sub-[0-9a-f]{12}", r.subagent_id), r.subagent_id
+            assert not getattr(r, "session_id", ""), "非持久不得回传 session"
+            assert calls == [], f"非持久不得 reserve_sid: {calls}"
+            assert list(sm2.sessions_dir.glob("*/events.jsonl")) == [], \
+                "非持久不得落盘"
+            assert not (sm2.sessions_dir / r.subagent_id).exists()
+        finally:
+            shutil.rmtree(work2, ignore_errors=True)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    print("✅ 子代理 id 统一随机 sub-<12hex>（并发唯一/非持久零落盘零 reserve/allocator 已删）")
+
+
+def test_persistent_id_reserve_retry_and_exhaustion():
+    """持久 id 分配：首候选冲突自动重试；8 次耗尽 fail-visible 且无脏数据。"""
+    import tempfile
+    from pathlib import Path
+    from unittest import mock
+
+    from deeparche.orch import subagent as subagent_mod
+    from deeparche.orch.session import FileSessionStore
+
+    class FakeSM:
+        def __init__(self, answers):
+            self.answers = list(answers)
+            self.calls = []
+
+        def reserve_sid(self, sid):
+            self.calls.append(sid)
+            return self.answers.pop(0) if self.answers else False
+
+    _, _, _, manager, _ = make_parent(max_total=0)
+    # 候选由统一生成器 uuid4 驱动：sub-000000000001/002/003
+    seq = _fake_uuid_seq([1, 2, 3])
+    with mock.patch("deeparche.orch.session.uuid4", side_effect=seq):
+        sm = FakeSM([False, False, True])
+        _set_deps(manager, session_mgr=sm)
+        sid = manager._allocate_subagent_id(None, None, True)
+    assert sid == "sub-000000000003", sid
+    assert sm.calls == [
+        "sub-000000000001", "sub-000000000002", "sub-000000000003"], sm.calls
+    assert subagent_mod.MAX_ID_ALLOC_ATTEMPTS == 8
+
+    # 8 次全部冲突 → 明确 RuntimeError（无顺序/默认/root fallback；恰 8 次）
+    sm_bad = FakeSM([False] * 8)
+    _set_deps(manager, session_mgr=sm_bad)
+    with mock.patch("deeparche.orch.session.uuid4",
+                    side_effect=_fake_uuid_seq(range(1, 20))) as p_uuid:
+        try:
+            manager._allocate_subagent_id(None, None, True)
+        except RuntimeError as exc:
+            assert "无法分配唯一子代理会话 id" in str(exc), str(exc)
+        else:
+            raise AssertionError("reserve 耗尽必须 fail-visible")
+    assert len(sm_bad.calls) == 8 and p_uuid.call_count == 8, (
+        len(sm_bad.calls), p_uuid.call_count)
+
+    # 完整 run_subagent 耗尽：不写名单/不落盘/不建目标（dirty=0）
+    work = Path(tempfile.mkdtemp(prefix="sub_exhaust_"))
+    try:
+        sm_real = FileSessionStore(sessions_dir=work / "sessions")
+        sm_real.reserve_sid = lambda sid: False
+        _, _, _, mgr2, _ = make_parent(
+            llm_factory=lambda: ScriptedLLM([[("text", "不应执行")]]),
+            max_total=0)
+        _set_deps(mgr2, session_mgr=sm_real)
+        mgr2._policy.configs["x"] = SubAgentConfig(
+            name="x", description="持久", persistent=True)
+        with mock.patch("deeparche.orch.session.uuid4",
+                        side_effect=_fake_uuid_seq(range(1, 20))) as p_uuid2:
+            try:
+                mgr2.run_subagent("任务", "x")
+            except RuntimeError as exc:
+                assert "无法分配唯一子代理会话 id" in str(exc), str(exc)
+            else:
+                raise AssertionError("run_subagent reserve 耗尽必须 fail-visible")
+        assert p_uuid2.call_count == 8, p_uuid2.call_count
+        roster = mgr2._load_roster()
+        assert roster["entries"] == {} and roster["total_calls"] == 0, roster
+        assert mgr2.list_active() == []
+        assert list(sm_real.sessions_dir.glob("*")) == [], \
+            "reserve 耗尽不得写会话目录"
+    finally:
+        import shutil
+        shutil.rmtree(work, ignore_errors=True)
+    print("✅ 持久 id reserve 冲突重试成功 / 8 次耗尽 fail-visible 无脏数据")
 
 
 def test_background_resume_loads_history():
@@ -1473,7 +1698,9 @@ def test_creation_gate_enabled_false():
     manager._active["sub-existing"] = {
         "loop": _FakeLoop(), "context": None, "depth": 1,
         "type": "research", "tracker": None, "sub_manager": None}
-    listed = registry.get("subagent_list").fn(filter="active")
+    # 管理权威 = 当前名单：既有条目在名单中可见（enabled=false 不影响管理）
+    manager.add_roster_entry("sub-existing")
+    listed = registry.get("subagent_list").fn()
     assert "sub-existing" in listed, listed
     assert "配额:" in listed, listed
     canceled = registry.get("subagent_cancel_all").fn(scope="active")
@@ -2025,6 +2252,10 @@ def test_nested_persistent_session_no_collision():
         grand_sid = m.group(1)
         assert grand_sid != r.session_id, \
             f"子子代理不得与父共享 sid（碰撞）: {grand_sid} == {r.session_id}"
+        assert re.fullmatch(r"sub-[0-9a-f]{12}", r.session_id), r.session_id
+        assert re.fullmatch(r"sub-[0-9a-f]{12}", grand_sid), grand_sid
+        assert not r.session_id.startswith(f"sub-{main_sid[:8]}-"), \
+            "新持久 id 不得再含 root[:8] 前缀/序号"
         # 落盘各自独立（互不覆盖）
         # P3 2B：子代理改走 events.jsonl（load 只读事件真源）。
         assert sm.load_window(r.session_id) is not None, "主子代理会话应落盘"
@@ -2057,9 +2288,9 @@ def test_agent_management_tools():
         _set_deps(manager, session_mgr=sm)
         _set_deps(manager, parent_session_id="parent-1")
 
-        # ① session_info：不存在 → 明确错误
+        # ① session_info：不在当前名单 → 明确错误
         out = manager.session_info("sub-none-1")
-        assert "不存在" in out, out
+        assert "不在当前名单" in out, out
 
         # ② 持久子代理执行后——session_info 查询（元数据 + 消息）
         manager._policy.configs["research"] = SubAgentConfig(
@@ -2076,18 +2307,23 @@ def test_agent_management_tools():
         out4 = manager.session_info(r.session_id, query="不存在的词")
         assert "检索无命中" in out4, out4
 
-        # ④ 所有权拒绝（父会话不符 → 可感知拒绝）
+        # ④ 无父身份/root/lineage 授权：父会话 id 变化不影响当前名单成员访问；
+        #    不在当前名单的另一 manager 不可操作（管理权威=当前名单）
         _set_deps(manager, parent_session_id="other-parent")
         out5 = manager.session_info(r.session_id)
-        assert "不属于当前会话树" in out5, out5
-        _set_deps(manager, parent_session_id="parent-1")
+        assert "会话:" in out5 and "会话不存在" not in out5, out5
+        other = SubAgentManager(
+            _deps(parent_loop=manager._deps.parent_loop,
+                  parent_registry=manager._deps.parent_registry,
+                  session_mgr=sm, parent_session_id="other-parent"),
+            SubAgentPolicy(max_total=0))
+        assert "不在当前名单" in other.session_info(r.session_id)
 
-        # ⑤ list_subagents：persistent 概览（含配额头）
-        out6 = manager.list_subagents("persistent")
+        # ⑤ list_subagents：名单概览（含配额头）
+        out6 = manager.list_subagents()
         assert "配额" in out6 and r.session_id in out6, out6
-        # active（无运行中 → 明确"无"）
-        out7 = manager.list_subagents("active")
-        assert "无运行中子智能体" in out7, out7
+        out7 = manager.list_subagents(status="adopted")
+        assert "当前名单为空" in out7 or r.session_id not in out7, out7
 
         # ⑥ cancel_all_agents：scope 语义
         out8 = manager.cancel_all_agents("background")
@@ -2098,7 +2334,7 @@ def test_agent_management_tools():
         assert "scope" in out10, out10
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    print("✅ 管理工具集（会话查询/检索/所有权/列表/批量终止）")
+    print("✅ 管理工具集（会话查询/检索/名单权威/列表/批量终止）")
 
 
 # ============================================================
@@ -2117,7 +2353,9 @@ _D2_DEFAULT_WAIT_TIMEOUT = (
     "[子代理等待超时] 任务 {task_id} 在 {shown} 内未完成——任务仍在运行"
     "（超时 ≠ 失败）：可再次 subagent_wait（更长 timeout_ms）继续等待，"
     "或 subagent_status 查询；仅确认卡死才 subagent_cancel")
-_D2_DEFAULT_BG_STARTED = "子代理后台执行中——完成后将自动注入结果，不要轮询或重复此任务"
+_D2_DEFAULT_BG_STARTED = (
+    "子代理后台执行中——完成后结果在后续边界可取回；"
+    "若最终答复需要结果先调用 subagent_wait(subagent_id)，不要轮询或重复此任务")
 
 
 class _StubConfirmSubLoop:
@@ -2200,8 +2438,9 @@ def test_inject_messages_override_effective():
         inject_messages={"subagent_background_started": "D2-BG[{task_id}]"})
     out = reg.get("subagent").fn(task="研究", subagent_type="research",
                                  background=True)
-    m = re.fullmatch(r'<background_task id="([^"]+)">(.*)</background_task>',
-                     out, re.S)
+    m = re.fullmatch(
+        r'<background_task subagent_id="([^"]+)">(.*)</background_task>',
+        out, re.S)
     assert m, f"标签结构必须保持（协议面不可配）: {out!r}"
     assert m.group(2) == f"D2-BG[{m.group(1)}]", out
     runner.wait_all()
@@ -2239,11 +2478,12 @@ def test_inject_messages_default_bytes_unchanged():
     register_subagent_tool(reg, manager)
     out = reg.get("subagent").fn(task="研究", subagent_type="research",
                                  background=True)
-    m = re.fullmatch(r'<background_task id="([^"]+)">(.*)</background_task>',
-                     out, re.S)
+    m = re.fullmatch(
+        r'<background_task subagent_id="([^"]+)">(.*)</background_task>',
+        out, re.S)
     assert m, out
     assert m.group(2) == _D2_DEFAULT_BG_STARTED, out
-    assert out == (f'<background_task id="{m.group(1)}">'
+    assert out == (f'<background_task subagent_id="{m.group(1)}">'
                    f"{_D2_DEFAULT_BG_STARTED}</background_task>"), out
     runner.wait_all()
 
@@ -2279,9 +2519,11 @@ def test_multiple_subagent_cancel():
 
 
 def test_child_cost_identity_and_nested_recursion():
-    """B13/OUT-405：兄弟 child entry_id 作用域、重复摘要去重、三层递归、fallback。"""
-    from types import SimpleNamespace
+    """阶段3/DEC-000130：child entries 由名单+子会话 cost_data 派生（owner 区分）。"""
     from deeparche.llm.pricing import CostTracker, ModelPricing
+    from deeparche.product.orch.cost_view import (
+        derive_child_cost, roster_child_cost_rows, subagent_cost_entries,
+    )
 
     def _cost(amount: float):
         p = ModelPricing(input_price=amount, output_price=0.0, symbol="$")
@@ -2296,87 +2538,47 @@ def test_child_cost_identity_and_nested_recursion():
         def load_window(self, sid):
             return self._records.get(sid)
 
-    def _summary(sid: str, cid: str, cost: dict, key: str = "summary"):
-        return {
-            "event_id": key, "kind": "sys_subagent_result",
-            "payload": {
-                "session_id": sid, "subagent_id": cid,
-                "status": "ok", "cost": cost,
-            },
-        }
-
-    # A. 两个兄弟 child：局部 entry_id 相同，但父视图必须按 owner 区分。
-    ctx = ContextManager("父")
-    ctx.append_control("sys_subagent_result",
-                       _summary("sib-1", "sib-1", _cost(1.0))["payload"],
-                       critical=True)
-    ctx.append_control("sys_subagent_result",
-                       _summary("sib-2", "sib-2", _cost(2.0))["payload"],
-                       critical=True)
-    loop = AgentLoop(llm=None, context=ctx, tools=ToolRegistry())
-    mgr = SubAgentManager(
-        _deps(parent_loop=loop, parent_registry=loop.tools,
-              session_mgr=_SM({}), parent_session_id="parent"),
-        SubAgentPolicy(configs={}, max_total=0))
-    siblings = mgr.child_cost_entries()
+    # A. 两个兄弟 child：局部 entry_id 相同，但按 owner 加作用域区分。
+    sm = _SM({
+        "sib-1": {"cost_data": _cost(1.0)},
+        "sib-2": {"cost_data": _cost(2.0)},
+    })
+    roster = [{"subagent_id": "sib-1", "label": "A"},
+              {"subagent_id": "sib-2", "label": "B"}]
+    siblings = subagent_cost_entries(sm, roster)
     assert len(siblings) == 2, siblings
     assert {e.owner for e in siblings} == {"subagent:sib-1", "subagent:sib-2"}
     assert len({e.entry_id for e in siblings}) == 2, \
-        "兄弟 child entry_id 不得再因 turn:0:0 冲突"
+        "兄弟 child entry_id 不得因局部序号冲突"
     assert sum(float(e.total.amount) for e in siblings if e.total) == 3.0
 
-    # B. 同一 child 重复摘要：作用域后 entry_id 相同，只计一次。
-    ctx.append_control("sys_subagent_result",
-                       _summary("sib-1", "sib-1", _cost(1.0))["payload"],
-                       critical=True)
-    assert len(mgr.child_cost_entries()) == 2, "重复 summary 必须去重"
+    # B. 缺失/legacy/multi-unit/空 structured：partial/unknown，不伪造 0。
+    missing = derive_child_cost(None)
+    assert missing["cost"] is None and missing["partial"] and missing["unknown"]
+    legacy = derive_child_cost({"turn_costs": [{"cost": 0.20}]})
+    assert legacy["cost"] is None and legacy["partial"] and legacy["unknown"]
+    multi = derive_child_cost({"structured": {"turn_costs": [
+        {"total_by_unit": {"USD": "1.00", "EUR": "2.00"}}]}})
+    assert multi["cost"] is None and multi["partial"] and multi["unknown"]
+    assert multi["unit_costs"] == {"USD": 1.0, "EUR": 2.0}, multi
+    empty = derive_child_cost({"structured": {"turn_costs": []}})
+    assert empty["cost"] is None and empty["partial"] and empty["unknown"]
+    known = derive_child_cost({
+        "total": {"input_tokens": 1},
+        "structured": {"turn_costs": [
+            {"total_by_unit": {"USD": "0.30"}}]}})
+    assert known["cost"] == 0.30, known
+    assert known["partial"] is False and known["unknown"] is False, known
 
-    # C. summary 不可读 child session 时 fallback。
-    fb = mgr.child_cost_entries()
-    assert len(fb) == 2
-
-    # D. 三层：root session -> mid summary -> leaf session；即使 direct
-    # summary 有 entries，也必须继续递归 child session。
-    root_cost = _cost(3.0)
-    mid_cost = _cost(4.0)
-    leaf_cost = _cost(5.0)
-    mid_sid = "mid-session"
-    leaf_sid = "leaf-session"
-    sm = _SM({
-        "root-session": {
-            "cost_data": root_cost,
-            "events": [_summary(mid_sid, "mid", mid_cost)],
-        },
-        mid_sid: {
-            "cost_data": mid_cost,
-            "events": [_summary(leaf_sid, "leaf", leaf_cost)],
-        },
-        leaf_sid: {"cost_data": leaf_cost, "events": []},
-    })
-    root_ctx = ContextManager("三层父")
-    root_ctx.append_control(
-        "sys_subagent_result",
-        _summary("root-session", "root", root_cost)["payload"],
-        critical=True)
-    root_loop = AgentLoop(llm=None, context=root_ctx, tools=ToolRegistry())
-    root_mgr = SubAgentManager(
-        _deps(parent_loop=root_loop, parent_registry=root_loop.tools,
-               session_mgr=sm, parent_session_id="parent"),
-        SubAgentPolicy(configs={}, max_total=0))
-    nested = root_mgr.child_cost_entries()
-    assert {e.owner for e in nested} == {
-        "subagent:root", "subagent:mid", "subagent:leaf"}, nested
-    assert len({e.entry_id for e in nested}) == 3, nested
-
-    # E. 运行中/未完成 child 无 summary -> 空，不伪造。
-    empty_mgr = SubAgentManager(
-        _deps(parent_loop=AgentLoop(llm=None, context=ContextManager("空"),
-                                   tools=ToolRegistry()),
-              parent_registry=ToolRegistry(), session_mgr=_SM({}),
-              parent_session_id="parent"),
-        SubAgentPolicy(configs={}, max_total=0))
-    assert empty_mgr.child_cost_entries() == ()
-    print("✅ B13/OUT-405：兄弟 identity + 重复去重 + 三层递归 + fallback/null")
+    # C. 名单+子会话派生行：缺失会话标 partial/unknown；不读旧 sys 事件。
+    rows = roster_child_cost_rows(sm, roster + [{"subagent_id": "gone"}])
+    by_id = {r["subagent_id"]: r for r in rows}
+    assert by_id["sib-1"]["cost"] == 1.0 and not by_id["sib-1"]["partial"]
+    assert by_id["gone"]["cost"] is None
+    assert by_id["gone"]["partial"] and by_id["gone"]["unknown"]
+    assert not hasattr(SubAgentManager, "child_cost_entries"), \
+        "旧 sys_subagent_result 消费残留应已移除"
+    print("✅ 阶段3：child 独立成本 owner/缺失 partial·unknown/旧 sys 消费残留移除")
 
 # ============================================================
 # 23. S3 树可见性 / tree-flat / 控制经直接父
@@ -2468,42 +2670,32 @@ def test_tree_visibility_tree_flat_and_control():
         "loop": fb1, "context": None, "depth": 2, "type": "all",
         "sub_manager": None}
 
-    # active：root 全树；child-A 只自己的子树；child-B 看不到兄弟分支
-    out_root = root_mgr.list_subagents("active", view="tree")
-    assert "child-A" in out_root and "grand-A" in out_root \
-        and "child-B" in out_root and "grand-B" in out_root, out_root
-    assert "parent: child-A" in out_root and "深度: 2" in out_root, out_root
-    assert "root: root" in out_root, out_root
-    out_a = child_a.list_subagents("active", view="tree")
-    assert "grand-A" in out_a and "child-B" not in out_a \
-        and "grand-B" not in out_a, out_a
-    out_b = child_b.list_subagents("active", view="tree")
-    assert "grand-A" not in out_b and "child-A" not in out_b, out_b
-    out_flat = root_mgr.list_subagents("active", view="flat")
-    assert "grand-A" in out_flat and "parent: child-A" in out_flat, out_flat
+    # 管理权威 = 当前名单：root 名单可见其成员；子 manager 名单独立隔离
+    root_mgr.add_roster_entry("child-A")
+    root_mgr.add_roster_entry("child-B", label="分支B")
+    child_a.add_roster_entry("grand-A")
+    child_b.add_roster_entry("grand-B")
 
-    # persistent：同一树口径（root 全树；child-A 仅子孙；兄弟拒绝）
-    records = {
-        "sub-childa": _tree_record("sub-childa", parent="root", root="root",
-                                   lineage=["root"]),
-        "sub-granda": _tree_record("sub-granda", parent="child-A", root="root",
-                                   lineage=["root", "child-A"]),
-        "sub-childb": _tree_record("sub-childb", parent="root", root="root",
-                                   lineage=["root"]),
-    }
-    store = _TreeStore(records)
-    _set_deps(root_mgr, session_mgr=store)
-    _set_deps(child_a, session_mgr=store)
-    _set_deps(child_b, session_mgr=store)
-    p_root = root_mgr.list_subagents("persistent", view="tree")
-    assert "sub-childa" in p_root and "sub-granda" in p_root, p_root
-    p_a = child_a.list_subagents("persistent", view="tree")
-    assert "sub-granda" in p_a and "sub-childa" not in p_a \
-        and "sub-childb" not in p_a, p_a
-    p_b = child_b.list_subagents("persistent", view="tree")
-    assert "sub-granda" not in p_b and "sub-childa" not in p_b, p_b
+    out_root = root_mgr.list_subagents()
+    assert "child-A" in out_root and "child-B" in out_root and "分支B" in out_root, out_root
+    assert "grand-A" not in out_root, "名单不跨 manager 共享/不伪造树层级"
+    out_a = child_a.list_subagents()
+    assert "grand-A" in out_a and "child-B" not in out_a, out_a
+    out_b = child_b.list_subagents()
+    assert "grand-B" in out_b and "child-A" not in out_b, out_b
 
-    # 控制：root 对孙代 task 经直接父（grand_a）执行
+    # 管理工具只接受当前名单 id；非成员 fail-visible（无兄弟/父身份授权旁路）
+    treg = registry
+    st = treg.get("subagent_status").fn(subagent_id="grand-A")
+    assert "错误" in st and "不在当前名单" in st, st
+    rm = treg.get("subagent_remove").fn(subagent_id="grand-A")
+    assert "错误" in rm and "不在当前名单" in rm, rm
+    assert "当前名单为空" not in treg.get("subagent_list").fn()
+    root_listed = json.loads(
+        json.dumps([e for e in root_mgr.subagent_list()["entries"]]))
+    assert {e["subagent_id"] for e in root_listed} == {"child-A", "child-B"}
+
+    # 低层后台任务仍按 manager 隔离（兄弟 manager 不可见/操作）
     runner = BackgroundRunner()
     _set_deps(grand_a, background_runner=runner)
     _set_deps(child_b, background_runner=BackgroundRunner())
@@ -2527,7 +2719,7 @@ def test_tree_visibility_tree_flat_and_control():
     assert root_mgr.cancel_subagent("grand-A") is True
     assert fg.cancelled, "direct parent must cancel grandchild loop"
     assert child_b.cancel_subagent("grand-A") is False
-    print("✅ S3 树可见性（子树/兄弟拒绝/tree-flat/active-persistent）+ 控制经直接父")
+    print("✅ 名单可见性（当前名单权威/多 manager 隔离）+ 低层控制经直接父")
 
 
 class _TreeScriptLLM:
@@ -2906,6 +3098,9 @@ if __name__ == "__main__":
     test_finish_subagents_wait()
     test_wait_background_timeout_three_states()
     test_background_persistent_sid_format()
+    test_new_session_id_unified_generator()
+    test_subagent_id_unified_random_and_allocator_removed()
+    test_persistent_id_reserve_retry_and_exhaustion()
     test_background_resume_loads_history()
     test_subagent_model_override()
     test_creation_gate_enabled_false()

@@ -167,7 +167,7 @@
       "layer": "package",
       "source": "builtin:skills"
     },
-    "/subagent-cancel": {
+    "/subagent": {
       "layer": "package",
       "source": "builtin:subagent"
     },
@@ -200,7 +200,7 @@
       "/notices",
       "/persistent",
       "/skills",
-      "/subagent-cancel",
+      "/subagent",
       "/todo",
       "/tools"
     ],
@@ -221,6 +221,7 @@
       "grep",
       "hot_reload",
       "memory",
+      "memory_docs",
       "model_info",
       "persistent_add",
       "persistent_list",
@@ -230,8 +231,8 @@
       "process_status",
       "process_stop",
       "read",
-      "recall",
       "repo_map",
+      "session_view",
       "shell_execute",
       "shell_manual",
       "skill_changes",
@@ -242,10 +243,13 @@
       "subagent",
       "subagent_cancel",
       "subagent_cancel_all",
+      "subagent_delete",
       "subagent_list",
+      "subagent_remove",
       "subagent_session",
       "subagent_status",
       "subagent_steer",
+      "subagent_update",
       "subagent_wait",
       "todo",
       "tools_audit",
@@ -314,7 +318,7 @@
         "/save",
         "/sessions",
         "/skills",
-        "/subagent-cancel",
+        "/subagent",
         "/thinking",
         "/todo",
         "/tools",
@@ -357,6 +361,7 @@
         "grep",
         "hot_reload",
         "memory",
+        "memory_docs",
         "model_info",
         "persistent_add",
         "persistent_list",
@@ -366,8 +371,8 @@
         "process_status",
         "process_stop",
         "read",
-        "recall",
         "repo_map",
+        "session_view",
         "skill_changes",
         "skill_count",
         "skill_get",
@@ -376,10 +381,13 @@
         "subagent",
         "subagent_cancel",
         "subagent_cancel_all",
+        "subagent_delete",
         "subagent_list",
+        "subagent_remove",
         "subagent_session",
         "subagent_status",
         "subagent_steer",
+        "subagent_update",
         "subagent_wait",
         "tools_audit",
         "webfetch",
@@ -422,7 +430,7 @@
         "/save",
         "/sessions",
         "/skills",
-        "/subagent-cancel",
+        "/subagent",
         "/thinking",
         "/todo",
         "/tools",
@@ -459,6 +467,7 @@
         "mcp_list",
         "mcp_restart",
         "memory",
+        "memory_docs",
         "model_info",
         "persistent_add",
         "persistent_list",
@@ -468,8 +477,8 @@
         "process_status",
         "process_stop",
         "read",
-        "recall",
         "repo_map",
+        "session_view",
         "shell_execute",
         "shell_manual",
         "skill_changes",
@@ -480,10 +489,13 @@
         "subagent",
         "subagent_cancel",
         "subagent_cancel_all",
+        "subagent_delete",
         "subagent_list",
+        "subagent_remove",
         "subagent_session",
         "subagent_status",
         "subagent_steer",
+        "subagent_update",
         "subagent_wait",
         "todo",
         "tools_audit",
@@ -528,7 +540,7 @@
         "/save",
         "/sessions",
         "/skills",
-        "/subagent-cancel",
+        "/subagent",
         "/thinking",
         "/todo",
         "/tools",
@@ -565,6 +577,7 @@
         "mcp_list",
         "mcp_restart",
         "memory",
+        "memory_docs",
         "model_info",
         "persistent_add",
         "persistent_list",
@@ -574,8 +587,8 @@
         "process_status",
         "process_stop",
         "read",
-        "recall",
         "repo_map",
+        "session_view",
         "shell_execute",
         "shell_manual",
         "skill_changes",
@@ -586,10 +599,13 @@
         "subagent",
         "subagent_cancel",
         "subagent_cancel_all",
+        "subagent_delete",
         "subagent_list",
+        "subagent_remove",
         "subagent_session",
         "subagent_status",
         "subagent_steer",
+        "subagent_update",
         "subagent_wait",
         "todo",
         "tools_audit",
@@ -633,7 +649,7 @@
         "/save",
         "/sessions",
         "/skills",
-        "/subagent-cancel",
+        "/subagent",
         "/thinking",
         "/todo",
         "/tools",
@@ -676,6 +692,7 @@
         "grep",
         "hot_reload",
         "memory",
+        "memory_docs",
         "model_info",
         "persistent_add",
         "persistent_list",
@@ -688,8 +705,8 @@
         "process_status",
         "process_stop",
         "read",
-        "recall",
         "repo_map",
+        "session_view",
         "skill_changes",
         "skill_count",
         "skill_get",
@@ -698,10 +715,13 @@
         "subagent",
         "subagent_cancel",
         "subagent_cancel_all",
+        "subagent_delete",
         "subagent_list",
+        "subagent_remove",
         "subagent_session",
         "subagent_status",
         "subagent_steer",
+        "subagent_update",
         "subagent_wait",
         "tools_audit",
         "webfetch",
@@ -744,7 +764,7 @@
         "/save",
         "/sessions",
         "/skills",
-        "/subagent-cancel",
+        "/subagent",
         "/thinking",
         "/todo",
         "/tools",
@@ -781,6 +801,7 @@
         "mcp_list",
         "mcp_restart",
         "memory",
+        "memory_docs",
         "model_info",
         "persistent_add",
         "persistent_list",
@@ -790,8 +811,8 @@
         "process_status",
         "process_stop",
         "read",
-        "recall",
         "repo_map",
+        "session_view",
         "shell_execute",
         "shell_manual",
         "skill_changes",
@@ -802,10 +823,13 @@
         "subagent",
         "subagent_cancel",
         "subagent_cancel_all",
+        "subagent_delete",
         "subagent_list",
+        "subagent_remove",
         "subagent_session",
         "subagent_status",
         "subagent_steer",
+        "subagent_update",
         "subagent_wait",
         "todo",
         "tools_audit",
@@ -967,6 +991,14 @@
       "scope": "global",
       "source": "builtin:memory"
     },
+    "memory_docs": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "builtin:memory"
+    },
     "model_info": {
       "capabilities": [
         "read_only"
@@ -1053,14 +1085,6 @@
       "scope": "global",
       "source": "builtin:file"
     },
-    "recall": {
-      "capabilities": [
-        "read_only"
-      ],
-      "risk": "low",
-      "scope": "global",
-      "source": "builtin:recall"
-    },
     "repo_map": {
       "capabilities": [
         "read_only"
@@ -1068,6 +1092,14 @@
       "risk": "low",
       "scope": "builtin",
       "source": "builtin:repo_map"
+    },
+    "session_view": {
+      "capabilities": [
+        "read_only"
+      ],
+      "risk": "low",
+      "scope": "global",
+      "source": "product:session_view"
     },
     "shell_execute": {
       "capabilities": [
@@ -1122,9 +1154,7 @@
       "source": "builtin:subagent"
     },
     "subagent_cancel": {
-      "capabilities": [
-        "read_only"
-      ],
+      "capabilities": [],
       "risk": "low",
       "scope": "global",
       "source": "builtin:subagent"
@@ -1135,10 +1165,22 @@
       "scope": "global",
       "source": "builtin:subagent"
     },
+    "subagent_delete": {
+      "capabilities": [],
+      "risk": "medium",
+      "scope": "global",
+      "source": "builtin:subagent"
+    },
     "subagent_list": {
       "capabilities": [
         "read_only"
       ],
+      "risk": "low",
+      "scope": "global",
+      "source": "builtin:subagent"
+    },
+    "subagent_remove": {
+      "capabilities": [],
       "risk": "low",
       "scope": "global",
       "source": "builtin:subagent"
@@ -1163,6 +1205,12 @@
       "capabilities": [
         "read_only"
       ],
+      "risk": "low",
+      "scope": "global",
+      "source": "builtin:subagent"
+    },
+    "subagent_update": {
+      "capabilities": [],
       "risk": "low",
       "scope": "global",
       "source": "builtin:subagent"

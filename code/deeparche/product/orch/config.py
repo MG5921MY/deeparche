@@ -23,6 +23,7 @@ from __future__ import annotations
 import math
 import os
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -202,6 +203,23 @@ DEFAULTS = {
     #                                       2026-10-19 用户裁定改手动唤醒）
     #   continue_interval_s  int    4       自动续跑的回合间隔（秒；0 = 不等待）
     #   inject_text_max      int    400     注入里目标正文的最大字数（可配）
+    #
+    # [tools.session_view]（只读会话查看工具——能力/资源预算单源；模型不可覆盖）
+    #   scope                 str    "self"  self|workspace|all（默认 self；模型不可覆盖）
+    #   list_limit            int    50      list 默认页大小（>=1；<= max_list_limit）
+    #   max_list_limit        int    500     list 接受上限（list_limit <= max_list_limit <= 500）
+    #   read_limit            int    20      read 默认单元数（>=1）
+    #   max_read_limit        int    100     read 接受上限（>= read_limit）
+    #   search_limit          int    10      search 默认命中数（>=1）
+    #   max_search_limit      int    100     search 接受上限（>= search_limit）
+    #   max_chars             int    2000    read 默认单条内容预算（>=1）
+    #   max_chars_limit       int    20000   max_chars 接受上限（>= max_chars）
+    #   max_around            int    50      around 上限（>=0）
+    #   search_snippet_chars  int    240     search snippet 字符数（>=1）
+    #   search_scan_units     int    2000    search 有界扫描单元上限（>=1）
+    #   search_timeout_s      float  2.0     search 扫描超时（有限正数）
+    #   read_scan_units       int    5000    read 有界扫描单元上限（>=1）
+    #   read_timeout_s        float  5.0     read 扫描超时（有限正数）
     #
     # [skills].directories（列表；技能目录——目录显式，无向上扫描）
     # [skills].scan_depth（int；1=只扫第一层〔默认〕；0=不限〔递归〕；N=最多 N 层）
@@ -436,11 +454,6 @@ CONFIG_FIELD_TYPES: dict[str, str] = {
     # [tools.shell]
     "tools.shell.default_timeout_s": "float",
     "tools.shell.error_detail_chars": "int",
-    # [tools.recall]
-    "tools.recall.max_hits": "int",
-    "tools.recall.snippet_chars": "int",
-    "tools.recall.file_max_bytes": "int",
-    "tools.recall.footer_reserve": "int",
     # [tools.media]
     "tools.media.media_max_base64_mb": "int",
     # [tools.repo_map]
@@ -467,6 +480,24 @@ CONFIG_FIELD_TYPES: dict[str, str] = {
     # [tools.memory]
     "tools.memory.search_limit": "int",
     "tools.memory.snippet_chars": "int",
+    "tools.memory.file_max_bytes": "int",
+    "tools.memory.footer_reserve": "int",
+    # [tools.session_view]
+    "tools.session_view.scope": "str",
+    "tools.session_view.list_limit": "int",
+    "tools.session_view.max_list_limit": "int",
+    "tools.session_view.read_limit": "int",
+    "tools.session_view.max_read_limit": "int",
+    "tools.session_view.search_limit": "int",
+    "tools.session_view.max_search_limit": "int",
+    "tools.session_view.max_chars": "int",
+    "tools.session_view.max_chars_limit": "int",
+    "tools.session_view.max_around": "int",
+    "tools.session_view.search_snippet_chars": "int",
+    "tools.session_view.search_scan_units": "int",
+    "tools.session_view.search_timeout_s": "float",
+    "tools.session_view.read_scan_units": "int",
+    "tools.session_view.read_timeout_s": "float",
     # [tools.code_index]
     "tools.code_index.top_k": "int",
     "tools.code_index.batch": "int",
@@ -1632,6 +1663,232 @@ def resolve_config_source(work_dir: str = ".", *,
     return ConfigSource("none", None, "内置默认")
 
 
+#: session_view 允许的三档范围（仅配置真源可决定；模型参数不可覆盖）。
+SESSION_VIEW_SCOPES = ("self", "workspace", "all")
+SESSION_VIEW_DEFAULT_SCOPE = "self"
+
+#: `[tools.session_view]` 当前配置键全集（未知键 fail-visible）。
+SESSION_VIEW_CONFIG_KEYS = (
+    "scope",
+    "list_limit",
+    "max_list_limit",
+    "read_limit",
+    "max_read_limit",
+    "search_limit",
+    "max_search_limit",
+    "max_chars",
+    "max_chars_limit",
+    "max_around",
+    "search_snippet_chars",
+    "search_scan_units",
+    "search_timeout_s",
+    "read_scan_units",
+    "read_timeout_s",
+)
+
+
+class SessionViewConfigError(ValueError):
+    """`[tools.session_view]` 配置错误（fail-visible code：invalid_scope/invalid_config）。"""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = str(code)
+        super().__init__(str(message))
+
+
+@dataclass(frozen=True)
+class SessionViewConfig:
+    """`[tools.session_view]` 能力/资源配置（唯一默认与校验源）。
+
+    默认值与既有行为完全一致；数值范围由 `resolve_session_view_config` 校验，
+    非法配置 fail-visible（不静默回退默认）。
+    """
+
+    scope: str = SESSION_VIEW_DEFAULT_SCOPE
+    list_limit: int = 50
+    max_list_limit: int = 500
+    read_limit: int = 20
+    max_read_limit: int = 100
+    search_limit: int = 10
+    max_search_limit: int = 100
+    max_chars: int = 2000
+    max_chars_limit: int = 20000
+    max_around: int = 50
+    search_snippet_chars: int = 240
+    search_scan_units: int = 2000
+    search_timeout_s: float = 2.0
+    read_scan_units: int = 5000
+    read_timeout_s: float = 5.0
+
+
+def _sv_config_error(message: str) -> SessionViewConfigError:
+    return SessionViewConfigError("invalid_config", f"invalid_config: {message}")
+
+
+def _sv_config_table(raw: object) -> dict:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise _sv_config_error(
+            "[tools.session_view] 必须是键值表，实际 "
+            f"{type(raw).__name__}: {raw!r}")
+    table = dict(raw)
+    unknown = sorted(set(table) - set(SESSION_VIEW_CONFIG_KEYS))
+    if unknown:
+        raise _sv_config_error(
+            "[tools.session_view] 未知配置键："
+            f"{', '.join(str(k) for k in unknown)}")
+    return table
+
+
+def _sv_int(table: Mapping, key: str, default: int, *, minimum: int,
+            maximum: int | None = None) -> int:
+    raw = table.get(key)
+    if raw is None:
+        return int(default)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise _sv_config_error(
+            f"[tools.session_view].{key} 期望整数，实际 "
+            f"{type(raw).__name__}: {raw!r}")
+    if raw < minimum or (maximum is not None and raw > maximum):
+        if maximum is not None:
+            scope = f"{minimum}..{maximum}"
+        else:
+            scope = f">= {minimum}"
+        raise _sv_config_error(
+            f"[tools.session_view].{key} 必须 {scope}，实际 {raw}")
+    return int(raw)
+
+
+def _sv_float(table: Mapping, key: str, default: float) -> float:
+    raw = table.get(key)
+    if raw is None:
+        return float(default)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise _sv_config_error(
+            f"[tools.session_view].{key} 期望数值，实际 "
+            f"{type(raw).__name__}: {raw!r}")
+    value = float(raw)
+    if not math.isfinite(value) or value <= 0:
+        raise _sv_config_error(
+            f"[tools.session_view].{key} 必须是有限正数 (>0)，实际 {raw!r}")
+    return value
+
+
+def resolve_session_view_config(
+        toml_config: Mapping | None = None) -> SessionViewConfig:
+    """从**已加载配置真源**解析 `[tools.session_view]` 全量能力配置。
+
+    同时接受完整配置（`{"tools": {"session_view": ...}}`）与 pack 的
+    scoped 工具视图（`{"session_view": ...}`）；只使用命中的那一张表
+    （不跨层合并/双读）；非法值 fail-visible。
+    """
+    data = toml_config if isinstance(toml_config, Mapping) else {}
+    raw_table: object = None
+    has_table = False
+    if "tools" in data and data.get("tools") is not None:
+        tools = data.get("tools")
+        if not isinstance(tools, Mapping):
+            raise _sv_config_error(
+                f"[tools] 必须是键值表，实际 {type(tools).__name__}")
+        if "session_view" in tools:
+            raw_table = tools.get("session_view")
+            has_table = True
+    if not has_table and "session_view" in data:
+        raw_table = data.get("session_view")
+        has_table = True
+    table = _sv_config_table(raw_table) if has_table else {}
+
+    defaults = SessionViewConfig()
+    raw_scope = table.get("scope")
+    if raw_scope is None:
+        scope = defaults.scope
+    elif not isinstance(raw_scope, str) or raw_scope not in SESSION_VIEW_SCOPES:
+        raise SessionViewConfigError(
+            "invalid_scope",
+            "invalid_scope: [tools.session_view].scope 只允许 "
+            f"{'|'.join(SESSION_VIEW_SCOPES)}，实际 {raw_scope!r}")
+    else:
+        scope = raw_scope
+
+    list_limit = _sv_int(
+        table, "list_limit", defaults.list_limit, minimum=1)
+    max_list_limit = _sv_int(
+        table, "max_list_limit", defaults.max_list_limit, minimum=1)
+    from deeparche.product.orch.session_service import SESSION_LIST_MAX_LIMIT
+    if max_list_limit > SESSION_LIST_MAX_LIMIT:
+        raise _sv_config_error(
+            "[tools.session_view].max_list_limit 必须 <= "
+            f"{SESSION_LIST_MAX_LIMIT}（SessionService.SESSION_LIST_MAX_LIMIT），"
+            f"实际 {max_list_limit}")
+    if list_limit > max_list_limit:
+        raise _sv_config_error(
+            "[tools.session_view].list_limit 必须 <= max_list_limit"
+            f"（list_limit={list_limit}, max_list_limit={max_list_limit}）")
+    read_limit = _sv_int(
+        table, "read_limit", defaults.read_limit, minimum=1)
+    max_read_limit = _sv_int(
+        table, "max_read_limit", defaults.max_read_limit, minimum=1)
+    if max_read_limit < read_limit:
+        raise _sv_config_error(
+            "[tools.session_view].max_read_limit 必须 >= read_limit"
+            f"（read_limit={read_limit}, max_read_limit={max_read_limit}）")
+    search_limit = _sv_int(
+        table, "search_limit", defaults.search_limit, minimum=1)
+    max_search_limit = _sv_int(
+        table, "max_search_limit", defaults.max_search_limit, minimum=1)
+    if max_search_limit < search_limit:
+        raise _sv_config_error(
+            "[tools.session_view].max_search_limit 必须 >= search_limit"
+            f"（search_limit={search_limit}, "
+            f"max_search_limit={max_search_limit}）")
+    max_chars = _sv_int(
+        table, "max_chars", defaults.max_chars, minimum=1)
+    max_chars_limit = _sv_int(
+        table, "max_chars_limit", defaults.max_chars_limit, minimum=1)
+    if max_chars_limit < max_chars:
+        raise _sv_config_error(
+            "[tools.session_view].max_chars_limit 必须 >= max_chars"
+            f"（max_chars={max_chars}, max_chars_limit={max_chars_limit}）")
+    max_around = _sv_int(
+        table, "max_around", defaults.max_around, minimum=0)
+    search_snippet_chars = _sv_int(
+        table, "search_snippet_chars", defaults.search_snippet_chars,
+        minimum=1)
+    search_scan_units = _sv_int(
+        table, "search_scan_units", defaults.search_scan_units, minimum=1)
+    search_timeout_s = _sv_float(
+        table, "search_timeout_s", defaults.search_timeout_s)
+    read_scan_units = _sv_int(
+        table, "read_scan_units", defaults.read_scan_units, minimum=1)
+    read_timeout_s = _sv_float(
+        table, "read_timeout_s", defaults.read_timeout_s)
+    return SessionViewConfig(
+        scope=scope,
+        list_limit=list_limit,
+        max_list_limit=max_list_limit,
+        read_limit=read_limit,
+        max_read_limit=max_read_limit,
+        search_limit=search_limit,
+        max_search_limit=max_search_limit,
+        max_chars=max_chars,
+        max_chars_limit=max_chars_limit,
+        max_around=max_around,
+        search_snippet_chars=search_snippet_chars,
+        search_scan_units=search_scan_units,
+        search_timeout_s=search_timeout_s,
+        read_scan_units=read_scan_units,
+        read_timeout_s=read_timeout_s,
+    )
+
+
+def resolve_session_view_scope(toml_config: Mapping | None = None) -> str:
+    """从**已加载配置真源**解析 `[tools.session_view].scope`（缺省 self）。
+
+    单一校验/解析源 = `resolve_session_view_config`（非法值 fail-visible）。
+    """
+    return resolve_session_view_config(toml_config).scope
+
+
 def source_dir(work_dir: str = ".", *, include_user: bool = True) -> Path:
     """配置工作区目录（**读写落点基准**）：来源层目录；无来源 ⇒ 创建点。
 
@@ -1776,17 +2033,18 @@ def describe_config_sources(work_dir: str = ".") -> list[str]:
     target = source_dir(work_dir)
     out: list[str] = []
     if src.dir is None:
-        out.append("  配置来源：内置默认（两级都没有配置文件）")
+        out.append("  配置来源：内置默认（本地级/用户级都没有配置文件）")
         out.append(f"    落点：写配置时创建 {target / config_filename()}")
     else:
         out.append(f"  配置来源：{src.label}（已生效）  {src.dir}")
         out.append("    优先级：本地级 > 用户级——取优先级最高、"
-                   "且存在配置文件的那一层；读与写都只用它")
+                   "且存在配置文件的那一层；读与写都只用它（不合并层）")
     for layer, label, directory in layer_candidates(work_dir):
         if layer == src.layer:
             continue
         if _has_config(directory):
-            out.append(f"    未生效：{label}  {directory}（该层也有配置文件）")
+            out.append(f"    未生效：{label}  {directory}"
+                       "（该层也有配置文件；被本地级遮蔽，不加载）")
     return out
 
 

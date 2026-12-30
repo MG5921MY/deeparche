@@ -25,11 +25,27 @@ from deeparche.product.orch.actions.workspace import cmd_workspace
 from deeparche.tests._test_bootstrap import setup_stdout  # noqa: F401
 
 
-def _isolated_user(toml_path: Path):
-    import deeparche.product.orch.workspaces as ws_mod
-    orig = ws_mod.user_toml_path
-    ws_mod.user_toml_path = lambda: toml_path
-    return orig
+_USER_ENV_KEYS = ("HOME", "USERPROFILE", "APPDATA")
+
+
+def _user_toml(root: Path) -> Path:
+    return root / "user_home" / ".deeparche" / "deeparche.toml"
+
+
+def _isolated_user(target):
+    if isinstance(target, Path):
+        home = target.parent.parent
+        home.mkdir(parents=True, exist_ok=True)
+        saved = {k: os.environ.get(k) for k in _USER_ENV_KEYS}
+        for key in saved:
+            os.environ[key] = str(home)
+        return saved
+    for key, value in target.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+    return None
 
 
 def _ctx(work_dir: Path, with_rebind: bool = True):
@@ -52,14 +68,13 @@ def _text(out) -> str:
 
 
 def _restore(orig):
-    import deeparche.product.orch.workspaces as ws_mod
-    ws_mod.user_toml_path = orig
+    _isolated_user(orig)
 
 
 def test_use_switches_via_shared_rebind():
     with tempfile.TemporaryDirectory() as t:
         root = Path(t)
-        toml_path = root / "deeparche.toml"
+        toml_path = _user_toml(root)
         ws_a, ws_b = root / "A", root / "B"
         ws_a.mkdir()
         ws_b.mkdir()
@@ -82,7 +97,7 @@ def test_use_switches_via_shared_rebind():
 def test_use_unregistered_visible_refusal():
     with tempfile.TemporaryDirectory() as t:
         root = Path(t)
-        toml_path = root / "deeparche.toml"
+        toml_path = _user_toml(root)
         ws_a = root / "A"
         ws_a.mkdir()
         orig = _isolated_user(toml_path)
@@ -100,7 +115,7 @@ def test_use_unregistered_visible_refusal():
 def test_rename_alias_case_insensitive():
     with tempfile.TemporaryDirectory() as t:
         root = Path(t)
-        toml_path = root / "deeparche.toml"
+        toml_path = _user_toml(root)
         ws_a = root / "A"
         ws_a.mkdir()
         orig = _isolated_user(toml_path)
@@ -123,7 +138,7 @@ def test_rename_alias_case_insensitive():
 def test_rename_duplicate_rejected_with_conflicts():
     with tempfile.TemporaryDirectory() as t:
         root = Path(t)
-        toml_path = root / "deeparche.toml"
+        toml_path = _user_toml(root)
         ws_a, ws_b = root / "A", root / "B"
         ws_a.mkdir()
         ws_b.mkdir()
@@ -146,7 +161,7 @@ def test_rename_duplicate_rejected_with_conflicts():
 def test_rename_alias_with_spaces():
     with tempfile.TemporaryDirectory() as t:
         root = Path(t)
-        toml_path = root / "deeparche.toml"
+        toml_path = _user_toml(root)
         ws_a = root / "A"
         ws_a.mkdir()
         orig = _isolated_user(toml_path)
@@ -167,7 +182,7 @@ def test_rename_alias_with_spaces():
 def test_list_shows_alias_trust_current():
     with tempfile.TemporaryDirectory() as t:
         root = Path(t)
-        toml_path = root / "deeparche.toml"
+        toml_path = _user_toml(root)
         ws_a = root / "A"
         ws_a.mkdir()
         orig = _isolated_user(toml_path)
@@ -189,7 +204,7 @@ def test_list_shows_alias_trust_current():
 def test_resolve_priority_and_ambiguous_name():
     with tempfile.TemporaryDirectory() as t:
         root = Path(t)
-        toml_path = root / "deeparche.toml"
+        toml_path = _user_toml(root)
         ws_a, ws_b = root / "A", root / "B"
         ws_a.mkdir()
         ws_b.mkdir()

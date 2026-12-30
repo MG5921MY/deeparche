@@ -23,9 +23,13 @@ pytest/回归锚点：tests/test_subagent.py、test_subagent_persistence.py。
 
 from __future__ import annotations
 
+import copy
+import time
 from typing import Any
 
 from deeparche.core.event_window import DEFAULT_PAGE_LIMIT
+from deeparche.core.state import InMemoryStateStore
+from deeparche.core.subagent_result import validate_stored_subagent_label
 
 #: 子代理持久化展示尾页的读取哨兵（只用于 page_before 比较，不写盘）。
 _MAX_SEQ = 2 ** 62
@@ -36,10 +40,33 @@ _MAX_SEQ = 2 ** 62
 _SESSION_LIMIT_FALLBACK = 200
 _LIST_LIMIT_FALLBACK = 100
 
+#: 名单状态存储单源（StateStore key；产品 ToolStateStore(tool="subagent") → subagent.json）
+ROSTER_STATE_KEY = "subagent"
+ROSTER_VERSION = 1
+ROSTER_STATUSES = (
+    "running", "background", "completed", "error", "denied",
+    "cancelled", "timeout", "adopted",
+)
+ROSTER_DISPLAY_STATUSES = ROSTER_STATUSES + ("interrupted", "unknown")
+ROSTER_TERMINAL_STATUSES = ("completed", "error", "denied", "cancelled", "timeout")
+#: schema v1 全字段始终存在（缺键 fail-visible；nullable 字段可为 null 但键必须存在）
+ROSTER_ENTRY_FIELDS = (
+    "subagent_id", "type", "label", "depth", "mode", "status", "task_id",
+    "created_at", "started_at", "updated_at", "ended_at", "max_turns",
+    "progress", "usage", "cost", "result_summary", "error", "steer_pending",
+    "cancel_residual", "persistent", "created_by",
+)
+ROSTER_PROGRESS_FIELDS = (
+    "progress_available", "turns_used", "max_turns", "current_action",
+    "tool_calls_count", "tokens", "cost", "elapsed_ms", "last_error",
+)
+ROSTER_TOKEN_FIELDS = ("input", "output", "cache_read")
+
 
 from deeparche.core.loop import AgentLoop
 from deeparche.orch.subagent_config import (
     _session_name,
+    normalize_subagent_label,
 )
 
 
@@ -62,18 +89,6 @@ class SubAgentSessionService:
         else:
             setattr(object.__getattribute__(self, "_manager"), name, value)
 
-    def rebind(self, parent_loop: AgentLoop) -> None:
-        """重绑父循环（/sessions resume 会重建 loop 实例——manager 引用需跟随）。
-
-        Args:
-            parent_loop: 新的父 AgentLoop（继承源切换）
-
-        R4-2 2026-09-18：frozen deps → replace 派生（只改 parent_loop；
-        其余协作者/环境字段保持不变）。
-        """
-        from dataclasses import replace
-        self._deps = replace(self._deps, parent_loop=parent_loop)
-
     def set_active_spec(self, spec: Any) -> None:
         """父会话**供应商 spec 跟随**（2026-10-20 装配链审计 B）。
 
@@ -90,32 +105,6 @@ class SubAgentSessionService:
         from dataclasses import replace
         self._deps = replace(self._deps, parent_registry=registry)
 
-    def set_parent_session_id(self, sid: str) -> None:
-        """更新父会话 id（2026-08-16 有状态子代理——/sessions resume 恢复主会话或
-        续接（`--exec "/sessions resume all <id>"`）后，子代理所有权基准跟随切换）。R4-2：replace 派生。"""
-        from dataclasses import replace
-        # P3 2C：根 manager 重绑——自身 id 同步跟随（若此前等于旧父值）
-        _old = self._deps.parent_session_id
-        self._deps = replace(
-            self._deps, parent_session_id=sid,
-            session_id=(sid if (not self._deps.session_id
-                                or self._deps.session_id == _old)
-                        else self._deps.session_id))
-
-    def _can_access_child(self, cp: dict) -> bool:
-        """会话树访问授权（P3 2C fail-closed）。
-
-        允许：直接创建者（parent == 本会话 id）或祖先（本会话 id ∈ lineage）。
-        兄弟（同根不同分支）与无关会话一律拒绝。缺字段的旧会话回落
-        parent 等值核对；本会话 id 为空 ⇒ 拒绝（fail-closed）。
-        """
-        me = str(self._deps.session_id or self._deps.parent_session_id or "")
-        if not me:
-            return False
-        if str(cp.get("parent") or "") == me:
-            return True
-        return me in tuple(cp.get("lineage") or ())
-
     def _load_child_record(self, subagent_id: str):
         """子代理会话记录（P4：唯一真源 events.jsonl；Phase A 窗口/UNBOUNDED）。"""
         loader = getattr(self._deps.session_mgr, "load_window", None)
@@ -126,7 +115,7 @@ class SubAgentSessionService:
         return loader(subagent_id)
 
     def _load_resumable_state(self, subagent_id, do_persist, fresh_id):
-        """续接装载段：所有权核对 + 历史消息载入。
+        """续接装载段：历史消息载入（无父/root/lineage 授权校验）。
 
         Phase C：只经 `load_window`（窗口/尾页/显式 UNBOUNDED）；缺接口在
         `_load_child_record` fail-visible——不存在 `messages_log` 全量回退。
@@ -138,17 +127,8 @@ class SubAgentSessionService:
             if not loaded:
                 self._raise_deny(
                     "error",
-                    f"子代理会话不存在: {subagent_id}（软失败——"
+                    f"子会话不存在: {subagent_id}（软失败——"
                     f"可换新子代理或检查 id）")
-            checkpoint = loaded.get("checkpoint") or {}
-            if (checkpoint.get("agent_type") != "subagent"
-                    or checkpoint.get("parent")
-                    != (self._deps.session_id
-                        or self._deps.parent_session_id)):
-                self._raise_deny(
-                    "denied",
-                    f"子代理会话 {subagent_id} 不属于当前会话"
-                    f"（所有权拒绝——只有创建它的父会话可续接）")
             from deeparche.orch.transcript import turn_dicts
             messages_log = turn_dicts(loaded.get("transcript") or [])
         return loaded, messages_log
@@ -194,6 +174,59 @@ class SubAgentSessionService:
         end_seq = int(events[-1].seq) if events else None
         return tail, len(tail), end_seq
 
+    def _persist_child_start(self, loaded, subagent_id, sub_ctx, system,
+                             cfg, tracker, *,
+                             status: str = "running") -> bool:
+        """P1 R2：启动阶段最小 durable meta/index（复用 SessionStore 当前格式）。
+
+        - 时机：reserve_sid/build 成功后、`_drive` 实际运行前；fresh running
+          child 即可被 Layer A durable 解析（不另造存储/不改 schema）；
+        - 字段：parent/root/lineage/agent_type/agent/status=running 等最小
+          可解析字段；保留 resume 既有 checkpoint 键与 cost/spec 单源；
+        - 不伪造终态：最终状态仍由 `_persist_child_session` 按真实 result
+          写入；异常路径由调用方以 error/cancelled 更新。
+        """
+        if self._deps.session_mgr is None:
+            return False
+        _owner = self._parent_session_id()
+        _base_cp = ((loaded.get("checkpoint") if loaded else {}) or {})
+        cp_data = {
+            **dict(_base_cp),
+            "usage_ledger": sub_ctx.export_usage(),
+            "agent_type": "subagent",
+            "agent": cfg.name,
+            "parent": _owner,
+            "root": self._root_session_id(),
+            "lineage": [
+                *list(self._deps.lineage or ()),
+                *([_owner] if _owner else []),
+            ],
+            "status": str(status or "running"),
+        }
+        cp_data.pop("revert_journal", None)
+        if getattr(self._deps, "snapshot_begin", None) is None:
+            cp_data.pop("turn_snapshot_pending", None)
+        _spec = getattr(sub_ctx, "spec", None)
+        if _spec is None:
+            raise RuntimeError(
+                "子会话启动持久化缺少 SystemPromptSpec——子 Context 必须携带 "
+                "spec（主/子同一恢复契约）")
+        _meta = loaded.get("meta") if loaded else None
+        _count = (int(getattr(_meta, "message_count", 0) or 0)
+                  if _meta is not None else 0)
+        _cost: dict = {}
+        if tracker is not None and callable(getattr(tracker, "to_dict", None)):
+            try:
+                _cost = tracker.to_dict()
+            except Exception:                          # noqa: BLE001
+                _cost = {}
+        self._deps.session_mgr.save_index(
+            subagent_id, name="", system_prompt=system,
+            system_spec=_spec.to_dict(), cost_data=_cost,
+            checkpoint=cp_data, message_count=_count,
+            count_is_estimate=True)
+        return True
+
     def _persist_child_session(self, loaded, subagent_id, task, result,
                                sub_loop, system, cfg, do_persist,
                                label: str | None = None) -> None:
@@ -213,11 +246,9 @@ class SubAgentSessionService:
         tail_msgs, tail_count, tail_seq = self._persist_tail(sub_loop, result)
         _tr = self._active.get(subagent_id, {}).get("tracker")
         _saved_name = ""
-        if label:
-            # 2026-09-10：label 优先级——直接作为会话名（省一次标题 LLM 调用）
-            _saved_name = label
-        elif not loaded:
+        if not loaded:
             # 会话名（LLM 生成 ≤20 字标题——失败静默；空串保持既有名）
+            # label 只属于当前名单显示别名，不读写 session meta.name（解耦）。
             # W0-2（2026-10-06）：`[prompts] title_prompt` 全键智能体级覆盖
             # ——本智能体自己的 title_prompt 优先生效于**它创建的会话命名**
             # （"含其子会话命名"）。
@@ -228,7 +259,7 @@ class SubAgentSessionService:
         # P3 2B：checkpoint 字段一次定型（2B/2C 共用——禁止二次改版）：
         # system_prompt（persist_turn 参数）/ parent / root / lineage /
         # cost_data（参数）/ usage_ledger / agent_type / agent / status。
-        _owner = self._deps.session_id or self._deps.parent_session_id
+        _owner = self._parent_session_id()
         _snap_cp = (self._active.get(subagent_id) or {}).get(
             "snapshot_checkpoint")
         _base_cp = (_snap_cp if isinstance(_snap_cp, dict)
@@ -239,7 +270,7 @@ class SubAgentSessionService:
             "agent_type": "subagent",
             "agent": cfg.name,
             "parent": _owner,
-            "root": (self._deps.root_session_id or _owner),
+            "root": self._root_session_id(),
             # 本会话祖先链 = 创建者 deps 的祖先链 + 直接创建者
             "lineage": [
                 *list(self._deps.lineage or ()),
@@ -291,281 +322,963 @@ class SubAgentSessionService:
         # session 属性回传信号（审计修复——类型声明持久化时模型拿得到 id）
         result.session_id = subagent_id
 
-    def session_info(self, subagent_id: str, query: str = "",
-                     limit: int = _SESSION_LIMIT_FALLBACK,
-                     offset: int = 0) -> str:
-        """会话信息查询（尾页/检索；不声称完整历史）。
+    def subagent_session(self, subagent_id: str, query: str = "",
+                         limit: int = _SESSION_LIMIT_FALLBACK,
+                         offset: int = 0, before: str | None = None,
+                         max_chars: int = 300,
+                         include_tool_outputs: bool = False) -> dict:
+        """只读会话/历史查询（当前名单 id；无父所有权校验）。
 
-        按 subagent_id 查落盘会话——parent 所有权核对（同续接语义——
-        不属于当前父会话 → 可感知拒绝——安全边界）——返回会话元数据
-        （id/类型/名称/消息数/状态/用量）+ **当前可见尾页**或检索命中
-        片段（limit 截断）。只读（不修改会话）。
-
-        `load_window` 对压缩会话只返回尾页；`windowed`/`compaction_index`
-        均来自 loaded，不能把 tail 冒充完整历史。完整历史读取走
-        EventJournal 的 history_page/分页迭代；本函数不构造全量列表。
-
-        Args:
-            subagent_id: 子代理会话 id（subagent 返回的 session 属性值）
-            query: 可选检索关键词（仅命中当前可见尾页的 content/name）
-            limit: 返回消息条数上限（**None = 调用方未注入 ⇒ 不限**；
-                0/负数同义——平台统一 `0 = 不限制` 语义）
-
-        Returns:
-            可读文本（错误/拒绝为明确提示）
+        - 名单成员校验（不在当前名单 → ValueError；fail-visible）
+        - 默认返回当前可见尾页（最近 limit 条）；before=cursor 翻更旧页
+        - query 只过滤当前返回页；max_chars 默认 300、上限 20000
+        - include_tool_outputs=false 时工具输出以占位省略
+        - 全程只读（不修改会话/不写盘）
         """
+        if not str(subagent_id or "").strip():
+            raise ValueError("subagent_id 参数为空")
+        entry = self._roster_entry_or_raise(subagent_id)
         if self._deps.session_mgr is None:
-            return "错误: 会话管理器不可用"
+            raise ValueError("会话管理器不可用")
         loaded = self._load_child_record(subagent_id)
         if loaded is None:
-            return f"错误: 会话不存在: {subagent_id}"
-        cp = loaded.get("checkpoint") or {}
-        if cp.get("agent_type") != "subagent":
-            return f"错误: {subagent_id} 不是子代理会话"
-        if not self._can_access_child(cp):
-            return (f"已拒绝: 会话 {subagent_id} 不属于当前会话树"
-                    f"（fail-closed——兄弟互斥；只有创建者/祖先可访问）")
+            raise ValueError(f"会话不存在: {subagent_id}")
+        try:
+            limit_i = int(limit)
+        except (TypeError, ValueError):
+            raise ValueError(f"limit 非法: {limit!r}")
+        if limit_i <= 0:
+            limit_i = 0  # 0 = 不限（平台统一语义）
+        try:
+            offset_i = max(0, int(offset or 0))
+        except (TypeError, ValueError):
+            raise ValueError(f"offset 非法: {offset!r}")
+        try:
+            max_chars_i = int(max_chars)
+        except (TypeError, ValueError):
+            raise ValueError(f"max_chars 非法: {max_chars!r}")
+        if max_chars_i <= 0:
+            raise ValueError("max_chars 必须为正整数")
+        max_chars_i = min(max_chars_i, 20000)
+        before_i: int | None = None
+        if before is not None and before != "":
+            if isinstance(before, bool):
+                raise ValueError(f"非法 cursor: {before!r}")
+            try:
+                before_i = int(str(before).strip())
+            except (TypeError, ValueError):
+                raise ValueError(f"非法 cursor: {before!r}")
+            if before_i < 0:
+                raise ValueError(f"非法 cursor: {before!r}")
+        from deeparche.orch.transcript import turn_dicts
+        messages = turn_dicts(loaded.get("transcript") or [])
+        total = len(messages)
+        if before_i is not None:
+            if before_i > total:
+                raise ValueError(f"非法 cursor（超出消息范围）: {before!r}")
+            end = before_i
+            start = max(0, end - limit_i) if limit_i else 0
+        else:
+            end = max(0, total - offset_i)
+            start = max(0, end - limit_i) if limit_i else 0
+        page = messages[start:end]
+        # query 只过滤当前返回页（不跨页检索）
+        if query:
+            q = str(query).lower()
+            page = [m for m in page
+                    if q in str(m.get("content") or "").lower()
+                    or q in str(m.get("name") or "").lower()]
+        rows: list[dict] = []
+        for m in page:
+            role = str(m.get("role") or "")
+            content = str(m.get("content") or "")
+            if role == "assistant" and m.get("tool_calls"):
+                content = "tool_calls: " + ", ".join(
+                    tc.get("function", {}).get("name", "?")
+                    for tc in m["tool_calls"])
+            if role == "tool" and not include_tool_outputs:
+                content = f"[工具输出已省略 {len(content)} 字]"
+            elif len(content) > max_chars_i:
+                content = content[:max_chars_i] + f"…（截断 {len(content) - max_chars_i} 字）"
+            rows.append({"role": role, "content": content})
         meta = loaded.get("meta") or {}
         cost = loaded.get("cost_data") or {}
         _total = cost.get("total") or {}
-        _name = getattr(meta, "name", "") or (meta.get("name") if isinstance(meta, dict) else "") or ""
+        _name = getattr(meta, "name", "") or (
+            meta.get("name") if isinstance(meta, dict) else "") or ""
         _count = getattr(meta, "message_count", 0) or 0
         _estimate = bool(getattr(meta, "count_is_estimate", False))
         _count_text = (f"~{_count}" if _estimate and _count >= 0
-                       else str(_count or len(loaded.get("transcript") or [])))
+                       else str(_count or total))
         _compaction_index = int(loaded.get("compaction_index") or 0)
         _scope = "tail" if loaded.get("windowed") else "full"
-        _scope_text = (
-            f"尾页（compaction_index={_compaction_index}；旧页用 history_page）"
-            if _scope == "tail" else "完整（显式 UNBOUNDED）")
+        next_cursor = str(start) if start > 0 else None
+        return {
+            "subagent_id": subagent_id,
+            "entry": entry,
+            "meta": {
+                "name": _name,
+                "count": _count_text,
+                "scope": _scope,
+                "compaction_index": _compaction_index,
+                "usage": dict(_total),
+            },
+            "messages": rows,
+            "total": total,
+            "offset": offset_i,
+            "start": start,
+            "end": end,
+            "before": before_i,
+            "next_cursor": next_cursor,
+            "query": query or "",
+            "truncated_limit": max_chars_i,
+        }
+
+    def session_info(self, subagent_id: str, query: str = "",
+                     limit: int = _SESSION_LIMIT_FALLBACK,
+                     offset: int = 0, before: str | None = None,
+                     max_chars: int = 300,
+                     include_tool_outputs: bool = False) -> str:
+        """会话信息可读文本包装（委托 `subagent_session` 单源）。"""
+        try:
+            data = self.subagent_session(
+                subagent_id, query, limit, offset, before=before,
+                max_chars=max_chars,
+                include_tool_outputs=include_tool_outputs)
+        except ValueError as exc:
+            return f"错误: {exc}"
+        meta = data["meta"]
+        cp_type = data["entry"].get("type") or "?"
+        scope_text = (
+            f"尾页（compaction_index={meta['compaction_index']}；"
+            f"旧页用 before/next_cursor）"
+            if meta["scope"] == "tail" else "完整（显式 UNBOUNDED）")
         head = (
-            f"会话: {subagent_id} | 类型: {cp.get('agent', '?')} | "
-            f"名称: {_name or '（未命名）'} | "
-            f"消息数: {_count_text} | 范围: {_scope_text} | "
-            f"状态: {cp.get('status', '?')}")
-        if _total:
-            head += (f" | 用量: {_total.get('input_tokens', 0):,} in / "
-                     f"{_total.get('output_tokens', 0):,} out")
+            f"会话: {subagent_id} | 类型: {cp_type} | "
+            f"名称: {meta['name'] or '（未命名）'} | "
+            f"消息数: {meta['count']} | 范围: {scope_text} | "
+            f"状态: {data['entry'].get('display_status', data['entry'].get('status'))}")
+        total = meta.get("usage") or {}
+        if total:
+            head += (f" | 用量: {total.get('input_tokens', 0):,} in / "
+                     f"{total.get('output_tokens', 0):,} out")
         lines = [head]
-        # 条数上限：调用方未注入（None）或显式 0/负数 ⇒ 0 = 不限（平台统一语义）
-        cap = limit if limit and limit > 0 else 0  # 2026-09-13；None 见 docstring
-        # 2026-11-13（OUT-000233）：消息/命中分页——先取全量（受限于会话大小），
-        # 再用 offset/limit 切片；total/page/remaining 由页脚如实给出。
-        page_offset = max(0, int(offset or 0))
-        from deeparche.orch.transcript import turn_dicts
-        messages = turn_dicts(loaded.get("transcript") or [])
-        if query:
-            q = str(query).lower()
-            hits = [m for m in messages
-                    if q in str(m.get("content") or "").lower()
-                    or q in str(m.get("name") or "").lower()]
-            if not hits:
-                return head + "\n（检索无命中——范围=当前尾页；完整历史用 history_page）"
-            page = (hits[page_offset:page_offset + cap] if cap
-                    else hits[page_offset:])
-            if not page:
-                return head + (f"\n（offset={page_offset} 超出检索命中范围"
-                               f"——共 {len(hits)} 条）")
-            for m in page:
-                lines.append(f"[{m.get('role')}] {str(m.get('content') or '')[:300]}")
-            remaining = max(0, len(hits) - page_offset - len(page))
-            if remaining or page_offset:
-                lines.append(f"…（检索共 {len(hits)} 命中——本页 {len(page)} 条"
-                             f"（offset={page_offset}）；剩余 {remaining}；"
-                             + (f"继续 offset={page_offset + len(page)}"
-                                if remaining else "已到末尾") + "）")
-        else:
-            page = (messages[page_offset:page_offset + cap] if cap
-                    else messages[page_offset:])
-            if not page:
-                return head + (f"\n（offset={page_offset} 超出消息范围"
-                               f"——共 {len(messages)} 条）")
-            for m in page:
-                content = str(m.get("content") or "")
-                if m.get("role") == "assistant" and m.get("tool_calls"):
-                    content = "tool_calls: " + ", ".join(
-                        tc.get("function", {}).get("name", "?")
-                        for tc in m["tool_calls"])
-                lines.append(f"[{m.get('role')}] {content[:300]}")
-            remaining = max(0, len(messages) - page_offset - len(page))
-            if remaining or page_offset or _scope == "tail":
-                lines.append(f"…（当前可见尾页共 {len(messages)} 条——本页 {len(page)} 条"
-                             f"（offset={page_offset}）；剩余 {remaining}；"
-                             + (f"继续 offset={page_offset + len(page)}"
-                                if remaining else "已到末尾") + "）")
+        if data["query"] and not data["messages"]:
+            lines.append("（检索无命中——范围=当前返回页）")
+        for m in data["messages"]:
+            lines.append(f"[{m['role']}] {m['content']}")
+        if data["next_cursor"] is not None:
+            lines.append(
+                f"…（本页 {len(data['messages'])} 条；更旧消息用 before="
+                f"{data['next_cursor']}）")
         return "\n".join(lines)
 
-    def _iter_active_rows(self) -> list[dict]:
-        """本 manager 的**整棵活跃子树**行（树只读视图；兄弟不可见）。"""
-        rows: list[dict] = []
-
-        def visit(owner: Any, indent: int, seen: set[int]) -> None:
-            if id(owner) in seen:
-                return
-            seen.add(id(owner))
-            with owner._active_lock:
-                items = list(owner._active.items())
-            parent = str(getattr(owner._deps, "session_id", "")
-                         or getattr(owner._deps, "parent_session_id", "") or "")
-            root = str(getattr(owner._deps, "root_session_id", "") or parent)
-            for sid, info in items:
-                rows.append({
-                    "subagent_id": sid,
-                    "type": info.get("type", "?"),
-                    "depth": info.get("depth", 1),
-                    "tools": len(info["loop"].tools.list_all())
-                    if info.get("loop") is not None else 0,
-                    "parent": parent,
-                    "root": root,
-                    "indent": indent,
-                })
-                sub = info.get("sub_manager")
-                if sub is not None:
-                    visit(sub, indent + 1, seen)
-
-        visit(self._manager, 0, set())
-        return rows
-
-    def _list_persistent_subagents(self, subagent_type: str = "") -> list[dict]:
-        """可续接持久子代理会话概览（FileSessionStore——checkpoint 过滤）。
-
-        FileSessionStore.list_sessions 无 agent_type 维度——逐个 load 检查
-        checkpoint.agent_type=="subagent"（规模=落盘会话数——可控）；
-        parent 所有权核对（只列当前父会话可续接的——同续接语义）。
-        S3：返回树行（parent/root/lineage/depth），active/persistent 同一树口径。
-        """
-        if self._deps.session_mgr is None:
-            return []
-        out: list[dict] = []
+    def list_subagents(self, status: str | None = None,
+                       subagent_type: str = "",
+                       limit: int = _LIST_LIMIT_FALLBACK,
+                       offset: int = 0) -> str:
+        """智能体名单列表（可读文本包装；结构化单源 = `subagent_list`）。"""
         try:
-            for meta in self._deps.session_mgr.list_sessions():
-                sid = getattr(meta, "session_id", "")
-                if not str(sid).startswith("sub-"):
-                    continue  # 子代理会话命名前缀（sub-<parent8>-N）
-                loaded = self._load_child_record(sid)
-                if not loaded:
-                    continue
-                cp = loaded.get("checkpoint") or {}
-                if cp.get("agent_type") != "subagent":
-                    continue
-                # P3 2C：fail-closed——只有创建者/祖先可见（兄弟互斥）
-                if not self._can_access_child(cp):
-                    continue
-                if subagent_type and cp.get("agent") != subagent_type:
-                    continue
-                meta2 = loaded.get("meta") or {}
-                lineage = tuple(cp.get("lineage") or ())
-                out.append({
-                    "subagent_id": str(sid),
-                    "name": getattr(meta2, "name", "") or "",
-                    "count": getattr(meta2, "message_count", 0) or 0,
-                    "parent": str(cp.get("parent") or ""),
-                    "root": str(cp.get("root") or ""),
-                    "lineage": lineage,
-                    "depth": max(1, len(lineage)),
-                    "indent": max(0, len(lineage) - 1),
-                })
-        except Exception:
-            pass  # 列表失败不阻断（只读工具——容错）
-        out.sort(key=lambda r: (r["depth"], r["subagent_id"]))
+            data = self.subagent_list(status, subagent_type, limit, offset)
+        except ValueError as exc:
+            return f"错误: {exc}"
+        rows = data["entries"]
+        lines = [
+            f"配额: {data['active']}/{data['max_concurrent'] or '∞'} 并发"
+            f"——{data['total_calls']}/{data['max_total'] or '∞'} 总数"
+            f" | 名单: {data['total']} 条"
+        ]
+        if not rows:
+            lines.append("（当前名单为空）" if not data["total"]
+                         else f"（offset={data['offset']} 超出名单范围）")
+            return "\n".join(lines)
+        for e in rows:
+            label = e.get("label") or "-"
+            summary = (e.get("result_summary") or e.get("error") or "").strip()
+            lines.append(
+                f"[{e.get('display_status')}] {e.get('subagent_id')} | "
+                f"标签: {label} | 类型: {e.get('type')} | "
+                f"模式: {e.get('mode') or '-'} | "
+                f"更新: {e.get('updated_at')} | 摘要: {summary[:80] or '-'}")
+        remaining = max(0, data["total"] - data["offset"] - len(rows))
+        if remaining or data["offset"]:
+            lines.append(f"…（名单共 {data['total']}——本页 {len(rows)} 条"
+                         f"（offset={data['offset']}）；剩余 {remaining}；"
+                         + (f"继续 offset={data['offset'] + len(rows)}"
+                            if remaining else "已到末尾") + "）")
+        return "\n".join(lines)
+
+
+# ============================================================
+# 名单状态（StateStore 协议；底座/产品 backend 共用 schema）
+# ============================================================
+
+def _now() -> float:
+    return time.time()
+
+
+def _empty_progress(*, available: bool = False, max_turns: int = 0) -> dict:
+    return {
+        "progress_available": bool(available),
+        "turns_used": 0,
+        "max_turns": int(max_turns or 0),
+        "current_action": "",
+        "tool_calls_count": 0,
+        "tokens": {"input": 0, "output": 0, "cache_read": 0},
+        "cost": None,
+        "elapsed_ms": 0,
+        "last_error": "",
+    }
+
+
+def _empty_roster() -> dict:
+    return {"version": ROSTER_VERSION, "total_calls": 0, "entries": {}}
+
+
+def _is_num(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _validate_entry(sid: Any, entry: Any) -> None:
+    if not isinstance(entry, dict):
+        raise ValueError(f"名单条目 {sid!r} 不是对象")
+    missing = [k for k in ROSTER_ENTRY_FIELDS if k not in entry]
+    if missing:
+        raise ValueError(f"名单条目 {sid!r} 缺字段: {missing}")
+    if not isinstance(entry.get("subagent_id"), str):
+        raise ValueError(f"名单条目 {sid!r} subagent_id 非法")
+    if str(entry.get("subagent_id")) != str(sid or ""):
+        raise ValueError(f"名单条目 {sid!r} 的 subagent_id 不一致")
+    if not isinstance(entry.get("type"), str) or not entry.get("type"):
+        raise ValueError(f"名单条目 {sid!r} type 非法")
+    if entry.get("status") not in ROSTER_STATUSES:
+        raise ValueError(f"名单条目 {sid!r} status 非法: {entry.get('status')!r}")
+    if entry.get("mode") not in ("sync", "background", None):
+        raise ValueError(f"名单条目 {sid!r} mode 非法: {entry.get('mode')!r}")
+    try:
+        validate_stored_subagent_label(entry.get("label"))
+    except ValueError as exc:
+        raise ValueError(f"名单条目 {sid!r} label 非法: {exc}")
+    depth = entry.get("depth")
+    if isinstance(depth, bool) or not isinstance(depth, int) or depth < 1:
+        raise ValueError(f"名单条目 {sid!r} depth 非法")
+    if entry.get("task_id") is not None and not isinstance(entry.get("task_id"), str):
+        raise ValueError(f"名单条目 {sid!r} task_id 非法")
+    for key in ("created_at", "started_at", "updated_at", "ended_at"):
+        val = entry.get(key)
+        if val is not None and not _is_num(val):
+            raise ValueError(f"名单条目 {sid!r} {key} 非法")
+    if not _is_num(entry.get("created_at")) or not _is_num(entry.get("updated_at")):
+        raise ValueError(f"名单条目 {sid!r} 缺少时间戳")
+    mt = entry.get("max_turns")
+    if isinstance(mt, bool) or not isinstance(mt, int) or mt < 0:
+        raise ValueError(f"名单条目 {sid!r} max_turns 非法")
+    prog = entry.get("progress")
+    if not isinstance(prog, dict):
+        raise ValueError(f"名单条目 {sid!r} progress 非法")
+    p_missing = [k for k in ROSTER_PROGRESS_FIELDS if k not in prog]
+    if p_missing:
+        raise ValueError(f"名单条目 {sid!r} progress 缺字段: {p_missing}")
+    if not isinstance(prog.get("progress_available"), bool):
+        raise ValueError(f"名单条目 {sid!r} progress.progress_available 非法")
+    for key in ("turns_used", "tool_calls_count", "elapsed_ms", "max_turns"):
+        v = prog.get(key)
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            raise ValueError(f"名单条目 {sid!r} progress.{key} 非法")
+    for key in ("current_action", "last_error"):
+        if not isinstance(prog.get(key), str):
+            raise ValueError(f"名单条目 {sid!r} progress.{key} 非法")
+    tokens = prog.get("tokens")
+    if not isinstance(tokens, dict):
+        raise ValueError(f"名单条目 {sid!r} progress.tokens 非法")
+    t_missing = [k for k in ROSTER_TOKEN_FIELDS if k not in tokens]
+    if t_missing or any(
+            isinstance(tokens.get(k), bool) or not isinstance(tokens.get(k), int)
+            for k in ROSTER_TOKEN_FIELDS):
+        raise ValueError(f"名单条目 {sid!r} progress.tokens 非法")
+    p_cost = prog.get("cost")
+    if p_cost is not None and not _is_num(p_cost):
+        raise ValueError(f"名单条目 {sid!r} progress.cost 非法")
+    if entry.get("usage") is not None and not isinstance(entry.get("usage"), dict):
+        raise ValueError(f"名单条目 {sid!r} usage 非法")
+    if entry.get("cost") is not None and not isinstance(entry.get("cost"), dict):
+        raise ValueError(f"名单条目 {sid!r} cost 非法")
+    for key in ("result_summary", "error", "cancel_residual"):
+        if not isinstance(entry.get(key), str):
+            raise ValueError(f"名单条目 {sid!r} {key} 非法")
+    steer_pending = entry.get("steer_pending")
+    if not isinstance(steer_pending, list) or any(
+            not isinstance(x, str) for x in steer_pending):
+        raise ValueError(f"名单条目 {sid!r} steer_pending 非法")
+    if not isinstance(entry.get("persistent"), bool):
+        raise ValueError(f"名单条目 {sid!r} persistent 非法")
+    if not isinstance(entry.get("created_by"), str):
+        raise ValueError(f"名单条目 {sid!r} created_by 非法")
+
+
+def validate_roster_data(data: Any) -> dict:
+    """校验名单状态（严格协议；fail-visible）。"""
+    if not isinstance(data, dict):
+        raise ValueError("名单状态不是对象")
+    if data.get("version") != ROSTER_VERSION:
+        raise ValueError(f"名单状态 version 非法: {data.get('version')!r}")
+    total = data.get("total_calls")
+    if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+        raise ValueError(f"名单状态 total_calls 非法: {total!r}")
+    entries = data.get("entries")
+    if not isinstance(entries, dict):
+        raise ValueError("名单状态 entries 非法")
+    for sid, entry in entries.items():
+        _validate_entry(sid, entry)
+    return data
+
+
+def _progress_snapshot_fields(snapshot: dict, *, available: bool = True) -> dict:
+    """把 _SubAgentProgress.snapshot() 投影到名单 progress schema。"""
+    tokens = snapshot.get("tokens") or {}
+    return {
+        "progress_available": bool(available),
+        "turns_used": int(snapshot.get("turns_used") or 0),
+        "max_turns": int(snapshot.get("max_turns") or 0),
+        "current_action": str(snapshot.get("current_action") or ""),
+        "tool_calls_count": int(snapshot.get("tool_calls_count") or 0),
+        "tokens": {
+            "input": int(tokens.get("input") or 0),
+            "output": int(tokens.get("output") or 0),
+            "cache_read": int(tokens.get("cache_read") or 0),
+        },
+        "cost": snapshot.get("cost"),
+        "elapsed_ms": int(snapshot.get("elapsed_ms") or 0),
+        "last_error": str(snapshot.get("last_error") or ""),
+    }
+
+
+def _bounded_text(text: Any, limit: int = 300) -> str:
+    s = str(text or "").strip()
+    if len(s) > limit:
+        return s[:limit] + "…"
+    return s
+
+
+class SubAgentRosterService:
+    """名单/控制协议实现（状态经 core.state.StateStore；默认 manager 私有内存）。
+
+    11 个工具后端方法 + 中性 add_roster_entry；工具层只做参数校验/结果包装。
+    """
+
+    def __init__(self, manager):
+        self._manager = manager
+
+    def __getattr__(self, name):
+        if name == "_manager":
+            raise AttributeError(name)
+        manager = object.__getattribute__(self, "_manager")
+        try:
+            return object.__getattribute__(manager, name)
+        except AttributeError:
+            return manager.__getattr__(name)
+
+    def __setattr__(self, name, value):
+        if name == "_manager":
+            object.__setattr__(self, name, value)
+        else:
+            setattr(object.__getattribute__(self, "_manager"), name, value)
+
+    # ---- state store -------------------------------------------------
+    def _state(self) -> Any:
+        getter = self._state_getter
+        store = None
+        if callable(getter):
+            store = getter()
+        return store if store is not None else self._own_state_store
+
+    def _load_roster(self) -> dict:
+        raw = self._state().read(ROSTER_STATE_KEY)
+        if raw is None:
+            return _empty_roster()
+        return validate_roster_data(copy.deepcopy(raw))
+
+    def _save_roster(self, data: dict) -> None:
+        validate_roster_data(data)
+        self._state().write(ROSTER_STATE_KEY, copy.deepcopy(data))
+
+    def _entry_or_raise(self, subagent_id: Any, *, data: dict | None = None) -> tuple[dict, dict]:
+        sid = str(subagent_id or "").strip()
+        if not sid:
+            raise ValueError("subagent_id 参数为空")
+        if data is None:
+            data = self._load_roster()
+        entry = data["entries"].get(sid)
+        if entry is None:
+            raise ValueError(f"子代理不在当前名单: {sid}")
+        return sid, entry
+
+    def _roster_entry_or_raise(self, subagent_id: Any) -> dict:
+        _sid, entry = self._entry_or_raise(subagent_id)
+        return copy.deepcopy(entry)
+
+    def _live_background(self, entry: dict) -> bool:
+        tid = entry.get("task_id") or ""
+        if not tid:
+            return False
+        runner = self._deps.background_runner
+        if runner is None:
+            return False
+        getter = getattr(runner, "get", None)
+        if not callable(getter):
+            return False
+        task = getter(tid)
+        return task is not None and getattr(task, "status", None) == "running"
+
+    def _live_running(self, sid: str) -> bool:
+        with self._active_lock:
+            return sid in self._active
+
+    def _display_entry(self, entry: dict) -> dict:
+        out = copy.deepcopy(entry)
+        stored = entry.get("status")
+        if stored == "running" and not self._live_running(entry["subagent_id"]):
+            out["display_status"] = "interrupted"
+        elif stored == "background" and not self._live_background(entry):
+            out["display_status"] = "unknown"
+        else:
+            out["display_status"] = stored
         return out
 
-    def list_subagents(self, filter_: str = "active", subagent_type: str = "",
-                       limit: int = _LIST_LIMIT_FALLBACK,
-                       offset: int = 0, view: str = "flat") -> str:
-        """智能体列表（管理工具族入口；S3 树口径 + tree/flat）。
+    def _session_lease_held(self, sid: str) -> bool:
+        mgr = self._deps.session_mgr
+        if mgr is None:
+            return False
+        wl = getattr(mgr, "writer_lease", None)
+        if callable(wl):
+            try:
+                if wl(sid) is not None:
+                    return True
+            except Exception:                                   # noqa: BLE001
+                pass
+        sdir = getattr(mgr, "sessions_dir", None)
+        if sdir:
+            from deeparche.orch.session_lock import lease_is_held
+            try:
+                return bool(lease_is_held(sdir, sid))
+            except Exception:                                   # noqa: BLE001
+                return False
+        return False
 
-        - filter=active：本 manager **整棵子树**的运行中子代理 + 后台任务
-        - filter=persistent：本 manager 子树内可续接持久会话（祖先可见）
-        - filter=all：两者合并
-        - view=tree：按 parent/root/depth 缩进展示；flat：逐行平铺
-        - subagent_type 过滤；limit/offset 分页
-        """
-        lines = []
-        # 条数上限：None（未注入）/0/负数 ⇒ 0 = 不限（平台统一语义）
-        cap = limit if limit and limit > 0 else 0  # 2026-09-13；None 见 docstring
-        page_offset = max(0, int(offset or 0))
-        tree = str(view or "flat").lower() == "tree"
-        if str(view or "flat").lower() not in ("flat", "tree"):
-            lines.append("错误: view 参数应为 flat/tree")
-            return "\n".join(lines)
-        # 配额头部（2026-08-19 阶段4——资源状态可见——拒绝时上限自描述）
-        lines.append(
-            f"配额: {len(self.list_active())}/{self._policy.max_concurrent or '∞'} 并发"
-            f"——{self.total_calls}/{self._policy.max_total or '∞'} 总数")
-        want_active = filter_ in ("active", "all")
-        want_persistent = filter_ in ("persistent", "all")
-        if want_active:
-            active = self._iter_active_rows()
-            bg = self.iter_background_tasks()
-            if subagent_type:
-                active = [a for a in active if a.get("type") == subagent_type]
-            if tree:
-                _root = str(getattr(self._deps, "root_session_id", "")
-                            or getattr(self._deps, "session_id", "")
-                            or getattr(self._deps, "parent_session_id", "") or "-")
-                lines.append(f"[运行中树] root={_root}")
-            if (cap and len(active) > cap) or page_offset:
-                lines.append(f"运行中分页: 共 {len(active)}｜offset={page_offset}"
-                             f"｜页大小={cap or '不限'}")
-            page_active = (active[page_offset:page_offset + cap] if cap
-                           else active[page_offset:])
-            for a in page_active:
-                _prefix = ("  " * int(a.get("indent", 0)) + "└─ ") if tree else ""
-                lines.append(
-                    f"{_prefix}[运行中] {a['subagent_id']} | 类型: {a.get('type', '?')} | "
-                    f"深度: {a.get('depth', 1)} | 工具: {a.get('tools', 0)}"
-                    f" | parent: {a.get('parent', '') or '-'}"
-                    f" | root: {a.get('root', '') or '-'}")
-            remaining = max(0, len(active) - page_offset - len(page_active))
-            if remaining or page_offset:
-                lines.append(f"…（运行中共 {len(active)}——本页 {len(page_active)} 条"
-                             f"（offset={page_offset}）；剩余 {remaining}；"
-                             + (f"继续 offset={page_offset + len(page_active)}"
-                                if remaining else "已到末尾") + "）")
-            page_bg = (bg[page_offset:page_offset + cap] if cap
-                       else bg[page_offset:])
-            if page_bg:
-                if tree:
-                    lines.append("[后台任务] " + ", ".join(
-                        (f"{tid}（owner: {owner or '-'}）" if owner else tid)
-                        for owner, tid, _lbl in page_bg))
-                else:
-                    lines.append(f"[后台任务] {', '.join(t for _o, t, _l in page_bg)}")
-            if not page_active and not page_bg:
-                lines.append(("（无运行中子智能体）"
-                              if not active and not bg
-                              else f"（offset={page_offset} 超出运行中范围）"))
-        if want_persistent and self._deps.session_mgr is not None:
-            subs = self._list_persistent_subagents(subagent_type)
-            if subs:
-                if tree:
-                    _root = str(getattr(self._deps, "root_session_id", "")
-                                or getattr(self._deps, "session_id", "")
-                                or getattr(self._deps, "parent_session_id", "") or "-")
-                    lines.append(f"[持久树] root={_root}")
-                if (cap and len(subs) > cap) or page_offset:
-                    lines.append(f"持久分页: 共 {len(subs)}｜offset={page_offset}"
-                                 f"｜页大小={cap or '不限'}")
-                page_subs = (subs[page_offset:page_offset + cap] if cap
-                             else subs[page_offset:])
-                for r in page_subs:
-                    _prefix = ("  " * int(r.get("indent", 0)) + "└─ ") if tree else ""
-                    _extra = (f" | parent: {r.get('parent') or '-'}"
-                              f" | root: {r.get('root') or '-'}"
-                              f" | 深度: {r.get('depth', 1)}") if tree else ""
-                    lines.append(
-                        f"{_prefix}[持久] {r['subagent_id']} | "
-                        f"{r.get('name') or '（未命名）'} | {r.get('count', 0)} 条消息"
-                        f"（subagent_id 可续接）{_extra}")
-                remaining = max(0, len(subs) - page_offset - len(page_subs))
-                if remaining or page_offset:
-                    lines.append(f"…（持久共 {len(subs)}——本页 {len(page_subs)} 条"
-                                 f"（offset={page_offset}）；剩余 {remaining}；"
-                                 + (f"继续 offset={page_offset + len(page_subs)}"
-                                    if remaining else "已到末尾") + "）")
+    # ---- 中性 add（底座协议；产品 backend 阶段 2 覆盖校验） ----------
+    def add_roster_entry(self, session_id: str, label: str | None = None) -> dict:
+        sid = str(session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id 参数为空")
+        norm = None
+        if label is not None:
+            norm = normalize_subagent_label(label, allow_none=False)
+            if norm == "":
+                raise ValueError("label 不能为空（清空标签请用 subagent_update）")
+        with self._roster_lock:
+            data = self._load_roster()
+            entries = data["entries"]
+            existing = entries.get(sid)
+            if existing is not None:
+                if norm is not None and norm != existing.get("label"):
+                    existing["label"] = norm
+                    existing["updated_at"] = _now()
+                    self._save_roster(data)
+                return self._display_entry(existing)
+            now = _now()
+            entry = {
+                "subagent_id": sid,
+                "type": "adopted",
+                "label": norm or "",
+                "depth": 1,
+                "mode": None,
+                "status": "adopted",
+                "task_id": None,
+                "created_at": now,
+                "started_at": None,
+                "updated_at": now,
+                "ended_at": None,
+                "max_turns": 0,
+                "progress": _empty_progress(available=False),
+                "usage": None,
+                "cost": None,
+                "result_summary": "",
+                "error": "",
+                "steer_pending": [],
+                "cancel_residual": "",
+                "persistent": True,
+                "created_by": self._parent_session_id(),
+            }
+            entries[sid] = entry
+            self._save_roster(data)
+            return self._display_entry(entry)
+
+    # ---- 工具后端：list / status / session ----------------------------
+    def subagent_list(self, status: str | None = None,
+                      subagent_type: str = "",
+                      limit: int | None = None,
+                      offset: int = 0) -> dict:
+        status_filter = str(status or "").strip()
+        if status_filter and status_filter not in ROSTER_DISPLAY_STATUSES:
+            raise ValueError(
+                f"status 参数非法: {status_filter!r}（可选: "
+                f"{'/'.join(ROSTER_DISPLAY_STATUSES)}）")
+        type_filter = str(subagent_type or "").strip()
+        try:
+            lim = _LIST_LIMIT_FALLBACK if limit is None else int(limit)
+        except (TypeError, ValueError):
+            raise ValueError(f"limit 非法: {limit!r}")
+        if lim < 0:
+            raise ValueError(f"limit 非法: {limit!r}")
+        try:
+            off = max(0, int(offset or 0))
+        except (TypeError, ValueError):
+            raise ValueError(f"offset 非法: {offset!r}")
+        with self._roster_lock:
+            data = self._load_roster()
+            entries = list(data["entries"].values())
+        views = [self._display_entry(e) for e in entries]
+        if status_filter:
+            views = [v for v in views if v["display_status"] == status_filter]
+        if type_filter:
+            views = [v for v in views if v.get("type") == type_filter]
+        views.sort(key=lambda v: (-float(v.get("updated_at") or 0),
+                                  str(v.get("subagent_id") or "")))
+        total = len(views)
+        page = views[off:off + lim] if lim else views[off:]
+        with self._active_lock:
+            active_count = len(self._active)
+        return {
+            "entries": page,
+            "total": total,
+            "roster_total": len(entries),
+            "offset": off,
+            "limit": lim,
+            "active": active_count,
+            "max_concurrent": int(getattr(self._policy, "max_concurrent", 0) or 0),
+            "max_total": int(getattr(self._policy, "max_total", 0) or 0),
+            "total_calls": int(data.get("total_calls") or 0),
+        }
+
+    def subagent_status(self, subagent_id: str) -> dict:
+        _sid, entry = self._entry_or_raise(subagent_id)
+        return self._display_entry(entry)
+
+    # ---- 工具后端：update / remove / cancel / cancel_all --------------
+    def subagent_update(self, subagent_id: str, label: str) -> dict:
+        if not isinstance(label, str):
+            raise ValueError("label 参数须为字符串")
+        norm = normalize_subagent_label(label, allow_none=False) or ""
+        with self._roster_lock:
+            data = self._load_roster()
+            sid, entry = self._entry_or_raise(subagent_id, data=data)
+            entry["label"] = norm
+            entry["updated_at"] = _now()
+            self._save_roster(data)
+            return self._display_entry(entry)
+
+    def subagent_remove(self, subagent_id: str) -> dict:
+        with self._roster_lock:
+            data = self._load_roster()
+            sid, entry = self._entry_or_raise(subagent_id, data=data)
+            if entry["status"] == "running" and self._live_running(sid):
+                raise ValueError(f"子代理运行中，拒绝 remove: {sid}（可用 subagent_cancel 或等待结束）")
+            if entry["status"] == "background" and self._live_background(entry):
+                raise ValueError(f"子代理后台任务运行中，拒绝 remove: {sid}（可用 subagent_cancel）")
+            if self._session_lease_held(sid):
+                raise ValueError(f"子代理会话持写租约，拒绝 remove: {sid}")
+            removed = data["entries"].pop(sid)
+            self._save_roster(data)
+            return {"subagent_id": sid, "removed": True,
+                    "entry": self._display_entry(removed)}
+
+    def subagent_cancel(self, subagent_id: str, flush: bool = False) -> dict:
+        with self._roster_lock:
+            data = self._load_roster()
+            sid, entry = self._entry_or_raise(subagent_id, data=data)
+            stored = entry.get("status")
+            if stored in ROSTER_TERMINAL_STATUSES or stored == "adopted":
+                return {"subagent_id": sid, "cancelled": False,
+                        "already": True, "mode": entry.get("mode"),
+                        "residual": "", "entry": self._display_entry(entry)}
+            if stored == "background":
+                tid = str(entry.get("task_id") or "")
+                live = self._live_background(entry)
+                if not tid or not live:
+                    return {"subagent_id": sid, "cancelled": False,
+                            "already": True, "mode": "background",
+                            "residual": "", "entry": self._display_entry(entry)}
+                ok = bool(self.cancel_background(tid, flush=flush))
+                residual = ""
+                if ok and flush:
+                    residual = str(self.cancel_residual(tid) or "")
+                if ok:
+                    now = _now()
+                    entry["status"] = "cancelled"
+                    entry["ended_at"] = now
+                    entry["updated_at"] = now
+                    entry["steer_pending"] = []
+                    entry["cancel_residual"] = _bounded_text(residual, 4000)
+                    self._save_roster(data)
+                return {"subagent_id": sid, "cancelled": ok,
+                        "already": not ok, "mode": "background",
+                        "residual": residual,
+                        "entry": self._display_entry(entry)}
+            if stored == "running":
+                live = self._live_running(sid)
+                ok = bool(self.cancel_subagent(sid)) if live else False
+                if ok:
+                    now = _now()
+                    entry["status"] = "cancelled"
+                    entry["ended_at"] = now
+                    entry["updated_at"] = now
+                    entry["steer_pending"] = []
+                    self._save_roster(data)
+                return {"subagent_id": sid, "cancelled": ok,
+                        "already": not ok, "mode": "sync",
+                        "residual": "",
+                        "entry": self._display_entry(entry)}
+            return {"subagent_id": sid, "cancelled": False,
+                    "already": True, "mode": entry.get("mode"),
+                    "residual": "", "entry": self._display_entry(entry)}
+
+    def subagent_cancel_all(self, scope: str = "background") -> dict:
+        scope_norm = str(scope or "background").strip().lower()
+        if scope_norm not in ("background", "active"):
+            raise ValueError("scope 参数须为 background/active")
+        cancelled_ids: list[str] = []
+        with self._roster_lock:
+            data = self._load_roster()
+            entries = data["entries"]
+            now = _now()
+            if scope_norm == "background":
+                for sid, entry in list(entries.items()):
+                    if entry.get("status") != "background":
+                        continue
+                    if not self._live_background(entry):
+                        continue
+                    tid = str(entry.get("task_id") or "")
+                    if tid and self.cancel_background(tid, flush=False):
+                        cancelled_ids.append(sid)
+                        entry["status"] = "cancelled"
+                        entry["ended_at"] = now
+                        entry["updated_at"] = now
+                        entry["steer_pending"] = []
+                # 兜底：朴素 runner 上未入名单的后台任务也取消（不改名单）
+                self.cancel_all_background()
             else:
-                lines.append("（无可续接持久子智能体）")
-        if not want_active and not want_persistent:
-            lines.append("错误: filter 参数应为 active/persistent/all")
-        return "\n".join(lines)
+                self.cancel_all_subagents()
+                for sid, entry in list(entries.items()):
+                    if entry.get("status") not in ("running", "background"):
+                        continue
+                    tid = str(entry.get("task_id") or "")
+                    if tid:
+                        self.cancel_background(tid, flush=False)
+                    cancelled_ids.append(sid)
+                    entry["status"] = "cancelled"
+                    entry["ended_at"] = now
+                    entry["updated_at"] = now
+                    entry["steer_pending"] = []
+                self.cancel_all_background()
+                self.cancel_all_pending()
+            if cancelled_ids:
+                self._save_roster(data)
+        return {"scope": scope_norm, "cancelled_ids": cancelled_ids,
+                "count": len(cancelled_ids)}
+
+    # ---- 工具后端：wait / steer ---------------------------------------
+    def subagent_wait(self, subagent_id: str, timeout_ms: int | None = None) -> str:
+        try:
+            sid, entry = self._entry_or_raise(subagent_id)
+        except ValueError as exc:
+            return f"错误: {exc}"
+        display = self._display_entry(entry)
+        tid = str(entry.get("task_id") or "")
+        runner = self._deps.background_runner
+        task = None
+        if tid and runner is not None:
+            getter = getattr(runner, "get", None)
+            if callable(getter):
+                task = getter(tid)
+        if task is not None:
+            if getattr(task, "status", None) == "running":
+                return self.wait_background(tid, timeout_ms, display_id=sid)
+            _res = self.wait_background(tid, timeout_ms, display_id=sid)
+            if _res != "(无结果)":
+                return _res
+        return self._status_line(display)
+
+    def _status_line(self, display: dict) -> str:
+        sid = display.get("subagent_id")
+        st = display.get("display_status")
+        parts = [f"子代理 {sid} 当前状态: {st}"]
+        if display.get("label"):
+            parts.append(f"标签: {display['label']}")
+        if display.get("result_summary"):
+            parts.append(f"摘要: {display['result_summary']}")
+        if display.get("error"):
+            parts.append(f"错误: {display['error']}")
+        if st == "adopted":
+            parts.append("（adopted 中性条目——可用 subagent 以 subagent_id 续接）")
+        elif st in ("interrupted", "unknown"):
+            parts.append("（stale——不自动续跑）")
+        elif st in ("completed", "error", "denied", "cancelled", "timeout"):
+            parts.append("（终态）")
+        elif st in ("running",):
+            parts.append("（前台同步运行中）")
+        return " | ".join(parts)
+
+    def subagent_steer(self, subagent_id: str, message: str) -> str:
+        text = str(message or "").strip()
+        if not text:
+            raise ValueError("message 参数为空")
+        with self._roster_lock:
+            data = self._load_roster()
+            sid, entry = self._entry_or_raise(subagent_id, data=data)
+            display = self._display_entry(entry)
+            stored = entry.get("status")
+            tid = str(entry.get("task_id") or "")
+            if stored != "background" or not self._live_background(entry):
+                raise ValueError(
+                    f"子代理 {sid} 当前状态 {display['display_status']}，"
+                    f"不可转向——请用 subagent 续接（subagent_id={sid}）")
+            ok = bool(self.steer_background(tid, text))
+            if not ok:
+                raise ValueError(f"子代理 {sid} 不可转向（后台任务不可用）")
+            pending = list(entry.get("steer_pending") or [])
+            pending.append(text)
+            entry["steer_pending"] = pending
+            entry["updated_at"] = _now()
+            self._save_roster(data)
+        return (f"已投递转向指令: {sid}（若子代理仍在运行，"
+                f"将在下一模型轮次生效）")
+
+    # ---- 工具后端：create / resume / background / delete -------------
+    def subagent_create(self, task: str, subagent_type: str | None = None,
+                        **kwargs: Any) -> Any:
+        return self.run_subagent(task, subagent_type, **kwargs)
+
+    def subagent_resume(self, subagent_id: str, task: str,
+                        subagent_type: str | None = None,
+                        **kwargs: Any) -> Any:
+        sid, entry = self._entry_or_raise(subagent_id)
+        if subagent_type is None:
+            t = str(entry.get("type") or "")
+            if t and t != "adopted" and t in getattr(self._policy, "configs", {}):
+                subagent_type = t
+        kwargs.pop("subagent_id", None)
+        kwargs.pop("fresh_id", None)
+        label = kwargs.pop("label", None)
+        eff_label = (normalize_subagent_label(label, allow_none=False)
+                     if label is not None else (entry.get("label") or None))
+        if kwargs.get("persistent") is None:
+            kwargs["persistent"] = True
+        return self.run_subagent(task, subagent_type,
+                                 subagent_id=sid, fresh_id=False,
+                                 label=eff_label, **kwargs)
+
+    def subagent_background(self, task: str, subagent_type: str | None = None,
+                            depends_on: str | None = None,
+                            **kwargs: Any) -> dict:
+        dep_tid = None
+        dep_id = None
+        if depends_on:
+            try:
+                dep_id, dep_entry = self._entry_or_raise(depends_on)
+            except ValueError:
+                raise ValueError(
+                    f"depends_on 必须是当前名单中的后台子代理: "
+                    f"{str(depends_on).strip()}（不在当前名单）")
+            if dep_entry.get("status") != "background" or not dep_entry.get("task_id"):
+                raise ValueError(
+                    f"depends_on 必须是当前名单中的后台子代理: {dep_id}"
+                    f"（当前状态 {self._display_entry(dep_entry)['display_status']}）")
+            dep_tid = str(dep_entry["task_id"])
+        kwargs.pop("background", None)
+        kwargs.pop("depends_on", None)
+        return self._submit_background(
+            task, subagent_type, depends_on_task=dep_tid,
+            depends_on_display=dep_id, **kwargs)
+
+    def subagent_delete(self, subagent_id: str, *, force: bool = False,
+                        cascade: bool = False) -> dict:
+        with self._roster_lock:
+            data = self._load_roster()
+            sid, entry = self._entry_or_raise(subagent_id, data=data)
+            if entry["status"] == "running" and self._live_running(sid):
+                raise ValueError(f"子代理运行中，拒绝 delete: {sid}")
+            if entry["status"] == "background" and self._live_background(entry):
+                raise ValueError(f"子代理后台任务运行中，拒绝 delete: {sid}")
+            if self._session_lease_held(sid):
+                raise ValueError(f"子代理会话持写租约，拒绝 delete: {sid}")
+        loaded = None
+        if self._deps.session_mgr is not None:
+            loaded = self._load_child_record(sid)
+        if loaded is None:
+            raise ValueError(
+                f"子会话不存在: {sid}（悬空条目请用 subagent_remove 清理名单）")
+        mgr = self._deps.session_mgr
+        deleted = False
+        deleter = getattr(mgr, "delete", None)
+        if callable(deleter):
+            deleted = bool(deleter(sid))
+        if not deleted:
+            raise ValueError(f"会话删除失败: {sid}")
+        with self._roster_lock:
+            data = self._load_roster()
+            data["entries"].pop(sid, None)
+            self._save_roster(data)
+        return {"subagent_id": sid, "deleted": True, "cascade": bool(cascade),
+                "force": bool(force)}
+
+    # ---- 内部写回钩子（run_subagent/background/driver 调用） ----------
+    def _roster_on_start(self, subagent_id: str, cfg: Any, *, mode: str,
+                         depth: int, max_turns: int, label: str | None) -> None:
+        now = _now()
+        with self._roster_lock:
+            data = self._load_roster()
+            entries = data["entries"]
+            entry = entries.get(subagent_id)
+            stored_status = "background" if mode == "background" else "running"
+            if entry is None:
+                entry = {
+                    "subagent_id": subagent_id,
+                    "type": str(getattr(cfg, "name", "subagent") or "subagent"),
+                    "label": label or "",
+                    "depth": int(depth or 1),
+                    "mode": mode,
+                    "status": stored_status,
+                    "task_id": None,
+                    "created_at": now,
+                    "started_at": now,
+                    "updated_at": now,
+                    "ended_at": None,
+                    "max_turns": int(max_turns or 0),
+                    "progress": _empty_progress(available=True,
+                                                max_turns=max_turns),
+                    "usage": None,
+                    "cost": None,
+                    "result_summary": "",
+                    "error": "",
+                    "steer_pending": [],
+                    "cancel_residual": "",
+                    "persistent": True,
+                    "created_by": self._parent_session_id(),
+                }
+                entries[subagent_id] = entry
+            else:
+                entry["type"] = str(getattr(cfg, "name", "subagent") or "subagent")
+                if label:
+                    entry["label"] = label
+                entry["depth"] = int(depth or 1)
+                entry["mode"] = mode
+                entry["status"] = stored_status
+                if mode != "background":
+                    entry["task_id"] = None
+                entry["started_at"] = now
+                entry["updated_at"] = now
+                entry["ended_at"] = None
+                entry["max_turns"] = int(max_turns or 0)
+                entry["progress"] = _empty_progress(
+                    available=True, max_turns=max_turns)
+                entry["usage"] = None
+                entry["cost"] = None
+                entry["result_summary"] = ""
+                entry["error"] = ""
+                entry["steer_pending"] = []
+                entry["cancel_residual"] = ""
+            self._save_roster(data)
+
+    def _roster_on_progress(self, subagent_id: str, snapshot: dict) -> None:
+        with self._roster_lock:
+            data = self._load_roster()
+            entry = data["entries"].get(subagent_id)
+            if entry is None:
+                return
+            entry["progress"] = _progress_snapshot_fields(snapshot)
+            entry["updated_at"] = _now()
+            self._save_roster(data)
+
+    def _roster_on_finish(self, subagent_id: str, result: Any, *,
+                          label: str | None = None,
+                          progress: dict | None = None) -> None:
+        status_map = {
+            "ok": "completed", "error": "error", "denied": "denied",
+            "cancelled": "cancelled", "timeout": "timeout",
+        }
+        now = _now()
+        incoming_status = status_map.get(
+            str(getattr(result, "status", "") or ""), "error")
+        with self._roster_lock:
+            data = self._load_roster()
+            entry = data["entries"].get(subagent_id)
+            if entry is None:
+                return
+            # 终态单调：已有终态不得被迟到/后续结果覆写（取消后 ok 不得
+            # 改 completed；error 不得被 cancelled 覆写等）。
+            prev_status = str(entry.get("status") or "")
+            if (prev_status in ROSTER_TERMINAL_STATUSES
+                    and prev_status != incoming_status):
+                entry["status"] = prev_status
+            else:
+                entry["status"] = incoming_status
+            entry["ended_at"] = now
+            entry["updated_at"] = now
+            if label:
+                entry["label"] = label
+            out = str(getattr(result, "output", "") or "")
+            summary = str(getattr(result, "summary", "") or "").strip()
+            if not summary:
+                summary = out.splitlines()[0] if out else ""
+            if incoming_status == "completed":
+                entry["result_summary"] = _bounded_text(summary or out, 300)
+                entry["error"] = ""
+            else:
+                entry["error"] = _bounded_text(out or summary, 300)
+                if not entry["result_summary"]:
+                    entry["result_summary"] = _bounded_text(summary, 300)
+            usage = getattr(result, "usage", None)
+            if usage is not None:
+                try:
+                    if hasattr(usage, "to_dict"):
+                        usage = usage.to_dict()
+                except Exception:                               # noqa: BLE001
+                    usage = None
+            entry["usage"] = usage if isinstance(usage, dict) else None
+            cost = getattr(result, "cost", None)
+            entry["cost"] = copy.deepcopy(cost) if isinstance(cost, dict) else None
+            if isinstance(progress, dict):
+                entry["progress"] = _progress_snapshot_fields(progress)
+            else:
+                prog = entry.get("progress") or _empty_progress(available=True)
+                prog["progress_available"] = False
+                prog["last_error"] = entry["error"] if entry["status"] == "error" else ""
+                entry["progress"] = prog
+            entry["steer_pending"] = []
+            self._save_roster(data)
+
+    def _roster_on_error(self, subagent_id: str, message: str) -> None:
+        now = _now()
+        with self._roster_lock:
+            data = self._load_roster()
+            entry = data["entries"].get(subagent_id)
+            if entry is None:
+                return
+            if entry.get("status") not in ROSTER_TERMINAL_STATUSES:
+                entry["status"] = "error"
+                entry["ended_at"] = now
+                entry["updated_at"] = now
+                entry["error"] = _bounded_text(message, 300)
+                entry["steer_pending"] = []
+                self._save_roster(data)
+
+    def _roster_sync_steer_pending(self, subagent_id: str,
+                                   pending: list[str]) -> None:
+        with self._roster_lock:
+            data = self._load_roster()
+            entry = data["entries"].get(subagent_id)
+            if entry is None:
+                return
+            entry["steer_pending"] = list(pending)
+            entry["updated_at"] = _now()
+            self._save_roster(data)

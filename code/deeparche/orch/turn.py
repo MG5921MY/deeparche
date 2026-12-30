@@ -532,7 +532,8 @@ def _run_turn_impl(*, loop: Any, user_input: str,
              revert_finalize: Callable[[list[dict], dict], list[dict]] | None = None,
              user_ts: str | None = None,
              user_extra: dict | None = None,
-             queue_wait_ms: int | None = None
+             queue_wait_ms: int | None = None,
+             owner_id: str | None = None
              ) -> TurnResult:
     """完整回合编排（prepare → 流式消费 → finalize）——展示层唯一入口。
 
@@ -568,6 +569,7 @@ def _run_turn_impl(*, loop: Any, user_input: str,
             finalize 才生成）
         queue_wait_ms: 入队等待毫秒（T4 产品用单调时钟计算后传入；None =
             unknown——本函数不自行读取 InputQueue、不从 wall 推算）
+        owner_id: 活根运行实例 root owner（首轮无 journal 的 ensure 写租约归属）
 
     Returns:
         TurnResult（final_content/reasoning_text/tool_msgs/cancelled/dropped）
@@ -586,7 +588,8 @@ def _run_turn_impl(*, loop: Any, user_input: str,
     # 阶段 A（2026-10-22）：事件日志先于本轮 user 事件挂载/落盘；
     # 必须在 append user 之前 attach（sync 既有事件，避免与 WAL/快照重复）。
     try:
-        ensure_session_journal(context, session_mgr, current_session_id)
+        ensure_session_journal(
+            context, session_mgr, current_session_id, owner_id=owner_id)
     except Exception as exc:
         warnings.warn(f"[事件日志] 挂载失败（本回合继续，恢复能力降级）: {exc}",
                       RuntimeWarning, stacklevel=2)

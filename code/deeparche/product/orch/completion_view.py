@@ -384,9 +384,6 @@ class CompletionView:
     def todo_ids(self, text: str = ""):
         return self.source_rows("todo_ids", text)
 
-    def subagent_tasks(self, text: str = ""):
-        return self.source_rows("subagent_tasks", text)
-
     def feishu_targets(self, text: str = ""):
         return self.source_rows("feishu_arg1", text)
 

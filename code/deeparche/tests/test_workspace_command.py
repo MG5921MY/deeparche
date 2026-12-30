@@ -3,7 +3,8 @@
 覆盖（`deeparche.toml [workspace]` 键控声明——**不迁移不兼容**旧
 workspaces.json 实验注册表）：
 1. 命令层不得 import 任一展示层（层方向——无层倒置）；
-2. `add`（缺省=当前目录 / 显式路径）→ 落**用户级**声明；**重复 add → 去重**；
+2. `add`（缺省=当前目录 / 显式路径）→ 落当前 `work_dir` 的读写目标
+   （`config_write_target`：local 有配置写 local，否则 user）；**重复 add → 去重**；
 3. `list` 输出含 名称/别名/路径/信任/当前/缺失（无 id——身份=路径>别名>名称）；
 4. `remove` → 移除声明且**不删会话文件**；未知目标/未知子命令 → 可见错误；
    条目由**仓库层**声明 ⇒ 可见拒绝 + 指向声明文件（D6 定稿）；
@@ -33,12 +34,33 @@ from deeparche.product.orch.actions.workspace import cmd_workspace
 from deeparche.tests._test_bootstrap import setup_stdout  # noqa: F401
 
 
-def _isolated_user(toml_path: Path):
-    """用户级声明指向隔离 toml（不碰真实 `~/.deeparche/deeparche.toml`）。"""
-    import deeparche.product.orch.workspaces as ws_mod
-    orig = ws_mod.user_toml_path
-    ws_mod.user_toml_path = lambda: toml_path
-    return orig
+_USER_ENV_KEYS = ("HOME", "USERPROFILE", "APPDATA")
+
+
+def _user_toml(root: Path) -> Path:
+    """隔离根下的用户级 deeparche.toml（不与工作区目录重叠）。"""
+    return root / "user_home" / ".deeparche" / "deeparche.toml"
+
+
+def _isolated_user(target):
+    """用户级配置指向隔离 HOME（不碰真实 `~/.deeparche/deeparche.toml`）。
+
+    传入目标用户 toml Path ⇒ 设 HOME/USERPROFILE/APPDATA 并返回保存环境；
+    传入保存环境 ⇒ 恢复。
+    """
+    if isinstance(target, Path):
+        home = target.parent.parent
+        home.mkdir(parents=True, exist_ok=True)
+        saved = {k: os.environ.get(k) for k in _USER_ENV_KEYS}
+        for key in saved:
+            os.environ[key] = str(home)
+        return saved
+    for key, value in target.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+    return None
 
 
 def _ctx(work_dir: Path):
@@ -67,7 +89,7 @@ def test_layer_direction_no_face_import():
 def test_add_dedup_and_list():
     with tempfile.TemporaryDirectory() as t:
         root = Path(t)
-        toml_path = root / "deeparche.toml"
+        toml_path = _user_toml(root)
         ws_a = root / "projA"
         ws_b = root / "projB"
         ws_a.mkdir()
@@ -101,7 +123,7 @@ def test_add_dedup_and_list():
 def test_missing_dir_visible_error():
     with tempfile.TemporaryDirectory() as t:
         root = Path(t)
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             ctx, out = _ctx(root)
             cmd_workspace(ctx, f"add {root / 'nope'}")
@@ -114,7 +136,7 @@ def test_missing_dir_visible_error():
 def test_remove_keeps_sessions_and_rejects_foreign():
     with tempfile.TemporaryDirectory() as t:
         root = Path(t)
-        toml_path = root / "deeparche.toml"
+        toml_path = _user_toml(root)
         ws = root / "proj"
         (ws / ".deeparche" / "sessions").mkdir(parents=True)
         sess = ws / ".deeparche" / "sessions" / "abc.json"
@@ -145,37 +167,44 @@ def test_remove_keeps_sessions_and_rejects_foreign():
     print("✅ remove（按路径）+ 会话文件保留 + 未知目标/子命令可见错误")
 
 
-def test_remove_repo_declared_rejected_with_file_pointer():
-    """本地层自声明条目 ⇒ remove 可见拒绝 + 指向声明文件（D6 定稿）。"""
+def test_remove_local_declared_reads_writes_same_source():
+    """本地层自声明条目 ⇒ remove 写本地真源并读回不可见（不写用户级）。"""
     with tempfile.TemporaryDirectory() as t:
         root = Path(t)
-        toml_path = root / "deeparche.toml"
+        toml_path = _user_toml(root)
+        user_toml = toml_path
         ws = root / "proj"
         ws.mkdir()
         ws_fwd = str(ws).replace("\\", "/")
-        write_config(ws, "deeparche.toml",
+        local_toml = write_config(
+            ws, "deeparche.toml",
             f'[workspace."{ws_fwd}"]\nname = "自声明"\n', encoding="utf-8")
         orig = _isolated_user(toml_path)
         try:
             ctx, out = _ctx(ws)
             cmd_workspace(ctx, "list")
-            assert "自声明" in _text(out), out   # 仓库层声明可见
+            assert "自声明" in _text(out), out   # 当前真源声明可见
             out.clear()
             cmd_workspace(ctx, f"remove {ws}")
             text = _text(out)
-            assert out[-1][0] == "err", out
-            assert "local" in text and "deeparche.toml" in text, \
-                "须指向声明文件（fail-visible）"
+            assert "已移除工作区" in text and out[-1][0] == "ok", out
+            import tomllib
+            local_cfg = tomllib.loads(
+                Path(local_toml).read_text(encoding="utf-8"))
+            assert not (local_cfg.get("workspace") or {}), local_cfg
+            from deeparche.product.orch.workspaces import entries_for
+            assert entries_for(str(ws)) == [], "移除后当前真源回读无条目"
+            assert not user_toml.exists(), "不得写用户级配置"
         finally:
             _isolated_user(orig)
-    print("✅ remove 仓库层条目 ⇒ 可见拒绝 + 指向声明文件")
+    print("✅ remove 本地层条目 ⇒ 写当前真源 + 回读不可见 + 用户级零写入")
 
 
 def test_tree_shows_sessions_per_workspace():
     """`/workspace tree`：按工作区展示会话树（现算 SessionMeta——零状态字段）。"""
     with tempfile.TemporaryDirectory() as t:
         root = Path(t)
-        toml_path = root / "deeparche.toml"
+        toml_path = _user_toml(root)
         ws_a, ws_b = root / "A", root / "B"
         for ws, sid in ((ws_a, "s1"), (ws_b, "s2")):
             store = make_session_store(sessions_dir(ws))
@@ -200,7 +229,7 @@ def test_workspace_list_tree_pagination_and_limits():
     """/workspace list|tree：真实 cursor 分页、limit 边界、每区会话有界摘要。"""
     with tempfile.TemporaryDirectory() as t:
         root = Path(t)
-        toml_path = root / "deeparche.toml"
+        toml_path = _user_toml(root)
         workspaces = [root / name for name in ("A", "B", "C")]
         for ws in workspaces:
             ws.mkdir()
@@ -272,7 +301,7 @@ def test_path_rest_and_quoted_alias():
         root = Path(t)
         ws = root / "A B"
         ws.mkdir()
-        toml = root / "deeparche.toml"
+        toml = _user_toml(root)
         orig = _isolated_user(toml)
         try:
             ctx, out = _ctx(root)
@@ -308,7 +337,7 @@ def test_relative_refs_use_work_dir_and_use_requires_exact():
         ws_a = root / "A"
         child = ws_a / "child"
         child.mkdir(parents=True)
-        toml_path = root / "deeparche.toml"
+        toml_path = _user_toml(root)
         orig = _isolated_user(toml_path)
         try:
             from deeparche.product.orch.workspaces import normalize_path
@@ -368,7 +397,7 @@ def test_list_tree_marks_exact_current_only():
         child = ws_a / "child"
         (ws_a / ".deeparche" / "sessions").mkdir(parents=True)
         (child / ".deeparche" / "sessions").mkdir(parents=True)
-        toml_path = root / "deeparche.toml"
+        toml_path = _user_toml(root)
         orig = _isolated_user(toml_path)
         try:
             ctx, out = _ctx(child)
@@ -417,7 +446,7 @@ def test_path_with_spaces_remove_rename_and_local_alias():
     """F2/C1/C3：含空格路径 remove；rename 未引号可见拒绝；本地层别名有效。"""
     with tempfile.TemporaryDirectory() as t:
         root = Path(t)
-        toml_path = root / "deeparche.toml"
+        toml_path = _user_toml(root)
         ws = root / "A B"
         ws.mkdir()
         orig = _isolated_user(toml_path)
@@ -458,10 +487,10 @@ def test_path_with_spaces_remove_rename_and_local_alias():
 
 
 def test_remove_undeclared_has_no_empty_layer():
-    """A10：未声明条目删除错误不得出现“由层声明”空层名。"""
+    """A10：未声明条目删除错误不得出现空层名/旧层拒绝措辞。"""
     with tempfile.TemporaryDirectory() as t:
         root = Path(t)
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             from deeparche.product.orch.workspaces import remove_workspace
             try:
@@ -469,10 +498,11 @@ def test_remove_undeclared_has_no_empty_layer():
                 raise AssertionError("未声明条目必须可见拒绝")
             except ValueError as exc:
                 text = str(exc)
-                assert "不是用户级" in text and "由层声明" not in text, text
+                assert "未在当前生效配置真源中声明" in text, text
+                assert "由层声明" not in text and "不是用户级" not in text, text
         finally:
             _isolated_user(orig)
-    print("✅ A10：remove 未声明条目无空层名")
+    print("✅ A10：remove 未声明条目错误可见且无空层名")
 
 
 def test_workspace_trailing_arguments_rejected():
@@ -495,7 +525,7 @@ def test_add_default_via_grammar_and_help_completion():
     grammar/help/补全三处与 handler 一致（缺省路径，不是进程 cwd）。"""
     with tempfile.TemporaryDirectory() as t:
         root = Path(t)
-        toml_path = root / "deeparche.toml"
+        toml_path = _user_toml(root)
         ws = root / "projA"
         ws.mkdir()
         orig = _isolated_user(toml_path)
@@ -553,7 +583,7 @@ if __name__ == "__main__":
         test_add_dedup_and_list,
         test_missing_dir_visible_error,
         test_remove_keeps_sessions_and_rejects_foreign,
-        test_remove_repo_declared_rejected_with_file_pointer,
+        test_remove_local_declared_reads_writes_same_source,
         test_tree_shows_sessions_per_workspace,
         test_workspace_list_tree_pagination_and_limits,
         test_path_rest_and_quoted_alias,

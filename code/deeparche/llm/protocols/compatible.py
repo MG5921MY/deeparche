@@ -7,9 +7,10 @@ from typing import Any, Callable, Iterator, Mapping
 
 from deeparche.llm.protocols import register_protocol
 from deeparche.llm.protocols.common import (  # noqa: F401
-    Usage, _CLAUDE_FALLBACK_MAX_TOKENS, _SAMPLING_WIRE,
+    StreamCloser, Usage, _CLAUDE_FALLBACK_MAX_TOKENS, _SAMPLING_WIRE,
     _claude_thinking_tokens, _normalize_anthropic_usage, extract_json,
-    media_block, parse_compatible_usage, parse_responses_usage, placeholder,
+    iter_sdk_stream, media_block, parse_compatible_usage,
+    parse_responses_usage, placeholder,
 )
 
 
@@ -102,23 +103,33 @@ def _chat_compatible(adapter, messages, tools, capabilities=None,
 
 def _stream_compatible(adapter, messages, tools, capabilities=None, response_format=None,
                        *, timeout: float | None = None,
-                       max_retries: int | None = None):
+                       max_retries: int | None = None,
+                       cancel_token=None):
+    if cancel_token is not None and cancel_token.cancelled:
+        return
     client = adapter._stream_client(timeout, max_retries=max_retries)
     # R2 2026-09-16：请求 kwargs 经公共构建（与 _chat_compatible 同源——
     # 差异仅 stream=True + stream_options）
     kwargs = adapter._kwargs_compatible(messages, tools, capabilities,
                                      response_format, stream=True,
                                      timeout=timeout)
-
+    if cancel_token is not None and cancel_token.cancelled:
+        return
     stream = client.chat.completions.create(**kwargs)
 
+    closer = StreamCloser(stream)
     usage = None
     finish_reason = ""
     text_produced = False
     reasoning_produced = False
     tool_produced = False
     try:
-        for chunk in stream:
+        for chunk in iter_sdk_stream(
+                stream, closer, cancel_token,
+                thread_name="llm-stream-compatible"):
+            # 取消即时中断：取消后不再消费/产出任何事件（不伪造成 error/done）
+            if cancel_token is not None and cancel_token.cancelled:
+                return
             # usage 收取（对齐 kilocode mapUsage：任意 chunk 带 usage 即取）：
             # - OpenAI 标准：独立尾块（choices=[]，include_usage）
             # - DeepSeek：finish_reason 块（choices 非空 + usage 同块——实测 2026-08-02）
@@ -150,13 +161,12 @@ def _stream_compatible(adapter, messages, tools, capabilities=None, response_for
                     "arguments": fn.arguments,
                 }
     finally:
-        # 同步中止：任何提前退出（超时/只取首事件/调用方 close）都释放连接
-        close = getattr(stream, "close", None)
-        if callable(close):
-            try:
-                close()
-            except Exception:  # noqa: BLE001
-                pass
+        # 取消时 close 已由异步取消回调执行（不阻塞关键路径）；正常/提前
+        # 关闭由 iter_sdk_stream 幂等 close。
+        if cancel_token is None or not cancel_token.cancelled:
+            closer.close()
+    if cancel_token is not None and cancel_token.cancelled:
+        return
     # 流结束统一发 done（finish_reason 块先于 usage 块到达——必须等流尾）
     # 2026-08-05（第三轮审计 P1）：静默断流检测——SDK 连接正常关闭但无
     # [DONE]/finish_reason（真实高频故障——openai SDK 迭代正常结束不抛异常）
@@ -182,10 +192,12 @@ class CompatibleStrategy:
 
     @staticmethod
     def stream(adapter, messages, tools=None, capabilities=None, response_format=None,
-               *, reasoning=(), timeout=None, max_retries=None):
+               *, reasoning=(), timeout=None, max_retries=None,
+               cancel_token=None):
         return _stream_compatible(adapter, messages, tools, capabilities,
                                   response_format, timeout=timeout,
-                                  max_retries=max_retries)
+                                  max_retries=max_retries,
+                                  cancel_token=cancel_token)
 
     @staticmethod
     def text_block(adapter, text):

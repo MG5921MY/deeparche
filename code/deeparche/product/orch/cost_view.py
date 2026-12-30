@@ -1,9 +1,9 @@
-"""产品成本只读派生视图（M1.1b 2026-10-23；StepCostView 2026-12-13）。
+"""产品成本只读派生视图（DEC-000130 成本独立记账；StepCostView 2026-12-13）。
 
 事实源：
-- 父自身成本 = 父 `cost_data`（assistant usage 投影）；
-- 子成本 = 父事件流里的 **`sys_subagent_result`** 摘要（子 scope id +
-  usage/cost）；不读子事件内容流，不写父 ledger；
+- 父自身成本 = 父 `cost_data`（assistant usage 投影）；父 /cost 仅自身；
+- 子成本独立记账：由**名单条目 id + 子会话 cost_data** 派生，owner=`subagent:<id>`；
+  不读父事件流旧子结果摘要（不解析不迁移）、不并入父 total/账本；
 - step 成本 = EventLog assistant 事件的 `step_usages/step_pricing` 派生
   （`StepCostView`：state/partial/owner/session/pagination——产品查询语义）；
   复用 llm 通用计费原语，不新增第二价格实现。
@@ -20,28 +20,6 @@ from typing import Any, Iterable
 from deeparche.core.types import Usage
 from deeparche.llm.pricing import (
     CostComponent, CostEntry, Money, PricingSnapshot)
-
-
-def _payload(ev: Any) -> dict:
-    if hasattr(ev, "payload"):
-        return dict(ev.payload or {})
-    return dict((ev or {}).get("payload") or {})
-
-
-def _kind(ev: Any) -> str:
-    if hasattr(ev, "kind"):
-        return str(ev.kind)
-    if isinstance(ev, dict):
-        return str(ev.get("kind") or "")
-    return ""
-
-def _tokens(usage: Any) -> int:
-    if not isinstance(usage, Mapping):
-        return 0
-    return sum(int(usage.get(k) or 0) for k in (
-        "input_tokens", "output_tokens", "reasoning_tokens",
-        "cache_read_tokens", "cache_write_tokens"))
-
 
 def _cost_parts(cost: Any, *, empty_is_known: bool = False
                 ) -> tuple[dict[str, float], bool, bool]:
@@ -92,116 +70,115 @@ def _cost_parts(cost: Any, *, empty_is_known: bool = False
     return units, False, False
 
 
-def _cost_total(cost: Any) -> float | None:
-    """单 unit 已知金额；legacy/多 unit/损坏 = None（不伪造 0）。"""
-    units, _partial, _unknown = _cost_parts(cost)
-    if len(units) != 1:
+def load_child_cost_data(session_mgr: Any,
+                         session_id: str) -> dict | None:
+    """只读加载子会话 cost_data（load_window 只读；不取 writer lease/不写盘）。"""
+    if session_mgr is None or not str(session_id or "").strip():
         return None
-    return next(iter(units.values()))
+    loader = getattr(session_mgr, "load_window", None)
+    if not callable(loader):
+        return None
+    try:
+        loaded = loader(str(session_id))
+    except Exception:                                       # noqa: BLE001
+        return None
+    if not isinstance(loaded, Mapping):
+        return None
+    archive = (loaded.get("event_archive")
+               if isinstance(loaded, Mapping) else None)
+    try:
+        cost = loaded.get("cost_data")
+        return dict(cost) if isinstance(cost, Mapping) else None
+    finally:
+        if archive is not None:
+            try:
+                archive.close()
+            except Exception:                               # noqa: BLE001
+                pass
 
 
-def derive_parent_cost(cost_data: dict | None,
-                       events: Iterable[Any] | None) -> dict:
-    """父成本 = 自身 + 各子结果摘要；只读、可重放、不双记。
+def derive_child_cost(cost_data: Any) -> dict:
+    """子会话 cost_data → 独立成本行（缺失/legacy/multi-unit = partial/unknown）。"""
+    if not isinstance(cost_data, Mapping):
+        return {"usage": None, "cost": None, "unit_costs": {},
+                "partial": True, "unknown": True}
+    units, cost_partial, cost_unknown = _cost_parts(cost_data)
+    raw_usage = cost_data.get("total")
+    usage = dict(raw_usage) if isinstance(raw_usage, Mapping) else None
+    cost = (next(iter(units.values())) if len(units) == 1 else None)
+    partial = usage is None or cost is None or cost_partial
+    unknown = cost is None or cost_unknown
+    return {"usage": usage, "cost": cost, "unit_costs": units,
+            "partial": partial, "unknown": unknown}
 
-    Returns:
-        {
-          "own": {"usage": {...}, "cost": float|None,
-                  "unit_costs": {...}, "partial": bool, "unknown": bool},
-          "children": [{child_scope_id, session_id, usage, cost,
-                        unit_costs, status, partial, unknown}],
-          "child_scope_ids": [...],
-          "total": {"usage": {...}, "cost": float|None, "unit_costs": {...}},
-          "partial": bool,   # 有 child/自身缺 usage/cost 或未知单价
-          "unknown": bool,   # 旧/无 structured、多 unit、异常 child
-        }
-    """
-    own_data = cost_data or {}
-    own_usage = dict(own_data.get("total") or {})
-    own_units, own_partial, own_unknown = _cost_parts(
-        own_data, empty_is_known=True)
-    if not own_units and not own_partial and not own_unknown:
-        own_cost = 0.0
-    else:
-        own_cost = (next(iter(own_units.values()))
-                    if len(own_units) == 1 else None)
-    # 按子身份去重：同一 child 的重复/重试结果只保留**最后一条**；
-    # 首次出现决定顺序。key 优先级 child_scope_id → subagent_id → session_id，
-    # 全缺时用事件 id/序号兜底（匿名结果不互相合并）。
-    ordered: dict[str, dict] = {}
-    for idx, ev in enumerate(events or ()):
-        if _kind(ev) != "sys_subagent_result":
+
+def roster_child_cost_rows(session_mgr: Any,
+                           roster_entries: Iterable[dict]) -> list[dict]:
+    """/cost 独立子代理成本行（名单 + 子会话 cost_data；不并入父 total）。"""
+    rows: list[dict] = []
+    for entry in roster_entries or ():
+        if not isinstance(entry, Mapping):
             continue
-        p = _payload(ev)
-        usage = p.get("usage")
-        cost = p.get("cost")
-        status = str(p.get("status") or "")
-        scope_id = str(p.get("child_scope_id") or "")
-        subagent_id = str(p.get("subagent_id") or "")
-        session_id = str(p.get("session_id") or "")
-        key = (scope_id or subagent_id or session_id
-               or str(getattr(ev, "event_id", "") or f"__anon__:{idx}"))
-        units, cost_partial, cost_unknown = _cost_parts(cost)
-        abnormal = status not in ("ok", "cancelled")
-        if abnormal:
-            # 异常 child 的 cost 不可信；保留 unit 明细但不计入 total。
-            child_cost = None
-            child_partial = True
-            child_unknown = True
-        else:
-            child_cost = (next(iter(units.values())) if len(units) == 1
-                          else None)
-            child_partial = usage is None or cost is None or cost_partial
-            child_unknown = cost is None or cost_unknown
-        ordered[key] = {
-            "child_scope_id": scope_id,
-            "session_id": session_id,
-            "subagent_id": subagent_id,
-            "status": status,
-            "usage": dict(usage) if isinstance(usage, Mapping) else None,
-            "cost": child_cost,
-            "unit_costs": units,
-            "partial": child_partial,
-            "unknown": child_unknown,
-        }
-    children = list(ordered.values())
-    partial = own_partial or any(c["partial"] for c in children)
-    unknown = own_unknown or any(c["unknown"] for c in children)
-
-    total_usage = dict(own_usage)
-    for child in children:
-        u = child.get("usage") or {}
-        for key, value in u.items():
-            if isinstance(value, (int, float)):
-                total_usage[key] = int(total_usage.get(key) or 0) + int(value)
-
-    # total 只汇总已知单 unit；不同 unit 或 unknown 绝不隐式相加/当 0。
-    unit_costs: dict[str, float] = {}
-    for units in (own_units,
-                  *[c["unit_costs"] for c in children
-                    if c["cost"] is not None]):
-        if len(units) != 1:
+        sid = str(entry.get("subagent_id") or "").strip()
+        if not sid:
             continue
-        for unit, amount in units.items():
-            unit_costs[unit] = unit_costs.get(unit, 0.0) + amount
-    if len(unit_costs) == 1:
-        total_cost = next(iter(unit_costs.values()))
-    elif not unit_costs and not partial and not unknown:
-        total_cost = 0.0          # 空 own + 无 child = 已知空
-    else:
-        total_cost = None
-    return {
-        "own": {"usage": own_usage, "cost": own_cost,
-                "unit_costs": own_units,
-                "partial": own_partial, "unknown": own_unknown},
-        "children": children,
-        "child_scope_ids": list(dict.fromkeys(
-            c["child_scope_id"] for c in children if c["child_scope_id"])),
-        "total": {"usage": total_usage, "cost": total_cost,
-                  "unit_costs": unit_costs},
-        "partial": partial,
-        "unknown": unknown,
-    }
+        cost_data = load_child_cost_data(session_mgr, sid)
+        info = derive_child_cost(cost_data)
+        rows.append({
+            "subagent_id": sid,
+            "label": str(entry.get("label") or ""),
+            "status": str(entry.get("display_status")
+                           or entry.get("status") or ""),
+            "owner": f"subagent:{sid}",
+            **info,
+        })
+    return rows
+
+
+def cost_entries_from_cost_data(cost_data: Any, *, owner: str) -> list[Any]:
+    """从子会话 cost_data 取结构化 entries 并加 owner 作用域（不并入父账本）。"""
+    if not isinstance(cost_data, Mapping):
+        return []
+    from dataclasses import replace
+
+    out: list[Any] = []
+    structured = cost_data.get("structured")
+    structured = structured if isinstance(structured, Mapping) else {}
+    for raw in (structured.get("entries") or []):
+        if isinstance(raw, Mapping):
+            entry = CostEntry.from_dict(dict(raw))
+            if entry is not None:
+                out.append(replace(
+                    entry, owner=owner,
+                    entry_id=f"{owner}:{entry.entry_id}"))
+    keepalive = cost_data.get("keepalive")
+    keepalive = keepalive if isinstance(keepalive, Mapping) else {}
+    for raw in (keepalive.get("entries") or []):
+        if isinstance(raw, Mapping):
+            entry = CostEntry.from_dict(dict(raw))
+            if entry is not None:
+                out.append(replace(
+                    entry, owner=owner,
+                    entry_id=f"{owner}:{entry.entry_id}"))
+    return out
+
+
+def subagent_cost_entries(session_mgr: Any,
+                          roster_entries: Iterable[dict]) -> list[Any]:
+    """cost_report extra entries：名单 + 子会话 cost_data 派生（owner=subagent:<id>）。"""
+    out: list[Any] = []
+    for entry in roster_entries or ():
+        if not isinstance(entry, Mapping):
+            continue
+        sid = str(entry.get("subagent_id") or "").strip()
+        if not sid:
+            continue
+        cost_data = load_child_cost_data(session_mgr, sid)
+        if cost_data is None:
+            continue
+        out.extend(cost_entries_from_cost_data(
+            cost_data, owner=f"subagent:{sid}"))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -690,5 +667,9 @@ __all__ = [
     "StepCostView",
     "build_hot_step_cost_view",
     "build_step_cost_view",
-    "derive_parent_cost",
+    "cost_entries_from_cost_data",
+    "derive_child_cost",
+    "load_child_cost_data",
+    "roster_child_cost_rows",
+    "subagent_cost_entries",
 ]

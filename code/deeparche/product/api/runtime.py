@@ -74,6 +74,7 @@ from deeparche.product.orch.input_queue import (
     InputQueue,
     validate_queue_list_limit,
 )
+from deeparche.orch.service.stream import TurnEventMailbox
 
 if TYPE_CHECKING:  # 注解用（运行期经函数内导入——保持模块导入轻量）
     from deeparche.product.harness.page import (
@@ -145,6 +146,118 @@ def _config_manager(work_dir: str, target: str):
     )
 
 _DONE = object()  # stream 线程结束哨兵
+
+
+def _turn_lifecycle_target(owner: Any) -> Any:
+    try:
+        return object.__getattribute__(owner, "_manager")
+    except AttributeError:
+        return owner
+
+
+def _turn_tracker(owner: Any) -> tuple[Any, threading.Condition]:
+    target = _turn_lifecycle_target(owner)
+    data = target.__dict__
+    cond = data.get("_turn_lifecycle_cond")
+    if cond is None:
+        cond = threading.Condition()
+        data["_turn_lifecycle_cond"] = cond
+        data.setdefault("_active_turns", {})
+        data.setdefault("_turn_entry_seq", 0)
+        data.setdefault("_turn_cancel_waiters", set())
+    return target, cond
+
+
+def _begin_turn_work_for(owner: Any) -> int:
+    target, cond = _turn_tracker(owner)
+    with cond:
+        data = target.__dict__
+        seq = int(data.get("_turn_entry_seq", 0) or 0) + 1
+        data["_turn_entry_seq"] = seq
+        active = data.setdefault("_active_turns", {})
+        active[seq] = {"state": "running",
+                       "thread": threading.get_ident()}
+        return seq
+
+
+def _finish_turn_work_for(owner: Any, entry_id: int) -> None:
+    target, cond = _turn_tracker(owner)
+    with cond:
+        target.__dict__.setdefault("_active_turns", {}).pop(entry_id, None)
+        cond.notify_all()
+
+
+def _turn_lifecycle_state_for(owner: Any) -> str | None:
+    target, cond = _turn_tracker(owner)
+    with cond:
+        active = target.__dict__.get("_active_turns") or {}
+        if not active:
+            return None
+        if any(bool(e.get("state") == "retiring")
+               for e in active.values()):
+            return "retiring"
+        return "running"
+
+
+def _mark_turns_retiring_for(owner: Any) -> list[Callable[[], None]]:
+    target, cond = _turn_tracker(owner)
+    with cond:
+        data = target.__dict__
+        waiters = list(data.get("_turn_cancel_waiters") or ())
+        for entry in (data.get("_active_turns") or {}).values():
+            entry["state"] = "retiring"
+        cond.notify_all()
+    return waiters
+
+
+def _register_turn_cancel_waiter_for(
+        owner: Any, callback: Callable[[], None]) -> None:
+    target, cond = _turn_tracker(owner)
+    with cond:
+        target.__dict__.setdefault("_turn_cancel_waiters", set()).add(callback)
+
+
+def _unregister_turn_cancel_waiter_for(
+        owner: Any, callback: Callable[[], None]) -> None:
+    target, cond = _turn_tracker(owner)
+    with cond:
+        target.__dict__.setdefault("_turn_cancel_waiters", set()).discard(
+            callback)
+
+
+def _wait_turn_lifecycle_settled_for(
+        owner: Any, timeout: float | None = None) -> bool:
+    target, cond = _turn_tracker(owner)
+    deadline = (None if timeout is None
+                else time.monotonic() + float(timeout))
+    with cond:
+        while (target.__dict__.get("_active_turns") or {}):
+            if deadline is None:
+                cond.wait()
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            cond.wait(remaining)
+        return True
+
+
+def _payload_cancel_requested(payload: Any) -> bool:
+    flag = payload.get("_turn_cancel_flag") if isinstance(payload, dict) \
+        else None
+    if flag is None:
+        return False
+    try:
+        return bool(flag.is_set())
+    except Exception:  # noqa: BLE001 —— 非 Event 对象视为未取消
+        return False
+
+
+def _pre_cancelled_result() -> Any:
+    from deeparche.orch.turn import TurnResult
+    return TurnResult(
+        final_content="", reasoning_text="", tool_msgs=[],
+        cancelled=True, dropped=0)
 
 
 def _stop_hot_reload(components: Any) -> None:
@@ -673,7 +786,8 @@ class WorkspaceAssembler:
                 start_preset=start_preset,
                 subagent_tool_register=(
                     lambda reg, mgr: register_subagent_tool(
-                        reg, mgr, providers, toml_config, cost_presets)),
+                        reg, mgr, providers, toml_config, cost_presets,
+                        work_dir=work_dir)),
                 # mcp_config 透传（2026-09-15 发行验证修复——现场冒烟暴露：
                 # 与 CLI（main.py）接线漂移——[mcp] lazy_threshold 在服务面
                 # 静默失效；同 0.7 "服务面永不生效" 类）
@@ -692,7 +806,14 @@ class WorkspaceAssembler:
                 capabilities=model_cfg,
                 sampling=model_cfg.get("sampling"),
                 session_mgr=session_mgr,
+                # 阶段1 动态当前会话 id（/sessions resume//new/fork 后
+                # 子代理上下文跟随；替代 set_parent_session_id/rebind 补丁）
+                session_id_getter=lambda: self.session_id,
+                # P1 R2：子代理 live feed 注册 sink（经动态 Host 绑定转发；
+                # orch 仅鸭子类型调用，不 import product）
+                subagent_live_feed_sink=self._live_feed_sink,
                 bind_new_session_journal=bind_new_session_journal,
+                writer_owner=self._writer_owner(),
                 wait_policy="detach",
                 render_ctx=render_ctx,
             ))
@@ -1974,6 +2095,8 @@ class WorkspaceAssembler:
         """
         from deeparche.product.api import reload_workspace as _seq
 
+        self._ensure_turn_lifecycle_idle()
+
         def _rebuild(resolved: str) -> dict:
             # P1-1（REFACTOR-001）：可预检失败（渠道 binding root 缺失）必须
             # 在 detach/generation/装配之前中止——不留下旧 attachment 失效 +
@@ -1991,6 +2114,7 @@ class WorkspaceAssembler:
             # 旧 attachment / 递增 generation。
             self.detach_all()
             self._generation += 1
+            self._live_feed_rotate("stale_generation")
             return result
 
         result = _seq(target=target, rebuild=_rebuild, current=self.work_dir)
@@ -2012,6 +2136,7 @@ class WorkspaceAssembler:
         `sandbox_policy.build_sandbox`（单源）重建，工具面按新后端**同名重注册**
         （`ToolRegistry` 同名覆盖语义）；状态写回 `self.*`。
         """
+        self._ensure_turn_lifecycle_idle()
         from deeparche.product.orch.sandbox_policy import (
             build_sandbox as _build_sandbox,
         )
@@ -2153,6 +2278,10 @@ class WorkspaceAssembler:
             old_loop=old_loop, old_context=old_context,
             context=context, loop=loop, scope=new_scope,
             session_id=session_id, work_dir=self.work_dir)
+        try:
+            new_scope.own("writer_owner", self._writer_owner())
+        except Exception:  # noqa: BLE001 —— 桥接登记失败不阻断已有重绑
+            pass
         self.assembly.scope = new_scope
 
     def _ensure_runtime(self) -> Any:
@@ -2175,7 +2304,8 @@ class WorkspaceAssembler:
                 snapshot_begin=snapshot_begin(self.components),
                 revert_finalize=revert_finalize,
                 subagent_mgr=self._subagent_mgr,
-                approval_rebind=self._rebind_resume_approval)
+                approval_rebind=self._rebind_resume_approval,
+                owner_id=self._writer_owner())
             self._runtime = rt
         return rt
 
@@ -2309,6 +2439,11 @@ class SessionRuntime:
     def master_tools(self) -> Any:
         return getattr(self.assembly, "master_tools", None) or self.tools
 
+    @property
+    def turn_retiring(self) -> bool:
+        """可见 retiring 投影：当前有已请求取消、等待 worker settle 的回合。"""
+        return _turn_lifecycle_state_for(self) == "retiring"
+
     def run(self, task: str, *,
             on_approval: Callable[[ApprovalInfo], str] | None = None,
             on_event: Callable[[Any], None] | None = None,
@@ -2319,39 +2454,64 @@ class SessionRuntime:
             FIFO 串行）；handler 内仍走既有 `_run_turn`（零第二套业务）。
             队列拒绝（超深）→ RuntimeError（可见——不静默丢弃）。
         """
-        r = self.input_queue.enqueue(
-            KIND_USER_TEXT,
-            {"task": task, "on_approval": on_approval,
-             "on_event": on_event, "emit": emit},
-            source="api")
-        if not r.accepted:
-            raise RuntimeError(f"输入未被受理：{r.error}")
-        # 自动续跑（A4 2026-10-13）：`auto_continue=True` ⇒ 队列消费语义变为
-        # **队空才停**（与 CLI REPL `process_all()` 同语义）——回合边界入队的
-        # 续跑条目（`source="continuation"`）**真正执行**（此前只入队无人消费
-        # ⇒ 服务面永不续跑）。默认 False ⇒ 既有行为逐字不变。
-        return self.input_queue.process_until(r.item_id,
-                                              drain=self.auto_continue)
+        cancel_flag = threading.Event()
+
+        def _arm_cancel() -> None:
+            cancel_flag.set()
+
+        _register_turn_cancel_waiter_for(self, _arm_cancel)
+        r = None
+        try:
+            r = self.input_queue.enqueue(
+                KIND_USER_TEXT,
+                {"task": task, "on_approval": on_approval,
+                 "on_event": on_event, "emit": emit,
+                 "_turn_cancel_flag": cancel_flag},
+                source="api")
+            if not r.accepted:
+                raise RuntimeError(f"输入未被受理：{r.error}")
+            # 自动续跑（A4 2026-10-13）：`auto_continue=True` ⇒ 队列消费语义变为
+            # **队空才停**（与 CLI REPL `process_all()` 同语义）——回合边界入队的
+            # 续跑条目（`source="continuation"`）**真正执行**（此前只入队无人消费
+            # ⇒ 服务面永不续跑）。默认 False ⇒ 既有行为逐字不变。
+            return self.input_queue.process_until(r.item_id,
+                                                  drain=self.auto_continue)
+        finally:
+            _unregister_turn_cancel_waiter_for(self, _arm_cancel)
 
     def stream(self, task: str, *,
                on_approval: Callable[[ApprovalInfo], str] | None = None
                ) -> Iterator[Any]:
         """执行一个完整回合（流式）——产出 api DisplayEvent 事件流。
 
-        回合在后台线程驱动（run_turn 同步链），事件经队列转发——调用方
-        消费完后本轮已 finalize（消息入库/快照/会话保存）。
+        回合在后台线程驱动（run_turn 同步链），事件经可取消邮箱转发——
+        调用方正常消费完后本轮已 finalize（消息入库/快照/会话保存）。
+        `close()`/提前弃流立即请求取消并返回（不 join 后台 worker）；worker
+        继续在后台 finalize，settle 后释放单消费者/driver 状态。
         """
-        q: queue.Queue[Any] = queue.Queue()
+        mailbox = TurnEventMailbox()
         box: dict[str, Any] = {}
+        cancel_flag = threading.Event()
 
+        def _arm_cancel() -> None:
+            cancel_flag.set()
+            mailbox.cancel()
+
+        _register_turn_cancel_waiter_for(self, _arm_cancel)
         # 批4：业务输入经队列（调用方线程入队——FIFO 顺序确定；worker
         # 内经 process_until 消费自己那条——事件流机制不变）
-        _r = self.input_queue.enqueue(
-            KIND_USER_TEXT,
-            {"task": task, "on_approval": on_approval, "on_event": q.put},
-            source="api")
-        if not _r.accepted:
-            raise RuntimeError(f"输入未被受理：{_r.error}")
+        try:
+            _r = self.input_queue.enqueue(
+                KIND_USER_TEXT,
+                {"task": task, "on_approval": on_approval,
+                 "on_event": mailbox.put,
+                 "_turn_cancel_flag": cancel_flag},
+                source="api")
+            if not _r.accepted:
+                raise RuntimeError(f"输入未被受理：{_r.error}")
+        except BaseException:
+            _unregister_turn_cancel_waiter_for(self, _arm_cancel)
+            raise
 
         def _produce() -> None:
             try:
@@ -2363,26 +2523,26 @@ class SessionRuntime:
             except BaseException as exc:  # noqa: BLE001 —— 转发到消费侧
                 box["error"] = exc
             finally:
-                q.put(_DONE)
+                mailbox.put(_DONE)
 
         worker = threading.Thread(target=_produce, daemon=True)
         worker.start()
         try:
             while True:
-                item = q.get()
-                if item is _DONE:
+                item = mailbox.get()
+                if item is None or item is _DONE:
                     break
                 yield item
         finally:
-            # 2026-09-14（生产收缩）：消费者提前弃流（break/异常/GC）时不留下
-            # 无收尾的后台回合——取消当前轮并等待线程收口（正常完成时
-            # box 已有结果/错误，join 立即返回）
+            _unregister_turn_cancel_waiter_for(self, _arm_cancel)
+            # 消费者提前弃流/提前取消：请求取消后立即返回（不 join worker）；
+            # 正常完成时 box 已有结果/错误，不重复取消。
             if "result" not in box and "error" not in box:
+                cancel_flag.set()
                 try:
-                    self.loop.cancel()
+                    self.cancel()
                 except Exception:
                     pass
-            worker.join()
         if "error" in box:
             raise box["error"]
 
@@ -2393,6 +2553,11 @@ class SessionRuntime:
         展示层键）由 payload 透传；平台/服务层只做透传与合并（零约定）。
         0.26.1：`user_ts`（入队时刻）透传——用户消息 ts 单源（队列打点）。
         """
+        # 取消已先于回合真正启动（close/取消竞态）：不启动新的 LLM/工具副作用，
+        # 返回真实取消结果（不伪造完成；队列条目照常完成）。
+        if _payload_cancel_requested(payload):
+            self.last_content = ""
+            return _pre_cancelled_result()
         # R4（2026-12-08）：交互来源标记（`turn.stream(source=...)` 透传）——
         # `cli` = 用户新输入；`continuation` = 续跑驱动的回合；`task` =
         # `--task` 单任务（非 REPL 输入）；缺省（api/run）= 程序化面。
@@ -2529,12 +2694,19 @@ class SessionRuntime:
         return list(lines)
 
     def cancel(self) -> None:
-        """取消当前回合/后台任务（批4——与 CLI Ctrl+C 同一回路：loop.cancel）。
+        """取消当前回合/后台任务（与 CLI Ctrl+C 同一回路：loop.cancel）。
 
+        立即：本回合 token/LLM/工具取消（T1/T2）、根会话未决审批拒绝并唤醒
+        （`cancel_pending`）、子代理级联取消（含其 pending 审批）；不 join
+        后台 worker/finalize（由 worker 在后台 settle 后释放占用）。
         幂等；无回合在途时无操作（异常吞没——取消路径不阻断调用方）。
-        R4（2026-12-08）：级联取消子代理（旧 CLI Ctrl+C 语义）——主回合
-        取消后不得留下自行运行/等待审批的子代理。
         """
+        before_state = _turn_lifecycle_state_for(self)
+        waiters = _mark_turns_retiring_for(self)
+        if before_state == "running":
+            self._publish_live_ephemeral(
+                "turn_status",
+                {"state": "retiring", "cancelling": True})
         try:
             self.loop.cancel()
         except Exception:
@@ -2543,6 +2715,20 @@ class SessionRuntime:
         if _mgr is not None:
             try:
                 _mgr.cancel_all_subagents()
+            except Exception:
+                pass
+        try:
+            _approval = self._local_approval_service()
+        except AttributeError:
+            _approval = None
+        if _approval is not None and hasattr(_approval, "cancel_pending"):
+            try:
+                _approval.cancel_pending(decider="turn_cancel")
+            except Exception:
+                pass
+        for waiter in waiters:
+            try:
+                waiter()
             except Exception:
                 pass
 
@@ -2621,6 +2807,12 @@ class SessionRuntime:
             r = self.input_queue.enqueue(KIND_CONFIRM,
                                          {"event": event, "decider": _d},
                                          source="api")
+            decision = (r.result or "deny") if r.accepted else "deny"
+            self._publish_live_ephemeral(
+                "approval_state",
+                {"state": "decided",
+                 "request_id": str(getattr(event, "request_id", "") or ""),
+                 "decision": str(decision)})
             if not r.accepted:
                 return "deny"          # 队列异常 → 安全拒绝（不静默放行）
             return r.result or "deny"
@@ -2634,8 +2826,15 @@ class SessionRuntime:
             # 回调（durable 事实由 transcript 的 sys_internal 承载）。
             self._turn_event_sink = on_event
             self._bind_compaction_notice()
+            _orig_on_event = on_event
+
+            def _live_on_event(event: Any) -> None:
+                self._publish_display_event(event)
+                if _orig_on_event is not None:
+                    _orig_on_event(event)
+
             result = rt.run(task, on_confirm=decider,
-                            on_event=on_event, emit=emit,
+                            on_event=_live_on_event, emit=emit,
                             media_parts=media_parts, user_ts=user_ts,
                             user_extra=user_extra,
                             queue_wait_ms=queue_wait_ms)
@@ -2655,6 +2854,8 @@ class SessionRuntime:
         if (ctx_generation is not None
                 and ctx_generation != self._generation):
             return
+        before_live_key = (str(getattr(self, "session_id", "") or ""),
+                           int(getattr(self, "_generation", 1) or 1))
         # 展示开关回写（2026-12-08 R4）：命令上下文是可变状态真源；
         # `/cost-display` `/verbose` 修改后必须跨命令持久（每次 execute 新建
         # 上下文），否则开关下一次命令即失效。CLI 经 CommandOutcome 读取
@@ -2756,6 +2957,12 @@ class SessionRuntime:
             rt.session = self.components.session
             if getattr(ctx, "current_session_id", None):
                 rt.session_id = ctx.current_session_id
+        after_live_key = (str(getattr(self, "session_id", "") or ""),
+                          int(getattr(self, "_generation", 1) or 1))
+        if after_live_key != before_live_key:
+            self._live_feed_rotate("stale_generation")
+        elif getattr(self, "_live_feed", None) is not None:
+            self._ensure_live_feed()
         # 渠道工具在 /agent（预设视图重建）后必须重新并入当前视图。
         if getattr(self, "_channel_tools", None):
             self._reapply_channel_tools_view()
@@ -2789,6 +2996,7 @@ class SessionRuntime:
         """fork/revert plan/commit/undo 的并发闸门（流式/排队/待批拒绝）。"""
         from deeparche.orch.session_lock import SessionBusy
 
+        self._ensure_turn_lifecycle_idle()
         in_flight = getattr(self.input_queue, "in_flight", None)
         if in_flight is not None:
             raise SessionBusy(str(self.session_id), None)
@@ -2837,6 +3045,7 @@ class SessionRuntime:
         self.sync_from_context(ctx)
         self.detach_all()
         self._generation += 1
+        self._live_feed_rotate("stale_generation")
         attachment = self.attach("controller")
         # PLAN-000417 T1：fork 成功 = 会话切换——旧队列关闭、新会话空队列。
         self._sync_input_queue_owner()
@@ -3086,6 +3295,8 @@ class CommandRuntime:
         # messages_log/args 为展示特有字段——基参不含（避免 multiple values）
         overrides.setdefault("messages_log", self._messages)
         overrides.setdefault("args", self.args)
+        # 会话写租约归属：每次命令上下文从活根运行实例注入同一 root owner。
+        overrides.setdefault("writer_owner", self._writer_owner())
         # 供应商注册表/活动 spec（/provider /model /agent 切换数据源——
         # 与 CLI overrides 同构；此前未传 → ctx.providers 恒空 → 枚举空/NoneType）
         overrides.setdefault("providers", dict(self._providers or {}))
@@ -3429,14 +3640,21 @@ class CommandRuntime:
         if source == "event_ids":
             return {"event_ids": self._safe_candidates(
                 self._candidate_event_target_rows)}
-        if source == "subagent_tasks":
-            mgr = getattr(self, "_subagent_mgr", None)
-            return {"subagent_tasks": self._safe_candidates(
-                mgr.list_background_tasks) if mgr is not None else []}
         if source == "mcp_servers":
             mcp = getattr(self.components, "mcp_manager", None)
             return {"mcp_servers": self._safe_candidates(mcp.list_servers)
                     if mcp is not None else []}
+        if source == "subagent_roster":
+            # 唯一读取：当前运行时根装配的产品 backend（与工具/命令共用
+            # 同一实例）只读 roster_entries(self.session_id)（mkdir=False/
+            # 不物化/不写盘；异常降级空候选不阻断输入）。
+            mgr = getattr(self, "_subagent_mgr", None)
+            backend = (getattr(mgr, "_product_subagent_backend", None)
+                       if mgr is not None else None)
+            if backend is None:
+                return {"subagent_roster": []}
+            return {"subagent_roster": self._safe_candidates(
+                lambda: backend.roster_entries(self.session_id))}
         if source == "workspaces":
             from deeparche.product.orch.workspaces import entries_for
             return {"workspaces": self._safe_candidates(
@@ -3610,7 +3828,23 @@ class CostRuntime:
                      if tracker else ())
         mgr = getattr(self, "_subagent_mgr", None)
         if mgr is not None:
-            extra.extend(mgr.child_cost_entries())
+            # 成本独立记账（DEC-000130）：child entries 由名单 + 子会话
+            # cost_data 派生（owner=subagent:<id>），不读旧父事件摘要。
+            from deeparche.product.orch.cost_view import subagent_cost_entries
+            backend = getattr(mgr, "_product_subagent_backend", None)
+            if backend is None and callable(
+                    getattr(mgr, "roster_entries", None)):
+                backend = mgr
+            entries: list = []
+            if backend is not None:
+                try:
+                    entries = list(backend.roster_entries(
+                        str(getattr(self, "session_id", "") or "")) or [])
+                except Exception:                           # noqa: BLE001
+                    entries = []
+            if entries:
+                extra.extend(subagent_cost_entries(
+                    getattr(self, "session_mgr", None), entries))
         svc = (getattr(self, "_model_calls", None)
                or getattr(getattr(self, "assembly", None),
                           "model_calls", None))
@@ -4333,6 +4567,7 @@ class SessionLifecycle:
         # 切 session 前先失效旧 attachment；generation 递增使旧 ref 不可复活。
         self.detach_all()
         self._generation += 1
+        self._live_feed_rotate("stale_generation")
         from deeparche.orch.runtime import SessionRuntime
         from deeparche.product.orch.revert import (
             finalize as revert_finalize,
@@ -4357,7 +4592,8 @@ class SessionLifecycle:
             approval_rebind=self._rebind_resume_approval,
             # PLAN-000500 G3：resume/open 先恢复/标记 revert_journal 与
             # 未完成 turn 快照；产品语义恢复（可选）随后应用。
-            on_loaded=self._on_loaded_session_restore)
+            on_loaded=self._on_loaded_session_restore,
+            owner_id=self._writer_owner())
         self._runtime = rt
         self._messages = rt.messages_log
         # 2026-12-05：resume 重建 loop/context/journal 后同步 assembly 桥接源
@@ -4373,7 +4609,7 @@ class SessionLifecycle:
         if old_sid and old_sid != session_id:
             release_old = getattr(self.session_mgr, "release_writer", None)
             if callable(release_old):
-                release_old(old_sid)
+                release_old(old_sid, self._writer_owner())
         # 0.46：旧会话 saved system 无身份段 → 当前 agent 身份补写 system
         # （与 CLI resume 同一 transition；不再写 user persistent）。
         if self._restore_product_state:
@@ -4445,7 +4681,8 @@ class SessionLifecycle:
                 context=self.context,
                 session_mgr=self.session_mgr,
                 messages_log=self.messages_log,
-                cost_tracker=self.cost_tracker)
+                cost_tracker=self.cost_tracker,
+                writer_owner=self._writer_owner())
             try:
                 save_session(_save_ctx)
             except Exception as exc:                # noqa: BLE001
@@ -4593,10 +4830,21 @@ class SessionLifecycle:
         return self.session_mgr.list_sessions()
 
     def close(self) -> None:
-        """收尾：子代理收口 + 停 MCP + 落盘会话（幂等——可多次调用）。"""
+        """收尾：等待 active/retiring 回合 settle → 子代理收口 + 停 MCP + 落盘。
+
+        幂等（可多次调用）。teardown 路径先请求取消并等待后台 worker 真正
+        settle（不带着在途 finalize 关闭 runtime/释放 writer）。
+        """
         if self._closed:
             return
+        if self._turn_lifecycle_state() is not None:
+            try:
+                self.cancel()
+            except Exception:                      # noqa: BLE001
+                pass
+            self._wait_turn_lifecycle_settled()
         self._closed = True
+        self._live_feed_close()
         # PLAN-000455 T3：关闭前放弃未提交的 revert plan（释放 fence）。
         try:
             self._abort_pending_branch_plans()
@@ -4671,6 +4919,51 @@ class SessionLifecycle:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+
+class _RuntimeLiveFeedSink:
+    """子代理 live feed 注册 sink（orch 注入点；动态查找当前绑定 Host）。
+
+    契约（鸭子类型，orch 不 import product）：
+
+    - `register(feed, *, work_dir, owner="subagent") -> bool`
+    - `unregister(feed) -> bool`
+
+    runtime 未绑定共享 HarnessHost（独立构造/未通过 host 打开）时安全 no-op；
+    绑定后转发到 Host 私有 registry 钩子（`_register_live_feed` /
+    `_unregister_live_feed`）。不新增全局单例/第二公共类型。
+    """
+
+    def __init__(self, runtime: "ProductRuntime") -> None:
+        self._runtime = runtime
+
+    def register(self, feed: Any, *, work_dir: str,
+                 owner: str = "subagent") -> bool:
+        runtime = self._runtime
+        host = runtime._live_feed_host_ref()
+        if host is None:
+            return False
+        register = getattr(host, "_register_live_feed", None)
+        if not callable(register):
+            return False
+        try:
+            return bool(register(
+                feed, work_dir=work_dir, owner=owner, runtime=runtime))
+        except Exception:                              # noqa: BLE001
+            return False
+
+    def unregister(self, feed: Any) -> bool:
+        runtime = self._runtime
+        host = runtime._live_feed_host_ref()
+        if host is None:
+            return False
+        unregister = getattr(host, "_unregister_live_feed", None)
+        if not callable(unregister):
+            return False
+        try:
+            return bool(unregister(feed))
+        except Exception:                              # noqa: BLE001
+            return False
 
 
 class ProductRuntime:
@@ -4778,12 +5071,26 @@ class ProductRuntime:
         # 常驻进程归属（B2 2026-10-21）：同一进程可有多个 ProductRuntime；
         # owner 让 close/status/stop 不跨 runtime 误伤（work_dir 仍可共享）。
         self.process_owner = f"runtime:{uuid.uuid4().hex}"
+        # 活根运行实例 root owner（会话写租约归属；同实例跨命令/首轮/重装配
+        # 保持同一枚；新 ProductRuntime 实例独立新枚）。
+        self._root_owner = f"root-{uuid.uuid4().hex}"
         # 展示面：attachment registry / controller lease 的唯一位置。
         self._generation = 1
         self._attachment_lock = threading.RLock()
         self._attachments: dict[str, Attachment] = {}
         self._controller_attachment_id: str | None = None
         self._stale_attachments: dict[str, SessionRef] = {}
+        # PLAN-000523 R1：根 runtime 持有 live feed（每会话/generation 一枚；
+        # 惰性创建、generation/session 切换时旧 feed 以 stale_generation 关闭；
+        # durable 事件经 ContextManager 提交观察者发布，ephemeral 在回合事件
+        # 源（_run_turn/queue/cancel）直接发布；不暴露为公共成员）。
+        self._live_feed_lock = threading.RLock()
+        self._live_feed = None
+        self._live_feed_listener = None
+        # P1 R2：共享 Host 绑定（HarnessHost.open/adopt/rekey 注入）；未绑定
+        # 时 runtime 本地 feed 照常工作，不向外注册（不新增全局单例）。
+        self._live_feed_host = None
+        self._live_feed_sink = _RuntimeLiveFeedSink(self)
         # 回退 plan 注册表（plan_id → BranchPlan；commit 后消费）。
         self._branch_plans: dict[str, Any] = {}
         # R5b（2026-12-09）：子代理运行状态提示的展示通道——CLI 在回合
@@ -4815,6 +5122,17 @@ class ProductRuntime:
         self.input_queue = self._new_input_queue()
         self._input_queue_owner_key = self._input_queue_owner()
         self._last_command_cancelled = False
+        # ---- 回合生命周期投影（retiring/settling；T3 快速取消）-------------
+        # 单源跟踪当前正在执行（或已请求取消/等待 settle）的回合 handler：
+        # - cancel 置 retiring + 唤醒等待方；
+        # - worker/handler finally settle 后通知 Condition；
+        # - ProductRuntime.close() teardown 等待所有活跃/retiring 回合 settle；
+        # - stream/run 的按回合取消旗标挂在 payload（取消先于启动也能拦截）。
+        self._turn_lifecycle_lock = threading.Lock()
+        self._turn_lifecycle_cond = threading.Condition(self._turn_lifecycle_lock)
+        self._active_turns: dict[int, dict[str, Any]] = {}
+        self._turn_entry_seq = 0
+        self._turn_cancel_waiters: set[Callable[[], None]] = set()
 
     def __getattr__(self, name):
         """组合委托：未命中自身属性时，按服务顺序查找（原始描述符，无递归）。"""
@@ -4827,16 +5145,291 @@ class ProductRuntime:
                     return base.__dict__[name].__get__(svc, cls)
         raise AttributeError(name)
 
+    # ---- 回合生命周期跟踪（T3：retiring/settling 可见 + teardown 等待） -----
+
+    def _begin_turn_work(self) -> int:
+        return _begin_turn_work_for(self)
+
+    def _finish_turn_work(self, entry_id: int) -> None:
+        _finish_turn_work_for(self, entry_id)
+
+    def _turn_lifecycle_state(self) -> str | None:
+        return _turn_lifecycle_state_for(self)
+
+    def _mark_turns_retiring(self) -> list[Callable[[], None]]:
+        return _mark_turns_retiring_for(self)
+
+    def _register_turn_cancel_waiter(self, callback: Callable[[], None]) -> None:
+        _register_turn_cancel_waiter_for(self, callback)
+
+    def _unregister_turn_cancel_waiter(
+            self, callback: Callable[[], None]) -> None:
+        _unregister_turn_cancel_waiter_for(self, callback)
+
+    def _wait_turn_lifecycle_settled(self, timeout: float | None = None) -> bool:
+        return _wait_turn_lifecycle_settled_for(self, timeout)
+
+    def _ensure_turn_lifecycle_idle(self) -> None:
+        if _turn_lifecycle_state_for(self) is not None:
+            from deeparche.orch.session_lock import SessionBusy
+            raise SessionBusy(str(self.session_id), None)
+
+    @staticmethod
+    def _payload_cancel_requested(payload: Any) -> bool:
+        return _payload_cancel_requested(payload)
+
+    @staticmethod
+    def _pre_cancelled_result() -> Any:
+        return _pre_cancelled_result()
+
+    # ---- live feed（PLAN-000523 R1；私有实现，不进入公共 API） -----------
+
+    def _live_feed_guard(self) -> threading.RLock:
+        try:
+            lock = object.__getattribute__(self, "_live_feed_lock")
+        except AttributeError:
+            lock = threading.RLock()
+            object.__setattr__(self, "_live_feed_lock", lock)
+            object.__setattr__(self, "_live_feed", None)
+            object.__setattr__(self, "_live_feed_listener", None)
+            object.__setattr__(self, "_live_feed_host", None)
+        return lock
+
+    def _live_feed_host_ref(self) -> Any:
+        try:
+            return object.__getattribute__(self, "_live_feed_host")
+        except AttributeError:
+            return None
+
+    def _register_live_feed_with_host(self, feed: Any) -> None:
+        host = self._live_feed_host_ref()
+        if host is None or feed is None or getattr(feed, "closed", True):
+            return
+        register = getattr(host, "_register_live_feed", None)
+        if not callable(register):
+            return
+        try:
+            ref = self.session_ref
+            work_dir = self.work_dir
+            sid = str(ref.session_id or "")
+            gen = int(ref.generation or 0)
+        except Exception:                              # noqa: BLE001
+            return
+        if (not sid or str(feed.session_id) != sid
+                or int(feed.generation) != gen):
+            return
+        try:
+            register(feed, work_dir=work_dir, owner="runtime", runtime=self)
+        except Exception:                              # noqa: BLE001
+            pass
+
+    def _unregister_live_feed_with_host(self, feed: Any) -> None:
+        host = self._live_feed_host_ref()
+        if host is None or feed is None:
+            return
+        unregister = getattr(host, "_unregister_live_feed", None)
+        if callable(unregister):
+            try:
+                unregister(feed)
+            except Exception:                          # noqa: BLE001
+                pass
+
+    def _live_context(self) -> Any:
+        components = getattr(self, "components", None)
+        return getattr(components, "context", None) if components is not None else None
+
+    def _detach_live_listener_locked(self) -> None:
+        entry = getattr(self, "_live_feed_listener", None)
+        self._live_feed_listener = None
+        if not entry:
+            return
+        ctx, listener = entry
+        remove = getattr(ctx, "_remove_event_listener", None)
+        if callable(remove):
+            try:
+                remove(listener)
+            except Exception:                      # noqa: BLE001 —— 隔离
+                pass
+
+    def _attach_live_listener_locked(self, feed: Any) -> None:
+        ctx = self._live_context()
+        if ctx is None:
+            return
+        add = getattr(ctx, "_add_event_listener", None)
+        if not callable(add):
+            return
+
+        def _listener(ev: Any, _feed: Any = feed) -> None:
+            self._publish_durable_event_to_feed(_feed, ev)
+
+        try:
+            add(_listener)
+        except Exception:                          # noqa: BLE001 —— 隔离
+            return
+        self._live_feed_listener = (ctx, _listener)
+
+    def _ensure_live_feed(self) -> Any:
+        """当前 runtime session_ref 对应的 live feed（惰性创建/轮换）。"""
+        from deeparche.orch.service.live_feed import LiveSessionFeed
+
+        lock = self._live_feed_guard()
+        with lock:
+            ref = self.session_ref
+            sid = str(ref.session_id or "")
+            generation = int(ref.generation or 0)
+            feed = getattr(self, "_live_feed", None)
+            ctx = self._live_context()
+            if (feed is not None and not feed.closed
+                    and feed.session_id == sid
+                    and int(feed.generation) == generation):
+                entry = getattr(self, "_live_feed_listener", None)
+                if entry is not None and entry[0] is ctx:
+                    self._register_live_feed_with_host(feed)
+                    return feed
+                self._detach_live_listener_locked()
+                self._attach_live_listener_locked(feed)
+                self._register_live_feed_with_host(feed)
+                return feed
+            if feed is not None:
+                self._detach_live_listener_locked()
+                self._unregister_live_feed_with_host(feed)
+                if not feed.closed:
+                    try:
+                        feed.close(reason="stale_generation")
+                    except Exception:              # noqa: BLE001 —— 隔离
+                        pass
+            feed = LiveSessionFeed(session_id=sid, generation=generation)
+            self._live_feed = feed
+            self._attach_live_listener_locked(feed)
+            self._register_live_feed_with_host(feed)
+            return feed
+
+    def _live_feed_current(self) -> Any:
+        return self._ensure_live_feed()
+
+    def _live_feed_rotate(self, reason: str = "stale_generation") -> None:
+        lock = self._live_feed_guard()
+        with lock:
+            self._detach_live_listener_locked()
+            feed = getattr(self, "_live_feed", None)
+            self._live_feed = None
+            if feed is not None:
+                self._unregister_live_feed_with_host(feed)
+                if not feed.closed:
+                    try:
+                        feed.close(reason=reason)
+                    except Exception:              # noqa: BLE001 —— 隔离
+                        pass
+
+    def _live_feed_close(self) -> None:
+        lock = self._live_feed_guard()
+        with lock:
+            self._detach_live_listener_locked()
+            feed = getattr(self, "_live_feed", None)
+            self._live_feed = None
+            if feed is not None:
+                self._unregister_live_feed_with_host(feed)
+                if not feed.closed:
+                    try:
+                        feed.close(reason="closed")
+                    except Exception:              # noqa: BLE001 —— 隔离
+                        pass
+
+    def _publish_live_ephemeral(self, kind: str,
+                                payload: dict | None = None) -> None:
+        try:
+            feed = self._ensure_live_feed()
+            if feed is not None:
+                feed.publish_ephemeral(kind, payload)
+        except Exception:                          # noqa: BLE001 —— 隔离
+            pass
+
+    def _publish_display_event(self, ev: Any) -> None:
+        try:
+            from deeparche.orch.service.events import ephemeral_from_event
+            mapped = ephemeral_from_event(ev)
+            if mapped is not None:
+                self._publish_live_ephemeral(mapped[0], mapped[1])
+        except Exception:                          # noqa: BLE001 —— 隔离
+            pass
+
+    def _publish_durable_event_to_feed(self, feed: Any, ev: Any) -> None:
+        try:
+            if feed is None or getattr(feed, "closed", True):
+                return
+            data = ev.to_dict() if hasattr(ev, "to_dict") else {}
+            if not isinstance(data, dict):
+                return
+            seq = data.get("seq", getattr(ev, "seq", None))
+            kind = str(data.get("kind", getattr(ev, "kind", "")) or "")
+            payload = data.get("payload")
+            if not isinstance(payload, dict):
+                payload = {}
+            feed.publish_durable(
+                seq=seq, kind=kind, payload=payload,
+                event_id=str(data.get("event_id") or ""),
+                ts=str(data.get("ts") or ""))
+        except Exception:                          # noqa: BLE001 —— 隔离
+            pass
+
+    def _on_queue_event(self, event: str, payload: dict) -> None:
+        try:
+            data: dict[str, Any] = {"event": str(event or "")}
+            for key in ("kind", "source", "item_id", "depth",
+                        "reason", "error", "ts"):
+                value = (payload or {}).get(key)
+                if value is None:
+                    continue
+                if isinstance(value, (str, int, float, bool)):
+                    data[key] = value
+            self._publish_live_ephemeral("queue_state", data)
+        except Exception:                          # noqa: BLE001 —— 隔离
+            pass
+
+    def _tracked_user_text(self, payload: dict) -> Any:
+        entry_id = _begin_turn_work_for(self)
+        outcome: dict[str, Any] = {"ok": False, "cancelled": False}
+        self._publish_live_ephemeral(
+            "turn_status",
+            {"state": "running",
+             "source": str(payload.get("source") or "")})
+        try:
+            if _payload_cancel_requested(payload):
+                self.last_content = ""
+                outcome = {"ok": False, "cancelled": True}
+                return _pre_cancelled_result()
+            try:
+                result = self._queue_user_text(payload)
+            except BaseException as exc:               # noqa: BLE001
+                outcome = {"ok": False, "cancelled": False,
+                           "error": type(exc).__name__}
+                raise
+            outcome = {"ok": True,
+                       "cancelled": bool(getattr(result, "cancelled", False))}
+            return result
+        finally:
+            self._publish_live_ephemeral(
+                "turn_status", {"state": "settled", **outcome})
+            _finish_turn_work_for(self, entry_id)
+
+    def _writer_owner(self) -> str:
+        """活根运行实例 root owner（缺失时本次实例初始化一枚并持有）。"""
+        owner = str(getattr(self, "_root_owner", "") or "").strip()
+        if not owner:
+            owner = f"root-{uuid.uuid4().hex}"
+            self._root_owner = owner
+        return owner
+
     # ---- 输入队列所有权（PLAN-000417 T1：queue = 当前会话的输入） -------
 
     def _new_input_queue(self) -> InputQueue:
         """当前运行时的唯一 InputQueue（handlers 指向既有路径）。"""
         return InputQueue(InputHandlers(
-            user_text=self._queue_user_text,
+            user_text=self._tracked_user_text,
             command=self._queue_command,
             confirm=self._queue_confirm,
             cancel=self._queue_cancel,
-        ))
+        ), on_event=self._on_queue_event)
 
     def _input_queue_owner(self) -> tuple[str, str, int]:
         """queue 所属会话坐标（work_dir/session/generation 单源）。"""

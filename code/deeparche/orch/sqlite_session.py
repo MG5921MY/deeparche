@@ -1561,6 +1561,7 @@ class SqliteSessionStore:
         self._index_locks: dict[str, threading.RLock] = {}
         self._index_locks_guard = threading.Lock()
         self._writer_leases: dict[str, Any] = {}
+        self._writer_owners: dict[str, str] = {}
         self._writer_leases_lock = threading.Lock()
 
     # ---- 路径 / 占用 / 租约 ------------------------------------------
@@ -1593,30 +1594,57 @@ class SqliteSessionStore:
             self._reserved.add(sid)
             return True
 
-    def acquire_writer(self, session_id: str) -> Any:
-        from deeparche.orch.session_lock import SessionLease
+    def acquire_writer(self, session_id: str, owner_id: str) -> Any:
+        from deeparche.orch.session_lock import (
+            SessionLease, SessionOwnerBusy, require_writer_owner)
         sid = str(session_id or "")
         if not sid:
             raise ValueError("session_id 不能为空")
+        owner = require_writer_owner(owner_id)
         with self._writer_leases_lock:
             existing = self._writer_leases.get(sid)
             if existing is not None and getattr(existing, "active", False):
-                return existing
+                held_owner = self._writer_owners.get(sid)
+                if held_owner == owner:
+                    return existing
+                raise SessionOwnerBusy(
+                    sid, owner, held_owner if held_owner is not None else "<unknown>")
+            if existing is not None:
+                self._writer_leases.pop(sid, None)
+                self._writer_owners.pop(sid, None)
             lease = SessionLease.acquire(self.sessions_dir, sid)
             self._writer_leases[sid] = lease
+            self._writer_owners[sid] = owner
             return lease
 
-    def release_writer(self, session_id: str) -> None:
+    def release_writer(self, session_id: str, owner_id: str) -> None:
+        from deeparche.orch.session_lock import (
+            WriterOwnerMismatch, require_writer_owner)
         sid = str(session_id or "")
+        if not sid:
+            raise ValueError("session_id 不能为空")
+        owner = require_writer_owner(owner_id)
         with self._writer_leases_lock:
-            lease = self._writer_leases.pop(sid, None)
-        if lease is not None:
-            lease.release()
+            lease = self._writer_leases.get(sid)
+            held_owner = self._writer_owners.get(sid)
+            if lease is None or not getattr(lease, "active", False):
+                self._writer_leases.pop(sid, None)
+                self._writer_owners.pop(sid, None)
+                return
+            if held_owner != owner:
+                raise WriterOwnerMismatch(
+                    sid, owner, held_owner if held_owner is not None else "<unknown>")
+            self._writer_leases.pop(sid, None)
+            self._writer_owners.pop(sid, None)
+        lease.release()
 
     def writer_lease(self, session_id: str) -> Any:
+        sid = str(session_id or "")
         with self._writer_leases_lock:
-            lease = self._writer_leases.get(str(session_id or ""))
-        if lease is not None and getattr(lease, "active", False):
+            lease = self._writer_leases.get(sid)
+            owner = self._writer_owners.get(sid)
+        if (lease is not None and owner is not None
+                and getattr(lease, "active", False)):
             return lease
         return None
 
@@ -1624,6 +1652,7 @@ class SqliteSessionStore:
         with self._writer_leases_lock:
             leases = list(self._writer_leases.values())
             self._writer_leases.clear()
+            self._writer_owners.clear()
         for lease in leases:
             try:
                 lease.release()

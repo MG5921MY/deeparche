@@ -43,6 +43,49 @@ class CleanupFailure:
     error: str
 
 
+class _LeaseCancellables:
+    """CallLease 的可取消资源集（关闭后拒绝入库并立即回收迟到资源）。"""
+
+    def __init__(self, lease: "CallLease") -> None:
+        self._lease = lease
+        self._items: set = set()
+
+    def add(self, item: Any) -> None:
+        with self._lease._lock:
+            if self._lease.status == ACTIVE:
+                self._items.add(item)
+                return
+        self._lease._reclaim_late(item)
+
+    def discard(self, item: Any) -> None:
+        with self._lease._lock:
+            self._items.discard(item)
+
+    def clear(self) -> None:
+        with self._lease._lock:
+            self._items.clear()
+
+    def __iter__(self):
+        with self._lease._lock:
+            return iter(list(self._items))
+
+    def __len__(self) -> int:
+        with self._lease._lock:
+            return len(self._items)
+
+    def __bool__(self) -> bool:
+        with self._lease._lock:
+            return bool(self._items)
+
+    def __contains__(self, item: Any) -> bool:
+        with self._lease._lock:
+            return item in self._items
+
+    def __repr__(self) -> str:
+        with self._lease._lock:
+            return f"LeaseCancellables({self._items!r})"
+
+
 @dataclass
 class CallLease:
     """一次工具调用的资源租约（scope 所有；不可持久化）。"""
@@ -59,11 +102,12 @@ class CallLease:
     cleanup_failures: list[CleanupFailure] = field(default_factory=list)
     _cleanups: list[tuple[str, Callable[[], None]]] = field(default_factory=list,
                                                             repr=False)
-    cancellables: set = field(default_factory=set, repr=False)
+    cancellables: Any = field(default_factory=set, repr=False, compare=False)
     _lock: threading.RLock = field(default_factory=threading.RLock,
                                    repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        self.cancellables = _LeaseCancellables(self)
         if self.timeout_s is not None:
             self.deadline = self.created_at + max(0.0, float(self.timeout_s))
 
@@ -109,6 +153,17 @@ class CallLease:
             self.add_cleanup("handle", lambda r=resource: r.close())
         else:
             raise TypeError(f"无法识别 lease 资源类型: {type(resource)!r}")
+
+    def _reclaim_late(self, item: Any) -> None:
+        """lease 关闭后迟到的资源登记：立即回收，避免成为孤儿。"""
+        try:
+            import subprocess
+            if isinstance(item, subprocess.Popen):
+                _kill_tree(item)
+            elif callable(item):
+                item()
+        except Exception as exc:  # noqa: BLE001
+            self.cleanup_failures.append(CleanupFailure("cancellable", str(exc)))
 
     def worker_finished(self) -> None:
         """标记执行函数已返回/抛错（之后 close 不再算 leaked）。"""

@@ -58,9 +58,6 @@ class _Mgr:
     def list_active(self) -> list:
         return []
 
-    def list_background_tasks(self) -> list:
-        return []
-
     def list_servers(self) -> list:
         return []
 
@@ -170,7 +167,6 @@ def _build_completer(reg: ToolRegistry) -> DeepArcheCompleter:
         mgr, providers, lambda: "mimo",
         checkpoint_getter=lambda: {"points": [{"label": "v1"}], "revert_stack": [1, 2]},
         agents_getter=lambda: [("build", "内置")],
-        subagent_getter=lambda: ["bg-1"],
         # `/mcp restart <名称>` 第二位候选的数据源（真实 CLI 由 mcp_manager 注入）
         mcp_servers_getter=lambda: [{"name": "mock-server", "tools": 3}],
         # `/workspace <子命令> <路径|别名>` 第二位候选的数据源（真实 CLI 由
@@ -205,7 +201,10 @@ def _mock_view(reg: ToolRegistry) -> CompletionView:
         "efforts": ["low", "high"],
         "checkpoint": {"points": [{"label": "v1"}], "revert_stack": [1, 2]},
         "event_ids": [("evt-check0001", "evt-chec user hi", "seq 1 · user")],
-        "subagent_tasks": ["bg-1"],
+        "subagent_roster": [
+            {"subagent_id": "sub-1", "label": "检查", "type": "all",
+             "display_status": "adopted", "mode": None},
+        ],
         "display_modes": ["compact", "normal", "verbose"],
         "mcp_servers": [{"name": "mock-server", "tools": 1}],
         "approval_ids": [{"id": "ap-0001", "tool": "shell_execute"}],
@@ -391,6 +390,9 @@ def main(argv: list[str]) -> int:
         ("/sessions resume main ses_check01 --", {"--detach", "--promote"}),
         ("/sessions resume ab", set()),
         ("/sessions show ", {"ses_check01"}),
+        ("/sessions tag ", {"ses_check01"}),
+        ("/sessions tag ses_check01 ", {"main", "subagent"}),
+        ("/sessions tag ses_check01 m", {"main"}),
         ("/sessions copy ", {"ses_check01"}),
         ("/sessions copy --to ", {demo_path}),
         ("/sessions copy --to demo --", {"--move"}),
@@ -425,8 +427,13 @@ def main(argv: list[str]) -> int:
         ("/feishu pair ", {"team", "status", "cancel"}),
         ("/feishu pair team ", {"chat", "user"}),
         ("/feishu pair team chat --", {"--no-default"}),
-        ("/subagent-cancel ", {"bg-1"}),
-        ("/subagent-cancel --", {"--flush"}),
+        ("/subagent ", {"list", "add", "remove", "cancel"}),
+        ("/subagent list --", {"--status", "--type", "--limit", "--offset"}),
+        ("/subagent add ", {"ses_check01"}),
+        ("/subagent remove ", {"sub-1"}),
+        ("/subagent cancel ", {"sub-1"}),
+        ("/subagent cancel sub-1 --", {"--flush"}),
+        ("/subagent-cancel ", set()),
         ("/pending --", {"--ids"}),
         ("/todo list --", {"--ids"}),
         ("/config backups --", {"--file", "--ids", "--limit", "--cursor"}),

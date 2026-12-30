@@ -29,6 +29,11 @@ class ToolLimits:
     字段与《工具默认与信息可见性重构方案 V3》§三推荐值一一对应。
     """
 
+    def __post_init__(self) -> None:
+        # memory footer_reserve 语义：<0 按 0（单源归一，消费端无需重复判断）
+        if self.memory_footer_reserve < 0:
+            object.__setattr__(self, "memory_footer_reserve", 0)
+
     # 与内核截断预算对齐（工具落盘判断；产品经 [tools] result_truncate_limit
     # 同值映射到内核 loop 与本对象——两条消费面保持同步）
     # 工具结果预算默认值 = 内核截断预算单源（core.tools——2026-09-14 收敛：
@@ -69,14 +74,6 @@ class ToolLimits:
     # 2026-10-19（用户裁定）：120 → 600s（长构建/长测试不再被默认杀掉）
     shell_default_timeout_s: float = 600.0
     shell_error_detail_chars: int = 2000
-
-    # recall：命中条数（0=不限）/ 片段字符 / 单文件字节上限（0=不限）/
-    # 页脚预算余量（保证页脚不被内核截断吃掉）
-    # 2026-10-19（用户裁定）：10→50 / 300→1000
-    recall_max_hits: int = 50
-    recall_snippet_chars: int = 1000
-    recall_file_max_bytes: int = 2 * 1024 * 1024
-    recall_footer_reserve: int = 512
 
     # web_search（0.44.0）：provider 请求/结果归一化预算
     websearch_timeout_s: float = 15.0
@@ -123,10 +120,14 @@ class ToolLimits:
     model_info_page_size: int = 200
     # todo：list 默认页大小（0 = 不限；[tools.todo].list_limit）
     todo_list_limit: int = 200
-    # memory（会话记忆）：search 默认条数（0 = 不限）/
-    # 命中片段字符上限（[tools.memory] search_limit / snippet_chars）
+    # memory / memory_docs（统一记忆工具）：[tools.memory] 四键单源——
+    # search_limit（search 默认条数，0=不限）/ snippet_chars（命中片段字符上限）/
+    # file_max_bytes（memory_docs 单文档字节上限，0=不限；扫描剪枝与 read 校验）/
+    # footer_reserve（结果预算中页脚保留字符数；<0 按 0）
     memory_search_limit: int = 10
     memory_snippet_chars: int = 400
+    memory_docs_file_max_bytes: int = 2 * 1024 * 1024
+    memory_footer_reserve: int = 512
 
     # persistent：persistent_add 内容校验阈值（tokens——超限拒绝并提示
     # 锚点化；2026-09-16 F12 收归：此前默认 2048 散落 5 处声明）

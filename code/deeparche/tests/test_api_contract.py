@@ -46,7 +46,7 @@ BUSINESS_COMMANDS = [
     "/thinking", "/verbose", "/workspace",
 ]
 CAPABILITY_COMMANDS = ["/tools", "/skills", "/persistent", "/mcp",
-                       "/subagent-cancel", "/goal"]
+                       "/subagent", "/goal"]
 
 # CLI 模块分类（E6 最终守卫，OUT-000645）：每个 CLI 文件必须恰好属于一类。
 # - business：业务/控制面，只允许 `deeparche.product.harness`（业务→orch=0）；

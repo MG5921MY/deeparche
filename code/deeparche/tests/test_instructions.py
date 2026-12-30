@@ -265,11 +265,13 @@ def test_instruction_encoding_policy():
     # WorkspaceContextState 传递编码策略（装配路径）。
     state = WorkspaceContextState(
         work_dir=str(work), files=[gbk, utf8],
-        memory_dir=tmp / "memory", text_encodings=("gbk",))
+        memory_docs_dir=tmp / "memory" / "documents",
+        text_encodings=("gbk",))
     state_text = state.text()
     assert "银河编码测试" in state_text and "UTF-8 正常" in state_text
     state_none = WorkspaceContextState(
-        work_dir=str(work), files=[gbk], memory_dir=tmp / "memory")
+        work_dir=str(work), files=[gbk],
+        memory_docs_dir=tmp / "memory" / "documents")
     assert "银河编码测试" not in state_none.text()
 
     # 缺失文件仍跳过；.md/大小/NUL 由既有硬化用例覆盖。
@@ -302,8 +304,9 @@ def test_instruction_replace_omits_anchors():
             str(work), extra_files=[], include_anchors=False)
         assert empty == []
         state = WorkspaceContextState(
-            work_dir=str(work), files=empty, memory_dir=work / "memory")
-        assert state.watch_paths() == [work / "memory"]
+            work_dir=str(work), files=empty,
+            memory_docs_dir=work / "memory" / "documents")
+        assert state.watch_paths() == [work / "memory" / "documents"]
     print("✅ instructions replace 不含 AGENTS 锚定；watcher 同步")
 
 

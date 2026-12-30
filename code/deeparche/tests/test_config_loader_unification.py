@@ -804,10 +804,6 @@ def test_typed_env_tools_fields_and_limits():
         ("tools.websearch", "snippet_chars", "TWS_SNIP", "120", 120),
         ("tools.shell", "default_timeout_s", "TSH_T", "300.5", 300.5),
         ("tools.shell", "error_detail_chars", "TSH_ERR", "1500", 1500),
-        ("tools.recall", "max_hits", "TR_HITS", "40", 40),
-        ("tools.recall", "snippet_chars", "TR_SNIP", "900", 900),
-        ("tools.recall", "file_max_bytes", "TR_BYTES", "123456", 123456),
-        ("tools.recall", "footer_reserve", "TR_FOOTER", "321", 321),
         ("tools.media", "media_max_base64_mb", "TM_MB", "25", 25),
         ("tools.repo_map", "no_ignore", "TRM_IGNORE", "false", False),
         ("tools.repo_map", "token_budget", "TRM_TOK", "4096", 4096),
@@ -826,6 +822,8 @@ def test_typed_env_tools_fields_and_limits():
         ("tools.todo", "list_limit", "TTODO_LIST", "111", 111),
         ("tools.memory", "search_limit", "TMEM_SEARCH", "8", 8),
         ("tools.memory", "snippet_chars", "TMEM_SNIP", "222", 222),
+        ("tools.memory", "file_max_bytes", "TMEM_FILE", "1048576", 1048576),
+        ("tools.memory", "footer_reserve", "TMEM_FOOTER", "77", 77),
         ("tools.code_index", "top_k", "TCI_TOPK", "7", 7),
         ("tools.code_index", "batch", "TCI_BATCH", "16", 16),
         ("tools.code_index", "chunk_lines", "TCI_LINES", "40", 40),
@@ -902,9 +900,6 @@ enabled = "${FT_OPS}"
             lim.websearch_snippet_chars) == (11.5, 900, 6, 700, 120)
     assert (lim.shell_default_timeout_s,
             lim.shell_error_detail_chars) == (300.5, 1500)
-    assert (lim.recall_max_hits, lim.recall_snippet_chars,
-            lim.recall_file_max_bytes, lim.recall_footer_reserve) == (
-        40, 900, 123456, 321)
     assert lim.media_max_base64_mb == 25
     assert (lim.repo_map_token_budget, lim.repo_map_max_files,
             lim.repo_map_max_file_bytes) == (4096, 300, 1024)
@@ -916,8 +911,9 @@ enabled = "${FT_OPS}"
             lim.subagent_list_limit) == (77, 66)
     assert (lim.tools_audit_page_size, lim.model_info_page_size,
             lim.todo_list_limit, lim.memory_search_limit,
-            lim.memory_snippet_chars, lim.change_log_max) == (
-        88, 99, 111, 8, 222, 9)
+            lim.memory_snippet_chars, lim.memory_docs_file_max_bytes,
+            lim.memory_footer_reserve, lim.change_log_max) == (
+        88, 99, 111, 8, 222, 1048576, 77, 9)
     assert resolve_reload(cfg["tools"])["interval"] == 2.5
 
     pack_dir = (code_dir / "deeparche" / "product" / "tools" / "packs"
@@ -1872,7 +1868,7 @@ def test_raw_toml_allowlist_guard():
         "product/tools/packs/workspace_scaffold/entry.py::_manifest_description",
         "product/tools/packs/feishu_notify/entry.py::_manifest_description",
         "product/tools/packs/feishu_notify/feishu_config.py::load_defaults",
-        "product/orch/workspaces.py::_layer_entries",
+        "product/orch/workspaces.py::_entries_from_toml",
     }
 
     def _is_toml_call(func: ast.AST) -> bool:
@@ -1964,6 +1960,71 @@ def test_raw_toml_allowlist_guard():
     print("✅ raw TOML allowlist 守卫：仅登记面读取；default 探测走统一 load_config")
 
 
+def test_retired_recall_config_keys_ignored():
+    """旧 `[tools.recall]` 配置键按未知键忽略：不告警/不映射/不解释。"""
+    from deeparche.builtin.limits import ToolLimits
+    from deeparche.product.orch.config import load_config
+    from deeparche.product.tools.registry import build_tool_limits
+
+    work = _work("cfg_unify_retired_recall_")
+    write_config(work, "deeparche.toml", r"""
+[tools.recall]
+max_hits = 7
+snippet_chars = 123
+file_max_bytes = 999
+footer_reserve = 11
+""")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        cfg = load_config(str(work), env={}, missing="ignore")
+        lim = build_tool_limits(cfg.get("tools") or {})
+    assert not caught, [str(w.message) for w in caught]
+    assert not [name for name in dir(lim) if name.startswith("recall")]
+    defaults = ToolLimits()
+    assert (lim.memory_search_limit, lim.memory_snippet_chars,
+            lim.memory_docs_file_max_bytes,
+            lim.memory_footer_reserve) == (
+        defaults.memory_search_limit, defaults.memory_snippet_chars,
+        defaults.memory_docs_file_max_bytes, defaults.memory_footer_reserve)
+    assert (defaults.memory_search_limit, defaults.memory_snippet_chars,
+            defaults.memory_docs_file_max_bytes,
+            defaults.memory_footer_reserve) == (10, 400, 2 * 1024 * 1024, 512)
+    print("✅ 旧 [tools.recall] 键按未知键忽略（无告警/无映射）")
+
+
+def test_memory_four_keys_literal_load_defaults_and_negative_clamp():
+    """[tools.memory] 四键字面加载/默认单源/负值归一/0 语义。"""
+    from deeparche.builtin.limits import ToolLimits
+    from deeparche.product.orch.config import load_config
+    from deeparche.product.tools.registry import build_tool_limits
+
+    defaults = ToolLimits()
+    assert (defaults.memory_search_limit, defaults.memory_snippet_chars,
+            defaults.memory_docs_file_max_bytes,
+            defaults.memory_footer_reserve) == (10, 400, 2 * 1024 * 1024, 512)
+    assert build_tool_limits(None) == defaults
+    work = _work("cfg_unify_memory_literal_")
+    write_config(work, "deeparche.toml", r"""
+[tools.memory]
+search_limit = 12
+snippet_chars = 345
+file_max_bytes = 4096
+footer_reserve = 66
+""")
+    cfg = load_config(str(work), env={}, missing="ignore")
+    lim = build_tool_limits(cfg.get("tools") or {})
+    assert (lim.memory_search_limit, lim.memory_snippet_chars,
+            lim.memory_docs_file_max_bytes,
+            lim.memory_footer_reserve) == (12, 345, 4096, 66)
+    assert build_tool_limits(
+        {"memory": {"footer_reserve": -7}}).memory_footer_reserve == 0
+    assert ToolLimits(
+        memory_footer_reserve=-7).memory_footer_reserve == 0
+    assert build_tool_limits(
+        {"memory": {"file_max_bytes": 0}}).memory_docs_file_max_bytes == 0
+    print("✅ [tools.memory] 四键字面加载/默认单源/负值归一/0 语义")
+
+
 TESTS = [
     test_env_core_read_and_load_share_parser_no_mutation,
     test_resolve_env_tree_policies_provenance_and_headers,
@@ -1987,6 +2048,8 @@ TESTS = [
     test_downstream_env_single_source_and_headers_deferred,
     test_auth_reuses_set_env_ref_and_rollback,
     test_raw_toml_allowlist_guard,
+    test_retired_recall_config_keys_ignored,
+    test_memory_four_keys_literal_load_defaults_and_negative_clamp,
 ]
 
 

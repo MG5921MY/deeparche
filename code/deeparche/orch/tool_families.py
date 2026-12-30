@@ -18,4 +18,6 @@ SUBAGENT_TOOL_NAMES = frozenset({
     # T5 2026-10-05：转向/插话（唯一新增工具——管理族全集必须含它，
     # 否则"管理族不可授"规则漏掉新工具 ⇒ 子代理可 steer 其它子代理）
     "subagent_steer",
+    # 阶段1（名单协议）：标签更新 / 名单移出 / 安全删除
+    "subagent_update", "subagent_remove", "subagent_delete",
 })

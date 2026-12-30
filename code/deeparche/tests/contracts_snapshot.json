@@ -113,8 +113,8 @@
       }
     },
     "LLMPort": {
-      "complete": "(self, messages: 'list[dict]', tools: 'list[dict] | None' = None, capabilities: 'dict | None' = None, format: 'dict | None' = None, *, max_tokens: 'int | None' = None)",
-      "stream": "(self, messages: 'list[dict]', tools: 'list[dict] | None' = None, capabilities: 'dict | None' = None, format: 'dict | None' = None, *, reasoning=(), no_response_timeout_s: 'float | None' = None, max_retries: 'int | None' = None, strict_events: 'bool' = False) -> 'Iterator[StreamEvent]'"
+      "complete": "(self, messages: 'list[dict]', tools: 'list[dict] | None' = None, capabilities: 'dict | None' = None, format: 'dict | None' = None, *, max_tokens: 'int | None' = None, cancel_token=None)",
+      "stream": "(self, messages: 'list[dict]', tools: 'list[dict] | None' = None, capabilities: 'dict | None' = None, format: 'dict | None' = None, *, reasoning=(), no_response_timeout_s: 'float | None' = None, max_retries: 'int | None' = None, strict_events: 'bool' = False, cancel_token=None) -> 'Iterator[StreamEvent]'"
     },
     "RuntimePort": {
       "agent_presets": "property",
@@ -189,6 +189,7 @@
       "toml_config": "property",
       "tools": "property",
       "transfer_controller": "(self, from_attachment_id: 'str', to_attachment_id: 'str', *, keep_as_observer: 'bool' = False) -> 'Attachment'",
+      "turn_retiring": "property",
       "uninstall_channel_tools": "(self, channel_name: 'str') -> 'None'"
     }
   },

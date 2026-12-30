@@ -44,6 +44,17 @@ L_ERR = "err"
 L_DIM = "dim"
 L_INFO = "info"
 
+
+def require_writer_owner(ctx: Any) -> str:
+    """从命令上下文取显式 root owner；缺失 fail-visible（不默认生成）。"""
+    owner = str(getattr(ctx, "writer_owner", "") or "").strip()
+    if not owner:
+        raise RuntimeError(
+            "缺少运行实例 writer owner（root owner）——无法执行会话写租约"
+            "操作；请由活根运行实例注入 writer_owner")
+    return owner
+
+
 @dataclass
 class CommandContext:
     """命令执行上下文——会话级可变状态容器（展示层构造一次）。
@@ -77,6 +88,8 @@ class CommandContext:
     tools: Any = None                 # 当前视图（命令切换后更新）
     cost_tracker: Any = None
     session_mgr: Any = None
+    #: 活根运行实例 root owner（会话写租约归属；由展示/服务面根运行实例注入）。
+    writer_owner: str = ""
     background_runner: Any = None
     subagent_mgr: Any = None
     agent_presets: dict = field(default_factory=dict)
@@ -475,6 +488,7 @@ def rebuild_context_for_resume(loaded: dict, transcript: list, view_count: int,
                                workspace_checkpoint: dict | None = None,
                                tools_config: dict | None = None,
                                writer_lease: Any = None,
+                               owner_id: Any = None,
                                session_store: Any = None,
                                ) -> tuple[Any, Any]:
     """resume 核心恢复（2026-08-04——CLI/TUI 共用编排动作）。
@@ -503,6 +517,7 @@ def rebuild_context_for_resume(loaded: dict, transcript: list, view_count: int,
             None = GoalStore 配置默认）
         session_store: 显式 SessionStore（恢复挂载可写 journal 的唯一来源；
             禁止由 load_window 返回的读存档反推存储）
+        owner_id: 无 lease 且需获取写租约时的显式 root owner
 
     Returns:
         (新 context, 新 loop)
@@ -519,7 +534,7 @@ def rebuild_context_for_resume(loaded: dict, transcript: list, view_count: int,
     # 主代理专属语义（runner 接线/子代理 rebind/Skill 重放/倾向重放）
     context, loop = rebuild_core(
         loaded, transcript, view_count, loop=loop, tools=tools,
-        require_spec=True, lease=writer_lease,
+        require_spec=True, lease=writer_lease, owner_id=owner_id,
         session_store=session_store)
     if not saved_system:
         # 无 system 无法重建——保持现状（rebuild_core 已返回原 loop）
@@ -528,9 +543,8 @@ def rebuild_context_for_resume(loaded: dict, transcript: list, view_count: int,
     # 异步执行接线（后台任务容器保留——copy_from 已继承，此处保持显式
     # 兼容旧调用方传入的容器；同引用无害）
     loop.background_runner = background_runner
-    # 子代理调度器跟随新 loop 实例（继承源切换——llm/安全/压缩不变）
-    if subagent_mgr is not None:
-        subagent_mgr.rebind(loop)
+    # 子代理调度器动态读取当前上下文（components.loop 已由
+    # rebind_loop_components 跟随；无 rebind 补丁）。
     # 0.46：旧会话 saved system 无身份段 → 用当前 agent 身份补写 system
     # （不再写 user persistent；新会话 saved system 已含标记）。
     if agent_prompt_text and "<!-- agent-prompt" not in saved_system:
@@ -653,8 +667,11 @@ def materialize_pending_session(
               else (getattr(session, "system_message", "") or
                     getattr(context, "system_message", "")))
     from deeparche.orch.session_journal import ensure_session_journal
+    _owner = (require_writer_owner(ctx)
+              if getattr(session_mgr, "sessions_dir", None) is not None
+              else None)
     journal = ensure_session_journal(
-        context, session_mgr, sid, sync=True)
+        context, session_mgr, sid, sync=True, owner_id=_owner)
     if journal is None:
         raise RuntimeError(
             "保存失败：当前 Context 未挂载 EventJournal（事件真源）——"

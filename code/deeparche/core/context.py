@@ -740,6 +740,36 @@ class TimelineWriter:
         self._log = log or ConversationLog()
         self._lock = threading.RLock()
         self._journal = None
+        # 内部提交观察者（产品运行时可绑定 live feed；不进入公共端口；
+        # 在提交锁内串行通知，回调异常隔离，不得阻塞 writer 主体）。
+        self._event_listeners: list[Callable[[ConversationEvent], None]] = []
+
+    def _add_event_listener(
+            self, listener: Callable[[ConversationEvent], None]) -> None:
+        if not callable(listener):
+            raise TypeError("event listener 必须 callable")
+        with self._lock:
+            if listener not in self._event_listeners:
+                self._event_listeners.append(listener)
+
+    def _remove_event_listener(
+            self, listener: Callable[[ConversationEvent], None]) -> None:
+        with self._lock:
+            try:
+                self._event_listeners.remove(listener)
+            except ValueError:
+                pass
+
+    def _notify_committed_locked(self, events: Sequence[ConversationEvent]) -> None:
+        listeners = tuple(self._event_listeners)
+        if not listeners:
+            return
+        for ev in events:
+            for listener in listeners:
+                try:
+                    listener(ev)
+                except Exception:                   # noqa: BLE001 —— 隔离
+                    pass
 
     def attach_journal(self, journal, *, sync: bool = True) -> None:
         """接入 EventJournal（先 sync 既有事件，再逐事件写前落盘）。
@@ -801,6 +831,7 @@ class TimelineWriter:
             if journal is not None:
                 journal.append(ev, critical=critical)
             self._log._commit(ev)
+            self._notify_committed_locked((ev,))
             return ev
 
     @contextmanager
@@ -826,6 +857,7 @@ class TimelineWriter:
                 # core 不 import orch——保持分层纯净。
                 journal.append(ev, critical=critical)
             self._log._commit(ev)
+            self._notify_committed_locked((ev,))
             return ev
 
     def append_many(self, items: list[tuple[str, dict]], *,
@@ -849,6 +881,7 @@ class TimelineWriter:
             # journal 成功后才提交内存（失败 ⇒ 整批不进入上下文）
             for ev in events:
                 self._log._commit(ev)
+            self._notify_committed_locked(events)
             return events
 
     def retain_window(
@@ -1084,6 +1117,15 @@ class ContextManager:
         不再做 `load_events` 全量对齐。
         """
         self._writer.attach_journal(journal, sync=sync)
+
+    def _add_event_listener(
+            self, listener: Callable[[ConversationEvent], None]) -> None:
+        """内部提交观察者（live feed 绑定用；不是公共 ContextPort 成员）。"""
+        self._writer._add_event_listener(listener)
+
+    def _remove_event_listener(
+            self, listener: Callable[[ConversationEvent], None]) -> None:
+        self._writer._remove_event_listener(listener)
 
     @property
     def event_journal(self):

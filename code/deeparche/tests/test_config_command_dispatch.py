@@ -253,7 +253,8 @@ def test_phase3_workspace_modes_and_backup():
         target = root / "project"
         target.mkdir()
         workspaces.add_workspace(str(target))
-        user_toml = Path(workspaces.user_toml_path())
+        from deeparche.product.orch.config import config_write_target
+        user_toml = Path(config_write_target(str(target)))
         assert user_toml.is_file()
         if os.name == "posix":
             assert stat.S_IMODE(user_toml.stat().st_mode) == 0o600, "workspace 新 0600"

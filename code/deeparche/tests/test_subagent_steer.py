@@ -79,7 +79,7 @@ def _start(reg):
     import re
     out = reg.get("subagent").fn(task="长任务", subagent_type="all",
                                  background=True)
-    return re.search(r'<background_task id="([^"]+)"', out).group(1)
+    return re.search(r'<background_task subagent_id="([^"]+)"', out).group(1)
 
 
 def test_steer_reaches_next_turn():
@@ -87,17 +87,17 @@ def test_steer_reaches_next_turn():
     gate = threading.Event()
     llm = RecordingLLM(gate, block_turn=2)
     reg, mgr = _make(llm)
-    tid = _start(reg)
+    sid = _start(reg)
     for _ in range(100):                     # 等进入第 2 轮（阻塞中）
         if len(llm.seen) >= 2:
             break
         threading.Event().wait(0.05)
     assert len(llm.seen) >= 2, f"应已到第 2 轮：{len(llm.seen)}"
     assert "改看 X" not in llm.seen[-1], "注入前不应出现"
-    r = reg.get("subagent_steer").fn(task_id=tid, message="别查了，改看 X")
+    r = reg.get("subagent_steer").fn(subagent_id=sid, message="别查了，改看 X")
     assert "已投递" in r, r
     gate.set()                               # 放行 → 第 3 轮输入应含指令
-    mgr.wait_background(tid, timeout_ms=10000)
+    mgr.subagent_wait(sid, 10000)
     assert any("改看 X" in s for s in llm.seen[2:]), \
         f"注入应进入后续轮输入：{llm.seen[2:]}"
     print("✅ 注入后下一轮输入含该指令")
@@ -108,18 +108,18 @@ def test_steer_concurrent_thread_safe():
     gate = threading.Event()
     llm = RecordingLLM(gate, block_turn=2)
     reg, mgr = _make(llm)
-    tid = _start(reg)
+    sid = _start(reg)
     for _ in range(100):
         if len(llm.seen) >= 2:
             break
         threading.Event().wait(0.05)
     msgs = [f"STEER-{i}-MARKER" for i in range(8)]
     ts = [threading.Thread(target=lambda m=m: reg.get("subagent_steer").fn(
-        task_id=tid, message=m)) for m in msgs]
+        subagent_id=sid, message=m)) for m in msgs]
     [t.start() for t in ts]
     [t.join() for t in ts]
     gate.set()
-    mgr.wait_background(tid, timeout_ms=10000)
+    mgr.subagent_wait(sid, 10000)
     joined = "\n".join(llm.seen[2:])
     missing = [m for m in msgs if m not in joined]
     assert not missing, f"并发注入丢失：{missing}"
@@ -127,20 +127,17 @@ def test_steer_concurrent_thread_safe():
 
 
 def test_steer_ended_task_visible_failure():
-    """已结束任务 ⇒ 可见失败（不静默）。
-
-    卫生①（close 清理 task→sid 映射）后，已结束任务的回执可能是
-    "未找到后台子代理任务" 或 "子代理已结束"——**两者都是可见失败**。
-    """
+    """已结束/终态 ⇒ 可见失败并提示用 subagent 续接。"""
     gate = threading.Event()
     gate.set()
     llm = RecordingLLM(gate, block_turn=99)   # 不阻塞 → 很快结束
     reg, mgr = _make(llm)
-    tid = _start(reg)
-    mgr.wait_background(tid, timeout_ms=10000)
-    r = reg.get("subagent_steer").fn(task_id=tid, message="改看 X")
-    assert r.startswith("错误:") and ("已结束" in r or "未找到" in r), r
-    print(f"✅ 已结束任务 ⇒ 可见失败：{r}")
+    sid = _start(reg)
+    mgr.subagent_wait(sid, 10000)
+    r = reg.get("subagent_steer").fn(subagent_id=sid, message="改看 X")
+    assert r.startswith("错误:") and "不可转向" in r and "续接" in r, r
+    assert f"subagent_id={sid}" in r, r
+    print(f"✅ 已结束/终态 ⇒ 可见失败 + 续接提示：{r}")
 
 
 def test_steer_empty_message_rejected():
@@ -149,33 +146,34 @@ def test_steer_empty_message_rejected():
     gate.set()
     llm = RecordingLLM(gate, block_turn=99)
     reg, _mgr = _make(llm)
-    tid = _start(reg)
-    r = reg.get("subagent_steer").fn(task_id=tid, message="   ")
+    sid = _start(reg)
+    r = reg.get("subagent_steer").fn(subagent_id=sid, message="   ")
     assert r.startswith("错误:") and "message" in r, r
     print(f"✅ 空 message ⇒ 可见拒绝：{r}")
 
 
 def test_steer_unknown_task():
-    """未知 task_id ⇒ 可见失败。"""
+    """未知 subagent_id ⇒ 可见失败。"""
     gate = threading.Event()
     gate.set()
     llm = RecordingLLM(gate, block_turn=99)
     reg, _mgr = _make(llm)
-    r = reg.get("subagent_steer").fn(task_id="bg-nope", message="x")
-    assert r.startswith("错误:") and "未找到" in r, r
-    print(f"✅ 未知 task ⇒ 可见失败：{r}")
+    r = reg.get("subagent_steer").fn(subagent_id="bg-nope", message="x")
+    assert r.startswith("错误:") and "不在当前名单" in r, r
+    print(f"✅ 未知 subagent_id ⇒ 可见失败：{r}")
 
 
 def test_steer_description_contract():
-    """描述契约：仍在运行/下一次模型轮次/没有下一轮 ⇒ 可见失败。"""
+    """描述契约：仅运行中后台/下一次模型轮次/adopted·终态 ⇒ 提示续接。"""
     gate = threading.Event()
     gate.set()
     reg, _mgr = _make(RecordingLLM(gate, block_turn=99))
     desc = reg.get("subagent_steer").description
-    assert "仍在运行且尚未结束" in desc, desc
+    assert "仍在运行的后台子代理" in desc, desc
     assert "下一次模型轮次" in desc, desc
-    assert "没有下一轮" in desc and "可见失败" in desc, desc
-    print("✅ steer 描述：运行中 / 下一次轮次 / 无下一轮可见失败")
+    assert "adopted" in desc and "续接" in desc, desc
+    assert "subagent_id" in desc, desc
+    print("✅ steer 描述：运行中后台 / 下一次轮次 / adopted·终态提示续接")
 
 
 def test_family_contains_steer():

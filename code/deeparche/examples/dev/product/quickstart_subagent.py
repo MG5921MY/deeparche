@@ -85,7 +85,8 @@ def assemble() -> tuple[AssemblyConfig, object]:
         media_exts=frozenset(),
         tools_cfg=toml_config.get("tools", {}),
         prompts_cfg=toml_config.get("prompts", {}),
-        safety_cfg=toml_config.get("safety", {}),
+        # 遗留必填字段（未使用）：当前权限来源是 permissions.toml + 产品默认安全策略
+        safety_cfg={},
         register_tools=lambda reg: None,
         subagent_tool_register=lambda reg, mgr: register_subagent_tool(reg, mgr),
         wait_policy="detach",
@@ -194,8 +195,8 @@ def management_tools_demo(result, session_id: str | None = None) -> None:
     mgr = result.subagent_mgr
     if mgr is None:
         return
-    # 持久子代理列表（可续接概览——含配额头）
-    listing = mgr.list_subagents("persistent")
+    # 当前名单子代理列表（含 adopted；统一 subagent_id + 配额头）
+    listing = mgr.list_subagents()
     print(f"  list_subagents: {listing.replace(chr(10), ' | ')[:200]}")
     if not session_id:
         print("  [跳过] 无会话可展示（本次子代理未返回 session_id）")

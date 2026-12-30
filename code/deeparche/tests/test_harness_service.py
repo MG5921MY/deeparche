@@ -1331,6 +1331,9 @@ def test_turn_stream_and_command_outcome():
         stream = service.turn.stream(handle, "blocked")
         stream.close()
         assert runtime.cancelled == 1, "未开始迭代时 close() 也必须取消"
+        assert service.turn.status(handle).driver is not None
+        assert service.turn.wait_settled(handle, timeout=5.0), \
+            "retiring worker settle 后必须释放 driver lease"
 
         runtime.stream_block = False
         outcome = service.command.execute(
@@ -1504,7 +1507,7 @@ def test_turn_stream_accepted_and_driver_lease():
         runtimes: list[_FakeRuntime] = []
 
         def _factory(ref: SessionRef, *, restore=False):
-            runtime = _FakeRuntime(ref, generation=2)
+            runtime = _FinishGateRuntime(ref, generation=2)
             runtimes.append(runtime)
             return runtime
 
@@ -1520,7 +1523,8 @@ def test_turn_stream_accepted_and_driver_lease():
         assert stream.accepted.accepted is True
         assert stream.accepted.item_id == "in-1"
         assert service.turn.status(handle).driver == {
-            "kind": "stream", "item_id": "in-1"}
+            "kind": "stream", "item_id": "in-1", "state": "running"}
+        runtime.input_queue.finish_gate.set()
         events = list(stream)
         assert [event.type for event in events] == [TYPE_TEXT]
         assert service.turn.status(handle).driver is None
@@ -1537,6 +1541,7 @@ def test_turn_stream_accepted_and_driver_lease():
         assert service.turn.status(handle).driver["kind"] == "stream"
         blocked.close()
         assert runtime.cancelled == 1
+        assert service.turn.wait_settled(handle, timeout=5.0)
         assert service.turn.status(handle).driver is None
 
         # 已完成的旧 stream close 不得取消后续 driver 的回合
@@ -1550,6 +1555,7 @@ def test_turn_stream_accepted_and_driver_lease():
         assert service.turn.status(handle).driver["kind"] == "stream"
         running.close()
         assert runtime.cancelled == 2
+        assert service.turn.wait_settled(handle, timeout=5.0)
         service.session.close(handle)
     print("✅ TurnStream.accepted + driver lease（turn_busy；close 只取消"
           "自己的回合）")
@@ -1909,6 +1915,10 @@ def test_session_switch_paths_share_queue_ownership():
             service = HarnessService(first, runtime_factory=_make)
             for path in (first, second, third):
                 service.workspace.create(path)
+            from deeparche.product.orch.workspaces import add_workspace
+            for path in (second, third):
+                add_workspace(path)    # 自身真源自声明
+            add_workspace(third, work_dir=second)  # second 上下文可见 third
             handle = service.session.open(
                 SessionRef(first, "ses_switch_a", 0), owner_id="real")
             runtime = runtimes[-1]
@@ -1995,6 +2005,10 @@ def test_command_audit_survives_workspace_switch():
             service = HarnessService(first, runtime_factory=_make)
             for path in (first, second, third):
                 service.workspace.create(path)
+            from deeparche.product.orch.workspaces import add_workspace
+            for path in (second, third):
+                add_workspace(path)    # 自身真源自声明
+            add_workspace(third, work_dir=second)  # second 上下文可见 third
             handle = service.session.open(
                 SessionRef(first, "ses_audit_a", 0), owner_id="real")
             old_first_sid = handle.session_ref.session_id
@@ -2157,6 +2171,8 @@ def test_queue_slot_cleanup_stream_guard_and_reload_contract():
         target = _work("harness_owner_reload_target_")
         write_config(target, "deeparche.toml", _TOML, encoding="utf-8")
         service.workspace.create(target)
+        from deeparche.product.orch.workspaces import add_workspace
+        add_workspace(target)  # 目标自身 local 真源自声明（local 遮蔽 user）
         old_queue = runtime.input_queue
         pending = service.queue.create(handle, "user_text", "keep")
         result = runtime.reload_workspace(target)
@@ -3783,6 +3799,197 @@ default_model = "beta-model"
     print("✅ /agent 后 /model|/provider active 同步（A-E）")
 
 
+def test_provider_model_reject_non_dialogue_protocol():
+    """C5：systemone 非对话协议经 /provider /model/选择器拒绝为 user_error
+    invalid_provider；不改状态/不构建 adapter/不调用模型；正常切换不回归。"""
+    with scoped_user_config(prefix="harness_non_dialogue_home_"):
+        work = _work("harness_non_dialogue_")
+        toml = """\
+[approval]
+tool_confirmation = false
+
+[snapshot]
+enabled = false
+
+[agent]
+provider = "alpha"
+model = "alpha-model"
+
+[providers.alpha]
+name = "Alpha"
+base_url = "https://alpha.local"
+api_key = "${ALPHA_KEY}"
+protocol = "compatible"
+models = ["alpha-model"]
+default_model = "alpha-model"
+
+[providers.beta]
+name = "Beta"
+base_url = "https://beta.local"
+api_key = "${BETA_KEY}"
+protocol = "compatible"
+models = ["beta-model"]
+default_model = "beta-model"
+
+[providers.commandcode_jev]
+name = "Jev"
+base_url = "https://api.commandcode.ai/provider"
+api_key = "${JEV_KEY}"
+protocol = "systemone"
+models = ["typesafe/jev"]
+default_model = "typesafe/jev"
+"""
+        write_config(work, "deeparche.toml", toml, encoding="utf-8")
+        orig = _providers_mod.build_adapter
+        build_calls: list[dict] = []
+        chat_calls = {"n": 0}
+
+        class _TrackedAdapter(_FakeAdapter):
+            def chat_stream(self, *args, **kwargs):
+                chat_calls["n"] += 1
+                yield from super().chat_stream(*args, **kwargs)
+
+        def _build(**kwargs):
+            build_calls.append(kwargs)
+            return _TrackedAdapter()
+
+        _providers_mod.build_adapter = _build
+        os.environ["ALPHA_KEY"] = "a"
+        os.environ["BETA_KEY"] = "b"
+        os.environ.pop("JEV_KEY", None)
+        try:
+            service = HarnessService(
+                work, runtime_factory=_snapshot_factory(
+                    "alpha", "alpha-model"))
+            handle = service.session.create(work)
+            sid = handle.session_ref.session_id
+            rt = service._host.get(handle.session_ref)
+            assert sid not in _seed_session_ids(work), "pending 不应落盘"
+
+            def _state() -> dict:
+                info = service.session.restore_info(handle)
+                startup = service.startup(handle)
+                ctx_now = rt.command_context()
+                adapter = getattr(
+                    getattr(rt.components, "llm", None), "adapter", None)
+                return {
+                    "info_provider": info.active_provider,
+                    "info_model": info.active_model,
+                    "startup_provider": startup.provider,
+                    "startup_model": startup.model,
+                    "rt_provider": rt._provider,
+                    "rt_model": rt._model,
+                    "rt_active_provider": rt._active_provider,
+                    "rt_active_model": rt._active_model,
+                    "ctx_provider": ctx_now.provider,
+                    "ctx_model": ctx_now.model,
+                    "ctx_active_spec": getattr(ctx_now.active_spec, "id", ""),
+                    "checkpoint": dict(ctx_now.session.checkpoint or {}),
+                    "adapter": id(adapter),
+                    "chat_calls": chat_calls["n"],
+                }
+
+            base_state = _state()
+            base_builds = len(build_calls)
+            assert base_builds >= 1, "初始装配应构建 adapter"
+            assert base_state["ctx_provider"] == "alpha", base_state
+            assert base_state["ctx_model"] == "alpha-model", base_state
+
+            def _assert_rejected(outcome, label: str) -> None:
+                result = outcome.last_command_result
+                assert outcome.ok is False, (label, outcome)
+                assert result is not None, label
+                assert (result.status, result.code) == (
+                    "user_error", "invalid_provider"), (label, result)
+                assert result.exit_code == 2, (label, result)
+                text = "\n".join(row.text for row in outcome.output)
+                assert "不是对话协议" in text, (label, text)
+                assert "判别" in text and "reviewer" in text, (label, text)
+                assert "凭证缺失" not in text, (label, text)
+                assert len(build_calls) == base_builds, (label, build_calls)
+                assert _state() == base_state, (label, _state())
+                assert sid not in _seed_session_ids(work), label
+
+            _assert_rejected(
+                service.command.execute(handle, "/provider commandcode_jev"),
+                "/provider")
+            _assert_rejected(
+                service.command.execute(
+                    handle, "/model commandcode_jev/typesafe/jev"),
+                "/model cross-provider")
+            selector_calls: list[list[str]] = []
+
+            def _select_jev(prompt, options):
+                selector_calls.append([row[0] for row in options])
+                assert "commandcode_jev" in selector_calls[-1], options
+                return "commandcode_jev"
+
+            _assert_rejected(
+                service.command.execute(
+                    handle, "/provider", select=_select_jev),
+                "/provider selector")
+            assert selector_calls and "alpha" in selector_calls[-1], \
+                selector_calls
+
+            from deeparche.product.orch.actions import agent as agent_actions
+            orig_switch = agent_actions._switch_provider_model
+
+            def _raise_switch(*_args, **_kwargs):
+                raise ValueError("模拟切换解析失败")
+
+            agent_actions._switch_provider_model = _raise_switch
+            try:
+                out = service.command.execute(handle, "/provider beta")
+                result = out.last_command_result
+                assert out.ok is False and result is not None, out
+                assert (result.status, result.code) == (
+                    "user_error", "invalid_provider"), result
+                text = "\n".join(row.text for row in out.output)
+                assert "模拟切换解析失败" in text, text
+                assert "命令执行失败" not in text, text
+                assert len(build_calls) == base_builds, build_calls
+                assert _state() == base_state, _state()
+
+                out_m = service.command.execute(handle, "/model alpha-model")
+                result_m = out_m.last_command_result
+                assert out_m.ok is False and result_m is not None, out_m
+                assert (result_m.status, result_m.code) == (
+                    "user_error", "invalid_model"), result_m
+                text_m = "\n".join(row.text for row in out_m.output)
+                assert "模拟切换解析失败" in text_m, text_m
+                assert "命令执行失败" not in text_m, text_m
+                assert len(build_calls) == base_builds, build_calls
+                assert _state() == base_state, _state()
+            finally:
+                agent_actions._switch_provider_model = orig_switch
+
+            out = service.command.execute(handle, "/provider beta")
+            assert out.ok is True, out.last_command_result
+            assert len(build_calls) == base_builds + 1, build_calls
+            st = service.startup(handle)
+            assert st.provider == "beta" and st.model == "beta-model", st
+            info = service.session.restore_info(handle)
+            assert info.active_provider == "beta", info
+            assert info.active_model == "beta-model", info
+            assert _checkpoint_of(work, sid).get("provider") == "beta"
+
+            out2 = service.command.execute(handle, "/model alpha/alpha-model")
+            assert out2.ok is True, out2.last_command_result
+            assert len(build_calls) == base_builds + 2, build_calls
+            st2 = service.startup(handle)
+            assert st2.provider == "alpha" and st2.model == "alpha-model", st2
+            assert chat_calls["n"] == 0, "命令切换不得调用模型"
+            service.session.close(handle)
+        finally:
+            _providers_mod.build_adapter = orig
+            os.environ.pop("ALPHA_KEY", None)
+            os.environ.pop("BETA_KEY", None)
+            os.environ.pop("JEV_KEY", None)
+    print("✅ C5：systemone 非对话协议 /provider /model/选择器 → user_error "
+          "invalid_provider（无 adapter/状态/模型调用）；防御性 ValueError "
+          "user_error；正常切换不回归")
+
+
 def test_agent_switch_persists_checkpoint():
     """PLAN-000425：/agent 成功即落盘；无新消息 resume 仍恢复新 agent。"""
     from deeparche.llm.adapter import SamplingConfig
@@ -4149,6 +4356,8 @@ def test_real_workspace_use():
             service = HarnessService(first, runtime_factory=_make)
             service.workspace.create(first)
             service.workspace.create(second)
+            from deeparche.product.orch.workspaces import add_workspace
+            add_workspace(second)      # B 自身真源自声明（local 遮蔽 user）
             handle = service.session.create(first)
             old_sid = handle.session_ref.session_id
 
@@ -4811,6 +5020,7 @@ def test_session_state_live_projection_and_no_runtime_creation():
             assert live.runtime.pending_approvals == 2
         finally:
             stream.close()
+        assert service.turn.wait_settled(handle, timeout=5.0)
         service.session.close(handle)
         closed = service.session.state(ref)
         assert closed.runtime is None
@@ -5806,7 +6016,7 @@ from deeparche.orch.sqlite_session import SqliteSessionStore
 
 sessions_path, sid, committed_id, uncommitted_id = sys.argv[1:5]
 store = SqliteSessionStore(Path(sessions_path))
-lease = store.acquire_writer(sid)
+lease = store.acquire_writer(sid, "harness-child-owner")
 journal = store.open_journal(sid, lease=lease)
 seq = int(journal.latest_seq() or 0) + 1
 journal.append({
@@ -5839,7 +6049,7 @@ print("committed", flush=True)
 sys.stdin.readline()
 conn.close()
 journal.close()
-store.release_writer(sid)
+store.release_writer(sid, "harness-child-owner")
 print("done", flush=True)
 """
     import hashlib
@@ -6791,7 +7001,7 @@ from deeparche.orch.sqlite_session import SqliteSessionStore
 
 sessions_path, sid = sys.argv[1:3]
 store = SqliteSessionStore(Path(sessions_path))
-lease = store.acquire_writer(sid)
+lease = store.acquire_writer(sid, "harness-poll-owner")
 journal = store.open_journal(sid, lease=lease)
 db_path = Path(sessions_path) / sid / "session.db"
 conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
@@ -6847,7 +7057,7 @@ for line in sys.stdin:
             conn.execute("ROLLBACK")
         conn.close()
         journal.close()
-        store.release_writer(sid)
+        store.release_writer(sid, "harness-poll-owner")
         print("done", flush=True)
         break
 """
@@ -7255,7 +7465,7 @@ from deeparche.orch.sqlite_session import SqliteSessionStore
 
 sessions_path, parent_sid, child_sid = sys.argv[1:4]
 store = SqliteSessionStore(Path(sessions_path))
-leases = {sid: store.acquire_writer(sid)
+leases = {sid: store.acquire_writer(sid, "harness-parent-owner")
           for sid in (parent_sid, child_sid)}
 journals = {sid: store.open_journal(sid, lease=leases[sid])
             for sid in (parent_sid, child_sid)}
@@ -7290,7 +7500,7 @@ for line in sys.stdin:
         for journal in journals.values():
             journal.close()
         for sid in leases:
-            store.release_writer(sid)
+            store.release_writer(sid, "harness-parent-owner")
         print("done", flush=True)
         break
 """
@@ -7759,6 +7969,3092 @@ def test_delete_failure_visibility_busy_missing():
           "open->close->delete 回归")
 
 
+class _FinishGateQueue(_FakeQueue):
+    """可控 finalize 阻塞：取消后 worker 仍停在 gate 直至显式释放。"""
+
+    def __init__(self, runtime=None) -> None:
+        super().__init__(runtime)
+        self.started = threading.Event()
+        self.finish_gate = threading.Event()
+
+    def process_until(self, item_id, *, timeout=None, drain=False):
+        self.processed.append((item_id, timeout, drain))
+        runtime = self.runtime
+        if runtime is not None and runtime.last_payload is not None:
+            callback = runtime.last_payload.get("on_event")
+            if callback is not None:
+                for event in runtime.stream_events:
+                    callback(event)
+        self.started.set()
+        if runtime is not None and runtime.stream_block:
+            runtime.cancel_event.wait(5.0)
+        self.finish_gate.wait(5.0)
+        cancelled = bool(runtime is not None
+                         and runtime.cancel_event.is_set())
+        return SimpleNamespace(
+            final_content="fake-cancelled" if cancelled else "fake-ok",
+            reasoning_text="r", cancelled=cancelled,
+            abort_reason=None, dropped=0)
+
+
+class _FinishGateRuntime(_FakeRuntime):
+    def __init__(self, ref, generation: int = 2) -> None:
+        super().__init__(ref, generation)
+        self.input_queue = _FinishGateQueue(self)
+
+
+def test_fast_cancel_retiring_and_lifecycle_gate():
+    """T3：快速取消 ack、retiring lease 保留、生命周期闸与 settle 后恢复。"""
+    with scoped_user_config(prefix="harness_home_"):
+        work = _work("harness_retire_")
+        runtimes: list[_FinishGateRuntime] = []
+
+        def _factory(ref: SessionRef, *, restore: bool = False):
+            runtime = _FinishGateRuntime(ref, generation=2)
+            runtimes.append(runtime)
+            return runtime
+
+        service = HarnessService(work, runtime_factory=_factory)
+        _seed(work, "ses_retire")
+        handle = service.session.open(
+            SessionRef(work, "ses_retire", 0), owner_id="u-retire")
+        runtime = runtimes[-1]
+        stream = service.turn.stream(handle, "slow")
+        assert stream.result is None
+        t0 = time.perf_counter()
+        stream.close()
+        ack_ms = (time.perf_counter() - t0) * 1000.0
+        assert ack_ms < 500.0, f"close 取消确认时延 {ack_ms:.1f}ms"
+        assert runtime.cancelled == 1
+        assert stream.cancelled is True
+        assert stream.result is None
+        status = service.turn.status(handle)
+        assert status.driver == {
+            "kind": "stream", "item_id": "in-1", "state": "retiring"}
+        assert stream.retiring is True
+        assert service.turn.wait_settled(handle, timeout=0.05) is False
+
+        for label, fn in (
+            ("stream", lambda: service.turn.stream(handle, "second")),
+            ("run", lambda: service.turn.run(handle, "third")),
+            ("drive", lambda: service.turn.drive(handle, "in-1")),
+        ):
+            exc = _assert_error(fn, "turn_busy")
+            assert exc.details["state"] == "retiring", (label, exc.details)
+            assert exc.details["reason"] == "retiring", (label, exc.details)
+            assert exc.details["retiring"] is True, (label, exc.details)
+
+        def _lifecycle_busy(method, fn):
+            exc = _assert_error(fn, "turn_busy")
+            assert exc.details.get("method") == method, exc.details
+            assert exc.details["state"] == "retiring", exc.details
+            assert exc.details["retiring"] is True, exc.details
+            return exc
+
+        _lifecycle_busy(
+            "command.execute",
+            lambda: service.command.execute(handle, "/run", emit=lambda *_a: None,
+                                            confirm=lambda *_a: True,
+                                            select=lambda *_a: None,
+                                            render_history=lambda *_a: None))
+        _lifecycle_busy("session.close", lambda: service.session.close(handle))
+        _lifecycle_busy("session.fork", lambda: service.session.fork(handle))
+        _lifecycle_busy(
+            "session.revert_plan",
+            lambda: service.session.revert_plan(
+                handle, event_id="evt-1", scope="session"))
+        _lifecycle_busy(
+            "session.delete",
+            lambda: service.session.delete(
+                SessionRef(work, "ses_retire", 2)))
+        _lifecycle_busy(
+            "workspace.use",
+            lambda: service.workspace.use(work, handle=handle))
+        assert runtime.closed == 0, "retiring 期间不得提前关闭 runtime"
+
+        runtime.input_queue.finish_gate.set()
+        assert service.turn.wait_settled(handle, timeout=5.0)
+        assert service.turn.status(handle).driver is None
+        assert runtime.closed == 0
+        assert stream.result is not None and stream.result.cancelled is True
+        assert runtime.forked == [], "retiring 期间的 fork 不得产生副作用"
+        assert runtime.reloaded == [], "retiring 期间的 workspace.use 不得生效"
+        assert runtime.cancelled == 1
+        out = service.command.execute(
+            handle, "/run", emit=lambda *_a: None,
+            confirm=lambda *_a: True, select=lambda *_a: None,
+            render_history=lambda *_a: None)
+        assert out.ok is True and out.request_run == "next-turn", out
+        runtime.stream_events = [DisplayEvent(type=TYPE_TEXT, delta="ok")]
+        s2 = service.turn.stream(handle, "after")
+        events = list(s2)
+        assert [ev.type for ev in events] == [TYPE_TEXT], events
+        assert service.turn.status(handle).driver is None
+        service.session.close(handle)
+        assert runtime.closed == 1
+    print("✅ T3 快速取消/retiring driver（第二 driver + 生命周期闸 fail-visible；"
+          "settle 后恢复）")
+
+
+def test_turn_run_cancel_is_sync_and_waits_finalize():
+    """T3：turn.run 保持同步——取消快速传播但返回取消结果并等 finalize。"""
+    with scoped_user_config(prefix="harness_home_"):
+        work = _work("harness_run_retire_")
+        runtimes: list[_FinishGateRuntime] = []
+
+        def _factory(ref: SessionRef, *, restore: bool = False):
+            runtime = _FinishGateRuntime(ref, generation=2)
+            runtimes.append(runtime)
+            return runtime
+
+        service = HarnessService(work, runtime_factory=_factory)
+        _seed(work, "ses_run_retire")
+        handle = service.session.open(
+            SessionRef(work, "ses_run_retire", 0), owner_id="u-run")
+        runtime = runtimes[-1]
+        box: dict = {}
+
+        def _call():
+            try:
+                box["result"] = service.turn.run(handle, "sync")
+            except BaseException as exc:               # noqa: BLE001
+                box["error"] = exc
+
+        thread = threading.Thread(target=_call, daemon=True)
+        thread.start()
+        assert runtime.input_queue.started.wait(5.0)
+        t0 = time.perf_counter()
+        service.turn.cancel(handle)
+        cancel_ms = (time.perf_counter() - t0) * 1000.0
+        assert cancel_ms < 500.0
+        assert runtime.cancelled == 1
+        assert service.turn.status(handle).driver["state"] == "retiring"
+        assert service.turn.wait_settled(handle, timeout=0.05) is False
+        assert thread.is_alive(), "run() 在 finalize 前不得返回"
+        exc = _assert_error(lambda: service.session.close(handle), "turn_busy")
+        assert exc.details["state"] == "retiring"
+        runtime.input_queue.finish_gate.set()
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
+        assert "error" not in box, box
+        result = box["result"]
+        assert result.cancelled is True, result
+        assert service.turn.status(handle).driver is None
+        service.session.close(handle)
+    print("✅ T3 turn.run 同步取消（快速传播、等 finalize、返回取消结果）")
+
+
+def test_harness_hanging_llm_fast_cancel():
+    """T3：真实 Harness + 挂起伪 LLM：close ack <500ms、后台 finalize 取消结果。"""
+    import time as _time
+    from deeparche.core.types import StreamEvent as _SE
+
+    class _HangLLM:
+        def __init__(self) -> None:
+            self.started = threading.Event()
+            self.release = threading.Event()
+
+        def stream(self, messages, tools=None, capabilities=None):
+            self.started.set()
+            yield _SE(type="text", delta="partial")
+            self.release.wait(timeout=10)
+            yield _SE(type="done", content="late")
+
+    with scoped_user_config(prefix="harness_home_"):
+        work = _work("harness_hang_llm_")
+        write_config(work, "deeparche.toml", _TOML, encoding="utf-8")
+        _seed(work, "ses_hang_llm")
+        llm = _HangLLM()
+        from deeparche.product.api import ProductRuntime
+        runtime = ProductRuntime(
+            provider="fake", api_key="k", work_dir=work,
+            session_id="ses_hang_llm", load_env=False,
+            sandbox_mode="passthrough", llm=llm)
+        service = HarnessService(
+            work, runtime_factory=lambda ref, *, restore=False: runtime)
+        handle = service.session.open(
+            SessionRef(work, "ses_hang_llm", 0), owner_id="u-hang")
+        stream = service.turn.stream(handle, "hang")
+        first = next(stream)
+        assert first is not None
+        assert llm.started.wait(2.0)
+        t0 = _time.perf_counter()
+        stream.close()
+        ack_ms = (_time.perf_counter() - t0) * 1000.0
+        assert ack_ms < 500.0, f"stream.close ack {ack_ms:.1f}ms"
+        assert stream.cancelled is True
+        assert service.turn.wait_settled(handle, timeout=5.0)
+        assert service.turn.status(handle).driver is None
+        result = stream.result
+        assert result is not None and result.cancelled is True
+        assert result.final_content == "[已取消]", result.final_content
+        ends = [ev for ev in runtime.context.events
+                if ev.kind == "sys_turn_end"]
+        assert ends and ends[-1].payload.get("status") == "cancelled", ends
+        states = [ev.payload.get("status")
+                  for ev in runtime.context.events
+                  if ev.kind == "sys_session_state"]
+        assert "completed" not in states, states
+        assert not any("late" in str(turn)
+                       for turn in runtime.context.turns), \
+            "取消后不得持久化伪 completed 的 late 输出"
+        llm.release.set()
+        service.session.close(handle)
+    print("✅ T3 真实 Harness 挂起 LLM 快速取消（ack<500ms；finalize 取消结果）")
+
+
+def test_turn_drive_fast_cancel_retiring_and_settle():
+    """T3：`_TurnDrive` 同样无界 join-free 快速取消、retiring 保留、settle 释放。"""
+    with scoped_user_config(prefix="harness_home_"):
+        work = _work("harness_drive_cancel_")
+        write_config(work, "deeparche.toml",
+                     _TOML.replace("tool_confirmation = false",
+                                   "tool_confirmation = true"),
+                     encoding="utf-8")
+        _seed(work, "ses_drive_cancel")
+        orig = _providers_mod.build_adapter
+
+        class _ToolAdapter(_FakeAdapter):
+            def chat_stream(self, messages, tools=None, capabilities=None,
+                            format=None, **kwargs):
+                yield {"type": "tool_call_done", "tool_call": {
+                    "id": "tc-drive", "name": "shell_execute",
+                    "arguments": '{"command": "echo drive-test"}'}}
+                yield {"type": "done",
+                       "usage": Usage(input_tokens=1, output_tokens=1)}
+
+        _providers_mod.build_adapter = lambda **k: _ToolAdapter()
+        os.environ["FAKE_KEY"] = "k"
+        entered = threading.Event()
+        release = threading.Event()
+        try:
+            from deeparche.product.api import ProductRuntime
+            runtime = ProductRuntime(
+                provider="fake", api_key="k", work_dir=work,
+                session_id="ses_drive_cancel", load_env=False,
+                sandbox_mode="passthrough")
+            runtime.loop.safety_checker = \
+                lambda name, resources: ("ask", "需审批")
+            service = HarnessService(
+                work, runtime_factory=lambda ref, *, restore=False: runtime)
+            handle = service.session.open(
+                SessionRef(work, "ses_drive_cancel", 0), owner_id="u-drive")
+
+            def _blocking_approval(info):
+                entered.set()
+                release.wait(5.0)
+                return "deny"
+
+            created = service.queue.create(handle, "user_text", "drive-slow")
+            assert created.accepted
+            drive = service.turn.drive(
+                handle, created.item_id, on_approval=_blocking_approval)
+            first = next(drive.events)
+            assert first is not None
+            assert entered.wait(2.0)
+            assert drive.result is None
+            t0 = time.perf_counter()
+            drive.close()
+            ack_ms = (time.perf_counter() - t0) * 1000.0
+            assert ack_ms < 500.0, f"drive.close ack {ack_ms:.1f}ms"
+            assert drive.cancelled is True
+            assert drive.retiring is True
+            assert drive.result is None
+            assert service.turn.status(handle).driver == {
+                "kind": "drive", "item_id": created.item_id,
+                "state": "retiring"}
+            exc = _assert_error(
+                lambda: service.turn.drive(handle, created.item_id), "turn_busy")
+            assert exc.details.get("state") == "retiring"
+            assert exc.details.get("retiring") is True
+            release.set()
+            assert service.turn.wait_settled(handle, timeout=5.0)
+            assert service.turn.status(handle).driver is None
+            res = drive.result
+            assert res is not None and res.cancelled is True, res
+            service.session.close(handle)
+        finally:
+            release.set()
+            _providers_mod.build_adapter = orig
+            os.environ.pop("FAKE_KEY", None)
+    print("✅ T3 turn.drive 快速取消（_TurnDrive 无 join；retiring 保留；"
+          "settle 后释放并返回取消结果）")
+
+
+def test_live_feed_generic_ring_backpressure_close():
+    """R1: generic LiveSessionFeed（seq/anchor/游标/ring/背压/close/独立）。"""
+    from deeparche.orch.service.live_feed import (
+        LIVE_FEED_RING_MAX_BYTES,
+        LIVE_FEED_RING_MAX_EVENTS,
+        LIVE_FEED_SUBSCRIBER_MAX_BYTES,
+        LIVE_FEED_SUBSCRIBER_MAX_EVENTS,
+        LiveFeedError,
+        LiveSessionFeed,
+    )
+
+    assert LIVE_FEED_RING_MAX_EVENTS == 512
+    assert LIVE_FEED_RING_MAX_BYTES == 2 * 1024 * 1024
+    assert LIVE_FEED_SUBSCRIBER_MAX_EVENTS >= 1
+    assert LIVE_FEED_SUBSCRIBER_MAX_BYTES >= 1
+
+    def _expect_feed_error(fn, code):
+        try:
+            fn()
+        except LiveFeedError as exc:
+            assert exc.code == code, (exc.code, exc.details)
+            return exc
+        raise AssertionError(f"期望 LiveFeedError({code})，但未抛出")
+
+    # 1) live_seq/durable anchor/include_ephemeral/replay
+    feed = LiveSessionFeed("ses-generic", generation=5, ring_max_events=16)
+    assert feed.session_id == "ses-generic" and feed.generation == 5
+    sub = feed.subscribe(after_live_seq=0)
+    for i in range(5):
+        ev = feed.publish_ephemeral("text_delta", {"delta": f"d{i}"})
+        assert ev.live_seq == i + 1 and ev.durable_anchor_seq == 0
+    dur = feed.publish_durable(
+        seq=10, kind="turn", payload={"turn": {"role": "assistant"}},
+        event_id="evt-10", ts="t10")
+    assert dur.live_seq == 6 and dur.event_seq == 10
+    assert dur.event_id == "evt-10" and dur.ts == "t10"
+    assert dur.ephemeral is False
+    eph = feed.publish_ephemeral("reasoning_delta", {"delta": "r"})
+    assert eph.live_seq == 7 and eph.durable_anchor_seq == 10
+    stats = feed.stats()
+    assert stats["latest_live_seq"] == 7
+    assert stats["earliest_live_seq"] == 1
+    assert stats["durable_anchor_seq"] == 10
+    got = [sub.next_event() for _ in range(7)]
+    assert [e.live_seq for e in got] == list(range(1, 8))
+    assert got[5].ephemeral is False and got[5].event_seq == 10
+    assert got[6].ephemeral is True and got[6].durable_anchor_seq == 10
+    replay = feed.subscribe(after_live_seq=2)
+    assert [replay.next_event().live_seq for _ in range(5)] == [
+        3, 4, 5, 6, 7]
+    dur_only = feed.subscribe(after_live_seq=0, include_ephemeral=False)
+    first_dur = dur_only.next_event()
+    assert first_dur.live_seq == 6 and first_dur.event_seq == 10
+    feed.publish_durable(
+        seq=11, kind="sys_turn_end", payload={"status": "completed"},
+        event_id="evt-11", ts="t11")
+    second_dur = dur_only.next_event()
+    assert second_dur.live_seq == 8 and second_dur.event_seq == 11
+    dur_only.close()
+    replay.close()
+    sub.close()
+    assert feed.stats()["subscriber_count"] == 0
+    feed.close("closed")
+
+    # 2) 游标过期 / 未来游标 / 尾部追赶
+    feed2 = LiveSessionFeed("ses-cursor", generation=2, ring_max_events=4)
+    for i in range(6):
+        feed2.publish_ephemeral("text_delta", {"delta": str(i)})
+    assert feed2.earliest_live_seq == 3 and feed2.latest_live_seq == 6
+    exc = _expect_feed_error(
+        lambda: feed2.subscribe(after_live_seq=0), "resync_required")
+    assert exc.details["reason"] == "cursor_expired"
+    assert exc.details["after_live_seq"] == 0
+    assert exc.details["earliest_live_seq"] == 3
+    assert exc.details["latest_live_seq"] == 6
+    assert exc.details["live_seq"] == 6
+    assert exc.details["generation"] == 2
+    assert exc.details["session_id"] == "ses-cursor"
+    assert exc.details["resync_required"] is True
+    exc = _expect_feed_error(
+        lambda: feed2.subscribe(after_live_seq=1), "resync_required")
+    assert exc.details["reason"] == "cursor_expired"
+    replay2 = feed2.subscribe(after_live_seq=2)
+    assert [replay2.next_event().live_seq for _ in range(4)] == [
+        3, 4, 5, 6]
+    tail = feed2.subscribe(after_live_seq=6)
+    feed2.publish_ephemeral("text_delta", {"delta": "tail"})
+    assert tail.next_event().live_seq == 7
+    exc = _expect_feed_error(
+        lambda: feed2.subscribe(after_live_seq=8), "resync_required")
+    assert exc.details["reason"] == "cursor_gap"
+    assert exc.details["after_live_seq"] == 8
+    assert feed2.latest_live_seq == 7
+    replay2.close()
+    tail.close()
+    feed2.close("closed")
+
+    # 3) ring 字节预算（超大事件不入 ring ⇒ 旧游标需 resync）
+    feed3 = LiveSessionFeed(
+        "ses-bytes", generation=1, ring_max_events=32, ring_max_bytes=200)
+    feed3.publish_ephemeral("text_delta", {"delta": "x" * 400})
+    assert feed3.stats()["ring_count"] == 0
+    assert feed3.earliest_live_seq == 2 and feed3.latest_live_seq == 1
+    exc = _expect_feed_error(
+        lambda: feed3.subscribe(after_live_seq=0), "resync_required")
+    assert exc.details["reason"] == "cursor_expired"
+    tail3 = feed3.subscribe(after_live_seq=1)
+    feed3.publish_ephemeral("text_delta", {"delta": "ok"})
+    assert tail3.next_event().live_seq == 2
+    tail3.close()
+    feed3.close("closed")
+
+    # 4) 慢订阅背压：发布者永不等待；慢订阅标记 lagged/resync_required
+    feed4 = LiveSessionFeed(
+        "ses-bp", generation=1, ring_max_events=8,
+        subscriber_max_events=2)
+    slow = feed4.subscribe(after_live_seq=0)
+    t0 = time.perf_counter()
+    max_publish_s = 0.0
+    for _ in range(1000):
+        p0 = time.perf_counter()
+        feed4.publish_ephemeral("text_delta", {"delta": "x" * 32})
+        max_publish_s = max(max_publish_s, time.perf_counter() - p0)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert feed4.latest_live_seq == 1000
+    exc = _expect_feed_error(
+        lambda: slow.next_event(), "resync_required")
+    assert exc.details["reason"] == "slow_consumer"
+    assert exc.details["lagged"] is True
+    assert exc.details["resync_required"] is True
+    assert exc.details["dropped_live_seq"] == 3
+    assert exc.details["live_seq"] == 1000
+    assert exc.details["latest_live_seq"] == 1000
+    assert exc.details["earliest_live_seq"] == feed4.earliest_live_seq
+    assert feed4.stats()["subscriber_count"] == 0
+    assert elapsed_ms < 1000.0, elapsed_ms
+    assert max_publish_s * 1000.0 < 100.0, max_publish_s
+    print(f"收益测量 live_feed: 慢订阅未消费时发布 1000 events "
+          f"total={elapsed_ms:.3f}ms max={max_publish_s * 1000.0:.3f}ms; "
+          f"slow=resync_required(lagged)")
+    feed4.close("closed")
+
+    # 5) 多订阅独立；subscription close 只释放自身；flush/close 幂等
+    feed5 = LiveSessionFeed("ses-independent", generation=1)
+    a = feed5.subscribe(after_live_seq=0)
+    b = feed5.subscribe(after_live_seq=0)
+    feed5.publish_ephemeral("text_delta", {"delta": "one"})
+    assert a.next_event().live_seq == b.next_event().live_seq == 1
+    a.close()
+    assert a.next_event() is None
+    feed5.publish_ephemeral("text_delta", {"delta": "two"})
+    assert b.next_event().payload == {"delta": "two"}
+    assert feed5.stats()["subscriber_count"] == 1
+    b.close()
+    b.close()
+    assert feed5.stats()["subscriber_count"] == 0
+    feed5.flush()
+    feed5.flush()
+    feed5.close("closed")
+    feed5.close("closed")
+    assert feed5.closed and feed5.close_reason == "closed"
+
+    # 6) 正常 close 先 drain 队列后结束；stale close 直接 stale_generation
+    feed6 = LiveSessionFeed("ses-drain", generation=1)
+    s = feed6.subscribe(after_live_seq=0)
+    feed6.publish_ephemeral("text_delta", {"delta": "queued"})
+    feed6.close("closed")
+    assert feed6.stats()["ring_count"] == 0
+    assert feed6.stats()["subscriber_count"] == 0
+    ev = s.next_event()
+    assert ev is not None and ev.live_seq == 1
+    assert s.next_event() is None
+    s.close()
+    feed7 = LiveSessionFeed("ses-stale", generation=4)
+    s2 = feed7.subscribe(after_live_seq=0)
+    feed7.publish_ephemeral("text_delta", {"delta": "x"})
+    feed7.close("stale_generation")
+    feed7.close("closed")
+    assert feed7.close_reason == "stale_generation"
+    exc = _expect_feed_error(
+        lambda: s2.next_event(), "stale_generation")
+    assert exc.details["reason"] == "stale_generation"
+    assert exc.details["generation"] == 4
+    assert exc.details["session_id"] == "ses-stale"
+    s2.close()
+    print("✅ generic LiveSessionFeed（序号/锚点/ring 游标/字节预算/"
+          "慢消费背压/多订阅独立/close 幂等）")
+
+
+def test_event_follow_runtime_live_latency_benefit():
+    """R1: root runtime 事件源发布 + event.follow 时延 vs 0.2s 轮询基线。"""
+    from deeparche.orch.service import (
+        TYPE_CONFIRM_REQUEST,
+        TYPE_ERROR,
+        TYPE_TOOL_CALL,
+        TYPE_TOOL_RESULT,
+    )
+    from deeparche.product.api import ProductRuntime
+    from deeparche.product.harness import LiveEvent
+
+    class _LatencyAdapter(_FakeAdapter):
+        def __init__(self) -> None:
+            self.marker_yielded = 0.0
+            self.gate = threading.Event()
+
+        def chat_stream(self, messages, tools=None, capabilities=None,
+                        format=None, **kwargs):
+            yield {"type": "reasoning", "delta": "latency-reasoning"}
+            self.marker_yielded = time.perf_counter()
+            yield {"type": "text", "delta": "latency-marker"}
+            assert self.gate.wait(timeout=10.0)
+            yield {"type": "text", "delta": " tail"}
+            yield {"type": "done", "usage": Usage(input_tokens=1,
+                                                  output_tokens=1)}
+
+    with scoped_user_config(prefix="harness_live_latency_home_"):
+        work = _work("harness_live_latency_")
+        write_config(work, "deeparche.toml", _TOML, encoding="utf-8")
+        _seed(work, "ses_latency")
+        adapter = _LatencyAdapter()
+        orig = _providers_mod.build_adapter
+        _providers_mod.build_adapter = lambda **k: adapter
+        os.environ["FAKE_KEY"] = "k"
+        service = None
+        handle = None
+        follower = None
+        map_it = None
+        ctx = None
+        _on_commit = None
+        try:
+            runtime = ProductRuntime(
+                provider="fake", api_key="k", work_dir=work,
+                session_id="ses_latency", load_env=False,
+                sandbox_mode="passthrough")
+            service = HarnessService(
+                work, runtime_factory=lambda ref, *, restore=False: runtime)
+            handle = service.session.open(
+                SessionRef(work, "ses_latency", 0), owner_id="u-latency")
+            before_seq = service.session.state(
+                handle.session_ref).latest_seq
+            ctx = runtime.components.context
+            commit: dict = {}
+
+            def _record_commit(ev):
+                if ev.kind != "turn":
+                    return
+                try:
+                    data = ev.to_dict()
+                except Exception:                       # noqa: BLE001
+                    return
+                turn = (data.get("payload") or {}).get("turn") or {}
+                if turn.get("role") == "assistant":
+                    commit.setdefault("assistant", time.perf_counter())
+
+            _on_commit = _record_commit
+            ctx._add_event_listener(_on_commit)
+            live = service.session.read(handle.session_ref)
+            assert live.live and live.runtime_attached
+            follower = service.event.follow(live, after_live_seq=0)
+
+            poll_ready = threading.Event()
+            poll_box: dict = {}
+
+            def _poll_once():
+                gen = service.event.stream(
+                    handle, cursor=before_seq, limit=100,
+                    idle_timeout=5.0, poll_interval=0.2)
+                poll_ready.set()
+                try:
+                    for page in gen:
+                        for item in page.items:
+                            if (item.kind == "turn"
+                                    and ((item.payload or {}).get("turn")
+                                         or {}).get("role") == "assistant"):
+                                poll_box["seen"] = time.perf_counter()
+                                poll_box["item"] = item
+                                return
+                finally:
+                    gen.close()
+
+            follower_events: list = []
+            follower_errors: list = []
+            follower_done = threading.Event()
+            marker_box: dict = {}
+
+            def _read_follow():
+                try:
+                    for ev in follower:
+                        follower_events.append(ev)
+                        if (ev.ephemeral and ev.kind == "reasoning_delta"
+                                and ev.payload.get("delta")
+                                == "latency-reasoning"):
+                            marker_box["reasoning"] = ev
+                        if (ev.ephemeral and ev.kind == "text_delta"
+                                and "latency-marker"
+                                in ev.payload.get("delta", "")
+                                and "text" not in marker_box):
+                            marker_box["text"] = ev
+                            marker_box["recv"] = time.perf_counter()
+                            adapter.gate.set()
+                        if (ev.ephemeral and ev.kind == "turn_status"
+                                and ev.payload.get("state") == "settled"):
+                            break
+                except BaseException as exc:            # noqa: BLE001
+                    follower_errors.append(exc)
+                finally:
+                    follower_done.set()
+
+            follow_thread = threading.Thread(
+                target=_read_follow, daemon=True)
+            poll_thread = threading.Thread(target=_poll_once, daemon=True)
+            follow_thread.start()
+            poll_thread.start()
+            assert poll_ready.wait(2.0)
+            result = service.turn.run(handle, "latency")
+            assert result.final_content == "latency-marker tail", result
+            assert follower_done.wait(5.0)
+            poll_thread.join(timeout=5.0)
+            follow_thread.join(timeout=5.0)
+            assert not follower_errors, follower_errors
+            assert "text" in marker_box and "recv" in marker_box
+            assert "reasoning" in marker_box
+            assert "assistant" in commit and "seen" in poll_box
+            assert not poll_thread.is_alive()
+
+            follow_latency_ms = (
+                (marker_box["recv"] - adapter.marker_yielded) * 1000.0)
+            poll_latency_ms = (
+                (poll_box["seen"] - commit["assistant"]) * 1000.0)
+            assert marker_box["recv"] < commit["assistant"], (
+                "ephemeral marker 必须先于 durable assistant 提交可见")
+            assert 0.0 <= follow_latency_ms < 200.0, follow_latency_ms
+            assert 0.0 <= poll_latency_ms <= 1000.0, poll_latency_ms
+
+            seqs = [e.live_seq for e in follower_events]
+            assert seqs == sorted(seqs) and len(seqs) == len(set(seqs))
+            ephem = [e for e in follower_events if e.ephemeral]
+            durable = [e for e in follower_events if not e.ephemeral]
+            assert ephem and durable
+            assert all(e.event is None and isinstance(e.durable_anchor_seq, int)
+                       and e.durable_anchor_seq >= 0 for e in ephem)
+            anchors = [e.durable_anchor_seq for e in ephem]
+            assert anchors == sorted(anchors)
+            assert all(e.event is not None and e.durable_anchor_seq is None
+                       for e in durable)
+            dseqs = [e.event.seq for e in durable]
+            assert dseqs == sorted(dseqs) and len(dseqs) == len(set(dseqs))
+            assert dseqs and dseqs[0] > before_seq
+            expected = [
+                item.seq for item in service.event.since(
+                    handle, before_seq, limit=500).items
+                if item.seq <= dseqs[-1]
+            ]
+            assert dseqs == expected, (dseqs, expected)
+            for ev in durable:
+                detail = service.event.detail(
+                    handle, event_id=ev.event.event_id)
+                assert detail.seq == ev.event.seq
+                assert detail.kind == ev.event.kind
+                assert detail.payload == ev.event.payload
+                assert detail.payload == ev.payload
+                assert detail.ts == ev.event.ts
+                assert detail.session_ref == ev.event.session_ref
+            assert any(e.ephemeral and e.kind == "text_delta"
+                       and "latency-marker" in e.payload.get("delta", "")
+                       for e in follower_events)
+            assert any(e.ephemeral and e.kind == "reasoning_delta"
+                       for e in follower_events)
+            states = [e.payload.get("state") for e in follower_events
+                      if e.ephemeral and e.kind == "turn_status"]
+            assert "running" in states and "settled" in states
+            assert any(e.ephemeral and e.kind == "queue_state"
+                       for e in follower_events)
+            assert any(e.ephemeral and e.kind == "done"
+                       for e in follower_events)
+            assistant_events = [
+                e for e in durable if e.kind == "turn"
+                and (e.payload.get("turn") or {}).get("role") == "assistant"]
+            assert assistant_events
+            assert poll_box["item"].seq == assistant_events[0].event.seq
+
+            # DTO 形状/冻结/其余 DisplayEvent 映射
+            assert set(LiveEvent.__dataclass_fields__) == {
+                "ephemeral", "live_seq", "kind", "payload",
+                "event", "durable_anchor_seq"}
+            frozen_ok = False
+            try:
+                marker_box["text"].live_seq = 99
+            except Exception as exc:                    # noqa: BLE001
+                frozen_ok = type(exc).__name__ == "FrozenInstanceError"
+            assert frozen_ok, "LiveEvent 必须是冻结 DTO"
+
+            tail = runtime._live_feed_current().latest_live_seq
+            map_it = service.event.follow(handle, after_live_seq=tail)
+            runtime._publish_display_event(DisplayEvent(
+                type=TYPE_TOOL_CALL, tool_name="t", tool_call_id="c1",
+                tool_arguments={"a": 1}))
+            runtime._publish_display_event(DisplayEvent(
+                type=TYPE_TOOL_RESULT, tool_name="t", tool_call_id="c1",
+                tool_result="ok", tool_status="ok", duration_ms=7))
+            runtime._publish_display_event(DisplayEvent(
+                type=TYPE_CONFIRM_REQUEST, request_id="rq", tool_name="t",
+                tool_call_id="c1", args_hash="h", reason="need",
+                tool_arguments={"a": 1}))
+            runtime._publish_display_event(DisplayEvent(
+                type=TYPE_ERROR, delta="boom"))
+            runtime._publish_display_event(DisplayEvent(
+                type=TYPE_DONE, extra={"finish_reason": "stop",
+                                       "abort_reason": ""}))
+            mapped = [next(map_it) for _ in range(5)]
+            assert [e.kind for e in mapped] == [
+                "tool_progress", "tool_progress", "approval_request",
+                "error", "done"]
+            assert mapped[0].payload["phase"] == "call"
+            assert mapped[0].payload["tool_arguments"] == {"a": 1}
+            assert mapped[1].payload["phase"] == "result"
+            assert mapped[1].payload["tool_result"] == "ok"
+            assert mapped[2].payload["request_id"] == "rq"
+            assert mapped[3].payload["message"] == "boom"
+            assert mapped[4].payload["finish_reason"] == "stop"
+            assert all(e.ephemeral and e.event is None for e in mapped)
+            assert mapped[0].durable_anchor_seq > 0
+            assert all(e.live_seq > tail for e in mapped)
+            print(f"收益测量 event.follow: ephemeral marker latency="
+                  f"{follow_latency_ms:.3f}ms vs 0.2s poll durable latency="
+                  f"{poll_latency_ms:.3f}ms; events="
+                  f"{len(follower_events)} (durable={len(durable)}, "
+                  f"ephemeral={len(ephem)})")
+        finally:
+            adapter.gate.set()
+            if map_it is not None:
+                map_it.close()
+            if follower is not None:
+                follower.close()
+            if ctx is not None and _on_commit is not None:
+                ctx._remove_event_listener(_on_commit)
+            if service is not None and handle is not None:
+                try:
+                    service.session.close(handle)
+                except Exception:                       # noqa: BLE001
+                    pass
+            _providers_mod.build_adapter = orig
+            os.environ.pop("FAKE_KEY", None)
+    print("✅ event.follow：root runtime 事件源/durable 原 seq/ephemeral "
+          "anchor/映射/时延 vs 0.2s 轮询基线")
+
+
+def test_event_follow_reconnect_resync_stale_close():
+    """R1: after_live_seq 重连/重放/resync/stale_generation/close 语义。"""
+    with _real_harness("harness_follow_life_", "ses_follow_life") as (
+            service, handle, runtime):
+
+        def _collect(it):
+            events: list = []
+            errors: list = []
+
+            def _reader():
+                try:
+                    for ev in it:
+                        events.append(ev)
+                        if (ev.ephemeral and ev.kind == "turn_status"
+                                and ev.payload.get("state") == "settled"):
+                            break
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            thread = threading.Thread(target=_reader, daemon=True)
+            thread.start()
+            return thread, events, errors
+
+        live = service.session.read(handle.session_ref)
+        assert live.live and live.runtime_attached
+        it1 = service.event.follow(live, after_live_seq=0)
+        t1, events1, errors1 = _collect(it1)
+        service.turn.run(handle, "first")
+        t1.join(timeout=5.0)
+        assert t1.is_alive() is False
+        assert not errors1, errors1
+        assert events1
+        last1 = events1[-1].live_seq
+        assert [e.live_seq for e in events1] == sorted(
+            set(e.live_seq for e in events1))
+        it1.close()
+
+        # after_live_seq=0 游标仍在 ring 内 ⇒ 从 live_seq=1 重放（非阻塞）
+        it_replay = service.event.follow(live, after_live_seq=0)
+        first_replay = next(it_replay)
+        assert first_replay.live_seq == 1
+        it_replay.close()
+
+        # 从上次最后 live_seq 重连续接（无重复、无缺口）
+        it2 = service.event.follow(live, after_live_seq=last1)
+        t2, events2, errors2 = _collect(it2)
+        service.turn.run(handle, "second")
+        t2.join(timeout=5.0)
+        assert t2.is_alive() is False
+        assert not errors2, errors2
+        assert events2
+        assert events2[0].live_seq == last1 + 1
+        last2 = events2[-1].live_seq
+        it2.close()
+
+        # 调用时游标/参数校验 fail-visible
+        exc = _assert_error(
+            lambda: service.event.follow(
+                live, after_live_seq=last2 + 1000),
+            "resync_required")
+        assert exc.details.get("method") == "event.follow"
+        assert exc.details.get("reason") == "cursor_gap"
+        assert exc.details.get("after_live_seq") == last2 + 1000
+        for value in (-1, True, "1"):
+            _assert_error(
+                lambda value=value: service.event.follow(
+                    live, after_live_seq=value),
+                "invalid_argument")
+        _assert_error(
+            lambda: service.event.follow(live, include_ephemeral="yes"),
+            "invalid_argument")
+        durable = SessionReadHandle(
+            handle.session_ref, mode="read_only",
+            live=False, runtime_attached=False)
+        exc = _assert_error(
+            lambda: service.event.follow(durable),
+            "read_only_live_unavailable")
+        assert exc.details.get("live") is False
+        assert exc.details.get("runtime_attached") is False
+        forged_feed = SessionReadHandle(
+            handle.session_ref, mode="read_only",
+            live=True, runtime_attached=False)
+        exc = _assert_error(
+            lambda: service.event.follow(forged_feed),
+            "read_only_live_unavailable")
+        assert exc.details.get("live") is True
+        assert exc.details.get("runtime_attached") is False
+        assert exc.details.get("feed_only") is True
+
+        # T,T 句柄 close 只释放自身订阅/observer，writer runtime 继续
+        live2 = service.session.read(handle.session_ref)
+        tail2 = runtime._live_feed_current().latest_live_seq
+        it_a = service.event.follow(live2, after_live_seq=tail2)
+        it_b = service.event.follow(live2, after_live_seq=tail2)
+        service.session.close(live2)
+        for it in (it_a, it_b):
+            try:
+                next(it)
+                raise AssertionError("close(live2) 后订阅应立即结束")
+            except StopIteration:
+                pass
+            it.close()
+        assert runtime._live_feed_current().closed is False
+        assert service._host.get(handle.session_ref) is runtime
+        assert runtime._closed is False
+        _assert_error(
+            lambda: service.event.follow(live2),
+            "read_only_live_unavailable")
+        assert service.turn.status(handle).driver is None
+
+        # fork generation 切换 ⇒ 旧 feed 订阅与旧句柄 stale_generation
+        tail3 = runtime._live_feed_current().latest_live_seq
+        it_stale = service.event.follow(handle, after_live_seq=tail3)
+        forked = service.session.fork(handle)
+        exc = _assert_error(
+            lambda: next(it_stale), "stale_generation")
+        assert exc.details.get("reason") == "stale_generation"
+        assert exc.details.get("method") == "event.follow"
+        it_stale.close()
+
+        # close 正常结束 ⇒ 订阅 StopIteration（队列空）
+        it_close = service.event.follow(forked)
+        service.session.close(forked)
+        try:
+            next(it_close)
+            raise AssertionError("session.close 后订阅应 StopIteration")
+        except StopIteration:
+            pass
+        it_close.close()
+    print("✅ event.follow：重连/重放/resync_required/stale_generation/"
+          "close 只释放自身订阅/正常结束 StopIteration")
+
+
+def test_feed_live_read_handle_capability_matrix():
+    """R1: three-tier T,F feed-live 内部路径 + 与 writer/runtime 隔离。"""
+    with _real_harness("harness_feed_live_", "ses_feed_live") as (
+            service, handle, runtime):
+        from deeparche.orch.service import LiveSessionFeed
+
+        sid = str(handle.session_ref.session_id)
+        gen = int(runtime.session_ref.generation or 1)
+        before_seq = service.session.state(handle.session_ref).latest_seq
+        feed = LiveSessionFeed(sid, generation=gen)
+        ref = SessionRef(handle.session_ref.work_dir, sid, gen)
+        feed_handle = service._register_feed_only_read(ref, feed)
+        assert set(SessionReadHandle.__dataclass_fields__) == {
+            "session_ref", "mode", "live", "runtime_attached"}
+        assert feed_handle.mode == "read_only"
+        assert feed_handle.live is True
+        assert feed_handle.runtime_attached is False
+        assert feed_handle.session_ref.generation == gen
+
+        # 有持久数据时 durable 方法可用；runtime 仍为 None（即使 writer 开）
+        state = service.session.state(feed_handle)
+        assert state.runtime is None
+        assert state.latest_seq == before_seq
+        show = service.session.show(feed_handle)
+        assert isinstance(show, PageResult) and show.page is not None
+        snap = service.event.snapshot(feed_handle)
+        assert snap.cursor >= 1
+        since = service.event.since(feed_handle, 0, limit=50)
+        assert since.items
+        hist = service.event.history(feed_handle)
+        assert isinstance(hist, PageResult)
+        first_ev = since.items[0]
+        detail = service.event.detail(
+            feed_handle, event_id=first_ev.event_id)
+        assert detail.seq == first_ev.seq and detail.event_id == first_ev.event_id
+        assert service._host.get(handle.session_ref) is runtime
+
+        # event.follow over feed-live：ephemeral + durable 原 seq +
+        # durable_anchor_seq 跟随最新已提交 EventLog seq
+        follow_it = service.event.follow(feed_handle)
+        feed.publish_ephemeral("text_delta", {"delta": "hello"})
+        ev1 = next(follow_it)
+        assert ev1.ephemeral is True and ev1.event is None
+        assert ev1.kind == "text_delta" and ev1.payload == {"delta": "hello"}
+        assert ev1.live_seq == 1 and ev1.durable_anchor_seq == 0
+        feed.publish_durable(
+            seq=77, kind="turn",
+            payload={"turn": {"role": "assistant"}},
+            event_id="evt-77", ts="t77")
+        ev2 = next(follow_it)
+        assert ev2.ephemeral is False and ev2.durable_anchor_seq is None
+        assert ev2.event is not None
+        assert ev2.event.seq == 77
+        assert ev2.event.event_id == "evt-77"
+        assert ev2.event.session_ref == feed_handle.session_ref
+        assert ev2.event.kind == "turn"
+        assert ev2.event.payload == {"turn": {"role": "assistant"}}
+        assert ev2.live_seq == 2
+        feed.publish_ephemeral("reasoning_delta", {"delta": "r"})
+        ev3 = next(follow_it)
+        assert ev3.live_seq == 3 and ev3.durable_anchor_seq == 77
+        latest = ev3.live_seq
+
+        # 订阅独立：iterator.close 只释放自身
+        follow_it.close()
+        it_one = service.event.follow(feed_handle, after_live_seq=latest)
+        it_two = service.event.follow(feed_handle, after_live_seq=latest)
+        it_one.close()
+        try:
+            next(it_one)
+            raise AssertionError("close 后迭代器应 StopIteration")
+        except StopIteration:
+            pass
+        feed.publish_ephemeral("warn", {"message": "only-second"})
+        got = next(it_two)
+        assert got.live_seq == latest + 1 and got.kind == "warn"
+
+        # 2.5a：嵌套 payload 快照隔离（生产者/订阅者/多订阅/replay/LiveEvent）
+        it_two.close()
+        base_seq = feed.latest_live_seq
+        snap_expected = {
+            "nested": {"items": [1, 2, {"k": "v"}], "flags": [True]},
+            "meta": {"name": "snap"},
+        }
+        snap_payload = {
+            "nested": {"items": [1, 2, {"k": "v"}], "flags": [True]},
+            "meta": {"name": "snap"},
+        }
+        feed.publish_ephemeral("text_delta", snap_payload)
+        snap_payload["nested"]["items"].append("producer-after")
+        snap_payload["nested"]["flags"].append(False)
+        it_snap_a = service.event.follow(
+            feed_handle, after_live_seq=base_seq)
+        it_snap_b = service.event.follow(
+            feed_handle, after_live_seq=base_seq)
+        ev_snap_a = next(it_snap_a)
+        assert isinstance(ev_snap_a.payload, dict)
+        assert ev_snap_a.payload == snap_expected
+        ev_snap_a.payload["nested"]["items"].append("subscriber-a")
+        ev_snap_a.payload["nested"]["flags"].append("subscriber-a")
+        ev_snap_a.payload["nested"]["items"][2]["k"] = "mutated-a"
+        ev_snap_b = next(it_snap_b)
+        assert ev_snap_b.payload == snap_expected
+        it_snap_replay = service.event.follow(
+            feed_handle, after_live_seq=base_seq)
+        ev_snap_replay = next(it_snap_replay)
+        assert ev_snap_replay.payload == snap_expected
+        replay_sub = feed.subscribe(after_live_seq=base_seq)
+        assert replay_sub.next_event().payload == snap_expected
+        replay_sub.close()
+        it_snap_a.close()
+        it_snap_b.close()
+        it_snap_replay.close()
+
+        # runtime-only API（matrix 中 runtime-only 项）统一
+        # read_only_live_unavailable，details 标明 live/runtime_attached/feed_only
+        runtime_only = [
+            ("startup", lambda: service.startup(feed_handle)),
+            ("capabilities", lambda: service.capabilities(feed_handle)),
+            ("turn.status", lambda: service.turn.status(feed_handle)),
+            ("queue.list", lambda: service.queue.list(feed_handle)),
+            ("queue.list_items", lambda: service.queue.list_items(feed_handle)),
+            ("approval.list", lambda: service.approval.list(feed_handle)),
+            ("config.source", lambda: service.config.source(feed_handle)),
+            ("config.get", lambda: service.config.get(feed_handle, "k")),
+            ("cost.report", lambda: service.cost.report(feed_handle)),
+            ("input.storage", lambda: service.input.storage(feed_handle)),
+            ("input_history.list",
+             lambda: service.input_history.list(feed_handle)),
+            ("event.targets", lambda: service.event.targets(feed_handle)),
+            ("event.stream", lambda: service.event.stream(feed_handle, 0)),
+            ("session.restore_info",
+             lambda: service.session.restore_info(feed_handle)),
+            ("session.branch_info",
+             lambda: service.session.branch_info(feed_handle)),
+        ]
+        for name, fn in runtime_only:
+            exc = _assert_error(fn, "read_only_live_unavailable")
+            assert exc.details.get("method") == name, (name, exc.details)
+            assert exc.details.get("live") is True, (name, exc.details)
+            assert exc.details.get("runtime_attached") is False, (
+                name, exc.details)
+            assert exc.details.get("feed_only") is True, (name, exc.details)
+        _assert_error(
+            lambda: service.session.get(feed_handle),
+            "read_only_unsupported")
+        _assert_error(
+            lambda: service.session.read(feed_handle),
+            "invalid_argument")
+
+        # mutation / controller-only 统一 read_only
+        mutations = [
+            ("turn.submit", lambda: service.turn.submit(feed_handle, "x")),
+            ("turn.stream", lambda: service.turn.stream(feed_handle, "x")),
+            ("turn.run", lambda: service.turn.run(feed_handle, "x")),
+            ("turn.user_activity",
+             lambda: service.turn.user_activity(feed_handle)),
+            ("turn.boundary", lambda: service.turn.boundary(feed_handle)),
+            ("queue.create",
+             lambda: service.queue.create(feed_handle, "user_text", "x")),
+            ("config.set",
+             lambda: service.config.set(feed_handle, "k", "v")),
+            ("session.rename",
+             lambda: service.session.rename(feed_handle, "x")),
+            ("command.execute",
+             lambda: service.command.execute(feed_handle, "/x")),
+        ]
+        for name, fn in mutations:
+            exc = _assert_error(fn, "read_only")
+            assert "只读会话句柄不允许写操作" in exc.message, (
+                name, exc.message)
+
+        # 未注册/伪造 T,F 句柄 fail-visible
+        forged = SessionReadHandle(
+            ref, mode="read_only", live=True, runtime_attached=False)
+        forged_ops = [
+            lambda: service.session.state(forged),
+            lambda: service.session.show(forged),
+            lambda: service.event.snapshot(forged),
+            lambda: service.event.since(forged, 0),
+            lambda: service.event.history(forged),
+            lambda: service.event.detail(forged, event_id="x"),
+            lambda: service.event.follow(forged),
+            lambda: service.event.stream(forged, 0),
+        ]
+        for op in forged_ops:
+            exc = _assert_error(op, "read_only_live_unavailable")
+            assert exc.details.get("live") is True
+            assert exc.details.get("runtime_attached") is False
+            assert exc.details.get("feed_only") is True
+        _assert_error(
+            lambda: service.queue.create(forged, "user_text", "x"),
+            "read_only")
+        _assert_error(
+            lambda: service.session.close(forged),
+            "read_only_live_unavailable")
+
+        # feed-only handle close 只释放自身订阅；writer/runtime/feed 均不受影响
+        service.session.close(feed_handle)
+        for _ in range(2):
+            try:
+                next(it_two)
+                raise AssertionError("session.close(feed_handle) 后应结束")
+            except StopIteration:
+                break
+        it_two.close()
+        assert feed.closed is False
+        assert service._host.get(handle.session_ref) is runtime
+        assert runtime._closed is False
+        assert runtime.get_attachment(
+            handle.attachment.attachment_id) is not None
+        assert service.turn.status(handle).driver is None
+        assert service.session.state(
+            handle.session_ref).runtime is not None
+        assert service.turn.run(handle, "after").final_content == "harness-ok"
+        for op in (
+            lambda: service.session.state(feed_handle),
+            lambda: service.event.follow(feed_handle),
+            lambda: service.session.show(feed_handle),
+        ):
+            exc = _assert_error(op, "read_only_live_unavailable")
+            assert exc.details.get("feed_only") is True
+        _assert_error(
+            lambda: service.session.close(feed_handle),
+            "read_only_live_unavailable")
+
+        # feed stale_generation：迭代器与 API 均 fail-visible
+        gen2 = gen + 1
+        feed2 = LiveSessionFeed(sid, generation=gen2)
+        handle2 = service._register_feed_only_read(
+            SessionRef(handle.session_ref.work_dir, sid, gen2), feed2)
+        feed2.publish_ephemeral("text_delta", {"delta": "stale"})
+        it_stale = service.event.follow(handle2)
+        feed2.close("stale_generation")
+        exc = _assert_error(lambda: next(it_stale), "stale_generation")
+        assert exc.details.get("reason") == "stale_generation"
+        it_stale.close()
+        for op in (
+            lambda: service.session.state(handle2),
+            lambda: service.event.follow(handle2),
+            lambda: service.event.snapshot(handle2),
+        ):
+            exc = _assert_error(op, "stale_generation")
+            assert exc.details.get("feed_only") is True
+        # stale handle close 仍可清理自身登记/订阅；之后继续 fail-visible
+        service.session.close(handle2)
+        _assert_error(
+            lambda: service.session.state(handle2),
+            "read_only_live_unavailable")
+        feed.close("closed")
+        feed2.close("closed")
+        service.session.close(handle)
+    print("✅ three-tier T,F feed-live：durable 可读/runtime-only "
+          "read_only_live_unavailable(feed_only)/mutation read_only/"
+          "订阅隔离/close 不碰 writer/runtime/stale_generation")
+
+
+def test_event_follow_real_slow_subscriber_never_blocks_turn():
+    """R1: 真实 runtime 回合 + 未消费慢订阅：writer 不阻塞，慢者 resync。"""
+    class _BurstAdapter(_FakeAdapter):
+        def chat_stream(self, messages, tools=None, capabilities=None,
+                        format=None, **kwargs):
+            for i in range(700):
+                yield {"type": "text", "delta": "x"}
+            yield {"type": "done", "usage": Usage(input_tokens=1,
+                                                  output_tokens=1)}
+
+    with scoped_user_config(prefix="harness_live_slow_home_"):
+        work = _work("harness_live_slow_")
+        write_config(work, "deeparche.toml", _TOML, encoding="utf-8")
+        _seed(work, "ses_live_slow")
+        orig = _providers_mod.build_adapter
+        _providers_mod.build_adapter = lambda **k: _BurstAdapter()
+        os.environ["FAKE_KEY"] = "key"
+        try:
+            from deeparche.product.api import ProductRuntime
+            runtime = ProductRuntime(
+                provider="fake", api_key="key", work_dir=work,
+                session_id="ses_live_slow", load_env=False,
+                sandbox_mode="passthrough")
+            service = HarnessService(
+                work, runtime_factory=lambda ref, *, restore=False: runtime)
+            handle = service.session.open(
+                SessionRef(work, "ses_live_slow", 0), owner_id="slow")
+            live = service.session.read(handle.session_ref)
+            slow = service.event.follow(live)
+            started = time.perf_counter()
+            result = service.turn.run(handle, "burst")
+            elapsed = time.perf_counter() - started
+            assert result.final_content == "x" * 700, len(result.final_content)
+            exc = _assert_error(
+                lambda: next(slow), "resync_required")
+            assert exc.details["reason"] == "slow_consumer"
+            assert exc.details["lagged"] is True
+            assert exc.details["after_live_seq"] == 0
+            assert exc.details["live_seq"] >= 700
+            assert exc.details["latest_live_seq"] == exc.details["live_seq"]
+            assert elapsed < 3.0, elapsed
+            print(f"收益测量 real-slow: 700-delta turn with stalled "
+                  f"subscriber elapsed={elapsed * 1000.0:.1f}ms; "
+                  f"slow=resync_required(lagged)")
+            slow.close()
+            service.session.close(handle)
+        finally:
+            _providers_mod.build_adapter = orig
+            os.environ.pop("FAKE_KEY", None)
+    print("✅ event.follow 真实慢订阅：writer 回合完成不阻塞；慢订阅 "
+          "resync_required")
+
+
+def test_live_feed_cancel_and_exception_ordering():
+    """R1: P0 取消（retiring→settled）与异常回合的 feed 顺序/close。"""
+    import time as _time
+    from deeparche.core.types import StreamEvent as _SE
+
+    class _HangLLM:
+        def __init__(self) -> None:
+            self.started = threading.Event()
+            self.release = threading.Event()
+
+        def stream(self, messages, tools=None, capabilities=None):
+            self.started.set()
+            yield _SE(type="text", delta="partial")
+            self.release.wait(timeout=10)
+            yield _SE(type="done", delta="late")
+
+    class _BoomAdapter(_FakeAdapter):
+        def chat_stream(self, messages, tools=None, capabilities=None,
+                        format=None, **kwargs):
+            yield {"type": "text", "delta": "before-boom"}
+            raise RuntimeError("boom")
+
+    def _follow_until_settled(it):
+        events: list = []
+        errors: list = []
+
+        def _reader():
+            try:
+                for ev in it:
+                    events.append(ev)
+                    if (ev.ephemeral and ev.kind == "turn_status"
+                            and ev.payload.get("state") == "settled"):
+                        break
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        thread = threading.Thread(target=_reader, daemon=True)
+        thread.start()
+        return thread, events, errors
+
+    # --- 取消（P0 语义） ---
+    with scoped_user_config(prefix="harness_live_cancel_home_"):
+        work = _work("harness_live_cancel_")
+        write_config(work, "deeparche.toml", _TOML, encoding="utf-8")
+        _seed(work, "ses_live_cancel")
+        from deeparche.product.api import ProductRuntime
+        llm = _HangLLM()
+        runtime = ProductRuntime(
+            provider="fake", api_key="key", work_dir=work,
+            session_id="ses_live_cancel", load_env=False,
+            sandbox_mode="passthrough", llm=llm)
+        service = HarnessService(
+            work, runtime_factory=lambda ref, *, restore=False: runtime)
+        handle = service.session.open(
+            SessionRef(work, "ses_live_cancel", 0), owner_id="live-cancel")
+        it = service.event.follow(service.session.read(handle.session_ref))
+        thread, events, errors = _follow_until_settled(it)
+        stream = service.turn.stream(handle, "hang")
+        first = next(stream)
+        assert first is not None and llm.started.wait(2.0)
+        # 确保挂起前 partial text 已产出（否则 cancel 可能在首个 delta 前截断）
+        while getattr(first, "type", "") != TYPE_TEXT:
+            first = next(stream)
+        t0 = _time.perf_counter()
+        stream.close()
+        ack_ms = (_time.perf_counter() - t0) * 1000.0
+        assert ack_ms < 500.0, ack_ms
+        assert service.turn.wait_settled(handle, timeout=5.0)
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
+        assert not errors, errors
+        assert events
+        states = [e.payload.get("state") for e in events
+                  if e.ephemeral and e.kind == "turn_status"]
+        assert states[0] == "running", states
+        assert "retiring" in states and states[-1] == "settled", states
+        assert states.index("retiring") < states.index("settled")
+        retiring = [
+            e for e in events if e.ephemeral and e.kind == "turn_status"
+            and e.payload.get("state") == "retiring"]
+        assert retiring and retiring[0].payload.get("cancelling") is True
+        settled = [
+            e for e in events if e.ephemeral and e.kind == "turn_status"
+            and e.payload.get("state") == "settled"][-1]
+        assert settled.payload.get("cancelled") is True, settled.payload
+        kinds = [e.kind for e in events]
+        assert "text_delta" in kinds and kinds.index("text_delta") < kinds.index("done")
+        durable = [e for e in events if not e.ephemeral]
+        ends = [e for e in durable if e.kind == "sys_turn_end"]
+        assert ends and ends[-1].event.payload.get("status") == "cancelled"
+        lseqs = [e.live_seq for e in events]
+        assert lseqs == sorted(set(lseqs))
+        llm.release.set()
+        service.session.close(handle)
+        for _ in range(100):
+            try:
+                next(it)
+            except StopIteration:
+                break
+        else:
+            raise AssertionError("handle close 后订阅应最终 StopIteration")
+        it.close()
+
+    # --- 异常回合 ---
+    with scoped_user_config(prefix="harness_live_error_home_"):
+        work = _work("harness_live_error_")
+        write_config(work, "deeparche.toml", _TOML, encoding="utf-8")
+        _seed(work, "ses_live_error")
+        orig = _providers_mod.build_adapter
+        _providers_mod.build_adapter = lambda **k: _BoomAdapter()
+        os.environ["FAKE_KEY"] = "key"
+        try:
+            runtime = ProductRuntime(
+                provider="fake", api_key="key", work_dir=work,
+                session_id="ses_live_error", load_env=False,
+                sandbox_mode="passthrough")
+            service = HarnessService(
+                work, runtime_factory=lambda ref, *, restore=False: runtime)
+            handle = service.session.open(
+                SessionRef(work, "ses_live_error", 0), owner_id="live-error")
+            it = service.event.follow(handle)
+            thread, events, errors = _follow_until_settled(it)
+            service.turn.run(handle, "boom")
+            thread.join(timeout=5.0)
+            assert not thread.is_alive()
+            assert not errors, errors
+            ephem_kinds = [
+                e.kind for e in events if e.ephemeral]
+            assert "text_delta" in ephem_kinds
+            assert "error" in ephem_kinds
+            assert ephem_kinds.index("error") < ephem_kinds.index("done")
+            states = [e.payload.get("state") for e in events
+                      if e.ephemeral and e.kind == "turn_status"]
+            assert states[0] == "running" and states[-1] == "settled"
+            assert any(not e.ephemeral and e.kind == "sys_provider_error"
+                       for e in events)
+            lseqs = [e.live_seq for e in events]
+            assert lseqs == sorted(set(lseqs))
+            service.session.close(handle)
+            for _ in range(100):
+                try:
+                    next(it)
+                except StopIteration:
+                    break
+            else:
+                raise AssertionError("handle close 后订阅应最终 StopIteration")
+            it.close()
+        finally:
+            _providers_mod.build_adapter = orig
+            os.environ.pop("FAKE_KEY", None)
+    print("✅ live feed 取消/异常回合：turn_status 顺序(retiring→settled)、"
+          "error→done、durable 对照、close StopIteration")
+
+
+# ============================================================
+# R2（PLAN-000523）：共享 HarnessHost + 进程级只读入口 + child feed/meta
+# ============================================================
+
+_R2_AGENT_TOML = """[agent]
+name = "child"
+description = "R2 测试子代理"
+mode = "all"
+persistent = true
+"""
+
+
+@contextlib.contextmanager
+def _r2_product_env(llm):
+    """真实 ProductRuntime + 公开 HarnessHost + 共享/只读两个 service。"""
+    with scoped_user_config(prefix="harness_r2_home_"):
+        work = _work("harness_r2_")
+        write_config(work, "deeparche.toml", _TOML, encoding="utf-8")
+        write_config(
+            work, os.path.join("agents", "child", "agent.toml"),
+            _R2_AGENT_TOML, encoding="utf-8")
+        os.environ["FAKE_KEY"] = "k"
+        from deeparche.product.api import ProductRuntime
+        from deeparche.product.harness import HarnessHost
+
+        orig_adapter = _providers_mod.build_adapter
+        _providers_mod.build_adapter = lambda **k: _FakeAdapter()
+        try:
+            rt = ProductRuntime(
+                provider="fake", api_key="k", work_dir=work,
+                load_env=False, sandbox_mode="passthrough", llm=llm)
+            host = HarnessHost()
+            service_a = HarnessService(
+                work, host=host,
+                runtime_factory=lambda ref, *, restore=False: rt)
+            handle = service_a.session.create(work, owner_id="r2-parent")
+
+            def _forbid(*args, **kwargs):
+                raise AssertionError("只读路径不得构造 runtime")
+
+            service_b = HarnessService(
+                work, host=host, runtime_factory=_forbid)
+            try:
+                yield SimpleNamespace(
+                    work=work, rt=rt, host=host, service_a=service_a,
+                    service_b=service_b, handle=handle)
+            finally:
+                try:
+                    rt.close()
+                except Exception:                          # noqa: BLE001
+                    pass
+        finally:
+            _providers_mod.build_adapter = orig_adapter
+            os.environ.pop("FAKE_KEY", None)
+
+
+def test_r2_shared_host_public_three_tier_and_registry_contract():
+    """R2：公开 HarnessHost 共享 Host 三档/隔离/精确键/并发/无公开列表。"""
+    import deeparche.product.harness as hp
+    from deeparche.orch.service import LiveSessionFeed
+    from deeparche.product.harness import HarnessHost
+
+    assert "HarnessHost" in hp.__all__
+    assert hp.HarnessHost is HarnessHost
+    assert "ProductRuntime" not in hp.__all__
+
+    with scoped_user_config(prefix="harness_r2_shared_home_"):
+        work = _work("harness_r2_shared_")
+        other_work = _work("harness_r2_other_")
+        sid = "ses-r2-shared"
+        _seed(work, sid)
+        counter = [0]
+        shared = HarnessHost()
+        service_a = HarnessService(
+            work, host=shared, runtime_factory=_fake_factory(counter))
+        forbid_calls: list = []
+
+        def _forbid(*args, **kwargs):
+            forbid_calls.append((args, kwargs))
+            raise AssertionError("只读路径不得构造 runtime")
+
+        service_b = HarnessService(
+            work, host=shared, runtime_factory=_forbid)
+        service_isolated = HarnessService(
+            work, runtime_factory=_forbid)
+        service_other_root = HarnessService(
+            other_work, host=shared, runtime_factory=_forbid)
+
+        # 1) 共享 Host 跨 service 看到同一 runtime observer（T,T），不建第二 runtime
+        handle_a = service_a.session.open(
+            SessionRef(work, sid, 0), owner_id="r2-a")
+        assert counter[0] == 1
+        live_b = service_b.session.read(SessionRef(work, sid, 0))
+        assert (live_b.live, live_b.runtime_attached) == (True, True)
+        assert counter[0] == 1 and forbid_calls == []
+        assert service_b.session.state(live_b).runtime is not None
+        # 未共享 Host 隔离回退 durable（F,F）
+        durable_iso = service_isolated.session.read(SessionRef(work, sid, 0))
+        assert (durable_iso.live, durable_iso.runtime_attached) == (False, False)
+        # 跨 root 不猜测（即使同 session_id）
+        _assert_error(
+            lambda: service_other_root.session.read(
+                SessionRef(other_work, sid, 0)),
+            "session_not_found")
+
+        # 2) feed registry 精确键（canonical root + session_id）：T,F 公开入口
+        feed_sid = "ses-r2-feed"
+        _seed(work, feed_sid)
+        feed = LiveSessionFeed(feed_sid, generation=3)
+        assert shared._register_live_feed(
+            feed, work_dir=os.path.join(work, "."), owner="subagent") is True
+        feed_ref = SessionRef(work, feed_sid, 0)
+        feed_handle = service_b.session.read(feed_ref)
+        assert (feed_handle.live, feed_handle.runtime_attached) == (True, False)
+        assert feed_handle.mode == "read_only"
+        assert feed_handle.session_ref.generation == 3
+        assert set(SessionReadHandle.__dataclass_fields__) == {
+            "session_ref", "mode", "live", "runtime_attached"}
+        # 有持久数据时 durable 读可用；runtime 仍 None
+        state = service_b.session.state(feed_handle)
+        assert state.runtime is None and state.latest_seq >= 1
+        assert service_b.session.show(feed_handle) is not None
+        assert service_b.event.since(feed_handle, 0, limit=50).items
+        # runtime-only 统一 read_only_live_unavailable（details 三标记）
+        exc = _assert_error(
+            lambda: service_b.turn.status(feed_handle),
+            "read_only_live_unavailable")
+        assert exc.details.get("live") is True
+        assert exc.details.get("runtime_attached") is False
+        assert exc.details.get("feed_only") is True
+        # mutation 统一 read_only
+        _assert_error(
+            lambda: service_b.turn.submit(feed_handle, "x"), "read_only")
+        # 不同 root / 不同 sid 均不命中（不枚举/不跨 root 猜测）
+        _assert_error(
+            lambda: service_other_root.session.read(
+                SessionRef(other_work, feed_sid, 0)),
+            "session_not_found")
+        _assert_error(
+            lambda: service_b.session.read(
+                SessionRef(work, "ses-r2-missing", 0)),
+            "session_not_found")
+        # ref generation 与 active feed 不一致 ⇒ stale_generation
+        _assert_error(
+            lambda: service_b.session.read(SessionRef(work, feed_sid, 2)),
+            "stale_generation")
+
+        # 3) feed-only close 只释放自身订阅/句柄，不关 feed、不碰 registry
+        it = service_b.event.follow(feed_handle)
+        service_b.session.close(feed_handle)
+        try:
+            next(it)
+            raise AssertionError("close 后迭代器应 StopIteration")
+        except StopIteration:
+            pass
+        it.close()
+        assert feed.closed is False
+        feed_handle2 = service_b.session.read(feed_ref)
+        assert (feed_handle2.live, feed_handle2.runtime_attached) == (True, False)
+        service_b.session.close(feed_handle2)
+
+        # 4) 不提供公开列表/枚举
+        for banned in ("list_feeds", "list_live_feeds", "feeds", "live_feeds"):
+            assert not hasattr(shared, banned), banned
+
+        # 5) 注销/关闭自清理（无幽灵 feed）→ durable 回退
+        assert shared._unregister_live_feed(feed) is True
+        durable_after = service_b.session.read(feed_ref)
+        assert (durable_after.live, durable_after.runtime_attached) == (
+            False, False)
+        feed.close("closed")
+        feed2 = LiveSessionFeed("ses-r2-feed2", generation=1)
+        assert shared._register_live_feed(
+            feed2, work_dir=work, owner="subagent") is True
+        feed2.close("closed")
+        assert shared._lookup_live_feed(
+            SessionRef(work, "ses-r2-feed2", 0)) is None
+
+        # 6) 并发 register/lookup/unregister 安全 + 无残留
+        feeds = [
+            LiveSessionFeed(f"ses-r2-conc-{i}", generation=1)
+            for i in range(4)
+        ]
+        errors: list = []
+
+        def _worker(feed_obj):
+            try:
+                for _ in range(50):
+                    shared._register_live_feed(
+                        feed_obj, work_dir=work, owner="subagent")
+                    got = shared._lookup_live_feed(
+                        SessionRef(work, feed_obj.session_id, 0))
+                    assert got is feed_obj
+                    shared._unregister_live_feed(feed_obj)
+            except Exception as worker_exc:                # noqa: BLE001
+                errors.append(worker_exc)
+
+        threads = [
+            threading.Thread(target=_worker, args=(f,)) for f in feeds]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        assert not errors, errors
+        for f in feeds:
+            shared._unregister_live_feed(f)
+            f.close("closed")
+            assert shared._lookup_live_feed(
+                SessionRef(work, f.session_id, 0)) is None
+        assert shared._live_feeds == {} and shared._live_feed_identity == {}
+
+        service_b.session.close(live_b)
+        service_a.session.close(handle_a)
+    print("✅ R2 共享 HarnessHost：公开导出/跨 service (T,T) 复用/未共享隔离/"
+          "feed (T,F) 精确键(canonical root+sid)/stale_generation/无公开列表/"
+          "close 仅释放自身/并发注册查找注销无残留")
+
+
+def test_r2_child_live_feed_start_meta_cancel_and_same_host_runtime():
+    """R2：child 启动即 meta+feed；共享 Host T,F/同 Host runtime T,T；取消。"""
+    from deeparche.core.types import StreamEvent as _SE
+
+    class _HangLLM:
+        def __init__(self) -> None:
+            self.started = threading.Event()
+            self.release = threading.Event()
+
+        def stream(self, messages, tools=None, capabilities=None):
+            self.started.set()
+            yield _SE(type="text", delta="child-live")
+            self.release.wait(10)
+            yield _SE(type="done", content="child-done")
+
+    llm = _HangLLM()
+    with _r2_product_env(llm) as env:
+        work = env.work
+        rt = env.rt
+        host = env.host
+        service_b = env.service_b
+        mgr = rt._subagent_mgr
+        assert mgr is not None
+        tid = mgr.run_subagent_background("R2 子任务", "child", persistent=True)
+        sid = ""
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            sid = str(mgr._bg_sids.get(tid, "") or "")
+            if sid and sid in mgr._active:
+                break
+            time.sleep(0.02)
+        assert sid, "child 未分配 sid/未登记 active"
+        child_ref = SessionRef(work, sid, 0)
+
+        # 共享 Host 只读入口：运行中 child 经 service_b 可见 (T,F)
+        ch = None
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            ch = service_b.session.read(child_ref)
+            if ch.live:
+                break
+            time.sleep(0.02)
+        assert ch is not None and ch.live is True
+        assert ch.runtime_attached is False
+        assert ch.mode == "read_only"
+        assert ch.session_ref.session_id == sid
+
+        # 启动最小 durable meta/index 已在 feed 注册前可解析（fresh running）
+        detail = service_b.session.get(child_ref)
+        cp = detail.checkpoint
+        assert cp.get("status") == "running", cp
+        assert cp.get("agent_type") == "subagent", cp
+        assert cp.get("agent") == "child", cp
+        assert cp.get("parent") == rt.session_id, cp
+        assert cp.get("root") == rt.session_id, cp
+        assert list(cp.get("lineage") or []) == [rt.session_id], cp
+        state = service_b.session.state(ch)
+        assert state.runtime is None and state.info.agent_kind == "subagent"
+        assert state.latest_seq >= 1
+        since = service_b.event.since(ch, 0, limit=100)
+        kinds = [item.kind for item in since.items]
+        assert kinds and kinds[0] == "sys_subagent_start", kinds
+        assert since.items[0].seq == 1
+        assert any(item.kind == "turn" for item in since.items), kinds
+        # 有持久数据：durable state/show/snapshot 可用；runtime-only/mutation 拒绝
+        assert service_b.session.show(ch) is not None
+        assert service_b.event.snapshot(ch).cursor >= 1
+        exc = _assert_error(
+            lambda: service_b.turn.status(ch), "read_only_live_unavailable")
+        assert exc.details.get("live") is True
+        assert exc.details.get("runtime_attached") is False
+        assert exc.details.get("feed_only") is True
+        _assert_error(lambda: service_b.turn.submit(ch, "x"), "read_only")
+        _assert_error(
+            lambda: service_b.session.get(ch), "read_only_unsupported")
+
+        # 同 Host 已打开 child ProductRuntime 时仍 (T,T)（observer 优先），
+        # 关闭该 runtime 后 child feed 仍注册 → 回到 (T,F)
+        counter = [0]
+        service_c = HarnessService(
+            work, host=host, runtime_factory=_fake_factory(counter))
+        child_writer = service_c.session.open(
+            child_ref, owner_id="r2-child-runtime")
+        assert counter[0] == 1
+        live_tt = service_c.session.read(child_ref)
+        assert (live_tt.live, live_tt.runtime_attached) == (True, True)
+        service_c.session.close(live_tt)
+        service_c.session.close(child_writer)
+        live_tf = service_b.session.read(child_ref)
+        assert (live_tf.live, live_tf.runtime_attached) == (True, False)
+
+        # live follow：durable sys_subagent_start + running + text_delta（流式中）
+        it = service_b.event.follow(live_tf)
+        assert llm.started.wait(timeout=5), "child LLM 未启动"
+        seen: list = []
+        text_ev = None
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                ev = next(it)
+            except StopIteration:
+                break
+            seen.append(ev)
+            if ev.kind == "text_delta" and ev.payload.get("delta") == "child-live":
+                text_ev = ev
+                break
+        assert text_ev is not None, [e.kind for e in seen]
+        seen_kinds = [e.kind for e in seen]
+        assert "sys_subagent_start" in seen_kinds, seen_kinds
+        assert any(e.ephemeral and e.kind == "turn_status"
+                   and e.payload.get("state") == "running"
+                   for e in seen), [(e.kind, e.payload) for e in seen]
+        assert text_ev.ephemeral is True
+        # 同一时刻 durable 尚未提交 assistant 文本（live 领先 durable 流式）
+        dur_now = service_b.event.since(ch, 0, limit=200)
+        assert not any(
+            item.kind == "turn"
+            and (item.payload.get("turn") or {}).get("role") == "assistant"
+            for item in dur_now.items), [item.kind for item in dur_now.items]
+        print("收益测量 child-live: text_delta 在 durable assistant 提交前"
+              f"已由 follow 观测（live_seq={text_ev.live_seq}, "
+              f"durable_latest_seq={dur_now.items[-1].seq if dur_now.items else 0}, "
+              f"durable_items={len(dur_now.items)}）")
+
+        # 取消：retiring ephemeral 先到；释放后 settled cancelled；feed 注销
+        assert mgr.cancel_background(tid) is True
+        retiring = None
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                ev = next(it)
+            except StopIteration:
+                break
+            if (ev.ephemeral and ev.kind == "turn_status"
+                    and ev.payload.get("state") == "retiring"):
+                retiring = ev
+                break
+        assert retiring is not None, "取消应先发布 retiring ephemeral"
+        assert retiring.payload.get("cancelling") is True
+        llm.release.set()
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if sid not in mgr._active:
+                break
+            time.sleep(0.02)
+        assert sid not in mgr._active, "取消后 active 未收口"
+        saved = service_b.session.get(child_ref)
+        assert saved.checkpoint.get("status") == "cancelled", saved.checkpoint
+        assert saved.checkpoint.get("status") not in ("ok", "completed")
+        rest: list = []
+        try:
+            while True:
+                ev = next(it)
+                rest.append(ev)
+                if (ev.ephemeral and ev.kind == "turn_status"
+                        and ev.payload.get("state") == "settled"):
+                    break
+        except StopIteration:
+            pass
+        assert any(
+            e.ephemeral and e.kind == "turn_status"
+            and e.payload.get("state") == "settled"
+            and e.payload.get("cancelled") is True
+            for e in rest), [(e.kind, e.payload) for e in rest]
+        it.close()
+        # feed 关闭/注销 → session.read 回退 durable (F,F)，durable 可续读
+        after = service_b.session.read(child_ref)
+        assert (after.live, after.runtime_attached) == (False, False)
+        assert host._lookup_live_feed(child_ref) is None
+        since_after = service_b.event.since(after, 0, limit=200)
+        after_kinds = [item.kind for item in since_after.items]
+        assert "sys_subagent_start" in after_kinds, after_kinds
+        assert "sys_turn_end" in after_kinds, after_kinds
+        assert service_b.session.state(after).latest_seq >= 1
+        assert service_b.session.show(after) is not None
+        service_b.session.close(ch)
+        service_b.session.close(live_tf)
+    print("✅ R2 child：启动最小 meta/index+feed 注册；共享 Host (T,F)+同 Host "
+          "runtime (T,T) 优先；event.follow running/text/retiring/settled；"
+          "取消 cancelled 非 completed；close 注销后 durable 回退可续读")
+
+
+def test_r2_child_turn_status_monotonic_settled_once():
+    """REPORT-001058 2.3/R2：child feed 经 Host event.follow 观测
+    running→retiring→settled 单调，重复取消/cancel_all/cancel_subagent 不重复
+    退休/不倒退；settled 恰好一次且与 durable/roster 同为 cancelled。"""
+    from deeparche.core.types import StreamEvent as _SE
+
+    class _HangLLM:
+        def __init__(self) -> None:
+            self.started = threading.Event()
+            self.release = threading.Event()
+
+        def stream(self, messages, tools=None, capabilities=None):
+            self.started.set()
+            yield _SE(type="text", delta="t2-child-live")
+            self.release.wait(10)
+            yield _SE(type="done", content="t2-child-done")
+
+    llm = _HangLLM()
+    with _r2_product_env(llm) as env:
+        work = env.work
+        rt = env.rt
+        service_b = env.service_b
+        mgr = rt._subagent_mgr
+        assert mgr is not None
+        tid = mgr.run_subagent_background("T2 单调", "child",
+                                          persistent=True)
+        sid = ""
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            sid = str(mgr._bg_sids.get(tid, "") or "")
+            if sid and sid in mgr._active:
+                break
+            time.sleep(0.02)
+        assert sid and sid in mgr._active, "child 未登记 active"
+        child_ref = SessionRef(work, sid, 0)
+        ch = None
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            ch = service_b.session.read(child_ref)
+            if ch.live:
+                break
+            time.sleep(0.02)
+        assert ch is not None and ch.live is True, "child live feed 不可见"
+        it = service_b.event.follow(ch)
+        assert llm.started.wait(timeout=5), "child LLM 未启动"
+        payloads: list = []
+
+        def _collect_until(state: str, timeout: float = 5.0) -> None:
+            end = time.time() + timeout
+            while time.time() < end:
+                try:
+                    ev = next(it)
+                except StopIteration:
+                    break
+                if ev.ephemeral and ev.kind == "turn_status":
+                    payloads.append(dict(ev.payload))
+                    if ev.payload.get("state") == state:
+                        break
+
+        _collect_until("running")
+        assert payloads and payloads[-1].get("state") == "running", payloads
+        assert mgr.cancel_background(tid) is True
+        assert mgr.cancel_subagent(sid) is True
+        assert mgr.cancel_subagent(sid) is True
+        assert mgr.cancel_all_subagents() >= 1
+        _collect_until("retiring")
+        assert [p.get("state") for p in payloads] == ["running", "retiring"], \
+            payloads
+        assert payloads[-1].get("cancelling") is True, payloads
+        llm.release.set()
+        deadline = time.time() + 10
+        while time.time() < deadline and sid in mgr._active:
+            time.sleep(0.02)
+        assert sid not in mgr._active, "取消后 active 未收口"
+        _collect_until("settled", timeout=10.0)
+        states = [p.get("state") for p in payloads]
+        assert states == ["running", "retiring", "settled"], payloads
+        settled = [p for p in payloads if p.get("state") == "settled"]
+        assert len(settled) == 1, payloads
+        assert settled[0].get("status") == "cancelled", settled
+        assert settled[0].get("cancelled") is True, settled
+        assert states.count("retiring") == 1 and states.count("running") == 1
+        saved = service_b.session.get(child_ref)
+        assert saved.checkpoint.get("status") == "cancelled", saved.checkpoint
+        assert saved.checkpoint.get("status") not in ("ok", "completed")
+        assert mgr._load_roster()["entries"][sid]["status"] == "cancelled"
+        it.close()
+        service_b.session.close(ch)
+    print("✅ R2/T2 child turn_status：Host follow 观测单调 running→retiring→"
+          "settled，重复取消不重复退休，settled 唯一且 durable/roster cancelled")
+
+
+def test_r2_shared_host_root_runtime_feed_register_unregister():
+    """R2：root runtime feed 绑定共享 Host 注册/关闭注销（无幽灵 feed）。"""
+    from deeparche.core.types import StreamEvent as _SE
+
+    class _QuickLLM:
+        def stream(self, messages, tools=None, capabilities=None):
+            yield _SE(type="text", delta="ok")
+            yield _SE(type="done", content="ok")
+
+    with _r2_product_env(_QuickLLM()) as env:
+        rt = env.rt
+        host = env.host
+        service_a = env.service_a
+        service_b = env.service_b
+        handle = env.handle
+        result = service_a.turn.run(handle, "hi")
+        assert result.final_content == "ok"
+        ref = rt.session_ref
+        feed = host._lookup_live_feed(ref)
+        assert feed is not None and feed.closed is False
+        # 共享 Host：同 Host 另一 service 仍为 runtime observer (T,T)
+        obs = service_b.session.read(ref)
+        assert (obs.live, obs.runtime_attached) == (True, True)
+        service_b.session.close(obs)
+        # runtime.close → feed 关闭并从 registry 注销；后续 durable (F,F)
+        service_a.session.close(handle)
+        assert feed.closed is True
+        assert host._lookup_live_feed(ref) is None
+        assert ref not in host._live_feeds
+        durable = service_b.session.read(ref)
+        assert (durable.live, durable.runtime_attached) == (False, False)
+        assert service_b.session.state(durable).runtime is None
+    print("✅ R2 root runtime feed：共享 Host 注册/observer 优先/关闭注销/"
+          "durable 回退（无幽灵 feed）")
+
+
+def test_live_feed_full_ring_replay_and_budget_boundaries():
+    """2.1: 合法满 ring 重放/字节边界/自定义小 ring/重放后慢消费 lag。"""
+    from deeparche.orch.service.live_feed import (
+        LIVE_FEED_RING_MAX_EVENTS,
+        LiveFeedError,
+        LiveSessionFeed,
+    )
+
+    def _expect_feed_error(fn, code):
+        try:
+            fn()
+        except LiveFeedError as exc:
+            assert exc.code == code, (exc.code, exc.details)
+            return exc
+        raise AssertionError(f"期望 LiveFeedError({code})，但未抛出")
+
+    # 1) 默认 512 满 ring 混合事件：after_live_seq=0 完整重放
+    full = LiveSessionFeed("ses-full-ring", generation=1)
+    assert LIVE_FEED_RING_MAX_EVENTS == 512
+    for i in range(LIVE_FEED_RING_MAX_EVENTS):
+        if i % 2:
+            full.publish_ephemeral("text_delta", {"delta": f"e{i}"})
+        else:
+            full.publish_durable(
+                seq=i + 1, kind="turn", payload={"i": i},
+                event_id=f"evt-{i}", ts=f"t{i}")
+    assert full.stats()["ring_count"] == 512
+    assert full.latest_live_seq == 512
+    assert full.earliest_live_seq == 1
+    replay_full = full.subscribe(after_live_seq=0)
+    got_full = [replay_full.next_event() for _ in range(512)]
+    assert [e.live_seq for e in got_full] == list(range(1, 513))
+    assert got_full[1].ephemeral is True
+    assert got_full[2].ephemeral is False
+    assert got_full[2].event_seq == 3
+    replay_full.close()
+
+    # 2) 满 ring 合法重放后下一事件仍受订阅预算约束 → 慢消费 lag/resync
+    slow_full = full.subscribe(after_live_seq=0)
+    full.publish_ephemeral("text_delta", {"delta": "after-full"})
+    assert full.latest_live_seq == 513
+    exc = _expect_feed_error(
+        lambda: slow_full.next_event(), "resync_required")
+    assert exc.details["reason"] == "slow_consumer"
+    assert exc.details["lagged"] is True
+    assert exc.details["dropped_live_seq"] == 513
+    assert exc.details["after_live_seq"] == 0
+    assert full.stats()["earliest_live_seq"] == 2
+    slow_full.close()
+    assert slow_full.next_event() is None
+
+    # 3) 消费完满额重放后，下一条事件正常交付（队列恢复预算）
+    replay_next = full.subscribe(after_live_seq=1)
+    got_next = [replay_next.next_event() for _ in range(512)]
+    assert [e.live_seq for e in got_next] == list(range(2, 514))
+    full.publish_ephemeral("text_delta", {"delta": "after-drain"})
+    assert replay_next.next_event().live_seq == 514
+    replay_next.close()
+    full.close("closed")
+
+    # 4) 自定义小 ring/订阅上限：恰好上限接受、多一条拒绝、重放后慢消费
+    small_ok = LiveSessionFeed(
+        "ses-small-ok", generation=1, ring_max_events=5,
+        subscriber_max_events=4)
+    for i in range(4):
+        small_ok.publish_ephemeral("text_delta", {"delta": str(i)})
+    assert small_ok.stats()["ring_count"] == 4
+    sub_ok = small_ok.subscribe(after_live_seq=0)
+    assert [sub_ok.next_event().live_seq for _ in range(4)] == [1, 2, 3, 4]
+    sub_ok.close()
+    small_ok.close("closed")
+
+    small_slow = LiveSessionFeed(
+        "ses-small-slow", generation=1, ring_max_events=4,
+        subscriber_max_events=4)
+    for i in range(4):
+        small_slow.publish_ephemeral("text_delta", {"delta": str(i)})
+    sub_small = small_slow.subscribe(after_live_seq=0)
+    assert [sub_small.next_event().live_seq for _ in range(4)] == [1, 2, 3, 4]
+    sub_small.close()
+    sub_small_slow = small_slow.subscribe(after_live_seq=0)
+    small_slow.publish_ephemeral("text_delta", {"delta": "5"})
+    exc = _expect_feed_error(
+        lambda: sub_small_slow.next_event(), "resync_required")
+    assert exc.details["reason"] == "slow_consumer"
+    assert exc.details["lagged"] is True
+    assert exc.details["dropped_live_seq"] == 5
+    sub_small_slow.close()
+    small_slow.close("closed")
+
+    small_over = LiveSessionFeed(
+        "ses-small-over", generation=1, ring_max_events=5,
+        subscriber_max_events=4)
+    for i in range(5):
+        small_over.publish_ephemeral("text_delta", {"delta": str(i)})
+    exc = _expect_feed_error(
+        lambda: small_over.subscribe(after_live_seq=0), "resync_required")
+    assert exc.details["reason"] == "replay_exceeds_subscriber_budget"
+    assert exc.details["after_live_seq"] == 0
+    assert exc.details["earliest_live_seq"] == 1
+    assert exc.details["latest_live_seq"] == 5
+    small_over.close("closed")
+
+    # 5) 字节预算恰好上限接受；多 1 字节拒绝
+    probe = LiveSessionFeed(
+        "ses-byte-probe", generation=1, ring_max_events=8,
+        ring_max_bytes=4096, subscriber_max_events=8,
+        subscriber_max_bytes=4096)
+    probe.publish_ephemeral("text_delta", {"delta": "z" * 10})
+    ev_bytes = probe.stats()["ring_bytes"]
+    assert ev_bytes > 0
+    probe.close("closed")
+    byte_ok = LiveSessionFeed(
+        "ses-byte-ok", generation=1, ring_max_events=8,
+        ring_max_bytes=ev_bytes, subscriber_max_events=8,
+        subscriber_max_bytes=ev_bytes)
+    byte_ok.publish_ephemeral("text_delta", {"delta": "z" * 10})
+    assert byte_ok.stats()["ring_bytes"] == ev_bytes
+    byte_sub = byte_ok.subscribe(after_live_seq=0)
+    assert byte_sub.next_event().payload == {"delta": "z" * 10}
+    byte_sub.close()
+    byte_ok.close("closed")
+    byte_over = LiveSessionFeed(
+        "ses-byte-over", generation=1, ring_max_events=8,
+        ring_max_bytes=ev_bytes, subscriber_max_events=8,
+        subscriber_max_bytes=ev_bytes - 1)
+    byte_over.publish_ephemeral("text_delta", {"delta": "z" * 10})
+    assert byte_over.stats()["ring_count"] == 1
+    exc = _expect_feed_error(
+        lambda: byte_over.subscribe(after_live_seq=0), "resync_required")
+    assert exc.details["reason"] == "replay_exceeds_subscriber_budget"
+    byte_over.close("closed")
+    print("✅ 2.1 满 ring 重放：512 混合完整重放/合法满额字节/自定义小 ring/"
+          "多一条与多一字节拒绝/重放后下一事件慢消费 lag")
+
+
+def test_live_feed_payload_snapshot_isolation_and_cost():
+    """2.5a: 发布/交付/LiveEvent 深拷贝快照隔离、不可拷贝与大 payload 边界。"""
+    from deeparche.orch.service.live_feed import (
+        LIVE_FEED_RING_MAX_BYTES,
+        LiveFeedError,
+        LiveSessionFeed,
+    )
+
+    def _expect_feed_error(fn, code):
+        try:
+            fn()
+        except LiveFeedError as exc:
+            assert exc.code == code, (exc.code, exc.details)
+            return exc
+        raise AssertionError(f"期望 LiveFeedError({code})，但未抛出")
+
+    expected = {
+        "nested": {"items": [1, {"k": "v"}], "flags": [True]},
+        "meta": {"name": "snap"},
+    }
+    feed = LiveSessionFeed("ses-snapshot", generation=1, ring_max_events=8)
+    sub_a = feed.subscribe(after_live_seq=0)
+    sub_b = feed.subscribe(after_live_seq=0)
+    payload = {
+        "nested": {"items": [1, {"k": "v"}], "flags": [True]},
+        "meta": {"name": "snap"},
+    }
+    ev_pub = feed.publish_ephemeral("text_delta", payload)
+    assert isinstance(ev_pub.payload, dict)
+    payload["nested"]["items"].append("producer-original")
+    payload["nested"]["flags"].append(False)
+    ev_pub.payload["nested"]["items"].append("producer-returned")
+    got_a = sub_a.next_event()
+    got_b = sub_b.next_event()
+    assert got_a.payload == expected
+    assert got_b.payload == expected
+    got_a.payload["nested"]["items"][1]["k"] = "mutated-a"
+    got_a.payload["nested"]["items"].append("mutated-a")
+    assert got_b.payload == expected
+    replay_a = feed.subscribe(after_live_seq=0)
+    replay_b = feed.subscribe(after_live_seq=0)
+    replay_ev_a = replay_a.next_event()
+    assert replay_ev_a.payload == expected
+    replay_ev_a.payload["nested"]["items"].append("replay-mutated")
+    assert replay_b.next_event().payload == expected
+
+    dur_payload = {"turn": {"parts": [{"text": "hi"}]}}
+    feed.publish_durable(
+        seq=9, kind="turn", payload=dur_payload, event_id="e9", ts="t9")
+    dur_payload["turn"]["parts"][0]["text"] = "changed"
+    dur_a = sub_a.next_event()
+    dur_b = sub_b.next_event()
+    assert dur_a.payload == {"turn": {"parts": [{"text": "hi"}]}}
+    assert dur_b.payload == {"turn": {"parts": [{"text": "hi"}]}}
+    dur_a.payload["turn"]["parts"].append("dur-mutated")
+    assert dur_b.payload == {"turn": {"parts": [{"text": "hi"}]}}
+    replay_a.close()
+    replay_b.close()
+    sub_a.close()
+    sub_b.close()
+    feed.close("closed")
+
+    class _Uncopyable:
+        def __deepcopy__(self, memo):
+            raise TypeError("no-deepcopy")
+
+    nc_feed = LiveSessionFeed("ses-nocopy", generation=1)
+    nc_sub = nc_feed.subscribe(after_live_seq=0)
+    try:
+        nc_feed.publish_ephemeral(
+            "text_delta", {"bad": _Uncopyable()})
+        raise AssertionError("不可拷贝 payload 必须 fail-visible")
+    except TypeError as exc:
+        assert "深拷贝" in str(exc), str(exc)
+    except Exception as exc:  # noqa: BLE001
+        raise AssertionError(f"不可拷贝 payload 异常类型不明确: {exc!r}")
+    assert nc_feed.latest_live_seq == 0
+    assert nc_feed.stats()["ring_count"] == 0
+    nc_feed.publish_ephemeral("text_delta", {"ok": 1})
+    assert nc_sub.next_event().payload == {"ok": 1}
+    nc_sub.close()
+    nc_feed.close("closed")
+
+    big = LiveSessionFeed("ses-bigpayload", generation=1)
+    big_sub = big.subscribe(after_live_seq=0)
+    big_payload = {"blob": "x" * LIVE_FEED_RING_MAX_BYTES}
+    ev_big = big.publish_ephemeral("text_delta", big_payload)
+    assert isinstance(ev_big.payload, dict)
+    assert len(ev_big.payload["blob"]) == LIVE_FEED_RING_MAX_BYTES
+    assert big.stats()["ring_count"] == 0
+    assert big.stats()["ring_bytes"] == 0
+    assert big.earliest_live_seq == 2
+    assert big.latest_live_seq == 1
+    exc = _expect_feed_error(lambda: big_sub.next_event(), "resync_required")
+    assert exc.details["reason"] == "slow_consumer"
+    assert exc.details["lagged"] is True
+    assert exc.details["dropped_live_seq"] == 1
+    exc = _expect_feed_error(
+        lambda: big.subscribe(after_live_seq=0), "resync_required")
+    assert exc.details["reason"] == "cursor_expired"
+    big_sub.close()
+    big.close("closed")
+
+    c_feed = LiveSessionFeed(
+        "ses-copy-cost", generation=1, ring_max_events=512,
+        subscriber_max_events=512)
+    c_sub = c_feed.subscribe(after_live_seq=0)
+    nested = {
+        "n": {"items": [1, 2, {"k": "v"}]},
+        "flags": [True, False],
+        "text": "x" * 64,
+    }
+    t0 = time.perf_counter()
+    for _ in range(256):
+        c_feed.publish_ephemeral("text_delta", nested)
+    publish_ms = (time.perf_counter() - t0) * 1000.0
+    t1 = time.perf_counter()
+    for _ in range(256):
+        got = c_sub.next_event()
+        assert got.payload["n"]["items"][2]["k"] == "v"
+    deliver_ms = (time.perf_counter() - t1) * 1000.0
+    print(f"收益测量 live_feed payload deepcopy: 256 nested events "
+          f"publish(含输入+返回快照)={publish_ms:.3f}ms "
+          f"delivery(每订阅快照)={deliver_ms:.3f}ms")
+    c_sub.close()
+    c_feed.close("closed")
+    print("✅ 2.5a payload 深拷贝：生产者/订阅者/多订阅/replay/durable 隔离/"
+          "不可拷贝 fail-visible/超大 payload 可见裁剪与慢消费/成本记录")
+
+
+def test_live_feed_subscription_close_terminal_semantics():
+    """2.5b: 显式 close 清 terminal/队列后 next_event None；未 close 仍报错。"""
+    from deeparche.orch.service.live_feed import (
+        LiveFeedError,
+        LiveSessionFeed,
+    )
+
+    def _expect_feed_error(fn, code):
+        try:
+            fn()
+        except LiveFeedError as exc:
+            assert exc.code == code, (exc.code, exc.details)
+            return exc
+        raise AssertionError(f"期望 LiveFeedError({code})，但未抛出")
+
+    # 1) 排队事件显式 close：清队列、next None、delivered_live_seq 不变
+    feed = LiveSessionFeed("ses-close-queue", generation=1)
+    sub = feed.subscribe(after_live_seq=0)
+    feed.publish_ephemeral("text_delta", {"delta": "1"})
+    feed.publish_ephemeral("text_delta", {"delta": "2"})
+    assert sub.delivered_live_seq == 0
+    sub.close()
+    assert sub.closed is True
+    assert sub.next_event() is None
+    assert sub.delivered_live_seq == 0
+    assert feed.stats()["subscriber_count"] == 0
+    sub.close()
+    assert sub.next_event() is None
+    feed.close("closed")
+
+    # 2) 未 close 的慢消费 terminal error 仍抛出；显式 close 后返回 None
+    lag_feed = LiveSessionFeed(
+        "ses-close-lag", generation=1, ring_max_events=8,
+        subscriber_max_events=1)
+    lag_sub = lag_feed.subscribe(after_live_seq=0)
+    lag_feed.publish_ephemeral("text_delta", {"delta": "a"})
+    lag_feed.publish_ephemeral("text_delta", {"delta": "b"})
+    for _ in range(2):
+        exc = _expect_feed_error(
+            lambda: lag_sub.next_event(), "resync_required")
+        assert exc.details["reason"] == "slow_consumer"
+        assert exc.details["lagged"] is True
+        assert exc.details["dropped_live_seq"] == 2
+    lag_sub.close()
+    assert lag_sub.next_event() is None
+    assert lag_sub.delivered_live_seq == 0
+    lag_feed.close("closed")
+
+    # 3) 未 close 的 stale_generation 仍抛出；显式 close 后返回 None
+    stale_feed = LiveSessionFeed("ses-close-stale", generation=3)
+    stale_sub = stale_feed.subscribe(after_live_seq=0)
+    stale_feed.publish_ephemeral("text_delta", {"delta": "x"})
+    stale_feed.close("stale_generation")
+    exc = _expect_feed_error(
+        lambda: stale_sub.next_event(), "stale_generation")
+    assert exc.details["reason"] == "stale_generation"
+    stale_sub.close()
+    assert stale_sub.next_event() is None
+    assert stale_sub.delivered_live_seq == 0
+
+    # 4) 正常 feed close 仍先 drain 队列再 None；close 前后 delivered 语义
+    drain_feed = LiveSessionFeed("ses-close-drain", generation=1)
+    drain_sub = drain_feed.subscribe(after_live_seq=0)
+    drain_feed.publish_ephemeral("text_delta", {"delta": "queued"})
+    drain_feed.close("closed")
+    ev = drain_sub.next_event()
+    assert ev is not None and ev.live_seq == 1
+    assert drain_sub.delivered_live_seq == 1
+    assert drain_sub.next_event() is None
+    drain_sub.close()
+    drain_sub.close()
+    assert drain_sub.next_event() is None
+    assert drain_sub.delivered_live_seq == 1
+    print("✅ 2.5b 订阅 close：显式 close 清 terminal/队列后 None/"
+          "未 close 慢消费与 stale 仍可见/正常 drain 与 delivered_live_seq "
+          "不变/幂等")
+
+
+class _CancelGateQueue(_FakeQueue):
+    """Worker 停在 finish_gate；取消结果读本 turn token 的 flag（非共享）。"""
+
+    def __init__(self, runtime=None) -> None:
+        super().__init__(runtime)
+        self.started = threading.Event()
+        self.finish_gate = threading.Event()
+
+    def process_until(self, item_id, *, timeout=None, drain=False):
+        self.processed.append((item_id, timeout, drain))
+        runtime = self.runtime
+        payload = runtime.last_payload if runtime is not None else None
+        if payload is not None:
+            callback = payload.get("on_event")
+            if callback is not None:
+                for event in runtime.stream_events:
+                    callback(event)
+        self.started.set()
+        self.finish_gate.wait(5.0)
+        flag = (payload or {}).get("_turn_cancel_flag")
+        cancelled = bool(flag is not None and flag.is_set())
+        return SimpleNamespace(
+            final_content="fake-cancelled" if cancelled else "fake-ok",
+            reasoning_text="r", cancelled=cancelled,
+            abort_reason=None, dropped=0)
+
+
+class _CancelGateClaimQueue(_CancelGateQueue):
+    """turn.drive 可控阻塞队列（claim_head/process_claimed 最小桩）。"""
+
+    def __init__(self, runtime=None) -> None:
+        super().__init__(runtime)
+        self.in_flight_item = None
+        self.claimed: list[str] = []
+
+    def claim_head(self, item_id):
+        self.claimed.append(str(item_id))
+        payload = dict(
+            (self.runtime.last_payload or {}) if self.runtime else {})
+        return SimpleNamespace(
+            accepted=True, item_id=str(item_id),
+            ts="2026-12-29T00:00:00Z", kind="user_text",
+            error="", reason="",
+            _item=SimpleNamespace(payload=payload))
+
+    def abandon_claim(self, claim):
+        return None
+
+    def process_claimed(self, claim, *, drain=False):
+        payload = claim._item.payload
+        if self.runtime is not None:
+            self.runtime.last_payload = payload
+        self.started.set()
+        self.finish_gate.wait(5.0)
+        flag = payload.get("_turn_cancel_flag")
+        cancelled = bool(flag is not None and flag.is_set())
+        return SimpleNamespace(
+            final_content="fake-cancelled" if cancelled else "fake-ok",
+            reasoning_text="r", cancelled=cancelled,
+            abort_reason=None, dropped=0)
+
+
+class _CancelGateRuntime(_FakeRuntime):
+    """可控 runtime.cancel（阻塞/hook/背景任务模拟）+ 可控 worker gate。"""
+
+    def __init__(self, ref, generation: int = 2, *,
+                 queue_cls=_CancelGateQueue) -> None:
+        super().__init__(ref, generation)
+        self.input_queue = queue_cls(self)
+        self.cancel_entered = threading.Event()
+        self.cancel_release = threading.Event()
+        self.cancel_blocks = False
+        self.cancel_hook = None
+        self.background_on_cancel = False
+        self.background_running = False
+        self.background_release = threading.Event()
+
+    def cancel(self):
+        self.cancelled += 1
+        hook = self.cancel_hook
+        if hook is not None:
+            hook()
+        if self.background_on_cancel:
+            self.background_running = True
+
+            def _background() -> None:
+                self.background_release.wait(5.0)
+                self.background_running = False
+
+            threading.Thread(target=_background, daemon=True).start()
+        self.cancel_entered.set()
+        if self.cancel_blocks:
+            self.cancel_release.wait(5.0)
+        self.cancel_event.set()
+
+
+def _cancel_gate_service(work: str, queue_cls=_CancelGateQueue):
+    runtimes: list[_CancelGateRuntime] = []
+
+    def _factory(ref: SessionRef, *, restore: bool = False):
+        runtime = _CancelGateRuntime(
+            ref, generation=2, queue_cls=queue_cls)
+        runtimes.append(runtime)
+        return runtime
+
+    return HarnessService(work, runtime_factory=_factory), runtimes
+
+
+def _open_cancel_gate(work: str, sid: str, queue_cls=_CancelGateQueue):
+    service, runtimes = _cancel_gate_service(work, queue_cls)
+    _seed(work, sid)
+    handle = service.session.open(
+        SessionRef(work, sid, 0), owner_id=f"u-{sid}")
+    return service, handle, runtimes[-1]
+
+
+def test_driver_gate_token_cancel_race_stream_and_drive():
+    """REPORT-001063：旧 token 定向取消期间释放/新 driver 不误取消/误等。"""
+    with scoped_user_config(prefix="harness_gate_race_home_"):
+        for label, use_drive in (("stream", False), ("drive", True)):
+            work = _work(f"harness_gate_race_{label}_")
+            queue_cls = _CancelGateClaimQueue if use_drive else _CancelGateQueue
+            service, handle, runtime = _open_cancel_gate(
+                work, f"ses_gate_{label}", queue_cls)
+            runtime.cancel_blocks = True
+            if use_drive:
+                created = service.queue.create(handle, "user_text", "old")
+                assert created.accepted
+                handle_obj = service.turn.drive(handle, created.item_id)
+            else:
+                handle_obj = service.turn.stream(handle, "old")
+            assert runtime.input_queue.started.wait(5.0)
+            assert service.turn.status(handle).driver is not None
+            old_token = service._driver_leases[
+                service._driver_key(runtime)]["token"]
+            close_thread = threading.Thread(
+                target=handle_obj.close, daemon=True)
+            close_thread.start()
+            assert runtime.cancel_entered.wait(5.0), label
+            assert service.turn.status(handle).driver["state"] == "retiring"
+            # 旧 worker 在 runtime.cancel 仍阻塞时释放旧 token
+            runtime.input_queue.finish_gate.set()
+            assert service.turn.wait_settled(handle, timeout=5.0), label
+            assert service.turn.status(handle).driver is None
+            # 新 driver acquire 必须被 per-runtime gate 阻挡到 cancel 完成
+            runtime.input_queue.finish_gate.clear()
+            runtime.input_queue.started.clear()
+            box: dict = {}
+
+            def _start_new() -> None:
+                try:
+                    box["stream"] = service.turn.stream(handle, "new")
+                except BaseException as exc:              # noqa: BLE001
+                    box["error"] = exc
+
+            new_thread = threading.Thread(target=_start_new, daemon=True)
+            new_thread.start()
+            time.sleep(0.05)
+            assert new_thread.is_alive(), (
+                f"{label}: 旧取消未完成前新 driver 不得 acquire")
+            assert service.turn.status(handle).driver is None
+            runtime.cancel_release.set()
+            close_thread.join(timeout=5.0)
+            assert not close_thread.is_alive(), label
+            new_thread.join(timeout=5.0)
+            assert not new_thread.is_alive(), label
+            assert "error" not in box, box
+            new_stream = box["stream"]
+            assert runtime.input_queue.started.wait(5.0), label
+            status = service.turn.status(handle).driver
+            assert status is not None and status["state"] == "running", status
+            new_token = service._driver_leases[
+                service._driver_key(runtime)]["token"]
+            assert new_token != old_token
+            assert runtime.cancelled == 1, (label, runtime.cancelled)
+            runtime.input_queue.finish_gate.set()
+            assert list(new_stream) == []
+            assert new_stream.result is not None
+            assert new_stream.result.cancelled is False, new_stream.result
+            assert service.turn.wait_settled(handle, timeout=5.0)
+            assert service._driver_gates == {}, service._driver_gates
+            service.session.close(handle)
+    print("✅ REPORT-001063 根修：stream.close/_TurnDrive.close 旧 token 取消"
+          "竞态（gate 阻塞新 acquire；新 driver 不误取消/不误等；无泄漏）")
+
+
+def test_driver_gate_turn_cancel_holder_and_no_holder_race():
+    """token=None turn.cancel：有 holder 竞态 + 无 holder 仍 runtime.cancel。"""
+    with scoped_user_config(prefix="harness_gate_turn_home_"):
+        # A) holder 存在：旧取消期间旧 token 释放，新 driver 不误取消
+        work = _work("harness_gate_turn_holder_")
+        service, handle, runtime = _open_cancel_gate(
+            work, "ses_gate_turn_holder")
+        runtime.cancel_blocks = True
+        old_stream = service.turn.stream(handle, "old")
+        assert runtime.input_queue.started.wait(5.0)
+        cancel_thread = threading.Thread(
+            target=lambda: service.turn.cancel(handle), daemon=True)
+        cancel_thread.start()
+        assert runtime.cancel_entered.wait(5.0)
+        assert service.turn.status(handle).driver["state"] == "retiring"
+        runtime.input_queue.finish_gate.set()
+        assert service.turn.wait_settled(handle, timeout=5.0)
+        assert service.turn.status(handle).driver is None
+        runtime.input_queue.finish_gate.clear()
+        runtime.input_queue.started.clear()
+        box: dict = {}
+
+        def _start_new() -> None:
+            try:
+                box["stream"] = service.turn.stream(handle, "new")
+            except BaseException as exc:                  # noqa: BLE001
+                box["error"] = exc
+
+        new_thread = threading.Thread(target=_start_new, daemon=True)
+        new_thread.start()
+        time.sleep(0.05)
+        assert new_thread.is_alive(), "turn.cancel 未完成前新 driver 不得 acquire"
+        assert service.turn.status(handle).driver is None
+        runtime.cancel_release.set()
+        cancel_thread.join(timeout=5.0)
+        assert not cancel_thread.is_alive()
+        new_thread.join(timeout=5.0)
+        assert not new_thread.is_alive()
+        assert "error" not in box, box
+        new_stream = box["stream"]
+        assert runtime.input_queue.started.wait(5.0)
+        assert service.turn.status(handle).driver["state"] == "running"
+        assert runtime.cancelled == 1
+        runtime.input_queue.finish_gate.set()
+        assert list(new_stream) == []
+        assert new_stream.result is not None
+        assert new_stream.result.cancelled is False
+        old_stream.close()
+        assert service.turn.wait_settled(handle, timeout=5.0)
+        assert service._driver_gates == {}
+        service.session.close(handle)
+
+    with scoped_user_config(prefix="harness_gate_none_home_"):
+        # B) 无 holder：turn.cancel 仍在 gate 内调 runtime.cancel，新 driver 等 gate
+        work = _work("harness_gate_turn_none_")
+        service, handle, runtime = _open_cancel_gate(
+            work, "ses_gate_turn_none")
+        runtime.cancel_blocks = True
+        assert service.turn.status(handle).driver is None
+        cancel_thread = threading.Thread(
+            target=lambda: service.turn.cancel(handle), daemon=True)
+        cancel_thread.start()
+        assert runtime.cancel_entered.wait(5.0)
+        assert runtime.cancelled == 1, "无 holder token=None 仍须调 runtime.cancel"
+        runtime.input_queue.finish_gate.clear()
+        runtime.input_queue.started.clear()
+        box = {}
+
+        def _start_new() -> None:
+            try:
+                box["stream"] = service.turn.stream(handle, "new")
+            except BaseException as exc:                  # noqa: BLE001
+                box["error"] = exc
+
+        new_thread = threading.Thread(target=_start_new, daemon=True)
+        new_thread.start()
+        time.sleep(0.05)
+        assert new_thread.is_alive(), "无 holder 取消未完成前新 driver 不得 acquire"
+        assert service.turn.status(handle).driver is None
+        runtime.cancel_release.set()
+        cancel_thread.join(timeout=5.0)
+        assert not cancel_thread.is_alive()
+        new_thread.join(timeout=5.0)
+        assert not new_thread.is_alive()
+        assert "error" not in box, box
+        new_stream = box["stream"]
+        assert runtime.input_queue.started.wait(5.0)
+        assert runtime.cancelled == 1
+        runtime.input_queue.finish_gate.set()
+        assert list(new_stream) == []
+        assert new_stream.result is not None
+        assert new_stream.result.cancelled is False
+        assert service.turn.wait_settled(handle, timeout=5.0)
+        assert service._driver_gates == {}
+        service.session.close(handle)
+    print("✅ token=None turn.cancel：有 holder 竞态不误伤新 driver；"
+          "无 holder 仍 gate 内 runtime.cancel 且新 driver 等 gate")
+
+
+def test_driver_gate_isolation_lifecycle_reentry_and_cleanup():
+    """per-runtime gate 隔离/生命周期串行化/无回入/清理。"""
+    with scoped_user_config(prefix="harness_gate_iso_home_"):
+        work = _work("harness_gate_iso_")
+        runtimes: dict[str, _CancelGateRuntime] = {}
+
+        def _factory(ref: SessionRef, *, restore: bool = False):
+            runtime = _CancelGateRuntime(ref, generation=2)
+            runtimes[str(ref.session_id)] = runtime
+            return runtime
+
+        service = HarnessService(work, runtime_factory=_factory)
+        _seed(work, "ses_gate_a")
+        _seed(work, "ses_gate_b")
+        handle_a = service.session.open(
+            SessionRef(work, "ses_gate_a", 0), owner_id="u-a")
+        handle_b = service.session.open(
+            SessionRef(work, "ses_gate_b", 0), owner_id="u-b")
+        runtime_a = runtimes["ses_gate_a"]
+        runtime_b = runtimes["ses_gate_b"]
+        runtime_b.input_queue.finish_gate.set()
+        runtime_a.cancel_blocks = True
+        stream_a = service.turn.stream(handle_a, "slow-a")
+        assert runtime_a.input_queue.started.wait(5.0)
+        cancel_thread = threading.Thread(
+            target=lambda: service.turn.cancel(handle_a), daemon=True)
+        cancel_thread.start()
+        assert runtime_a.cancel_entered.wait(5.0)
+
+        # 隔离：A 慢取消不阻塞 B acquire/run
+        t0 = time.perf_counter()
+        result_b = service.turn.run(handle_b, "fast-b")
+        elapsed_b = (time.perf_counter() - t0) * 1000.0
+        assert result_b.final_content == "fake-ok"
+        assert elapsed_b < 1000.0, elapsed_b
+        assert runtime_b.cancelled == 0
+
+        # A 生命周期 guard/mutation 在 cancel 未完成时保持 turn_busy(retiring)
+        exc = _assert_error(
+            lambda: service.session.close(handle_a), "turn_busy")
+        assert exc.details.get("method") == "session.close", exc.details
+        assert exc.details.get("state") == "retiring", exc.details
+        assert exc.details.get("retiring") is True, exc.details
+        assert runtime_a.closed == 0
+        assert service._host.get(handle_a.session_ref) is runtime_a
+        exc = _assert_error(
+            lambda: service.session.fork(handle_a), "turn_busy")
+        assert exc.details.get("method") == "session.fork", exc.details
+        assert runtime_a.forked == []
+        exc = _assert_error(
+            lambda: service.workspace.use(work, handle=handle_a),
+            "turn_busy")
+        assert exc.details.get("method") == "workspace.use", exc.details
+        assert runtime_a.reloaded == []
+
+        # 旧 worker 释放后，cancel 仍阻塞时生命周期 mutation 不得关闭 runtime
+        runtime_a.input_queue.finish_gate.set()
+        assert service.turn.wait_settled(handle_a, timeout=5.0)
+        close_box: dict = {}
+
+        def _close_a() -> None:
+            try:
+                service.session.close(handle_a)
+            except BaseException as exc:                  # noqa: BLE001
+                close_box["error"] = exc
+
+        close_thread = threading.Thread(target=_close_a, daemon=True)
+        close_thread.start()
+        time.sleep(0.05)
+        assert close_thread.is_alive(), (
+            "runtime.cancel 完成前不得把 driver 视为空闲而关闭 runtime")
+        assert runtime_a.closed == 0
+        runtime_a.cancel_release.set()
+        cancel_thread.join(timeout=5.0)
+        assert not cancel_thread.is_alive()
+        close_thread.join(timeout=5.0)
+        assert not close_thread.is_alive()
+        assert "error" not in close_box, close_box
+        assert runtime_a.closed == 1
+        stream_a.close()
+
+        # 无回入：runtime.cancel 内重入 _driver_lock（状态投影）不死锁
+        runtime_b.cancel_hook = lambda: service.turn.status(handle_b)
+        assert service.turn.cancel_and_wait(handle_b, timeout=1.0) is True
+        assert runtime_b.cancelled == 1
+        assert service._driver_gates == {}
+        service.session.close(handle_b)
+        assert runtime_b.closed == 1
+        assert service._driver_gates == {}
+
+    with scoped_user_config(prefix="harness_gate_conc_home_"):
+        # 并发 gate 使用：串行、无重复创建/无泄漏/无死锁
+        work = _work("harness_gate_conc_")
+        service, handle, runtime = _open_cancel_gate(
+            work, "ses_gate_conc")
+        runtime.cancel_hook = lambda: service.turn.status(handle)
+        results: list[bool] = []
+
+        def _worker() -> None:
+            results.append(service.turn.cancel_and_wait(handle, timeout=2.0))
+
+        threads = [threading.Thread(target=_worker, daemon=True)
+                   for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5.0)
+            assert not thread.is_alive()
+        assert results == [True] * 8, results
+        assert runtime.cancelled == 8, runtime.cancelled
+        assert service._driver_gates == {}, service._driver_gates
+        service.session.close(handle)
+    print("✅ per-runtime gate：A 慢取消不阻塞 B acquire；生命周期在 cancel "
+          "完成前 fail-visible/不放行；runtime.cancel 重入 _driver_lock 不死锁；"
+          "并发无泄漏")
+
+
+def test_cancel_and_wait_semantics_a_timeout_and_validation():
+    """cancel_and_wait：controller-only/校验/无活跃语义 A/False/True。"""
+    with scoped_user_config(prefix="harness_cw_home_"):
+        work = _work("harness_cw_")
+        service, handle, runtime = _open_cancel_gate(work, "ses_cw")
+        ref = SessionRef(work, "ses_cw", 0)
+
+        # timeout 校验同 wait_settled（bool/负值/非数字 invalid_argument）
+        for bad in (True, False, -1, -0.5, "1", object()):
+            exc = _assert_error(
+                lambda b=bad: service.turn.cancel_and_wait(
+                    handle, timeout=b), "invalid_argument")
+            assert "timeout" in exc.message, exc.message
+
+        # controller-only / 只读 / observer / 伪造句柄 fail-visible
+        live = service.session.read(ref)
+        _assert_error(
+            lambda: service.turn.cancel_and_wait(live), "read_only")
+        durable = SessionReadHandle(ref)
+        _assert_error(
+            lambda: service.turn.cancel_and_wait(durable), "read_only")
+        observer = service.attachment.attach(handle, "observer")
+        observer_handle = SessionHandle(
+            session_ref=handle.session_ref, attachment=observer,
+            owner_id=handle.owner_id, lease_id=handle.lease_id)
+        _assert_error(
+            lambda: service.turn.cancel_and_wait(observer_handle),
+            "permission_denied")
+        _assert_error(
+            lambda: service.turn.cancel_and_wait(SimpleNamespace()),
+            "invalid_argument")
+
+        # 无活跃语义 A：gate 内 runtime.cancel 清后台；True；不等后台任务
+        assert service.turn.status(handle).driver is None
+        runtime.background_on_cancel = True
+        t0 = time.perf_counter()
+        assert service.turn.cancel_and_wait(handle, timeout=0.0) is True
+        assert (time.perf_counter() - t0) < 1.0
+        assert runtime.cancelled == 1
+        assert runtime.background_running is True, "wait 只等 driver 不等后台"
+        runtime.background_release.set()
+        assert service.turn.status(handle).driver is None
+        assert service._driver_gates == {}
+
+        # 有 holder：timeout 到期 False（仍 retiring 不伪造）
+        runtime.background_on_cancel = False
+        runtime.input_queue.finish_gate.clear()
+        runtime.input_queue.started.clear()
+        stream = service.turn.stream(handle, "slow")
+        assert runtime.input_queue.started.wait(5.0)
+        assert service.turn.cancel_and_wait(handle, timeout=0.05) is False
+        assert runtime.cancelled == 2
+        status = service.turn.status(handle)
+        assert status.driver == {
+            "kind": "stream", "item_id": "in-1", "state": "retiring"}
+        assert stream.result is None
+        assert service.turn.wait_settled(handle, timeout=0.05) is False
+        exc = _assert_error(
+            lambda: service.session.close(handle), "turn_busy")
+        assert exc.details.get("state") == "retiring"
+        assert runtime.closed == 0
+
+        # 等待该 token settle -> True；成功后生命周期闸放行
+        box: dict = {}
+
+        def _wait_settle() -> None:
+            try:
+                box["ok"] = service.turn.cancel_and_wait(
+                    handle, timeout=5.0)
+            except BaseException as exc:                  # noqa: BLE001
+                box["error"] = exc
+
+        wait_thread = threading.Thread(target=_wait_settle, daemon=True)
+        wait_thread.start()
+        time.sleep(0.05)
+        assert wait_thread.is_alive(), "holder 未 settle 前 cancel_and_wait 不得返回"
+        assert service.turn.status(handle).driver["state"] == "retiring"
+        runtime.input_queue.finish_gate.set()
+        wait_thread.join(timeout=5.0)
+        assert not wait_thread.is_alive()
+        assert "error" not in box, box
+        assert box.get("ok") is True, box
+        assert runtime.cancelled == 3, runtime.cancelled
+        assert service.turn.status(handle).driver is None
+        assert service.turn.wait_settled(handle, timeout=5.0)
+        assert stream.result is not None and stream.result.cancelled is True
+        assert service._driver_gates == {}
+        service.session.close(handle)
+        assert runtime.closed == 1
+    print("✅ cancel_and_wait：controller-only/timeout 校验/无活跃语义 A"
+          "（runtime.cancel + True + 不等后台）/timeout False 仍 retiring/"
+          "settle True 且生命周期放行")
+
+
+def test_cancel_and_wait_token_scope_new_driver_not_cancelled_or_waited():
+    """cancel_and_wait token-scoped：旧 token settle 后新 driver 不被误等/取消。"""
+    with scoped_user_config(prefix="harness_cw_token_home_"):
+        work = _work("harness_cw_token_")
+        service, handle, runtime = _open_cancel_gate(
+            work, "ses_cw_token")
+        old_stream = service.turn.stream(handle, "old")
+        assert runtime.input_queue.started.wait(5.0)
+        key = service._driver_key(runtime)
+        old_token = service._driver_leases[key]["token"]
+        waiter_entered = threading.Event()
+        waiter_release = threading.Event()
+
+        def _blocking_waiter() -> None:
+            waiter_entered.set()
+            waiter_release.wait(5.0)
+
+        # spinner waiter：cancel_and_wait 释放 gate 后、wait token 前停住
+        service._bind_driver_waiter(runtime, old_token, _blocking_waiter)
+        box: dict = {}
+
+        def _cancel_wait() -> None:
+            try:
+                box["ok"] = service.turn.cancel_and_wait(
+                    handle, timeout=5.0)
+            except BaseException as exc:                  # noqa: BLE001
+                box["error"] = exc
+
+        wait_thread = threading.Thread(target=_cancel_wait, daemon=True)
+        wait_thread.start()
+        assert waiter_entered.wait(5.0), (
+            "waiter 必须在释放 gate 后调用（此处不应仍持 gate）")
+        assert runtime.cancelled == 1
+
+        # 旧 worker 释放旧 token；新 driver 立即 acquire（gate 未被 waiter 持有）
+        runtime.input_queue.finish_gate.set()
+        assert service.turn.wait_settled(handle, timeout=5.0)
+        assert service.turn.status(handle).driver is None
+        runtime.input_queue.finish_gate.clear()
+        runtime.input_queue.started.clear()
+        new_stream = service.turn.stream(handle, "new")
+        assert runtime.input_queue.started.wait(5.0)
+        new_token = service._driver_leases[key]["token"]
+        assert new_token != old_token
+        status = service.turn.status(handle).driver
+        assert status is not None and status["state"] == "running", status
+
+        # 释放 waiter：cancel_and_wait 立即按旧 token 判 settle -> True，
+        # 不等待/不取消新 driver
+        waiter_release.set()
+        wait_thread.join(timeout=5.0)
+        assert not wait_thread.is_alive()
+        assert "error" not in box, box
+        assert box.get("ok") is True, box
+        assert runtime.cancelled == 1, runtime.cancelled
+        status = service.turn.status(handle).driver
+        assert status is not None and status["state"] == "running", status
+        assert service._driver_leases[key]["token"] == new_token
+        assert new_stream.result is None and new_stream.cancelled is False
+
+        runtime.input_queue.finish_gate.set()
+        assert list(new_stream) == []
+        assert new_stream.result is not None
+        assert new_stream.result.cancelled is False
+        old_stream.close()
+        assert service.turn.wait_settled(handle, timeout=5.0)
+        assert service._driver_gates == {}
+        service.session.close(handle)
+    print("✅ cancel_and_wait token-scoped：释放 gate 后 waiter；旧 token "
+          "settle 而新 driver 运行中仍立即 True，不误等/不误取消新 driver")
+
+
+def test_ephemeral_from_event_display_and_raw_stream_event_parity():
+    """OUT-000896：DisplayEvent/raw StreamEvent 共用唯一 ephemeral 映射。"""
+    from deeparche.core.types import StreamEvent as _SE
+    from deeparche.orch.service import (
+        TYPE_COMPACTION,
+        TYPE_CONFIRM_REQUEST,
+        TYPE_ERROR,
+        TYPE_REASONING,
+        TYPE_REASONING_END,
+        TYPE_TOOL_CALL,
+        TYPE_TOOL_RESULT,
+        TYPE_WARN,
+    )
+    from deeparche.orch.service.events import ephemeral_from_event
+
+    assert ephemeral_from_event(DisplayEvent(
+        type=TYPE_TEXT, delta="hi", first_chunk=True)) == (
+            "text_delta", {"delta": "hi", "first_chunk": True})
+    assert ephemeral_from_event(DisplayEvent(
+        type=TYPE_TEXT, delta="hi", first_chunk=False)) == (
+            "text_delta", {"delta": "hi", "first_chunk": False})
+    assert ephemeral_from_event(_SE(type="text", delta="hi")) == (
+        "text_delta", {"delta": "hi"})
+    assert ephemeral_from_event(DisplayEvent(
+        type=TYPE_REASONING, delta="think")) == (
+            "reasoning_delta", {"delta": "think"})
+    assert ephemeral_from_event(_SE(type="reasoning", delta="think")) == (
+        "reasoning_delta", {"delta": "think"})
+    assert ephemeral_from_event(DisplayEvent(
+        type=TYPE_REASONING_END)) == ("reasoning_end", {})
+    assert ephemeral_from_event(_SE(type="reasoning_end")) is None
+
+    raw_args = {"a": 1}
+    expected_call = ("tool_progress", {
+        "phase": "call", "tool_name": "read", "tool_call_id": "c1",
+        "tool_arguments": {"a": 1},
+    })
+    raw_call = _SE(
+        type="tool_call", tool_name="read", tool_call_id="c1",
+        tool_arguments=raw_args,
+        tool_call={"id": "legacy", "name": "wrong",
+                   "arguments": {"legacy": True}})
+    mapped_raw_call = ephemeral_from_event(raw_call)
+    assert mapped_raw_call == expected_call
+    assert ephemeral_from_event(DisplayEvent(
+        type=TYPE_TOOL_CALL, tool_name="read", tool_call_id="c1",
+        tool_arguments=raw_args)) == expected_call
+    raw_args["a"] = 2
+    assert mapped_raw_call[1]["tool_arguments"] == {"a": 1}
+    assert ephemeral_from_event(_SE(
+        type="tool_call", tool_name="read", tool_call_id="c1",
+        tool_arguments="not-a-dict")) == (
+            "tool_progress", {
+                "phase": "call", "tool_name": "read",
+                "tool_call_id": "c1", "tool_arguments": {}})
+
+    expected_result = ("tool_progress", {
+        "phase": "result", "tool_name": "read", "tool_call_id": "c1",
+        "tool_result": "ok", "tool_status": "ok", "error_code": "",
+        "duration_ms": 12,
+    })
+    assert ephemeral_from_event(_SE(
+        type="tool_result", tool_name="read", tool_call_id="c1",
+        tool_result="ok", tool_status="ok", duration_ms=12)) == expected_result
+    assert ephemeral_from_event(DisplayEvent(
+        type=TYPE_TOOL_RESULT, tool_name="read", tool_call_id="c1",
+        tool_result="ok", tool_status="ok", duration_ms=12)) == expected_result
+    assert ephemeral_from_event(_SE(
+        type="tool_result", tool_name="read", tool_call_id="c1",
+        tool_result="ok", tool_status="ok",
+        duration_ms=None))[1]["duration_ms"] is None
+
+    expected_confirm = ("approval_request", {
+        "request_id": "rq", "tool_name": "read", "tool_call_id": "c1",
+        "args_hash": "h", "reason": "need", "tool_arguments": {"a": 1},
+    })
+    assert ephemeral_from_event(_SE(
+        type="confirm_request", request_id="rq", tool_name="read",
+        tool_call_id="c1", args_hash="h", reason="need",
+        tool_arguments={"a": 1})) == expected_confirm
+    assert ephemeral_from_event(DisplayEvent(
+        type=TYPE_CONFIRM_REQUEST, request_id="rq", tool_name="read",
+        tool_call_id="c1", args_hash="h", reason="need",
+        tool_arguments={"a": 1})) == expected_confirm
+
+    assert ephemeral_from_event(_SE(
+        type="compaction", delta="end", extra={"summary": "s"})) == (
+            "compaction", {"stage": "end", "extra": {"summary": "s"}})
+    assert ephemeral_from_event(DisplayEvent(
+        type=TYPE_COMPACTION, delta="end", extra={"summary": "s"})) == (
+            "compaction", {"stage": "end", "extra": {"summary": "s"}})
+    assert ephemeral_from_event(_SE(
+        type="warn", delta="careful", extra={"k": 1})) == (
+            "warn", {"message": "careful", "extra": {"k": 1}})
+    assert ephemeral_from_event(DisplayEvent(
+        type=TYPE_WARN, delta="careful", extra={"k": 1})) == (
+            "warn", {"message": "careful", "extra": {"k": 1}})
+    assert ephemeral_from_event(_SE(type="error", delta="boom")) == (
+        "error", {"message": "boom"})
+    assert ephemeral_from_event(DisplayEvent(
+        type=TYPE_ERROR, delta="boom")) == ("error", {"message": "boom"})
+
+    assert ephemeral_from_event(_SE(
+        type="done", finish_reason="stop",
+        extra={"abort_reason": ""})) == (
+            "done", {"finish_reason": "stop", "abort_reason": ""})
+    assert ephemeral_from_event(DisplayEvent(
+        type=TYPE_DONE, extra={"finish_reason": "stop",
+                               "abort_reason": ""})) == (
+            "done", {"finish_reason": "stop", "abort_reason": ""})
+    assert ephemeral_from_event(_SE(
+        type="done", finish_reason="stop",
+        extra={"abort_reason": "llm_error"})) == (
+            "done", {"finish_reason": "stop", "abort_reason": "llm_error"})
+    assert ephemeral_from_event(_SE(
+        type="done", finish_reason="stop",
+        extra={"finish_reason": "length"})) == (
+            "done", {"finish_reason": "length", "abort_reason": ""})
+
+    expected_step = ("step_ready", {
+        "step_id": "evt:0", "step_index": 0,
+        "assistant_event_id": "evt", "turn_id": None,
+    })
+    assert ephemeral_from_event(_SE(
+        type="step_ready",
+        extra={"step_id": "evt:0", "step_index": 0,
+               "assistant_event_id": "evt", "turn_id": None})) == (
+            expected_step)
+    assert ephemeral_from_event(DisplayEvent(
+        type=TYPE_STEP_READY, step_id="evt:0", step_index=0,
+        assistant_event_id="evt", turn_id=None)) == expected_step
+    expected_step_turn = ("step_ready", {
+        "step_id": "evt:1", "step_index": 1,
+        "assistant_event_id": "evt", "turn_id": "evt",
+    })
+    assert ephemeral_from_event(_SE(
+        type="step_ready",
+        extra={"step_id": "evt:1", "step_index": 1,
+               "assistant_event_id": "evt", "turn_id": "evt"})) == (
+            expected_step_turn)
+    assert ephemeral_from_event(DisplayEvent(
+        type=TYPE_STEP_READY, step_id="evt:1", step_index=1,
+        assistant_event_id="evt", turn_id="evt")) == expected_step_turn
+
+    for ev in (
+        _SE(type="usage"), _SE(type="tool_result_rewrite"),
+        _SE(type="unknown"), DisplayEvent(type="usage"),
+        DisplayEvent(type="tool_result_rewrite"),
+        DisplayEvent(type="unknown"),
+    ):
+        assert ephemeral_from_event(ev) is None
+    print("✅ ephemeral_from_event：DisplayEvent/raw StreamEvent 双形态一致"
+          "（text first_chunk 区分/tool_call 直接字段/tool_result duration_ms/"
+          "confirm/compaction/warn/error/done extra 优先/step_ready 回退/未知"
+          "返回 None）")
+
+
+def test_r2_child_live_feed_tool_progress_call_result_mapping():
+    """OUT-000896：child event.follow 收到完整 tool_progress call/result。"""
+    from deeparche.core.types import StreamEvent as _SE
+    from deeparche.orch.service import TYPE_TOOL_CALL, TYPE_TOOL_RESULT
+    from deeparche.orch.service.events import ephemeral_from_event
+
+    class _ToolLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.started = threading.Event()
+            self.release = threading.Event()
+
+        def stream(self, messages, tools=None, capabilities=None):
+            self.calls += 1
+            if self.calls == 1:
+                self.started.set()
+                yield _SE(type="text", delta="child-before-tool")
+                yield _SE(type="tool_call", tool_call={
+                    "id": "call_r2_read", "name": "read",
+                    "arguments": {"path": "child_read_fixture.txt"}})
+                yield _SE(type="done",
+                          usage=Usage(input_tokens=1, output_tokens=1))
+                return
+            self.release.wait(10)
+            yield _SE(type="text", delta="child-after-tool")
+            yield _SE(type="done", content="child-after-tool",
+                      finish_reason="stop")
+
+    llm = _ToolLLM()
+    with _r2_product_env(llm) as env:
+        work = env.work
+        rt = env.rt
+        service_b = env.service_b
+        Path(work, "child_read_fixture.txt").write_text(
+            "child-tool-ok", encoding="utf-8")
+        mgr = rt._subagent_mgr
+        assert mgr is not None
+        tid = mgr.run_subagent_background(
+            "读取 child_read_fixture.txt", "child", persistent=True)
+        sid = ""
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            sid = str(mgr._bg_sids.get(tid, "") or "")
+            if sid and sid in mgr._active:
+                break
+            time.sleep(0.02)
+        assert sid, "child 未分配 sid/未登记 active"
+        child_ref = SessionRef(work, sid, 0)
+        ch = None
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            ch = service_b.session.read(child_ref)
+            if ch.live:
+                break
+            time.sleep(0.02)
+        assert ch is not None and ch.live is True, "child live feed 不可见"
+        assert ch.runtime_attached is False
+        it = service_b.event.follow(ch)
+        seen: list = []
+        try:
+            assert llm.started.wait(timeout=5), "child LLM 未启动"
+            deadline = time.time() + 10
+            try:
+                while time.time() < deadline:
+                    ev = next(it)
+                    seen.append(ev)
+                    if (ev.ephemeral and ev.kind == "tool_progress"
+                            and ev.payload.get("phase") == "result"):
+                        break
+            except StopIteration:
+                pass
+        finally:
+            llm.release.set()
+        calls = [
+            e for e in seen
+            if e.ephemeral and e.kind == "tool_progress"
+            and e.payload.get("phase") == "call"]
+        results = [
+            e for e in seen
+            if e.ephemeral and e.kind == "tool_progress"
+            and e.payload.get("phase") == "result"]
+        assert calls, [(e.kind, e.payload) for e in seen]
+        assert results, [(e.kind, e.payload) for e in seen]
+        call_payload = calls[0].payload
+        result_payload = results[0].payload
+        assert call_payload["tool_call_id"] == "call_r2_read", call_payload
+        assert call_payload["tool_name"] == "read", call_payload
+        assert call_payload["tool_arguments"] == {
+            "path": "child_read_fixture.txt"}, call_payload
+        assert call_payload["tool_call_id"]
+        assert call_payload["tool_name"]
+        assert call_payload["tool_arguments"]
+        assert result_payload["tool_call_id"] == \
+            call_payload["tool_call_id"], (call_payload, result_payload)
+        assert result_payload["tool_name"] == "read", result_payload
+        assert "duration_ms" in result_payload, result_payload
+        assert (result_payload["duration_ms"] is None
+                or isinstance(result_payload["duration_ms"], int)), \
+            result_payload
+        assert result_payload["tool_result"], result_payload
+        assert ephemeral_from_event(DisplayEvent(
+            type=TYPE_TOOL_CALL, tool_name=call_payload["tool_name"],
+            tool_call_id=call_payload["tool_call_id"],
+            tool_arguments=call_payload["tool_arguments"])) == (
+                "tool_progress", call_payload)
+        assert ephemeral_from_event(DisplayEvent(
+            type=TYPE_TOOL_RESULT, tool_name=result_payload["tool_name"],
+            tool_call_id=result_payload["tool_call_id"],
+            tool_result=result_payload["tool_result"],
+            tool_status=result_payload["tool_status"],
+            error_code=result_payload["error_code"],
+            duration_ms=result_payload["duration_ms"])) == (
+                "tool_progress", result_payload)
+        deadline = time.time() + 10
+        while time.time() < deadline and sid in mgr._active:
+            time.sleep(0.02)
+        assert sid not in mgr._active, "child 收口超时"
+        try:
+            while True:
+                ev = next(it)
+                if (ev.ephemeral and ev.kind == "turn_status"
+                        and ev.payload.get("state") == "settled"):
+                    break
+        except StopIteration:
+            pass
+        it.close()
+        service_b.session.close(ch)
+        print("✅ R2 child event.follow：tool_progress phase=call 字段完整"
+              "（tool_call_id/tool_name/tool_arguments）与 phase=result "
+              f"tool_call_id 配对、result duration_ms="
+              f"{result_payload['duration_ms']}、与父映射一致")
+
+
 def main() -> int:
     tests = [
         test_public_surface_and_boundaries,
@@ -7798,6 +11094,7 @@ def main() -> int:
         test_session_restore_info_active_sync_and_model_fallback,
         test_thinking_projection_single_source,
         test_agent_active_sync_on_model_switch,
+        test_provider_model_reject_non_dialogue_protocol,
         test_agent_switch_persists_checkpoint,
         test_real_turn_stream_and_command_session_change,
         test_turn_stream_user_ts_live_resume_single_source,
@@ -7829,6 +11126,30 @@ def main() -> int:
         test_readonly_observer_no_writer_privilege_escalation,
         test_close_releases_writer_journal_for_delete,
         test_delete_failure_visibility_busy_missing,
+        test_fast_cancel_retiring_and_lifecycle_gate,
+        test_turn_run_cancel_is_sync_and_waits_finalize,
+        test_harness_hanging_llm_fast_cancel,
+        test_turn_drive_fast_cancel_retiring_and_settle,
+        test_driver_gate_token_cancel_race_stream_and_drive,
+        test_driver_gate_turn_cancel_holder_and_no_holder_race,
+        test_driver_gate_isolation_lifecycle_reentry_and_cleanup,
+        test_cancel_and_wait_semantics_a_timeout_and_validation,
+        test_cancel_and_wait_token_scope_new_driver_not_cancelled_or_waited,
+        test_live_feed_generic_ring_backpressure_close,
+        test_event_follow_runtime_live_latency_benefit,
+        test_event_follow_reconnect_resync_stale_close,
+        test_feed_live_read_handle_capability_matrix,
+        test_event_follow_real_slow_subscriber_never_blocks_turn,
+        test_live_feed_cancel_and_exception_ordering,
+        test_live_feed_full_ring_replay_and_budget_boundaries,
+        test_live_feed_payload_snapshot_isolation_and_cost,
+        test_live_feed_subscription_close_terminal_semantics,
+        test_r2_shared_host_public_three_tier_and_registry_contract,
+        test_r2_child_live_feed_start_meta_cancel_and_same_host_runtime,
+        test_r2_child_turn_status_monotonic_settled_once,
+        test_r2_shared_host_root_runtime_feed_register_unregister,
+        test_ephemeral_from_event_display_and_raw_stream_event_parity,
+        test_r2_child_live_feed_tool_progress_call_result_mapping,
     ]
     failed = 0
     for fn in tests:

@@ -122,11 +122,11 @@ class FakeMgr:
             staging_id, target_id=target_id, snapshot=snapshot,
             event_transform=event_transform, append_events=append_events)
 
-    def acquire_writer(self, sid):
-        return self._store.acquire_writer(sid)
+    def acquire_writer(self, sid, owner_id):
+        return self._store.acquire_writer(sid, owner_id)
 
-    def release_writer(self, sid):
-        return self._store.release_writer(sid)
+    def release_writer(self, sid, owner_id):
+        return self._store.release_writer(sid, owner_id)
 
     def writer_lease(self, sid):
         return self._store.writer_lease(sid)
@@ -218,6 +218,7 @@ def make_ctx(work_dir: str, confirm_result: bool = False,
         components=FakeComponents(loop),
         master_tools=ToolRegistry(), tools=loop.tools,
         cost_tracker=FakeCost(), session_mgr=_mgr,
+        writer_owner="test-root-owner",
         background_runner=None, subagent_mgr=None,
         # 2026-08-24（plan 智能体化）：测试环境提供 plan 预设（真实环境
         # 由内置 agents/plan 发现）
@@ -1935,6 +1936,16 @@ def test_sessions_detach_promote_show_semantics():
         agent_mod.cmd_resume = (
             lambda _ctx, sid: calls.append(sid) or CommandResult.ok_result())
         try:
+            # 活跃目标被另一运行实例 owner 持有：--detach 也不得绕过租约
+            holder = store.acquire_writer("sub-1", "detach-holder-owner")
+            try:
+                result_busy = cmd_sessions(
+                    ctx, "resume subagent sub-1 --detach")
+                assert result_busy.ok is False and \
+                    result_busy.code == "session_busy", result_busy
+                assert not calls, "--detach busy 不得调用 cmd_resume"
+            finally:
+                store.release_writer("sub-1", "detach-holder-owner")
             result = cmd_sessions(ctx, "resume subagent sub-1 --detach")
             assert result.ok, result
             cp1 = json.loads(
@@ -2205,23 +2216,15 @@ def test_resume_child_root_binds_manager_without_promote():
             },
         })
 
-        class _Mgr:
-            def __init__(self):
-                self.calls = []
-
-            def rebind(self, loop):
-                self.calls.append(("rebind", loop))
-
-            def set_parent_session_id(self, sid):
-                self.calls.append(("parent", sid))
-
-        mgr = _Mgr()
+        # 阶段1：无 set_parent_session_id/rebind 补丁——动态上下文 getter
+        # 从当前会话/组件读取；恢复不再向 manager 打补丁。
+        mgr = object()
         ctx.subagent_mgr = mgr
         result = cmd_resume(ctx, "sub-child")
         assert result.ok, result
-        assert ("parent", "sub-child") in mgr.calls, mgr.calls
         assert ctx.current_session_id == "sub-child"
-        print("✅ 子会话统一恢复 + manager 根绑定（无静默 promote）")
+        assert not hasattr(mgr, "rebind") and not hasattr(mgr, "set_parent_session_id")
+        print("✅ 子会话统一恢复（无 manager 重绑补丁；无静默 promote）")
     finally:
         os.chdir(old)
         shutil.rmtree(work, ignore_errors=True)

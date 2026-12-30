@@ -157,7 +157,7 @@ def test_register_product_tools_wires_session_state():
     assert (session_state_dir(sessions_dir, sid) / "goal.json").is_file(), \
         "goal（pack——按注册表实例取）未落到会话级落点"
     assert "已保存记忆" in reg.get("memory").fn(
-        action="save", body="接线验证记忆")
+        action="save", scope="session", body="接线验证记忆")
     assert (session_state_dir(sessions_dir, sid) / "memory.json").is_file(), \
         "memory（builtin——参数注入）未落到会话级落点"
 
@@ -166,7 +166,7 @@ def test_register_product_tools_wires_session_state():
     reg2 = ToolRegistry()
     register_product_tools(reg2, work_dir=wd2, session_id_getter=lambda: None)
     reg2.get("todo").fn("add", description="未就绪")
-    reg2.get("memory").fn(action="save", body="未就绪记忆")
+    reg2.get("memory").fn(action="save", scope="session", body="未就绪记忆")
     assert not (Path(wd2) / P.SESSIONS_DIR / "None" / ".state").exists()
     assert not (Path(wd2) / P.SESSIONS_DIR / "None.state").exists()
     assert list((Path(wd2) / P.SESSIONS_DIR).glob("*.state")) == [], \

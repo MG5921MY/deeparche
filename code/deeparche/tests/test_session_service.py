@@ -33,17 +33,32 @@ from deeparche.tests.support.context_fixture import write_event_session
 from deeparche.tests._test_bootstrap import setup_stdout  # noqa: F401
 
 
-def _isolated_user(toml_path: Path):
-    """用户级声明指向隔离 toml（不碰真实 `~/.deeparche/deeparche.toml`）。"""
-    import deeparche.product.orch.workspaces as ws_mod
-    orig = ws_mod.user_toml_path
-    ws_mod.user_toml_path = lambda: toml_path
-    return orig
+_USER_ENV_KEYS = ("HOME", "USERPROFILE", "APPDATA")
+
+
+def _user_toml(root: Path) -> Path:
+    return root / "user_home" / ".deeparche" / "deeparche.toml"
+
+
+def _isolated_user(target):
+    """用户级配置指向隔离 HOME（不碰真实 `~/.deeparche/deeparche.toml`）。"""
+    if isinstance(target, Path):
+        home = target.parent.parent
+        home.mkdir(parents=True, exist_ok=True)
+        saved = {k: os.environ.get(k) for k in _USER_ENV_KEYS}
+        for key in saved:
+            os.environ[key] = str(home)
+        return saved
+    for key, value in target.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+    return None
 
 
 def _restore(orig) -> None:
-    import deeparche.product.orch.workspaces as ws_mod
-    ws_mod.user_toml_path = orig
+    _isolated_user(orig)
 
 
 def _store(work: Path):
@@ -318,7 +333,7 @@ def test_copy_sidecar_move_and_target_errors():
         upload.parent.mkdir(parents=True)
         upload.write_bytes(b"attachment")
 
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             from deeparche.product.orch.workspaces import add_workspace
             add_workspace(str(ws_a))
@@ -377,7 +392,7 @@ def test_copy_target_value_error():
             p.mkdir()
         store = _store(ws_a)
         _seed(store, "s1")
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             from deeparche.product.orch.workspaces import (
                 add_workspace, set_alias)
@@ -516,7 +531,8 @@ def _iso_minimal_ctx(work: Path, store, *, current_session_id: str = ""):
     from deeparche.product.orch.actions.base import CommandContext
 
     ctx = CommandContext(work_dir=str(work), session_mgr=store,
-                         current_session_id=current_session_id)
+                         current_session_id=current_session_id,
+                         writer_owner="test-root-owner")
     lines: list[str] = []
     ctx.emit = lambda text, level="info": lines.append(str(text))
     ctx._confirm_impl = lambda prompt, command, args: True
@@ -556,7 +572,7 @@ def test_mixed_workspace_service_ops_and_legacy_by_id():
         ws_b.mkdir()
         store = _store(ws_a)
         target = None
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             from deeparche.product.orch.workspaces import add_workspace
             add_workspace(str(ws_a))
@@ -637,7 +653,7 @@ def test_mixed_workspace_commands_list_and_by_id():
         ws_b.mkdir()
         store = _store(ws_a)
         target = None
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             from deeparche.product.orch.workspaces import add_workspace
             add_workspace(str(ws_a))
@@ -722,7 +738,8 @@ def test_mixed_workspace_save_then_ids_visible():
             before = _iso_snapshot(legacy)
             spec = SystemPromptSpec.from_sections({"identity": "SYS"})
             system = spec.render()
-            ctx = CommandContext(work_dir=str(work), session_mgr=store)
+            ctx = CommandContext(work_dir=str(work), session_mgr=store,
+                                 writer_owner="test-root-owner")
             ctx.current_session_id = ""
             ctx.messages_log = []
             ctx.session = SimpleNamespace(
@@ -1041,7 +1058,7 @@ def test_mixed_workspace_harness_diagnostics_and_legacy_errors():
         work.mkdir()
         ws_b.mkdir()
         store = _store(work)
-        orig = _isolated_user(root / "deeparche.toml")
+        orig = _isolated_user(_user_toml(root))
         try:
             _seed(store, "new-1", name="新1")
             _seed(store, "new-2")

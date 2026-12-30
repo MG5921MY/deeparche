@@ -649,6 +649,99 @@ def test_scope_close_wakes_waiting_bus_approval():
     assert [e.payload["status"] for e in apr] == ["requested", "cancelled"], apr
     assert svc.list_pending() == []
     print("✅ scope.close 唤醒审批等待：cancelled 终态、不派发、无残留")
+
+
+def test_cancel_pending_wakes_waiting_bus_approval():
+    """T3：取消（cancel_pending/turn_cancel）唤醒根审批等待：cancelled 终态。"""
+    from deeparche.core.context import ContextManager, SystemPromptSpec
+    from deeparche.core.loop import AgentLoop
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.core.types import StreamEvent as _SE
+    from deeparche.orch.scope import SessionScope
+    from deeparche.product.cli import approval_ui as aui
+    from deeparche.product.orch.approval_pending import ScopedApprovalPending
+
+    wd = _ws()
+    ctx = ContextManager(
+        "SYS", spec=SystemPromptSpec.from_sections({"identity": "SYS"}))
+    runs = {"n": 0}
+    registry = ToolRegistry()
+
+    def _probe():
+        runs["n"] += 1
+        return "ran"
+
+    registry.add(name="probe", description="probe",
+                 parameters={"type": "object", "properties": {}}, fn=_probe)
+    svc = ScopedApprovalPending(session_id="cancel-wake", work_dir=wd,
+                                context=ctx)
+    scope = SessionScope(session_id="cancel-wake")
+    scope.own("approval_pending", svc, closer=lambda s: s.close())
+    scope.own("context", ctx)
+    loop = AgentLoop(llm=None, context=ctx, tools=registry,
+                     safety_checker=lambda n, r: ("ask", "需审批"),
+                     approval=svc, max_turns=2)
+
+    class _Ask:
+        def __init__(self):
+            self.calls = 0
+
+        def stream(self, messages, tools=None, capabilities=None):
+            self.calls += 1
+            if self.calls == 1:
+                yield _SE(type="tool_call", tool_call={
+                    "id": "wake-cancel-call", "name": "probe",
+                    "arguments": {}})
+                yield _SE(type="done")
+            else:
+                yield _SE(type="text", delta="done")
+                yield _SE(type="done", content="done")
+
+    loop.llm = _Ask()
+    confirms = []
+    result = {}
+    for ev in loop.run_stream("go"):
+        if ev.type != "confirm_request":
+            continue
+        confirms.append(ev)
+
+        def _ui(e=ev):
+            stream = _Stream(False)
+            orig_in, orig_out = sys.stdin, sys.stdout
+            sys.stdin, sys.stdout = stream, stream
+            try:
+                result["d"] = aui.resolve_confirm_interactive(
+                    e, loop, work_dir=wd)
+            finally:
+                sys.stdin, sys.stdout = orig_in, orig_out
+
+        th = threading.Thread(target=_ui, daemon=True)
+        th.start()
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            if FileApprovalBus(wd).get(ev.request_id) is not None:
+                break
+            time.sleep(0.02)
+        assert FileApprovalBus(wd).get(ev.request_id) is not None
+        t0 = time.perf_counter()
+        cancelled_n = svc.cancel_pending(decider="turn_cancel")
+        th.join(timeout=3)
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        assert not th.is_alive(), "cancel_pending 未唤醒审批等待"
+        assert result.get("d") == "cancelled", result
+        assert cancelled_n == 1, cancelled_n
+        assert elapsed_ms < 500.0, elapsed_ms
+        dec = FileApprovalBus(wd).get_decision(ev.request_id)
+        assert dec is not None and dec.decider == "turn_cancel", dec
+
+    assert confirms
+    assert runs["n"] == 0
+    apr = [e for e in ctx.events if e.kind == "sys_approval"]
+    assert [e.payload["status"] for e in apr] == ["requested", "cancelled"], apr
+    assert svc.list_pending() == []
+    print("✅ T3 cancel_pending 唤醒根审批等待（turn_cancel、cancelled、无残留）")
+
+
 def _make_switch_ctx(wd: str, *, with_journal: bool = False):
     """构造真实 CommandContext + 旧 scope/service，供 /new /sessions fork handler 使用。"""
     from pathlib import Path
@@ -721,6 +814,7 @@ def _make_switch_ctx(wd: str, *, with_journal: bool = False):
         loop=old_loop, context=ctx, scope=old_scope, session=session,
         tools=tools, master_tools=tools, current_session_id="old",
         messages_log=[], work_dir=wd, session_mgr=session_mgr,
+        writer_owner="test-root-owner",
         emit=lambda text, level="info": None,
         _confirm_impl=lambda prompt, command, args: False)
     return command_ctx, ctx, old_scope, old_service, tools, runs
@@ -1157,6 +1251,7 @@ if __name__ == "__main__":
         test_new_rebinds_new_approval_port,
         test_fork_rebinds_new_session_approval_identity,
         test_scope_close_wakes_waiting_bus_approval,
+        test_cancel_pending_wakes_waiting_bus_approval,
         test_cli_owner_is_host_wiring_not_business_audit,
     ]
     failed = 0

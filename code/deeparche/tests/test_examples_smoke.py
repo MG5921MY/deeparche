@@ -250,6 +250,33 @@ def test_readme_product_surface_guard():
     print("✅ F23：README 层地图含 product.harness/quickstart_harness")
 
 
+def _old_safety_read_hits(text: str) -> list[str]:
+    return [tok for tok in ('toml_config.get("safety"',) if tok in text]
+
+
+def test_examples_no_removed_safety_cfg_read():
+    """静态守卫：examples 不读取已移除的 [safety] 配置节（safety_cfg={}）。"""
+    assert _old_safety_read_hits('safety_cfg=toml_config.get("safety", {})'), \
+        "负向样本未命中"
+    assert not _old_safety_read_hits("safety_cfg={}"), "正向样本被误报"
+    root = code_dir / "deeparche" / "examples"
+    checked = 0
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        if path.name == "HISTORY.md" or "__pycache__" in path.parts:
+            continue
+        if path.suffix not in (".py", ".toml", ".md"):
+            continue
+        hits = _old_safety_read_hits(path.read_text(encoding="utf-8"))
+        assert not hits, (
+            f"{path.relative_to(root)} 仍读取已移除 [safety]：{hits}")
+        checked += 1
+    assert checked >= 10, checked
+    print(f"✅ F23：{checked} 个 examples 文件不读取已移除 [safety]"
+          "（正负样本通过）")
+
+
 def test_platform_examples_static_guard():
     """platform 组零约定：不 import product、不实际读写 .deeparche。"""
     sources = sorted(_PLATFORM_DIR.glob("*.py"))
@@ -309,6 +336,7 @@ if __name__ == "__main__":
     test_py_compile_and_static_guard()
     test_examples_no_private_attribute_access()
     test_readme_product_surface_guard()
+    test_examples_no_removed_safety_cfg_read()
     test_platform_examples_static_guard()
     test_mock_safe_examples()
     test_real_config_examples_fail_without_config()

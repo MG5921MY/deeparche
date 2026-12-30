@@ -12,6 +12,8 @@ import copy
 from dataclasses import dataclass, field
 from typing import Any
 
+from deeparche.core.subagent_result import normalize_subagent_label  # noqa: F401
+
 
 # ============================================================
 # `[model_calls]` section 级合并（纯结构；产品/平台同一实现）

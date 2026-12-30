@@ -62,7 +62,10 @@ from deeparche.core.compaction import (COMPACT_SKIP_TEXT,
                                        COMPACTION_STAGE_SUMMARY,
                                        CompactionPolicy)
 from deeparche.core.context import ContextManager
-from deeparche.core.turn_token import TurnToken, TurnCancelled, TurnBusyError
+from deeparche.core.turn_token import (
+    TurnToken, TurnCancelled, TurnBusyError, accepts_cancel_token,
+    iter_with_cancel,
+)
 from deeparche.core.turn_transaction import TurnTransaction
 from deeparche.core.provider_error import classify_provider_error
 from deeparche.core.hooks import (
@@ -520,6 +523,8 @@ class AgentLoop:
         self._parent_turn_token: TurnToken | None = None
         self._turn_txn: TurnTransaction | None = None
         self._run_guard = threading.Lock()
+        # 串行化 cancel 与回合 token/txn 发布（首回合启动前取消不得丢失）
+        self._turn_state_lock = threading.RLock()
         # M1.2：side-effect/process 工具生命周期 start 标记（call_uid→已启动）
         self._lifecycle_started: set[str] = set()
         # 估算 usage 提示（0.8.0——端点无实计时压缩判定暂停；每 loop 提示一次）
@@ -772,8 +777,17 @@ class AgentLoop:
                 RuntimeWarning)
 
     def cancel(self, reason: str = "user") -> None:
-        """取消当前回合：token 首因 + 撤销 active CallGrant。"""
-        self._turn_token.cancel(reason)
+        """取消当前回合：token 首因 + 撤销 active CallGrant。
+
+        不等待取消回调/流关闭/worker 完成；重复 cancel 幂等（token 首因保持）。
+        已完成/已终止回合不重开取消（避免终态已 completed 后误报 cancelled；
+        fresh loop 仍可取消初始 token）。
+        """
+        with self._turn_state_lock:
+            txn = self._turn_txn
+            if txn is not None and txn.state != "running":
+                return
+            self._turn_token.cancel(reason)
         try:
             reg = getattr(self.tools, "grant_registry", None)
             if reg is not None:
@@ -784,16 +798,19 @@ class AgentLoop:
     @property
     def is_cancelled(self) -> bool:
         """是否已被取消（token 唯一读入口；无第二套布尔状态）。"""
-        return self._turn_token.cancelled
+        with self._turn_state_lock:
+            return self._turn_token.cancelled
 
     @property
     def turn_token(self) -> TurnToken:
         """当前回合 token（子代理绑定 parent；工具只读传播）。"""
-        return self._turn_token
+        with self._turn_state_lock:
+            return self._turn_token
 
     def bind_parent_turn_token(self, token: TurnToken | None) -> None:
         """绑定父回合 token（子代理 run_stream 创建 child token）。"""
-        self._parent_turn_token = token
+        with self._turn_state_lock:
+            self._parent_turn_token = token
 
     @property
     def result_truncate_limit(self) -> int:
@@ -1216,6 +1233,21 @@ class AgentLoop:
         call_start = time.time()
         call_start_mono: float | None = None
         call_first_token: float | None = None
+        if self._turn_token.cancelled:
+            # 取消已成为独立中止条件：尚未发起请求则不再落请求意图/发请求
+            # （如压缩摘要期间被取消）；仍按既有取消语义合成 done。
+            _partial_event = self._save_cancelled_partial("", "", fr)
+            _partial_turn_id = (
+                str(getattr(_partial_event, "event_id", "") or "") or None
+                if _partial_event is not None else None)
+            yield from self._step_ready_events(
+                _partial_event, fr, turn_id=_partial_turn_id)
+            self._notify_usage(fr)
+            yield StreamEvent(type="done", content=CANCELLED_MARKER,
+                              usage=fr.total_usage,
+                              extra={"last_call_usage": fr.last_call_usage,
+                                     "turn_elapsed": fr.turn_gen_elapsed})
+            return RESULT_ABORT
         # A（B++）：请求意图必须在发送前 durable；写失败 ⇒ 不发送。
         try:
             self._request_intent(messages, tool_schemas,
@@ -1254,303 +1286,333 @@ class AgentLoop:
                     _accepts = False
                 if _accepts:
                     stream_kwargs["reasoning"] = reasoning
+            # T1：LLM 取消契约——显式声明 cancel_token 的实现直接接收取消源
+            # （LLMClient/ProtocolAdapter/协议层主动 close SDK 流）；未声明的
+            # 替身由 loop 侧取消竞态包装兜底（同样立即退出、不等下一事件）。
+            _llm_cancel_aware = accepts_cancel_token(self.llm.stream)
+            if _llm_cancel_aware:
+                stream_kwargs["cancel_token"] = self._turn_token
             # T1（PLAN-000454）：generation 计时的起点 = 真正发起模型调用
             # （不含 sys_request 落盘/参数准备；单调时钟，不与 wall 混用）。
             call_start_mono = time.monotonic()
-            for event in self.llm.stream(**stream_kwargs):
-                # 取消即时中断：每事件检查——取消后不再消费 LLM 流
-                if self._turn_token.cancelled:
-                    break
-                # 送达边界推进（服务端开始响应 = 模型见过本次请求）
-                if event.type != "error" and not delivered_this_call:
-                    delivered_this_call = True
-                    self.context.mark_delivered()
-                if event.type == "text":
-                    if call_first_token is None:
-                        call_first_token = time.time()
-                    content_parts.append(event.delta or "")
-                    yield StreamEvent(type="text", delta=event.delta)
-                elif event.type in ("reasoning", "thinking"):
-                    # 术语约束（ARCHITECTURE.md）：统一 "reasoning"；兼容 "thinking"
-                    if call_first_token is None:
-                        call_first_token = time.time()
-                    if not reasoning_open:
-                        reasoning_blocks.append({"text": "", "signature": None})
-                        reasoning_open = True
-                    delta = event.delta or ""
-                    reasoning_blocks[-1]["text"] += delta
-                    reasoning_parts.append(delta)
-                    yield StreamEvent(type="reasoning", delta=event.delta)
-                elif event.type == "reasoning_signature":
-                    if not reasoning_open:
-                        reasoning_blocks.append({"text": "", "signature": None})
-                    reasoning_blocks[-1]["signature"] = (
-                        event.thinking_signature or None)
-                    reasoning_open = False
-                    yield StreamEvent(
-                        type="reasoning_signature",
-                        thinking_signature=event.thinking_signature)
-                elif event.type == "tool_call" and event.tool_call:
-                    tool_calls.append(event.tool_call)
-                    args = event.tool_call.get("arguments", {})
-                    # B1：单源
-                    args = parse_tool_arguments(args)
-                    yield StreamEvent(
-                        type="tool_call",
-                        tool_call_id=ensure_tool_call_id(event.tool_call),
-                        tool_name=event.tool_call.get("name", ""),
-                        tool_arguments=args,
-                    )
-                elif event.type == "done":
-                    if event.usage:
-                        # 2026-10-20 cost 展示 v2：每次 done = 一次 API 请求
-                        # （跨协议单点——解析器不各写一遍；聚合由 Usage.add 求和）
-                        if not getattr(event.usage, "calls", 0):
-                            event.usage.calls = 1
-                        # 多工具循环每次调用产 done——跨调用累计到 total_usage
-                        if fr.total_usage:
-                            fr.total_usage.add(event.usage)
-                        else:
-                            fr.total_usage = event.usage
-                        usage = fr.total_usage
-                        fr.turn_usage = usage  # 单轮别名——与原局部 usage 语义一致
-                        # 最后一次调用的单次 usage（展示层 ctx 口径）
-                        fr.last_call_usage = event.usage
-                        # 缓存保活快照（2026-10-21）：只在成功 done 时记录
-                        # 实际发送的 messages/tools + 本次 usage；copy 防止
-                        # 后续 total_usage.add 就地污染。
-                        if _cache_obs is not None:
-                            _provider = (getattr(self.llm, "active_provider", None)
-                                         or self.llm)
-                            try:
-                                _cache_obs.on_request_success(
-                                    messages, tool_schemas,
-                                    copy.copy(event.usage),
-                                    provider=_provider)
-                            except Exception:  # noqa: BLE001
-                                pass
-                        # 逐次 usage 留档（2026-10-11 多轨计费——sink 第 4 参）。
-                        # **必须存快照**：首次 done 时 total_usage 直接**别名**
-                        # event.usage，其后 add 就地累加会把该对象改掉——存引用
-                        # 会让 steps[0] 被后续调用污染（逐次算价虚高）。
-                        _step_usage = copy.copy(event.usage)
-                        fr.step_usages.append(_step_usage)
-                        self._capture_step_pricing(fr, _step_usage)
-                        # T1（PLAN-000454）：本 step 的 generation duration
-                        # （模型调用开始→done；单调时钟实测）。只有真实
-                        # usage 的完成 step 才记录——step 身份继续复用
-                        # step_usages 下标；未知/失败不伪造。
-                        fr.timing.add_step(
-                            len(fr.step_usages) - 1,
-                            (_elapsed_ms(call_start_mono)
-                             if call_start_mono is not None else None))
-                        # W2（批 W12 2026-09-24）：**逐步 usage 透传**——step 级
-                        # 成本/审计的单源信号（内核只透传实报值——不做成本业务；
-                        # 展示层可忽略：orch StreamSession 消费为 WAL cost 记录）
-                        yield StreamEvent(type="usage", usage=event.usage)
-                        # 本轮累计生成耗时（首 token→done；无输出回退整轮）
-                        gen = (time.time() - call_first_token
-                               if call_first_token is not None
-                               else time.time() - call_start)
-                        fr.turn_gen_elapsed += gen
-                        # 压缩回写（0.8.0 单轨闭环——**仅真实实计**入决策链；
-                        # 估算 usage（端点不返回流式 usage 的兜底值）只做展示：
-                        # 首次遇到时可见提示一次——不猜测、不污染压缩判定）
-                        if self.compaction is not None:
-                            if event.usage.is_real():
-                                self.compaction.api_input = event.usage.input_tokens
-                                self.compaction.input_source = "live"
-                            elif not self._estimated_usage_warned:
-                                self._estimated_usage_warned = True
-                                yield StreamEvent(
-                                    type="warn",
-                                    delta=("[压缩] 服务端未返回真实 usage"
-                                           "（当前为客户端估算）——压缩判定暂停；"
-                                           "该端点的上下文管理以厂商硬限为准"))
-                    if event.finish_reason:
-                        self._last_finish_reason = event.finish_reason
-                elif event.type == "error":
-                    if _cache_obs is not None:
-                        try:
-                            _cache_obs.on_request_error()
-                        except Exception:      # noqa: BLE001
-                            pass
-                    # LLM 流中断 error 事件：透传 + usage 并入 + 未完成标记
-                    if getattr(event, "usage", None):
-                        if fr.total_usage:
-                            fr.total_usage.add(event.usage)
-                        else:
-                            fr.total_usage = event.usage
-                        # 逐次留档（与 total_usage 同口径——对账一致；快照
-                        # 拷贝，理由同 done 分支：total_usage 可能别名该对象）
-                        _step_usage = copy.copy(event.usage)
-                        fr.step_usages.append(_step_usage)
-                        self._capture_step_pricing(fr, _step_usage)
-                    extra = dict(getattr(event, "extra", None) or {})
-                    # 413 历史清理（PLAN-000073）：只在供应商 413 后触发；
-                    # 本地测量只判断清理是否产生字节进展；每用户回合固定一次。
-                    # 优先于 reclaim：若历史清理让请求体明显变小，重试新 body；
-                    # 否则保留现有 reclaim 路径（未送达载荷）再失败可见。
-                    _cleanup_enabled = getattr(
-                        self.context, "cleanup_on_413_enabled",
-                        lambda: False)()
-                    if (extra.get("payload_too_large")
-                            and not fr.cleanup_413_attempted
-                            and not delivered_this_call
-                            and _cleanup_enabled):
-                        fr.cleanup_413_attempted = True
-                        try:
-                            _before = measure_serialized_payload_bytes({
-                                "tools": list(tool_schemas or []),
-                                "messages": messages,
-                            })
-                            _plan = self.context.cleanup_plan_on_413(_before)
-                        except Exception as exc:  # noqa: BLE001
-                            _plan = None
-                            warnings.warn(
-                                f"[cleanup] 413 历史清理计划失败"
-                                f"（回退 reclaim）: {exc}", RuntimeWarning)
-                        if _plan is not None and _plan.targets:
-                            if (_plan.after_bytes
-                                    < _plan.before_bytes * MIN_RETRY_REDUCTION):
+            _llm_stream = self.llm.stream(**stream_kwargs)
+            _stream_iter = (
+                _llm_stream if _llm_cancel_aware
+                else iter_with_cancel(_llm_stream, self._turn_token,
+                                      thread_name="turn-loop-llm"))
+            try:
+                for event in _stream_iter:
+                    # 取消即时中断：每事件检查——取消后不再消费 LLM 流
+                    if self._turn_token.cancelled:
+                        break
+                    # 送达边界推进（服务端开始响应 = 模型见过本次请求）
+                    if event.type != "error" and not delivered_this_call:
+                        delivered_this_call = True
+                        self.context.mark_delivered()
+                    if event.type == "text":
+                        if call_first_token is None:
+                            call_first_token = time.time()
+                        content_parts.append(event.delta or "")
+                        yield StreamEvent(type="text", delta=event.delta)
+                    elif event.type in ("reasoning", "thinking"):
+                        # 术语约束（ARCHITECTURE.md）：统一 "reasoning"；兼容 "thinking"
+                        if call_first_token is None:
+                            call_first_token = time.time()
+                        if not reasoning_open:
+                            reasoning_blocks.append({"text": "", "signature": None})
+                            reasoning_open = True
+                        delta = event.delta or ""
+                        reasoning_blocks[-1]["text"] += delta
+                        reasoning_parts.append(delta)
+                        yield StreamEvent(type="reasoning", delta=event.delta)
+                    elif event.type == "reasoning_signature":
+                        if not reasoning_open:
+                            reasoning_blocks.append({"text": "", "signature": None})
+                        reasoning_blocks[-1]["signature"] = (
+                            event.thinking_signature or None)
+                        reasoning_open = False
+                        yield StreamEvent(
+                            type="reasoning_signature",
+                            thinking_signature=event.thinking_signature)
+                    elif event.type == "tool_call" and event.tool_call:
+                        tool_calls.append(event.tool_call)
+                        args = event.tool_call.get("arguments", {})
+                        # B1：单源
+                        args = parse_tool_arguments(args)
+                        yield StreamEvent(
+                            type="tool_call",
+                            tool_call_id=ensure_tool_call_id(event.tool_call),
+                            tool_name=event.tool_call.get("name", ""),
+                            tool_arguments=args,
+                        )
+                    elif event.type == "done":
+                        if event.usage:
+                            # 2026-10-20 cost 展示 v2：每次 done = 一次 API 请求
+                            # （跨协议单点——解析器不各写一遍；聚合由 Usage.add 求和）
+                            if not getattr(event.usage, "calls", 0):
+                                event.usage.calls = 1
+                            # 多工具循环每次调用产 done——跨调用累计到 total_usage
+                            if fr.total_usage:
+                                fr.total_usage.add(event.usage)
+                            else:
+                                fr.total_usage = event.usage
+                            usage = fr.total_usage
+                            fr.turn_usage = usage  # 单轮别名——与原局部 usage 语义一致
+                            # 最后一次调用的单次 usage（展示层 ctx 口径）
+                            fr.last_call_usage = event.usage
+                            # 缓存保活快照（2026-10-21）：只在成功 done 时记录
+                            # 实际发送的 messages/tools + 本次 usage；copy 防止
+                            # 后续 total_usage.add 就地污染。
+                            if _cache_obs is not None:
+                                _provider = (getattr(self.llm, "active_provider", None)
+                                             or self.llm)
                                 try:
-                                    self.context.apply_cleanup_plan(_plan)
-                                except Exception as exc:  # noqa: BLE001
-                                    warnings.warn(
-                                        f"[cleanup] 413 清理事件落盘失败"
-                                        f"（不重试同一 body）: {exc}",
-                                        RuntimeWarning)
+                                    _cache_obs.on_request_success(
+                                        messages, tool_schemas,
+                                        copy.copy(event.usage),
+                                        provider=_provider)
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            # 逐次 usage 留档（2026-10-11 多轨计费——sink 第 4 参）。
+                            # **必须存快照**：首次 done 时 total_usage 直接**别名**
+                            # event.usage，其后 add 就地累加会把该对象改掉——存引用
+                            # 会让 steps[0] 被后续调用污染（逐次算价虚高）。
+                            _step_usage = copy.copy(event.usage)
+                            fr.step_usages.append(_step_usage)
+                            self._capture_step_pricing(fr, _step_usage)
+                            # T1（PLAN-000454）：本 step 的 generation duration
+                            # （模型调用开始→done；单调时钟实测）。只有真实
+                            # usage 的完成 step 才记录——step 身份继续复用
+                            # step_usages 下标；未知/失败不伪造。
+                            fr.timing.add_step(
+                                len(fr.step_usages) - 1,
+                                (_elapsed_ms(call_start_mono)
+                                 if call_start_mono is not None else None))
+                            # W2（批 W12 2026-09-24）：**逐步 usage 透传**——step 级
+                            # 成本/审计的单源信号（内核只透传实报值——不做成本业务；
+                            # 展示层可忽略：orch StreamSession 消费为 WAL cost 记录）
+                            yield StreamEvent(type="usage", usage=event.usage)
+                            # 本轮累计生成耗时（首 token→done；无输出回退整轮）
+                            gen = (time.time() - call_first_token
+                                   if call_first_token is not None
+                                   else time.time() - call_start)
+                            fr.turn_gen_elapsed += gen
+                            # 压缩回写（0.8.0 单轨闭环——**仅真实实计**入决策链；
+                            # 估算 usage（端点不返回流式 usage 的兜底值）只做展示：
+                            # 首次遇到时可见提示一次——不猜测、不污染压缩判定）
+                            if self.compaction is not None:
+                                if event.usage.is_real():
+                                    self.compaction.api_input = event.usage.input_tokens
+                                    self.compaction.input_source = "live"
+                                elif not self._estimated_usage_warned:
+                                    self._estimated_usage_warned = True
+                                    yield StreamEvent(
+                                        type="warn",
+                                        delta=("[压缩] 服务端未返回真实 usage"
+                                               "（当前为客户端估算）——压缩判定暂停；"
+                                               "该端点的上下文管理以厂商硬限为准"))
+                        if event.finish_reason:
+                            self._last_finish_reason = event.finish_reason
+                    elif event.type == "error":
+                        if _cache_obs is not None:
+                            try:
+                                _cache_obs.on_request_error()
+                            except Exception:      # noqa: BLE001
+                                pass
+                        # LLM 流中断 error 事件：透传 + usage 并入 + 未完成标记
+                        if getattr(event, "usage", None):
+                            if fr.total_usage:
+                                fr.total_usage.add(event.usage)
+                            else:
+                                fr.total_usage = event.usage
+                            # 逐次留档（与 total_usage 同口径——对账一致；快照
+                            # 拷贝，理由同 done 分支：total_usage 可能别名该对象）
+                            _step_usage = copy.copy(event.usage)
+                            fr.step_usages.append(_step_usage)
+                            self._capture_step_pricing(fr, _step_usage)
+                        extra = dict(getattr(event, "extra", None) or {})
+                        # 413 历史清理（PLAN-000073）：只在供应商 413 后触发；
+                        # 本地测量只判断清理是否产生字节进展；每用户回合固定一次。
+                        # 优先于 reclaim：若历史清理让请求体明显变小，重试新 body；
+                        # 否则保留现有 reclaim 路径（未送达载荷）再失败可见。
+                        _cleanup_enabled = getattr(
+                            self.context, "cleanup_on_413_enabled",
+                            lambda: False)()
+                        if (extra.get("payload_too_large")
+                                and not fr.cleanup_413_attempted
+                                and not delivered_this_call
+                                and _cleanup_enabled):
+                            fr.cleanup_413_attempted = True
+                            try:
+                                _before = measure_serialized_payload_bytes({
+                                    "tools": list(tool_schemas or []),
+                                    "messages": messages,
+                                })
+                                _plan = self.context.cleanup_plan_on_413(_before)
+                            except Exception as exc:  # noqa: BLE001
+                                _plan = None
+                                warnings.warn(
+                                    f"[cleanup] 413 历史清理计划失败"
+                                    f"（回退 reclaim）: {exc}", RuntimeWarning)
+                            if _plan is not None and _plan.targets:
+                                if (_plan.after_bytes
+                                        < _plan.before_bytes * MIN_RETRY_REDUCTION):
+                                    try:
+                                        self.context.apply_cleanup_plan(_plan)
+                                    except Exception as exc:  # noqa: BLE001
+                                        warnings.warn(
+                                            f"[cleanup] 413 清理事件落盘失败"
+                                            f"（不重试同一 body）: {exc}",
+                                            RuntimeWarning)
+                                    else:
+                                        yield StreamEvent(
+                                            type="warn",
+                                            delta=(
+                                                f"🧹 请求体过大：已清理 "
+                                                f"{len(_plan.targets)} 处历史内容"
+                                                f"（{_plan.before_bytes}→"
+                                                f"{_plan.after_bytes} bytes），"
+                                                "重试一次"
+                                            ),
+                                            extra={
+                                                "cleanup": True,
+                                                "op_id": _plan.op_id,
+                                                "before_bytes": _plan.before_bytes,
+                                                "after_bytes": _plan.after_bytes,
+                                                "cache_cold": _plan.cache_cold,
+                                                "targets": len(_plan.targets),
+                                            })
+                                        return RESULT_CLEANUP
                                 else:
                                     yield StreamEvent(
                                         type="warn",
                                         delta=(
-                                            f"🧹 请求体过大：已清理 "
-                                            f"{len(_plan.targets)} 处历史内容"
+                                            f"🧹 历史清理不足以明显降低请求体"
                                             f"（{_plan.before_bytes}→"
-                                            f"{_plan.after_bytes} bytes），"
-                                            "重试一次"
+                                            f"{_plan.after_bytes} bytes），未应用"
                                         ),
                                         extra={
                                             "cleanup": True,
-                                            "op_id": _plan.op_id,
                                             "before_bytes": _plan.before_bytes,
                                             "after_bytes": _plan.after_bytes,
-                                            "cache_cold": _plan.cache_cold,
+                                            "cache_cold": False,
                                             "targets": len(_plan.targets),
                                         })
-                                    return RESULT_CLEANUP
-                            else:
+                        # 崩溃回收（2026-09-14）：**未送达**（无任何事件）且分类
+                        # 可回收（端点拒绝/body 超限等）→ 剥离未送达载荷 + 追加
+                        # 失败说明 → 重发（模型可改参数重试）；已送达的流中断
+                        # 绝不回收（不可判定——保护模型已见内容）
+                        if (self.recycle_enabled and self.recycle_max_per_turn > 0
+                                and extra.get("reclaimable")
+                                and not delivered_this_call
+                                and fr.reclaim_count < self.recycle_max_per_turn):
+                            report = self._reclaim_after_rejection(
+                                extra=extra, error_text=str(event.delta or ""))
+                            if report is not None:
+                                for _cid, _content in report["rewrites"]:
+                                    yield StreamEvent(
+                                        type="tool_result_rewrite",
+                                        tool_call_id=_cid, delta=_content)
+                                fr.reclaim_count += 1
+                                # 提示紧跟回收时点（就地输出——不累计到回合末）；
+                                # 展示层按 display 模式决定详略（默认仅首次一行；
+                                # compact 静默；verbose 详细——2026-09-15 用户定稿）
                                 yield StreamEvent(
                                     type="warn",
-                                    delta=(
-                                        f"🧹 历史清理不足以明显降低请求体"
-                                        f"（{_plan.before_bytes}→"
-                                        f"{_plan.after_bytes} bytes），未应用"
-                                    ),
-                                    extra={
-                                        "cleanup": True,
-                                        "before_bytes": _plan.before_bytes,
-                                        "after_bytes": _plan.after_bytes,
-                                        "cache_cold": False,
-                                        "targets": len(_plan.targets),
-                                    })
-                    # 崩溃回收（2026-09-14）：**未送达**（无任何事件）且分类
-                    # 可回收（端点拒绝/body 超限等）→ 剥离未送达载荷 + 追加
-                    # 失败说明 → 重发（模型可改参数重试）；已送达的流中断
-                    # 绝不回收（不可判定——保护模型已见内容）
-                    if (self.recycle_enabled and self.recycle_max_per_turn > 0
-                            and extra.get("reclaimable")
-                            and not delivered_this_call
-                            and fr.reclaim_count < self.recycle_max_per_turn):
-                        report = self._reclaim_after_rejection(
-                            extra=extra, error_text=str(event.delta or ""))
-                        if report is not None:
-                            for _cid, _content in report["rewrites"]:
-                                yield StreamEvent(
-                                    type="tool_result_rewrite",
-                                    tool_call_id=_cid, delta=_content)
-                            fr.reclaim_count += 1
-                            # 提示紧跟回收时点（就地输出——不累计到回合末）；
-                            # 展示层按 display 模式决定详略（默认仅首次一行；
-                            # compact 静默；verbose 详细——2026-09-15 用户定稿）
-                            yield StreamEvent(
-                                type="warn",
-                                delta="⟲ 已回收未送达内容并重试",
-                                extra={"recycle": True,
-                                       "attempt": fr.reclaim_count,
-                                       "max": self.recycle_max_per_turn,
-                                       "bytes": int(report["bytes"])})
-                            try:
-                                self.context.append_session_state(
-                                    "retrying", "recycle",
-                                    self._turn_token.turn_id)
-                            except Exception as state_exc:  # noqa: BLE001
-                                self.context.mark_degraded(
-                                    "session state retrying write failed: "
-                                    f"{state_exc}")
-                                self.last_abort_reason = "session_state_error"
-                                yield StreamEvent(
-                                    type="error",
-                                    delta="session state retrying write "
-                                          f"failed: {state_exc}")
-                                yield StreamEvent(
-                                    type="done", content=CANCELLED_MARKER,
-                                    extra={"abort_reason":
-                                           self.last_abort_reason})
-                                return RESULT_ABORT
-                            return RESULT_RECLAIM
-                    # 不可回收 / 无可剥离 / 熔断 → 既有错误路径（error + done）
-                    # 终止原因（与用户取消语义分离——会话仍可继续）
-                    if not delivered_this_call and extra.get("reclaimable"):
-                        self.last_abort_reason = (
-                            "recycle_exhausted"
-                            if fr.reclaim_count >= self.recycle_max_per_turn
-                            else ("recycle_disabled" if not self.recycle_enabled
-                                  else "recycle_no_payload"))
-                    else:
-                        self.last_abort_reason = "llm_error"
-                    # OUT-000254：provider error durable（先于 done/sys_turn_end）
-                    self._emit_provider_error(event=event)
-                    yield event
-                    self._notify_usage(fr)
-                    yield StreamEvent(
-                        type="done", content=CANCELLED_MARKER,
-                        usage=fr.total_usage,
-                        extra={"last_call_usage": fr.last_call_usage,
-                               "turn_elapsed": fr.turn_gen_elapsed,
-                               "abort_reason": self.last_abort_reason})
-                    return RESULT_ABORT
+                                    delta="⟲ 已回收未送达内容并重试",
+                                    extra={"recycle": True,
+                                           "attempt": fr.reclaim_count,
+                                           "max": self.recycle_max_per_turn,
+                                           "bytes": int(report["bytes"])})
+                                try:
+                                    self.context.append_session_state(
+                                        "retrying", "recycle",
+                                        self._turn_token.turn_id)
+                                except Exception as state_exc:  # noqa: BLE001
+                                    self.context.mark_degraded(
+                                        "session state retrying write failed: "
+                                        f"{state_exc}")
+                                    self.last_abort_reason = "session_state_error"
+                                    yield StreamEvent(
+                                        type="error",
+                                        delta="session state retrying write "
+                                              f"failed: {state_exc}")
+                                    yield StreamEvent(
+                                        type="done", content=CANCELLED_MARKER,
+                                        extra={"abort_reason":
+                                               self.last_abort_reason})
+                                    return RESULT_ABORT
+                                return RESULT_RECLAIM
+                        # 不可回收 / 无可剥离 / 熔断 → 既有错误路径（error + done）
+                        # 终止原因（与用户取消语义分离——会话仍可继续）
+                        if not delivered_this_call and extra.get("reclaimable"):
+                            self.last_abort_reason = (
+                                "recycle_exhausted"
+                                if fr.reclaim_count >= self.recycle_max_per_turn
+                                else ("recycle_disabled" if not self.recycle_enabled
+                                      else "recycle_no_payload"))
+                        else:
+                            self.last_abort_reason = "llm_error"
+                        # OUT-000254：provider error durable（先于 done/sys_turn_end）
+                        self._emit_provider_error(event=event)
+                        yield event
+                        self._notify_usage(fr)
+                        yield StreamEvent(
+                            type="done", content=CANCELLED_MARKER,
+                            usage=fr.total_usage,
+                            extra={"last_call_usage": fr.last_call_usage,
+                                   "turn_elapsed": fr.turn_gen_elapsed,
+                                   "abort_reason": self.last_abort_reason})
+                        return RESULT_ABORT
+            finally:
+                # T1：关闭消费侧迭代器（取消竞态包装的关闭由 helper 自己
+                # 停止 reader 并安全关闭底层源；已取消的 adapter 生成器已
+                # 返回，close 为无阻塞 no-op）。不 join reader 线程。
+                close = getattr(_stream_iter, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception as close_exc:  # noqa: BLE001
+                        warnings.warn(
+                            f"[loop] llm stream close failed: "
+                            f"{type(close_exc).__name__}: {close_exc}",
+                            RuntimeWarning)
         except Exception as exc:
-            if _cache_obs is not None:
-                try:
-                    _cache_obs.on_request_error()
-                except Exception:          # noqa: BLE001
-                    pass
-            # Provider error 先 durable（即使 hook fallback 接管）
-            self._emit_provider_error(exc=exc)
-            # Hook：on_llm_error（fallback 可接管回复）
-            fallback = None
-            for hook in self.hooks:
-                try:
-                    fallback = hook.on_llm_error(ctx, exc)
-                    if fallback is not None:
-                        break
-                except Exception:
-                    pass
-            if fallback is not None:
-                yield StreamEvent(type="text", delta=fallback)
-                yield StreamEvent(type="done", content=fallback)
+            if self._turn_token.cancelled:
+                # 取消触发的流关闭/中断异常：归为取消（走下方取消收口分支），
+                # 不写 provider error、不产 error 事件、不触发 hook fallback。
+                pass
+            else:
+                if _cache_obs is not None:
+                    try:
+                        _cache_obs.on_request_error()
+                    except Exception:          # noqa: BLE001
+                        pass
+                # Provider error 先 durable（即使 hook fallback 接管）
+                self._emit_provider_error(exc=exc)
+                # Hook：on_llm_error（fallback 可接管回复）
+                fallback = None
+                for hook in self.hooks:
+                    try:
+                        fallback = hook.on_llm_error(ctx, exc)
+                        if fallback is not None:
+                            break
+                    except Exception:
+                        pass
+                if fallback is not None:
+                    yield StreamEvent(type="text", delta=fallback)
+                    yield StreamEvent(type="done", content=fallback)
+                    return RESULT_ABORT
+                # 异常路径与 error 事件路径一致——未完成不入库
+                self.last_abort_reason = "llm_error"
+                yield StreamEvent(type="error", delta=f"LLM error: {exc}\n{traceback.format_exc()}")
+                self._notify_usage(fr)
+                yield StreamEvent(type="done", content=CANCELLED_MARKER,
+                                  usage=fr.total_usage,
+                                  extra={"last_call_usage": fr.last_call_usage,
+                                         "turn_elapsed": fr.turn_gen_elapsed,
+                                         "abort_reason": self.last_abort_reason})
                 return RESULT_ABORT
-            # 异常路径与 error 事件路径一致——未完成不入库
-            self.last_abort_reason = "llm_error"
-            yield StreamEvent(type="error", delta=f"LLM error: {exc}\n{traceback.format_exc()}")
-            self._notify_usage(fr)
-            yield StreamEvent(type="done", content=CANCELLED_MARKER,
-                              usage=fr.total_usage,
-                              extra={"last_call_usage": fr.last_call_usage,
-                                     "turn_elapsed": fr.turn_gen_elapsed,
-                                     "abort_reason": self.last_abort_reason})
-            return RESULT_ABORT
 
         # 取消即时中断后的合成完成（部分产物入库）
         if self._turn_token.cancelled:
@@ -2038,29 +2100,35 @@ class AgentLoop:
                 observer.on_turn_start()
             except Exception:              # noqa: BLE001 —— 保活不得影响主流程
                 pass
-        parent_token = self._parent_turn_token
-        token = parent_token.child() if parent_token is not None else TurnToken()
-        token.turn_id = f"turn-{uuid.uuid4().hex[:12]}"
-        self._turn_token = token
-        # T1：每个用户回合一份新的计时事实（取消/异常保留已测得部分——
-        # 不残留上一回合、不用 0/占位伪造未知）。
-        self.last_timing = LoopTiming()
-        txn = TurnTransaction(token.turn_id, token, self.context)
-        self._turn_txn = txn
+        with self._turn_state_lock:
+            parent_token = self._parent_turn_token
+            token = parent_token.child() if parent_token is not None else TurnToken()
+            # 首回合尚未启动时对 loop 的取消由初始 token 承载：发布新 token
+            # 前继承该取消（仅首回合；已终止/已完成回合不污染后续回合）。
+            if self._turn_txn is None and self._turn_token.cancelled:
+                token.cancel(self._turn_token.reason or "user")
+            token.turn_id = f"turn-{uuid.uuid4().hex[:12]}"
+            self._turn_token = token
+            # T1：每个用户回合一份新的计时事实（取消/异常保留已测得部分——
+            # 不残留上一回合、不用 0/占位伪造未知）。
+            self.last_timing = LoopTiming()
+            txn = TurnTransaction(token.turn_id, token, self.context)
+            self._turn_txn = txn
         try:
             for ev in self._run_stream_impl(user_input, media_parts):
                 if ev.type == "done":
                     # S2（OUT-000252）：done 是业务终态——先显式落终态，
                     # 再让消费者看到 done；之后 break/GeneratorExit 不再改判。
-                    if txn.state == "running":
-                        if token.cancelled:
-                            txn.cancel(token.reason or "user")
-                        elif self.last_abort_reason:
-                            txn.fail(str(self.last_abort_reason))
-                        elif ev.content == CANCELLED_MARKER:
-                            txn.fail("aborted")
-                        else:
-                            txn.complete("completed")
+                    with self._turn_state_lock:
+                        if txn.state == "running":
+                            if token.cancelled:
+                                txn.cancel(token.reason or "user")
+                            elif self.last_abort_reason:
+                                txn.fail(str(self.last_abort_reason))
+                            elif ev.content == CANCELLED_MARKER:
+                                txn.fail("aborted")
+                            else:
+                                txn.complete("completed")
                     txn.finish()
                 yield ev
         finally:
@@ -2068,15 +2136,16 @@ class AgentLoop:
             import sys as _sys
 
             _exc_type = _sys.exc_info()[0]
-            if txn.state == "running":
-                if token.cancelled:
-                    txn.cancel(token.reason or "user")
-                elif _exc_type is GeneratorExit:
-                    txn.consumer_close()
-                elif _exc_type is not None:
-                    txn.fail("error")
-                else:
-                    txn.fail("unknown-exit")
+            with self._turn_state_lock:
+                if txn.state == "running":
+                    if token.cancelled:
+                        txn.cancel(token.reason or "user")
+                    elif _exc_type is GeneratorExit:
+                        txn.consumer_close()
+                    elif _exc_type is not None:
+                        txn.fail("error")
+                    else:
+                        txn.fail("unknown-exit")
             try:
                 txn.finish()
             except Exception as exc:  # noqa: BLE001 —— 收口失败不掩盖原异常

@@ -37,6 +37,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time  # 2026-08-18（Docker 取消回调——轮询 cidfile 用；此前缺失 NameError）
 from dataclasses import dataclass, field
 from pathlib import Path  # H9 实测发现：DockerSandbox 用 Path 未导入（真容器路径必崩）
@@ -1009,6 +1010,7 @@ class DockerSandbox(SandboxRunner):
         # ——取消时杀 docker CLI 进程 + docker kill 容器（容器残留清理——
         # 对齐超时路径语义；纯 kill CLI 会残留容器——孤儿进程不落）
         proc_holder: dict[str, Any] = {}
+        cancelled = threading.Event()
 
         def _cancel_cb() -> None:
             # 顺序关键（2026-08-18 WSL 实测）：**先取 cid 再杀 CLI**——
@@ -1018,6 +1020,11 @@ class DockerSandbox(SandboxRunner):
             # ② docker kill + rm 容器（容器死 → CLI 客户端自动退出 →
             #    管道关闭 → communicate 立即返回）
             # ③ CLI 兜底 kill（容器已死——保险）
+            cancelled.set()
+            proc = proc_holder.get("proc")
+            if proc is None:
+                # 进程尚未启动：只记录取消，由启动前/后检查收口（不阻塞调用方）。
+                return
             cid = ""
             deadline = time.time() + 5
             while time.time() < deadline:
@@ -1032,26 +1039,32 @@ class DockerSandbox(SandboxRunner):
                 time.sleep(0.05)
             if cid:
                 _docker_container_cleanup(cid, "取消")
-            proc = proc_holder.get("proc")
-            if proc is not None:
-                try:
-                    proc.kill()
-                except Exception as exc:
-                    if proc.poll() is None:
-                        import warnings
-                        warnings.warn(
-                            f"[沙箱] 取消路径 proc.kill 失败: {exc}"
-                            "——CLI 进程可能残留", RuntimeWarning)
+            try:
+                proc.kill()
+            except Exception as exc:
+                if proc.poll() is None:
+                    import warnings
+                    warnings.warn(
+                        f"[沙箱] 取消路径 proc.kill 失败: {exc}"
+                        "——CLI 进程可能残留", RuntimeWarning)
 
         if proc_registry is not None:
             proc_registry.add(_cancel_cb)
         try:
+            if cancelled.is_set():
+                from deeparche.core.errors import TOOL_CANCELLED
+                return SandboxResult(
+                    status="error", error="命令已取消",
+                    runner_name=self.name, metadata=metadata,
+                    error_code=TOOL_CANCELLED)
             proc = subprocess.Popen(
                 args,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, encoding="utf-8", errors="replace",
             )
             proc_holder["proc"] = proc
+            if cancelled.is_set():
+                _cancel_cb()
             try:
                 stdout, stderr = proc.communicate(timeout=effective_timeout)
             except subprocess.TimeoutExpired:

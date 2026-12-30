@@ -249,12 +249,43 @@ class _SessionListAdapter:
         return list(self._control.iter_sessions(view="all"))
 
 
-def _shutdown_session(env: "_CliEnv") -> None:
-    """退出收尾（关闭会话 runtime → 停常驻进程 → 已保存提示/再见）。"""
+def _shutdown_session(env: "_CliEnv", *, force: bool = False) -> None:
+    """退出收尾（关闭会话 runtime → 停常驻进程 → 已保存提示/再见）。
+
+    正常退出（`/exit`/EOF）若会话仍在 retiring：可见提示并等 worker
+    settle 后关闭会话（不提前关 runtime/释放 writer）。二次 Ctrl+C/强退
+    `force=True` 不等待 settle：保留恢复语义（未完成 finalize 由恢复路径
+    识别为 interrupted/cancelled，不伪造 completed）。
+    """
     control = getattr(env, "control", None)
     sid = _durable_session_id(control)
     try:
         if control is not None:
+            if not force:
+                try:
+                    state = control.turn_driver_state()
+                except Exception:                              # noqa: BLE001
+                    state = None
+                if state == "running":
+                    # 退出时仍有活动回合：先请求取消（落取消终态/不伪报完成）
+                    try:
+                        control.cancel()
+                    except Exception:                              # noqa: BLE001
+                        pass
+                    state = "retiring"
+                if state == "retiring":
+                    print(f"{YELLOW}  ⌛ 取消收尾中"
+                          f"（等待收尾完成后退出）…{RESET}")
+                    while True:
+                        try:
+                            if control.wait_turn_settled(timeout=0.25):
+                                break
+                        except KeyboardInterrupt:
+                            print(f"{YELLOW}  ⌛ 强制退出"
+                                  f"（收尾未完成，保留恢复语义）{RESET}")
+                            break
+                        if getattr(env, "executing", {}).get("force_exit"):
+                            break
             env.control.close()
         else:
             raise AttributeError("legacy env")
@@ -761,10 +792,37 @@ def _run_user_turn(env: _CliEnv, user_input: str, *,
     stream = None
     try:
         _mark_executing()
-        stream = env.control.turn_stream(
-            user_input, media_parts=media_parts or None,
-            on_approval=env.confirm_handler, user_ts=user_ts,
-            emit=_turn_emit, notice=_turn_notice, source=source)
+        attempts = 0
+        while True:
+            try:
+                stream = env.control.turn_stream(
+                    user_input, media_parts=media_parts or None,
+                    on_approval=env.confirm_handler, user_ts=user_ts,
+                    emit=_turn_emit, notice=_turn_notice, source=source)
+                break
+            except Exception as exc:                           # noqa: BLE001
+                details = getattr(exc, "details", None) or {}
+                if (getattr(exc, "code", "") == "turn_busy"
+                        and details.get("state") == "retiring"):
+                    if attempts < 2:
+                        attempts += 1
+                        print(f"{YELLOW}  ⌛ 取消收尾中（输入已保留，"
+                              f"等待收尾完成后自动重试提交）…{RESET}")
+                        while True:
+                            if executing.get("force_exit"):
+                                break
+                            if env.control.wait_turn_settled(timeout=0.25):
+                                break
+                        if executing.get("force_exit"):
+                            _shutdown_session(env, force=True)
+                            return "exit"
+                        executing["cancel_sent"] = False
+                        continue
+                    print(f"{YELLOW}  ⌛ 取消收尾中（等待仍未完成；"
+                          f"输入已保留，请稍后重试或再按 Ctrl+C "
+                          f"强制退出）{RESET}")
+                    return "continue"
+                raise
         if show_user_ts:
             print_user_timestamp(stream)
         # 2026-12-12 PLAN-000430：user_ts 在顶部分隔线**外**（live==history）。
@@ -778,7 +836,10 @@ def _run_user_turn(env: _CliEnv, user_input: str, *,
             env.control.cancel()
         except Exception:                                      # noqa: BLE001
             pass
-        print(f"{YELLOW}  （本轮已打断——可继续对话）{RESET}")
+        if executing.get("force_exit"):
+            _shutdown_session(env, force=True)
+            return "exit"
+        print(f"{YELLOW}  （本轮已打断——取消收尾中，可继续对话）{RESET}")
         return "continue"
     except Exception as exc:                                   # noqa: BLE001
         print(f"{YELLOW}  （本轮异常终止："
@@ -794,10 +855,16 @@ def _run_user_turn(env: _CliEnv, user_input: str, *,
             _cli_emit(_line, _level)
 
     if executing.get("force_exit"):
-        _shutdown_session(env)
+        _shutdown_session(env, force=True)
         return "exit"
     if meta.get("cancelled"):
-        print(f"{DIM}  （本轮已中断——思考与工具产物已保留，resume 后可见）{RESET}")
+        if bool(getattr(stream, "retiring", False)):
+            print(f"{DIM}  （本轮已取消——取消收尾中…可继续输入，"
+                  f"收尾完成后新输入自动受理；思考与工具产物已保留，"
+                  f"resume 后可见）{RESET}")
+        else:
+            print(f"{DIM}  （本轮已取消——思考与工具产物已保留，"
+                  f"resume 后可见）{RESET}")
         return "continue"
     if meta.get("error"):
         print(f"{YELLOW}  （本轮因错误终止：{meta['error']}——中间产物已保留；"
@@ -954,7 +1021,6 @@ def _setup_prompt_stack(env: _CliEnv):
                 work_dir=_work_dir,
                 efforts_getter=_efforts_getter,
                 agents_getter=_agents_getter,
-                subagent_getter=lambda: [],
                 approval_ids_getter=_approval_ids_getter,
                 skill_names_getter=_skill_getter,
                 transcript_getter=lambda: [
@@ -1018,7 +1084,7 @@ def _make_sigint_handler(executing: dict, get_control):
                         control.cancel()
                 except Exception:                              # noqa: BLE001
                     pass
-                print(f"\n{YELLOW}  ⌛ 取消中（当前轮次结束后返回；"
+                print(f"\n{YELLOW}  ⌛ 已取消（取消收尾中…可继续输入；"
                       f"再按 Ctrl+C 强制退出）{RESET}")
         else:
             import signal as _sig
@@ -1048,8 +1114,9 @@ def _install_interrupt_handlers(executing: dict, get_control) -> None:
                             except Exception:                  # noqa: BLE001
                                 pass
                             sys.stdout.write(
-                                f"\n{YELLOW}  ⌛ 取消中（当前轮次结束后返回；"
-                                f"再按 Ctrl+C 强制退出）{RESET}\n")
+                                f"\n{YELLOW}  ⌛ 已取消（取消收尾中…"
+                                f"可继续输入；再按 Ctrl+C 强制退出）"
+                                f"{RESET}\n")
                             sys.stdout.flush()
                             return True
                         try:

@@ -16,8 +16,8 @@ A modular AI agent framework with cache-friendly design and multi-protocol LLM s
                 → llm（协议：compatible/responses/claude + 媒体门控 + 成本）
                 → orch（通用编排：bootstrap 显式装配/会话/回合/子代理/审批规则/
                          service headless 契约/供应商/model_config）
-                + builtin（通用工具：file/shell/process/repo_map/todo/webfetch/MCP/
-                           Skills——目录显式传入）
+                + builtin（通用工具：file/shell/process/repo_map/todo/memory/
+                           memory_docs/webfetch/MCP/Skills——目录显式传入）
 
 产品（吃约定）: product（产品编排 config 两级/assembly/agents/actions/approval/
                 checkpoint/revert/instructions → api 服务契约 → cli 展示 /
@@ -95,14 +95,15 @@ for event in loop.run_stream("Hello!"):
         print(event.delta, end="")
 ```
 
-### 只读会话视图（跨进程 durable / 同进程 live observer）
+### 只读会话视图（跨进程 durable / feed-live / 同进程 runtime-live）
 
 `deeparche.product.harness.HarnessService.session.read(SessionRef)` 返回
-`SessionReadHandle`（`mode="read_only"`，无 writer lease/owner/attachment）：
+`SessionReadHandle`（`mode="read_only"`，无 writer lease/owner/attachment；
+沿用 `live` / `runtime_attached` 两布尔字段表达三档能力）：
 
 ```python
 from deeparche.product.harness import (
-    HarnessService, SessionReadHandle, SessionRef,
+    HarnessService, LiveEvent, SessionReadHandle, SessionRef,
 )
 
 service = HarnessService(work_dir)
@@ -112,30 +113,174 @@ state = service.session.state(child)
 assert state.info.agent_kind == "subagent"
 cursor = service.event.since(child, 0, limit=500).next_cursor
 delta = service.event.since(child, cursor, limit=500)
+if child.live:
+    with service.event.follow(child, after_live_seq=0) as events:
+        live_event: LiveEvent = next(events)
+        if live_event.ephemeral:
+            print(live_event.kind, live_event.durable_anchor_seq)
+        else:
+            print(live_event.kind, live_event.event.seq)
 ```
 
-- **Layer A durable（`live=False`）**：Host 未打开该会话时不自动构造 runtime、
-  不加载工具/模型、不 acquire writer lease、不写盘；`session.state(child).runtime`
-  为 `None`。支持 `session.state/show` 与 `event.snapshot/history/since/detail`；
-  runtime-only 读返回 `read_only_live_unavailable`（details 含 `method` /
-  `live` / `runtime_attached`，不伪造 queue/in_flight/approvals），mutation
-  统一 `read_only`，`session.get(read_handle)` 为 `read_only_unsupported`。
-- **Layer B live observer（`live=True`）**：Host 已打开该会话时复用现有
-  `observer` attachment（不新增 runtime/工具/模型装配），支持同一组只读
-  Harness API；mutation/controller-only 统一 `read_only`，
-  `session.close(read_handle)` 只释放自身 observer。
+- **durable（`live=False`, `runtime_attached=False`）**：Host 未打开该会话时
+  不自动构造 runtime、不加载工具/模型、不 acquire writer lease、不写盘；
+  `session.state(child).runtime` 为 `None`。支持 `session.state/show` 与
+  `event.snapshot/history/since/detail`；runtime-only 读返回
+  `read_only_live_unavailable`（details 含 `method` / `live` /
+  `runtime_attached`，不伪造 queue/in_flight/approvals），mutation 统一
+  `read_only`，`session.get(read_handle)` 为 `read_only_unsupported`。
+- **runtime-live（`live=True`, `runtime_attached=True`）**：Host 已打开该会话
+  时复用现有 `observer` attachment（不新增 runtime/工具/模型装配），支持
+  同一组只读 Harness API；mutation/controller-only 统一 `read_only`，
+  `session.close(read_handle)` 关闭自身订阅并只释放自身 observer。
+- **feed-live（`live=True`, `runtime_attached=False`）**：支持
+  `event.follow` + 上述 durable 只读；runtime-only 读统一
+  `read_only_live_unavailable`（details 额外 `feed_only=True`），
+  `session.state(...).runtime` 仍为 `None`，`session.close` 只释放自身 feed
+  订阅（不影响 feed/writer/runtime）；R2 由共享 `HarnessHost` live feed
+  注册表 / child 启动注册命中（同 Host runtime 已开仍 `(T,T)` 优先）。
+- **共享 `HarnessHost`（进程级只读入口）**：公开导出；同进程多个
+  `HarnessService(..., host=shared_host)` 显式共享已打开 runtime observer 与
+  live feed 注册表；未共享 Host 隔离回退 durable。注册表键
+  `(canonical_work_dir, session_id)` 精确查找，不枚举/不跨 root/无公开列表；
+  只定位不授权（合法 canonical `SessionRef` 即进程内访问凭据；多租户拆
+  Host/service/进程）；generation/owner 只读；旧 generation ⇒
+  `stale_generation`；同 key 新 feed 替换旧活跃 feed 时锁外 `close`
+  `stale_generation`（旧订阅 stale；旧更高 generation 拒绝/同 feed 幂等）；
+  关闭/结束/异常注销无幽灵 feed；无跨进程 IPC/daemon/
+  HTTP/SSE/Auth。
+- **child 启动最小 meta/feed（R2）**：所有子代理路径（background/nested/
+  fork/resume/无状态）启动即注册 `LiveSessionFeed`（经注入 sink 到 Host，
+  orch 不 import product）并发布文本/工具/审批/错误/状态（running/retiring/
+  settled）实时事件；结束/取消/失败/异常 close 注销。持久子代理在
+  reserve_sid/build 成功后、实际运行前经既有 SessionStore 写最小
+  meta/index（复用格式；status=running、parent/root/lineage 等）并追加
+  `sys_subagent_start`（seq=1），fresh running child durable 可解析/可读
+  已提交事件；终态按真实 result（ok/error/cancelled，不伪造 completed；
+  崩溃保留 running 按现有恢复语义续接）；lease/roster/reserve_sid/fork/
+  delete/cleanup/root provenance 不回归；旧格式 0 兼容。
+  child `turn_status` 受锁单调生命周期：合法序列 `running→settled` /
+  `running→retiring→settled` / `retiring→settled`（预取消直入 retiring，
+  不要求 running 前置；禁止 `retiring→running`；重复取消幂等；初始→settled
+  仅覆盖注册后未发状态即异常）；`settled` 只发一次，唯一发布点在 `_run`
+  持久化/roster 终态确定后，payload 含真实 `status` 与 `cancelled`；
+  `_final_persisted=True` 不被 error/cancelled 覆盖，未持久化按
+  `is_cancelled` 判 cancelled/error，非持久按 result.status/取消凭据，
+  durable/result/roster/live 口径一致（roster 保持既有单调/映射）。
+  2.5c：启动 meta/index 与 `sys_subagent_start` 非强原子，崩溃/失败存在
+  durable 可见微窗口，恢复走既有续接；2.5d：child generation 固定 1，
+  结束/resume 后 WebUI 重新 `session.read`；2.5e：`AgentLoop.cancel` 只作用
+  当前/初始 token，预取消由 subagent 取消旗标/`_cancelled_sids` 处理。
+- **实时事件流 `event.follow` / `LiveEvent`**：`event.follow(handle, *,
+  after_live_seq=0, include_ephemeral=True) -> Iterator[LiveEvent]`，仅接受
+  live 句柄（controller/observer `SessionHandle`、T,T、T,F；durable `(F,F)`
+  立即 `read_only_live_unavailable`）。`LiveEvent` 为冻结 DTO：
+  `ephemeral` / `live_seq` / `kind` / `payload`；durable 附
+  `event: EventEnvelope`（原 EventLog seq 不变），ephemeral 附
+  `durable_anchor_seq`（最近已提交 EventLog seq；不落盘）。ring 512 events /
+  2 MiB、有界订阅队列；合法满 ring 重放接受（重放后下一事件仍受订阅队列
+  预算约束）；payload 发布/每订阅交付/LiveEvent 投影深拷贝隔离（不可拷贝
+  fail-visible）；超界/过期/缺口 ⇒ `resync_required`（details 含
+  `live_seq`/范围/generation），generation 切换/替换旧 feed ⇒
+  `stale_generation`；慢订阅不阻塞 writer；显式订阅 `close()` 幂等清
+  terminal/队列后 None（未显式 close 慢消费/stale 仍可见）；迭代器
+  `close()` 只释放自身订阅；正常结束/句柄关闭先 drain 再 `StopIteration`。
+  `event.stream` 签名/有限/轮询语义保持不变。
 - **跨进程限制**：SQLite 经 WAL 只读连接读取已提交事务（writer 活跃/未提交
   不阻塞不可见；提交后增量轮询可见；不持/不抢 lease；writer 崩溃未提交 WAL
   帧不可见）；File 后端只读不写盘且不自动重建缺失索引；reader 每次按需
   打开/关闭只读 journal，无跨调用状态；保留返回的 cursor 即可在中断
   （`session_corrupt`）/重连（新 `HarnessService`/新句柄）后无重无漏续读。
   不新增 activity persistence/schema，不引入 Host daemon/IPC/第二 runtime/
-  第二真源；不承诺跨进程 live 运行态或实时快照一致。
+  第二真源；不承诺跨进程 live 运行态或实时快照一致（`event.follow` 为同进程
+  实时流，不做 HTTP/SSE/Auth/跨进程）。
 - **子代理**：子会话与普通 session 同一入口（按 child id 读取），
   `state.info` 给出 `agent_kind="subagent"` / `parent_session_id` /
   `root_session_id` / `depth`；读取 parent/child 不影响各自 writer/lease。
   完整能力矩阵与契约见 `CONTRACT.md` §产品·harness 与
   `docs/integration.md`。
+- **只读会话查看工具（`session_view`，`product:session_view` 产品包）**：
+  固定扁平 schema 四动作 `list_workspaces` / `list_sessions` / `read`（默认）/
+  `search`；不写盘、不建 `.deeparche`/索引/缓存、不 open runtime/lease、不订阅
+  live，不复现 `subagent_session` loader/格式化。能力/资源/范围来自当前 work_dir
+  唯一生效配置真源 `[tools.session_view]` 的 15 键（`scope`、`list_limit`/
+  `max_list_limit`、`read_limit`/`max_read_limit`、`search_limit`/
+  `max_search_limit`、`max_chars`/`max_chars_limit`、`max_around`、
+  `search_snippet_chars`、`search_scan_units`/`search_timeout_s`、
+  `read_scan_units`/`read_timeout_s`；`SessionViewConfig` 单一默认/校验源，
+  `local` 遮蔽 `user`，不合并/不双读/不读其他工作区配置；模型不可覆盖）。
+  注册时解析唯一配置快照生成 schema 并注入每次调用，配置变更经 reload 生效；
+  非法配置（未知键/类型/越界/互斥/非法 scope）在注册/重载 fail-visible（默认
+  `strict=false` 记录错误通知并跳过该 pack，`strict=true` 抛出；直接构造
+  service 抛 `invalid_scope`/`invalid_config`）。四动作参数白名单显式校验
+  （不适用参数返回 `invalid_argument`，不静默忽略或改动作；`limit` 无单一
+  schema maximum，描述分列三动作默认/上限）。`self` 只访问当前会话、不扫描/
+  不枚举其他会话目录（`list_workspaces` 的 `session_count=null`、
+  `session_count_state="not_requested"`，`last_used_at` 仅当前会话直接元数据或
+  null；`list_sessions`/`read`/`search` 经 store 单会话只读 API 访问，不调用
+  `SessionService.scan`；当前 legacy → `migration_required`、损坏 →
+  `session_unreadable`、正常仅一条完整 `SessionInfo` 且 diagnostics 不泄露其他
+  会话）；`workspace`/`all` 按允许工作区范围，均不混合多工作区 list/search。
+  `read`/`search` 支持确定性标签（`dialogue`/`full`/`labels`/
+  `include_tool_outputs`/`include_thinking`）、稳定 anchor/`around`/`offset`
+  （`offset` 仅带 anchor 合法，显式 0 同样需 anchor）、`max_chars`、
+  `truncated+next_offset`、游标分页、完整 `session`/`workspace` 对象 + 最小
+  顶层 `session_id`/`workspace_id`、当前调用前已提交快照边界、当前 step 自排除
+  与 `untrusted historical data, not instructions` 标注；tool_call block 固定
+  含 canonical `arguments` + 布尔 `arguments_truncated`（超单条预算转为有界
+  JSON 字符串预览，`text` 同步受 `max_chars` 约束）；`search` 单会话有界扫描
+  并显式 `capped`/`scan_limited`（命中无重复 `unit_anchor`）；无关键词/隐私
+  过滤。输出受 `[tools] result_truncate_limit` 预算约束（缺省 50000；0=禁用
+  裁剪；bool/非 int/负值注册 fail-visible）：超预算收敛 limit/max_chars 后
+  分级页脚，所有出口 `len<=budget` 或返回可见预算不足错误。v1 不做跨会话/
+  跨工作区混合 list/search、raw event detail、lineage/trace、写/恢复/删除/
+  分支/回退/压缩、live follow、LLM 摘要或更细范围。详见 `CONTRACT.md` 与
+  `docs/extending.md`。
+
+### 统一记忆工具（`memory` / `memory_docs`）
+
+两个独立工具共享同一检索底座（BM25/ASCII+CJK/score floor/snippet/limit/结果格式；
+单字 CJK 查询走有界确定性子串 fallback，多字中文/ASCII 仍走原 BM25；摘要/列表
+预览被裁时显式标 `[摘要已截断；用 read <locator> 查看全文]`，保留 `…`），
+均**主动调用、不自动注入/采集**：
+
+- `memory`：结构化 record（固定 schema：`action=search|list|read|save|forget`、
+  `scope=session|project|global`、`query/type/limit/offset/id/title/description/body`；
+  无 `form`/`path`）。`search`/`list` 缺省 `scope=all`；`read/save/forget` 必须显式
+  单一 scope（`read/forget` 需 id；`save` 无 id 新建、有 id 更新且必须存在）。
+  `search` 空 query 可见报错并提示 `action="list"`；`*` 不做通配。`list` 无需 query，
+  可按 `type` 过滤（小写归一）、`limit` 复用 `search_limit`（0=不限）、`offset` 非负
+  分页（非法可见报错）；按 `(updated_at desc, id asc)` 排序，每项返回完整基础元数据
+  （`scope/id/type/revision/title/description/source/created_at/updated_at`）+ 有界
+  `body_preview`（`snippet_chars` 预算；截断显式标记 + `read <id>` 提示），页脚给出
+  `total`/`has_more`/`next_offset`；只读（不写盘），全文仍由 `read` 获取。scope 严格
+  隔离/无回退；空/无 type 匹配/offset 越界/backend 缺失/损坏均可见。
+- `memory_docs`：只读 Markdown 文档（固定 schema：`action=search|read`（缺省 search）、
+  `scope=project|global`、`query/path/limit`；无 session/save/forget/form/id/title/body；
+  不新增 list/不改 schema）。`search` 缺省 `scope=all`；只扫描各 scope `documents/`
+  根内 `.md`/`.markdown`，剪枝隐藏/`.git`/二进制/超大/越界 symlink；`read` 显式
+  scope + 根相对 path 且 containment 在根内。文档写/改/删由 file 工具完成。
+  共享单字 CJK fallback 与摘要截断显式标记自动生效（`read <docs path>` 提示）。
+- 存储布局（`product/orch/paths.py` 单源）：session record 保持
+  `<sessions>/<sid>/.state/memory.json`（`.state` 结构/信封/顶层 namespace 不变，
+  session 无文档）；project record `<workdir>/.deeparche/memory/memory.json`、docs
+  `<workdir>/.deeparche/memory/documents/`；global record
+  `<user_root>/.deeparche/global/memory/memory.json`、docs
+  `<user_root>/.deeparche/global/memory/documents/`（用户级/工作区外/不与 project
+  重叠）。project/global record 用 `ToolStateStore` + `FileLock` + 进程内锁 + 原子
+  RMW（防丢更新、锁超时可见）；session 保持 writer lease + 现有状态锁/原子写。
+- 配置（`[tools.memory]` 四键，默认 `search_limit=10`、`snippet_chars=400`、
+  `file_max_bytes=2MiB`（`memory_docs` 单文档，0=不限）、`footer_reserve=512`
+  （<0 按 0），两工具共享）：两工具 search 共用 `_memory_search.render_results`
+  的 `result_budget`（`[tools] result_truncate_limit`，0=禁用）与 `footer_reserve`
+  页脚预算保护——预算内先裁条目并保留总数/已显示/裁剪提示页脚，极端返回可见
+  “结果预算不足”错误，不依赖 core 尾部截断；`budget<=0` 保持原输出。旧
+  `[tools.recall]` 键按未知键忽略（不告警、无 alias）；不新增
+  `[tools.memory_docs]` 表。
+- 旧 project `.deeparche/memory/{project,timeline}` 文档不自动迁移/双读；需手工
+  移入对应 `documents/` 根。`recall` 已完全移除（旧配置键按未知键忽略、不告警）。
+- memory note 与 watcher：提示改为两工具/三平面/主动调用/手工迁移；watcher 只监视
+  项目 `documents/` 的 Markdown 变更（不监视 record/旧目录，不自动注入内容）。
 
 ### 工具状态只读访问（`service.state`）
 
@@ -165,7 +310,8 @@ with service.state.watch(reader) as watch:  # snapshot → updated/deleted
   `close()` 只退订。默认 `poll_interval_s=0.5`，保护线
   `max_subscriptions=8192` / `max_sessions=1024`；`[state_watch]` 只读
   用户级 `~/.deeparche/deeparche.toml`（`work_dir` 本地同名节不生效）。
-- `.state` 的写入仍归工具自己；Harness 不解释 todo/goal 业务字段。
+- `.state` 的写入仍归工具自己；Harness 不解释 todo/goal/memory 业务字段；
+  `memory` 的 project/global record 与文档根不在 `.state` 内（见「统一记忆工具」）。
   缺会话/缺状态/损坏分别 fail-visible `session_not_found` /
   `state_not_found` / `state_corrupt`，错误不回传文件路径。
 - `read` 是调用时刻最新记录（`revision` 仅 sha256 变更坐标），不是
@@ -245,6 +391,9 @@ default 支持 `${VAR}`（解析后仍须为绝对路径）；local 存在时遮
 `[workspace."<绝对路径>"]` 登记或 `--allow-workdir`）；无效/不存在/未登记
 fail-visible。`config init|auth`、`--help`、`--version` 与
 `resolve_work_dir(None)` / `ProductRuntime(work_dir=None)` 不使用 default（仍为 cwd）。
+`[workspace]` 信任清单同样只读当前生效配置真源（local 遮蔽 user；不合并/不双读）；
+`/workspace add|rename|remove` 写当前 `work_dir` 同址配置（`config_write_target`：
+local 有配置写 local，否则 user；无来源写 user 创建点）。
 
 **环境变量解析**：`load_config(work_dir, *, env=None, missing="warn")` 默认
 `missing="warn"`（告警并保留原样；`error`/`ignore` 可选）；`env=None` 用
@@ -281,7 +430,7 @@ backoff_base_s = 0.5
 - **Cache-Friendly Design**: 稳定 system 前缀；`{affinity_key}` 请求亲和；
   `request_extensions`；Prompt Cache TTL；可选 keepalive（默认 `off`）
 - **Modular Architecture**: 平台/产品分层 + 严格依赖方向（守卫防漂移）
-- **Tool System**: 通用工具（文件/shell/常驻进程/代码地图/任务/抓取）+ 自定义工具注册
+- **Tool System**: 通用工具（文件/shell/常驻进程/代码地图/任务/统一记忆/抓取）+ 自定义工具注册
   （`register_generic_tools` / `[tools] paths`）
 - **Channels**: CLI 为当前受支持展示层；飞书入站渠道已归档，活动飞书面仅保留出站通知工具（`feishu_send` 等）
 - **Subagents**: 独立上下文（同步/后台——配额/审批/生命周期管理工具）
@@ -333,4 +482,4 @@ python -m deeparche.product.migrations.session_storage \
 
 本文件面向安装用户，不包含仓库级开发流程。源码检出、测试矩阵、静态检查、
 架构说明与发行流程见仓库根 `README.md` 与 `ARCHITECTURE.md`；仓库级全量回归为
-236 个测试套件 + 21 个检查脚本 = 257 项。
+242 个测试套件 + 21 个检查脚本 = 263 项。

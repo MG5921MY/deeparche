@@ -77,6 +77,9 @@ DEPS_INHERITED: set[str] = {
     "parent_approval_mode", "parent_approval_source",
     "approval_work_dir", "approval_parent_work_dir",
     "approval_checker_builder", "approval_policy_getter",
+    # P1 R2（PLAN-000523）：子代理 live feed 注册 sink——嵌套层必须共用同一
+    # sink（孙代理同样经注入 sink 注册到同一 Host；orch 不 import product）。
+    "live_feed_sink",
 }
 # Deps —— 允许/必须差异（每项必须给理由——不继承是设计，不是漏传）
 DEPS_LEVEL_DIFF: dict[str, str] = {
@@ -92,13 +95,21 @@ DEPS_LEVEL_DIFF: dict[str, str] = {
     "session_id": "嵌套 manager 自身 id = 本层子代理 sid（授权/落盘单源）",
     # P3 2C：祖先链逐级追加直接父（root..parent）
     "lineage": "祖先链逐级追加（孙代理 lineage = 父链 + 本层子代理 sid）",
-    # P3 2C：根会话 id 在嵌套构造时归一为 root（生产根 deps 已显式设置；
-    # 测试/旧调用空值 ⇒ 派生为父 id，故允许差异）
-    "root_session_id": "空值在嵌套构造时归一为根 id（id 前缀/展示单源）",
-    # S3：根 deps 可为 None（manager 在 __init__ 创建 broker/allocator）；
+    # P3 2C：根会话 id 在嵌套构造时固化创建时 computed root（根动态源经
+    # root_session_id_getter；嵌套不跟随主会话切换）
+    "root_session_id": "嵌套构造固化创建时 computed root（provenance 单源）",
+    # 2026-12-29：根 root 动态 getter 只属根 manager；嵌套层清空并固化 root
+    "root_session_id_getter": "嵌套层清空——保证嵌套树根不随主会话切换漂移",
+    # S3：根 deps 可为 None（manager 在 __init__ 创建 broker）；
     # 嵌套继承的是**manager 实例**上的同一对象，不是根 deps 的 None。
     "approval_broker": "根 deps=None ⇒ manager 创建；嵌套继承 manager 同一 broker",
-    "id_allocator": "根 deps=None ⇒ manager 创建；嵌套继承 manager 同一 allocator",
+    # 阶段1：动态当前上下文 getter 只属根 manager；嵌套层清空并按本层
+    # parent_loop/session_id 静态上下文执行（不跟随主会话切换）。
+    "parent_loop_getter": "嵌套层清空——使用本层 parent_loop（层级语义）",
+    "session_id_getter": "嵌套层清空——使用本层 session_id（层级语义）",
+    # 阶段1：名单 StateStore getter 不跨层继承——每层独立 InMemoryStateStore
+    # （per-scope/backend 隔离；注册函数按 scope 绑定）。
+    "state_getter": "嵌套层清空——per-scope 名单状态不共享",
 }
 # Policy —— 必须继承（嵌套同值）
 POLICY_INHERITED: set[str] = {
@@ -159,6 +170,7 @@ def _make_parent(**overrides) -> SubAgentManager:
         definition_pool=registry,
         session_mgr=object(),
         parent_session_id="parent-sid-1234",
+        root_session_id_getter=lambda: "root-dyn-5678",
         background_runner=None,
         llm_factory=None,
         providers={"p1": spec},
@@ -169,6 +181,7 @@ def _make_parent(**overrides) -> SubAgentManager:
         hooks_loader=lambda specs, work_dir: [],
         tool_register=lambda tools, mgr: None,
         approval_audit=lambda ev, decision: None,
+        live_feed_sink=object(),
         work_dir="/tmp/inherit-guard",
     )
     policy = SubAgentPolicy(
@@ -235,6 +248,12 @@ def test_nested_inheritance_runtime():
     assert sub_manager._deps.parent_registry is sub_tools
     assert sub_manager._deps.background_runner is sub_runner
     assert sub_manager._deps.llm_factory is None
+    # 根动态 getter 只属根 manager；嵌套清空固化 computed root
+    assert callable(parent._deps.root_session_id_getter)
+    assert parent._root_session_id() == "root-dyn-5678"
+    assert sub_manager._deps.root_session_id_getter is None
+    assert sub_manager._deps.root_session_id == "root-dyn-5678"
+    assert sub_manager._root_session_id() == "root-dyn-5678"
 
     # 3) Policy：除 depth 外全部继承
     for name in sorted(POLICY_INHERITED):
@@ -249,6 +268,31 @@ def test_nested_inheritance_runtime():
     print(f"✅ 运行时继承面（Deps {len(DEPS_INHERITED)} 字段相等 + "
           f"{len(DEPS_LEVEL_DIFF)} 差异显式；Policy {len(POLICY_INHERITED)} + "
           f"{len(POLICY_LEVEL_DIFF)}；depth+1）")
+
+    # 5) root 解析顺序：空/无 getter → 静态 root → 当前 parent/session
+    from deeparche.orch.subagent import SubAgentDeps, SubAgentPolicy as _P
+    m_static = SubAgentManager(
+        SubAgentDeps(root_session_id="static-root",
+                     parent_session_id="p1", session_id="s1"),
+        _P())
+    assert m_static._root_session_id() == "static-root"
+    m_empty = SubAgentManager(
+        SubAgentDeps(root_session_id="static-root",
+                     root_session_id_getter=lambda: "",
+                     parent_session_id="p1", session_id="s1"),
+        _P())
+    assert m_empty._root_session_id() == "static-root"
+    m_dyn = SubAgentManager(
+        SubAgentDeps(root_session_id="static-root",
+                     root_session_id_getter=lambda: "dyn-root",
+                     parent_session_id="p1", session_id="s1"),
+        _P())
+    assert m_dyn._root_session_id() == "dyn-root"
+    m_fallback = SubAgentManager(
+        SubAgentDeps(root_session_id_getter=lambda: "",
+                     parent_session_id="p1", session_id="s1"),
+        _P())
+    assert m_fallback._root_session_id() == "s1"
 
 
 if __name__ == "__main__":

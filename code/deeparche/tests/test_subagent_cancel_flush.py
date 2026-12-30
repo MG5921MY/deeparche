@@ -83,12 +83,11 @@ def _start(reg):
     import re
     out = reg.get("subagent").fn(task="长任务", subagent_type="all",
                                  background=True)
-    return re.search(r'<background_task id="([^"]+)"', out).group(1)
+    return re.search(r'<background_task subagent_id="([^"]+)"', out).group(1)
 
 
-def _wait_partial(mgr, tid, timeout=8.0):
+def _wait_partial(mgr, sid, timeout=8.0):
     """等第 1 轮正文入库（context.turns 出现 assistant）。"""
-    sid = mgr._bg_sids.get(tid, "")
     for _ in range(int(timeout / 0.05)):
         info = mgr._active.get(sid)
         ctx = info.get("context") if info else None
@@ -100,14 +99,14 @@ def _wait_partial(mgr, tid, timeout=8.0):
 
 
 def test_no_flush_text_unchanged():
-    """缺省（无 flush）⇒ 现有文本逐字节不变（G5 核心回归）。"""
+    """缺省（无 flush）⇒ 软取消文本（统一 subagent_id）。"""
     gate = threading.Event()
     reg, mgr = _make(gate)
-    tid = _start(reg)
-    _wait_partial(mgr, tid)
-    out = reg.get(_TOOL).fn(task_id=tid)
-    assert out == f"已取消后台子代理任务: {tid} （软取消——结果丢弃）", out
-    print(f"✅ 无 flush ⇒ 文本逐字节不变：{out}")
+    sid = _start(reg)
+    _wait_partial(mgr, sid)
+    out = reg.get(_TOOL).fn(subagent_id=sid)
+    assert out == f"已取消后台子代理任务: {sid}（软取消——结果丢弃）", out
+    print(f"✅ 无 flush ⇒ 软取消文本：{out}")
     gate.set()
 
 
@@ -115,9 +114,9 @@ def test_flush_returns_residual():
     """flush=true（已产出）⇒ status="cancelled" + 前缀 + 残值非空。"""
     gate = threading.Event()
     reg, mgr = _make(gate)
-    tid = _start(reg)
-    assert _wait_partial(mgr, tid), "第 1 轮正文未入库"
-    out = reg.get(_TOOL).fn(task_id=tid, flush=True)
+    sid = _start(reg)
+    assert _wait_partial(mgr, sid), "第 1 轮正文未入库"
+    out = reg.get(_TOOL).fn(subagent_id=sid, flush=True)
     assert out.startswith('<subagent_result status="cancelled" depth="0">'), out
     assert "[已取消——以下为部分产出]" in out, out
     assert "部分产出内容" in out, out
@@ -131,9 +130,9 @@ def test_flush_no_residual():
     """flush=true 但**尚无产出**（第 1 轮即阻塞）⇒ 明确"(无部分产出)"（不伪造）。"""
     gate = threading.Event()          # 不 set：第 1 轮阻塞 ⇒ 无 assistant 正文
     reg, mgr = _make(gate, block_turn=1)
-    tid = _start(reg)
+    sid = _start(reg)
     threading.Event().wait(0.4)       # 确保已进入阻塞（仍在运行）
-    out = reg.get(_TOOL).fn(task_id=tid, flush=True)
+    out = reg.get(_TOOL).fn(subagent_id=sid, flush=True)
     assert out.startswith('<subagent_result status="cancelled"'), out
     assert "(无部分产出)" in out, out
     print("✅ flush=true 无残值 ⇒ 明确标注 (无部分产出)（不伪造）")
@@ -141,12 +140,13 @@ def test_flush_no_residual():
 
 
 def test_unknown_task_visible_error():
-    """未知 task_id ⇒ 可见错误（不抛）。"""
+    """未知 subagent_id ⇒ 可见错误（不抛）。"""
     gate = threading.Event()
     gate.set()
     reg, _mgr = _make(gate)
-    assert reg.get(_TOOL).fn(task_id="bg-nope") == "任务不存在或未在运行: bg-nope"
-    print("✅ 未知 task_id ⇒ 可见错误")
+    out = reg.get(_TOOL).fn(subagent_id="bg-nope")
+    assert "错误" in out and "不在当前名单" in out, out
+    print("✅ 未知 subagent_id ⇒ 可见错误")
 
 
 def test_f1_illegal_shape_fail_visible_at_runtime():
@@ -164,23 +164,24 @@ def test_f1_illegal_shape_fail_visible_at_runtime():
 
 
 def test_command_help_marks_task_id():
-    """P2：/subagent-cancel help 与 grammar 的必填 task 一致（<task_id>）。"""
+    """阶段1：旧 /subagent-cancel 删除；/subagent cancel 必填 <subagent_id>。"""
     from deeparche.product.orch.actions.base import cmd_help
 
     reg = ToolRegistry()
     register_subagent_tool(reg, manager=None)
-    spec = reg.find_command("/subagent-cancel")
+    assert reg.find_command("/subagent-cancel") is None, "旧命令应已删除"
+    spec = reg.find_command("/subagent")
     assert spec is not None, "命令未注册"
-    assert "/subagent-cancel <task_id> [--flush]" in spec.help, spec.help
+    assert "cancel <subagent_id> [--flush]" in spec.help, spec.help
 
     out: list[str] = []
     ctx = type("_HelpCtx", (), {"master_tools": reg, "tools": None})
     ctx.emit = lambda text, level="info": out.append(str(text))
-    result = cmd_help(ctx, "/subagent-cancel")
+    result = cmd_help(ctx, "/subagent")
     text = "\n".join(out)
     assert result.ok, result
-    assert "<task_id>" in text, text
-    print("✅ /subagent-cancel help + /help 详情均含 <task_id>（grammar/handler 未改）")
+    assert "subagent_id" in text and "cancel" in text, text
+    print("✅ /subagent help + /help 详情含 subagent_id；旧 /subagent-cancel 删除")
 
 
 if __name__ == "__main__":

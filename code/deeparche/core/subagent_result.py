@@ -19,8 +19,49 @@ T1（2026-10-04）——结构化结果协议扩展：
 from __future__ import annotations
 
 import json
+from typing import Any
 
 from deeparche.core.types import parse_tool_arguments
+
+# ============================================================
+# 子代理名单 label 规则（单一实现；builtin/orch 共用）
+# ============================================================
+
+def normalize_subagent_label(label: Any, *, allow_none: bool = True) -> str | None:
+    """归一化子代理名单 label（单源；1-128 Unicode 字符、无控制字符）。
+
+    - None：allow_none=True 返回 None；否则返回 "";
+    - 非 str：ValueError；
+    - 去首尾空白；空/纯空白 → "";
+    - 非空：长度 1..128 且不含控制字符（ord < 32），否则 ValueError。
+    """
+    if label is None:
+        return None if allow_none else ""
+    if not isinstance(label, str):
+        raise ValueError(f"label 必须为字符串（实际 {type(label).__name__}）")
+    text = label.strip()
+    if not text:
+        return ""
+    if len(text) > 128 or any(ord(ch) < 32 for ch in text):
+        raise ValueError("label 非法——须为 1-128 字符且不含控制字符")
+    return text
+
+
+def validate_stored_subagent_label(label: Any) -> str:
+    """严格校验名单条目中的已存 label（空串或已归一化的 1-128 非空值）。
+
+    复用 `normalize_subagent_label` 单源规则；存储形态必须已归一化
+    （非 str / 超长 / 控制字符 / 首尾空白 / 纯空白 → ValueError）。
+    """
+    if not isinstance(label, str):
+        raise ValueError("label 必须为字符串")
+    if label == "":
+        return label
+    normalized = normalize_subagent_label(label, allow_none=False)
+    if normalized != label:
+        raise ValueError("label 非法——须为空串或 1-128 字符且不含控制字符/首尾空白")
+    return label
+
 
 SUBAGENT_RESULT_TEMPLATE = (
     '<subagent_result status="{status}" depth="{depth}">\n{output}\n'

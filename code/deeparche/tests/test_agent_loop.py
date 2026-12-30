@@ -2525,6 +2525,436 @@ def test_copy_from_clones_compaction_and_rebinds_prefix():
     print("✅ copy_from：压缩策略 clone + 新 prefix + 旧 context 可释放")
 
 
+def _wait_until(predicate, timeout=2.0, step=0.005):
+    import time
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(step)
+    return predicate()
+
+
+def test_turn_token_cancel_listener_contract():
+    """T1：TurnToken 取消唤醒/监听契约（锁外异步/异常隔离/幂等/可移除）。"""
+    import threading
+    import time
+    import warnings
+    from deeparche.core.turn_token import TurnToken
+
+    token = TurnToken("t1")
+    seen = []
+    got = threading.Event()
+
+    def cb(reason):
+        seen.append(reason)
+        got.set()
+
+    handle = token.add_cancel_callback(cb)
+    assert handle > 0
+    assert token.wait_cancelled(0.01) is False
+    t0 = time.monotonic()
+    token.cancel("user")
+    assert time.monotonic() - t0 < 0.5, "cancel 不得等待回调完成"
+    assert token.wait_cancelled(0.0) is True
+    assert got.wait(1.0), "取消回调未触发"
+    assert seen == ["user"]
+    assert len(token._listeners) == 0, "取消后监听器应清空（不泄漏）"
+    # 重复取消幂等 + 首因保持 + 不重复回调
+    token.cancel("timeout")
+    time.sleep(0.05)
+    assert token.reason == "user" and token.cancelled
+    assert seen == ["user"], seen
+    # listener 可移除
+    token2 = TurnToken("t2")
+    called = []
+    h1 = token2.add_cancel_callback(lambda r: called.append("a"))
+    h2 = token2.add_cancel_callback(lambda r: called.append("b"))
+    assert token2.remove_cancel_callback(h1) is True
+    assert token2.remove_cancel_callback(h1) is False
+    assert token2.remove_cancel_callback(h2) is True
+    token2.cancel("stop")
+    time.sleep(0.05)
+    assert called == [], called
+    # 已取消后注册：立即异步触发（不丢取消）
+    late = threading.Event()
+    token2.add_cancel_callback(lambda r: late.set())
+    assert late.wait(1.0), "已取消 token 注册监听器应即时触发"
+    # 回调异常隔离：一个抛错不影响另一个，并产生可见 warning
+    token3 = TurnToken("t3")
+    other = threading.Event()
+
+    def boom(_reason):
+        raise RuntimeError("listener boom")
+
+    token3.add_cancel_callback(boom)
+    token3.add_cancel_callback(lambda r: other.set())
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        token3.cancel("user")
+        assert other.wait(1.0), "异常回调不应阻断其它监听器"
+        assert _wait_until(
+            lambda: any("cancel callback failed" in str(w.message)
+                        for w in caught), timeout=1.0), \
+            [str(w.message) for w in caught]
+    # 父子传播 + 子首因不被父覆盖
+    parent = TurnToken("p")
+    child = parent.child()
+    child.cancel("child-reason")
+    parent.cancel("parent-reason")
+    assert parent.reason == "parent-reason"
+    assert child.reason == "child-reason"
+    print("✅ TurnToken：取消回调锁外异步/异常隔离/可移除/幂等/首因保持")
+
+
+def test_agent_loop_cancel_does_not_wait_listeners():
+    """T1：AgentLoop.cancel 触发已注册回调但不等待回调完成。"""
+    import threading
+    import time
+    from deeparche.core.context import ContextManager
+    from deeparche.core.loop import AgentLoop
+    from deeparche.core.tools import ToolRegistry
+
+    loop = AgentLoop(llm=None, context=ContextManager("SYS"),
+                     tools=ToolRegistry())
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_listener(_reason):
+        entered.set()
+        release.wait(timeout=5.0)
+
+    loop.turn_token.add_cancel_callback(slow_listener)
+    t0 = time.monotonic()
+    loop.cancel("user")
+    call_elapsed = time.monotonic() - t0
+    assert call_elapsed < 0.5, f"cancel 等待了回调: {call_elapsed}"
+    assert loop.is_cancelled is True
+    assert entered.wait(1.0), "cancel 应触发已注册回调"
+    release.set()
+    # 重复取消幂等：回调不再二次派发、首因保持
+    loop.cancel("timeout")
+    assert loop.turn_token.reason == "user"
+    print("✅ AgentLoop.cancel：触发回调且不阻塞等待（重复幂等/首因保持）")
+
+
+def test_cancel_hanging_provider_bounded_and_partial_preserved():
+    """T1：伪 provider 首 token 后永挂 → 取消有界返回；partial 保留、无 error。"""
+    import threading
+    import time
+    from deeparche.core.context import ContextManager
+    from deeparche.core.loop import AgentLoop
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.core.types import CANCELLED_MARKER, StreamEvent, Usage
+
+    entered = threading.Event()
+    release = threading.Event()
+    first_text = threading.Event()
+
+    class HangingLLM:
+        def stream(self, messages, tools=None, capabilities=None):
+            yield StreamEvent(type="text", delta="部分输出")
+            entered.set()
+            release.wait(timeout=10.0)
+            yield StreamEvent(type="done", content="绝不该消费",
+                              usage=Usage(input_tokens=99, output_tokens=9))
+
+    ctx = ContextManager("SYS")
+    loop = AgentLoop(llm=HangingLLM(), context=ctx, tools=ToolRegistry())
+    events = []
+    errs = []
+    finished = threading.Event()
+
+    def consume():
+        try:
+            for ev in loop.run_stream("任务"):
+                events.append(ev)
+                if ev.type == "text":
+                    first_text.set()
+        except BaseException as exc:
+            errs.append(exc)
+        finally:
+            finished.set()
+
+    th = threading.Thread(target=consume, daemon=True)
+    th.start()
+    assert first_text.wait(2.0), "首 token 未到达 consumer"
+    assert entered.wait(2.0), "provider 未进入阻塞"
+    t0 = time.monotonic()
+    loop.cancel("user")
+    cancel_call = time.monotonic() - t0
+    assert finished.wait(1.0), "取消后本轮未在有界时间内结束"
+    elapsed = time.monotonic() - t0
+    assert cancel_call < 0.5 and elapsed < 1.0, (cancel_call, elapsed)
+    release.set()
+    th.join(timeout=2.0)
+    assert not th.is_alive()
+    assert errs == [], errs
+    assert not any(e.type == "error" for e in events), \
+        [e.delta for e in events if e.type == "error"]
+    dones = [e for e in events if e.type == "done"]
+    assert len(dones) == 1 and dones[0].content == CANCELLED_MARKER, dones
+    assert dones[0].usage is None, "未完成的 provider done usage 不得被消费"
+    assert loop.turn_token.cancelled and loop.turn_token.reason == "user"
+    # 取消不伪装 provider error；partial 内容入库（既有取消语义）
+    assert not [e for e in ctx.events if e.kind == "sys_provider_error"]
+    assists = [e for e in ctx.events if e.kind == "turn"
+               and (e.payload.get("turn") or {}).get("role") == "assistant"]
+    assert assists, "取消 partial 应入库"
+    assert "部分输出" in str(assists[-1].payload), assists[-1].payload
+    ends = [e for e in ctx.events if e.kind == "sys_turn_end"]
+    assert len(ends) == 1 and ends[0].payload["status"] == "cancelled", \
+        [e.payload for e in ends]
+    print(f"✅ 挂起 provider 取消有界（回调 {cancel_call*1000:.1f}ms / "
+          f"本轮退出 {elapsed*1000:.1f}ms）：partial 保留、无 provider error")
+
+
+def test_cancel_before_first_token_bounded():
+    """T1：未收到任何 token 即取消 → 有界结束、无伪造成 assistant、无 error。"""
+    import threading
+    import time
+    from deeparche.core.context import ContextManager
+    from deeparche.core.loop import AgentLoop
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.core.types import CANCELLED_MARKER, StreamEvent
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class SilentHangingLLM:
+        def stream(self, messages, tools=None, capabilities=None):
+            started.set()
+            release.wait(timeout=10.0)
+            yield StreamEvent(type="text", delta="never")
+            yield StreamEvent(type="done", content="never")
+
+    ctx = ContextManager("SYS")
+    loop = AgentLoop(llm=SilentHangingLLM(), context=ctx,
+                     tools=ToolRegistry())
+    events = []
+    finished = threading.Event()
+
+    def consume():
+        try:
+            for ev in loop.run_stream("任务"):
+                events.append(ev)
+        finally:
+            finished.set()
+
+    th = threading.Thread(target=consume, daemon=True)
+    th.start()
+    assert started.wait(2.0), "provider 未进入首事件阻塞"
+    t0 = time.monotonic()
+    loop.cancel("user")
+    assert finished.wait(1.0), "首 token 前取消未在有界时间内结束"
+    assert time.monotonic() - t0 < 1.0
+    release.set()
+    th.join(timeout=2.0)
+    assert not any(e.type == "error" for e in events)
+    dones = [e for e in events if e.type == "done"]
+    assert len(dones) == 1 and dones[0].content == CANCELLED_MARKER, dones
+    assists = [e for e in ctx.events if e.kind == "turn"
+               and (e.payload.get("turn") or {}).get("role") == "assistant"]
+    assert not assists, "无部分产物不得伪造 assistant 事件"
+    ends = [e for e in ctx.events if e.kind == "sys_turn_end"]
+    assert len(ends) == 1 and ends[0].payload["status"] == "cancelled"
+    print("✅ 首 token 前取消：有界结束、不伪造 partial/error")
+
+
+def test_cancel_during_tool_round_keeps_usage_and_no_tool_effect():
+    """T1：工具调用轮取消 → 不执行挂起轮工具、保留前轮 usage、partial 入库。"""
+    import threading
+    import time
+    from deeparche.core.context import ContextManager
+    from deeparche.core.loop import AgentLoop
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.core.types import CANCELLED_MARKER, StreamEvent, Usage
+
+    entered = threading.Event()
+    release = threading.Event()
+    tool_calls = []
+
+    class ToolThenHangLLM:
+        def __init__(self):
+            self.calls = 0
+
+        def stream(self, messages, tools=None, capabilities=None):
+            self.calls += 1
+            if self.calls == 1:
+                yield StreamEvent(type="tool_call", tool_call={
+                    "id": "tc1", "name": "echo", "arguments": {"text": "x"}})
+                yield StreamEvent(type="done", content="",
+                                  usage=Usage(input_tokens=10, output_tokens=2))
+            else:
+                yield StreamEvent(type="text", delta="取消前文本")
+                entered.set()
+                release.wait(timeout=10.0)
+                yield StreamEvent(type="done", content="should-not-consume",
+                                  usage=Usage(input_tokens=99, output_tokens=9))
+
+    tools = ToolRegistry()
+
+    @tools.register(name="echo", description="echo",
+                    parameters={"type": "object", "properties": {
+                        "text": {"type": "string"}}})
+    def echo(**kwargs):
+        tool_calls.append(kwargs)
+        return "ok"
+
+    ctx = ContextManager("SYS")
+    loop = AgentLoop(llm=ToolThenHangLLM(), context=ctx, tools=tools)
+    events = []
+    finished = threading.Event()
+
+    def consume():
+        try:
+            for ev in loop.run_stream("任务"):
+                events.append(ev)
+        finally:
+            finished.set()
+
+    th = threading.Thread(target=consume, daemon=True)
+    th.start()
+    assert entered.wait(2.0), "第二调用未进入挂起"
+    t0 = time.monotonic()
+    loop.cancel("user")
+    assert finished.wait(1.0), "工具轮后取消未在有界时间内结束"
+    assert time.monotonic() - t0 < 1.0
+    release.set()
+    th.join(timeout=2.0)
+    assert len(tool_calls) == 1, f"仅首轮工具应执行: {tool_calls}"
+    assert not any(e.type == "error" for e in events)
+    dones = [e for e in events if e.type == "done"]
+    assert len(dones) == 1 and dones[0].content == CANCELLED_MARKER
+    u = dones[0].usage
+    assert u is not None and u.input_tokens == 10 and u.output_tokens == 2, \
+        f"取消应保留已累积前轮 usage 且不消费挂起轮 usage: {u}"
+    assists = [e for e in ctx.events if e.kind == "turn"
+               and (e.payload.get("turn") or {}).get("role") == "assistant"]
+    assert assists and "取消前文本" in str(assists[-1].payload)
+    ends = [e for e in ctx.events if e.kind == "sys_turn_end"]
+    assert len(ends) == 1 and ends[0].payload["status"] == "cancelled"
+    assert not [e for e in ctx.events if e.kind == "sys_provider_error"]
+    print("✅ 工具调用轮取消：挂起轮工具零执行、前轮 usage/partial 保留")
+
+
+def test_normal_completion_and_late_cancel_no_misreport():
+    """T1：正常完成不误取消；已完成回合 late/重复 cancel 不改终态/不误报。"""
+    import time
+    from deeparche.core.context import ContextManager
+    from deeparche.core.loop import AgentLoop
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.core.types import StreamEvent, Usage
+
+    class NormalLLM:
+        def stream(self, messages, tools=None, capabilities=None):
+            yield StreamEvent(type="text", delta="完整回答")
+            yield StreamEvent(type="done", content="完整回答",
+                              usage=Usage(input_tokens=3, output_tokens=2))
+
+    ctx = ContextManager("SYS")
+    loop = AgentLoop(llm=NormalLLM(), context=ctx, tools=ToolRegistry())
+    events = list(loop.run_stream("hi"))
+    assert events[-1].type == "done" and events[-1].content == "完整回答"
+    assert not loop.turn_token.cancelled and not loop.is_cancelled
+    ends = [e for e in ctx.events if e.kind == "sys_turn_end"]
+    assert len(ends) == 1 and ends[0].payload["status"] == "completed"
+    t0 = time.monotonic()
+    loop.cancel("late")
+    assert time.monotonic() - t0 < 0.5
+    loop.cancel("late-again")
+    assert not loop.is_cancelled, "已完成回合 late cancel 不应误报 cancelled"
+    assert len([e for e in ctx.events if e.kind == "sys_turn_end"]) == 1
+    assert ends[0].payload["status"] == "completed"
+    print("✅ 正常完成不误取消；已完成回合 late/重复 cancel 幂等不改判")
+
+
+def test_cancel_before_first_turn_start_inherited_and_next_turn_runs():
+    """首回合启动前取消不丢：新 token 继承取消快速退出；下一回合正常开始。"""
+    from deeparche.core.context import ContextManager
+    from deeparche.core.loop import AgentLoop
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.core.types import CANCELLED_MARKER, StreamEvent
+
+    class CountingLLM:
+        def __init__(self):
+            self.calls = 0
+
+        def stream(self, messages, tools=None, capabilities=None):
+            self.calls += 1
+            yield StreamEvent(type="text", delta="正常回答")
+            yield StreamEvent(type="done", content="正常回答")
+
+    llm = CountingLLM()
+    ctx = ContextManager("SYS")
+    loop = AgentLoop(llm=llm, context=ctx, tools=ToolRegistry())
+
+    # 仅创建生成器（_run_stream_body 尚未执行），模拟首回合启动前并发取消
+    gen = loop.run_stream("首回合")
+    loop.cancel("user")
+    assert loop.is_cancelled is True
+    events = list(gen)
+    assert llm.calls == 0, f"首回合预取消不应调用 LLM: {llm.calls}"
+    dones = [e for e in events if e.type == "done"]
+    assert len(dones) == 1 and dones[0].content == CANCELLED_MARKER, dones
+    assert loop.turn_token.cancelled and loop.turn_token.reason == "user"
+    ends = [e for e in ctx.events if e.kind == "sys_turn_end"]
+    assert len(ends) == 1 and ends[0].payload["status"] == "cancelled", \
+        [e.payload for e in ends]
+
+    # 上一已取消回合不污染下一回合：下一回合使用 fresh token 正常完成
+    events2 = list(loop.run_stream("下一回合"))
+    assert llm.calls == 1, f"下一回合应正常调用 LLM: {llm.calls}"
+    assert not loop.is_cancelled
+    dones2 = [e for e in events2 if e.type == "done"]
+    assert len(dones2) == 1 and dones2[0].content == "正常回答", dones2
+    ends2 = [e for e in ctx.events if e.kind == "sys_turn_end"]
+    assert [e.payload["status"] for e in ends2] == ["cancelled", "completed"], \
+        [e.payload for e in ends2]
+    print("✅ 首回合启动前取消继承新 token；下一回合正常开始")
+
+
+def test_late_cancel_after_completed_turn_does_not_poison_next_turn():
+    """已完成回合 late cancel 幂等不改判；下一回合仍正常开始（fresh token）。"""
+    from deeparche.core.context import ContextManager
+    from deeparche.core.loop import AgentLoop
+    from deeparche.core.tools import ToolRegistry
+    from deeparche.core.types import StreamEvent
+
+    class CountingLLM:
+        def __init__(self):
+            self.calls = 0
+
+        def stream(self, messages, tools=None, capabilities=None):
+            self.calls += 1
+            text = f"回答{self.calls}"
+            yield StreamEvent(type="text", delta=text)
+            yield StreamEvent(type="done", content=text)
+
+    llm = CountingLLM()
+    ctx = ContextManager("SYS")
+    loop = AgentLoop(llm=llm, context=ctx, tools=ToolRegistry())
+    events1 = list(loop.run_stream("第一回合"))
+    assert llm.calls == 1
+    assert events1[-1].type == "done" and events1[-1].content == "回答1"
+    assert not loop.is_cancelled
+
+    loop.cancel("late")
+    assert not loop.is_cancelled, "已完成回合晚取消不得改判 cancelled"
+    ends = [e for e in ctx.events if e.kind == "sys_turn_end"]
+    assert len(ends) == 1 and ends[0].payload["status"] == "completed", \
+        [e.payload for e in ends]
+
+    events2 = list(loop.run_stream("第二回合"))
+    assert llm.calls == 2, f"下一回合应正常开始并调用 LLM: {llm.calls}"
+    assert not loop.is_cancelled
+    assert events2[-1].type == "done" and events2[-1].content == "回答2"
+    ends2 = [e for e in ctx.events if e.kind == "sys_turn_end"]
+    assert [e.payload["status"] for e in ends2] == ["completed", "completed"], \
+        [e.payload for e in ends2]
+    print("✅ 已完成回合 late cancel 幂等；下一回合正常开始")
+
+
 if __name__ == "__main__":
     test_tool_execution_with_safety()
     test_safety_policy_deny()
@@ -2609,6 +3039,14 @@ if __name__ == "__main__":
     test_provider_error_write_failure_turn_failed_or_degraded()
     test_agent_loop_reentry_fail_fast()
     test_sys_turn_end_exactly_once()
+    test_turn_token_cancel_listener_contract()
+    test_agent_loop_cancel_does_not_wait_listeners()
+    test_cancel_hanging_provider_bounded_and_partial_preserved()
+    test_cancel_before_first_token_bounded()
+    test_cancel_during_tool_round_keeps_usage_and_no_tool_effect()
+    test_normal_completion_and_late_cancel_no_misreport()
+    test_cancel_before_first_turn_start_inherited_and_next_turn_runs()
+    test_late_cancel_after_completed_turn_does_not_poison_next_turn()
     print("\n" + "="*50)
     print("✅ All AgentLoop tests passed!")
     print("="*50)

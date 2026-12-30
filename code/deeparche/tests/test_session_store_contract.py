@@ -20,6 +20,7 @@ import json
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -63,7 +64,7 @@ from deeparche.orch.session import (  # noqa: E402
 )
 from deeparche.orch.session_lock import (  # noqa: E402
     SessionBusy, SessionLease, SessionLeaseError, SessionLeaseLost,
-    lease_is_held)
+    SessionOwnerBusy, WriterOwnerMismatch, lease_is_held, owner_path)
 from deeparche.orch.sqlite_session import (  # noqa: E402
     DB_FILENAME, DB_SCHEMA_VERSION, META_FILENAME, SqliteSessionStore)
 
@@ -1156,7 +1157,7 @@ def test_writer_lease_port(backend: str, factory: StoreFactory) -> None:
     store, _root = _make_store(factory, f"lease_{backend}")
     try:
         sid = _seed_session(store, "leased")
-        lease = store.acquire_writer(sid)
+        lease = store.acquire_writer(sid, "contract-owner")
         assert store.writer_lease(sid) is not None, (
             f"{backend}: acquire_writer 后 writer_lease 为空")
         journal = store.open_journal(sid, lease=lease)
@@ -1168,11 +1169,241 @@ def test_writer_lease_port(backend: str, factory: StoreFactory) -> None:
         else:
             raise AssertionError(
                 f"{backend}: 只读 journal 必须拒绝写租约")
-        store.release_writer(sid)
+        store.release_writer(sid, "contract-owner")
         assert store.writer_lease(sid) is None, "release 后仍持有租约"
     finally:
         store.close()
     print(f"✅ [{backend}] writer lease 端口 + 只读 journal 拒绝租约")
+
+
+def test_writer_lease_owner_contract(backend: str,
+                                     factory: StoreFactory) -> None:
+    """owner-bound writer lease（OUT-000875 C1）：同 owner 幂等、异 owner busy、
+    错 owner release 不释放且可见、release 一次真释放后再 release no-op、
+    close 无条件清理 owner 表；owner token 仅内存不写 writer.json。"""
+    store, root = _make_store(factory, f"owner_{backend}")
+    lease_a = None
+    lease_d = None
+    try:
+        sid = _seed_session(store, "owned")
+        op = owner_path(store.sessions_dir, sid)
+        lease_a = store.acquire_writer(sid, "owner-A")
+        raw_after_acquire = op.read_text(encoding="utf-8")
+        assert "owner-A" not in raw_after_acquire, "owner token 不得写入 writer.json"
+        epoch = lease_a.writer_epoch
+        same = store.acquire_writer(sid, "owner-A")
+        assert same is lease_a, f"{backend}: 同 owner 重入应返回同一 lease 对象"
+        assert lease_a.writer_epoch == epoch, "同 owner 重入不得递增 writer_epoch"
+        assert op.read_text(encoding="utf-8") == raw_after_acquire, (
+            "同 owner 重入不得改写锁产物/重取 OS 锁")
+        assert lease_is_held(store.sessions_dir, sid) is True
+        assert store.writer_lease(sid) is lease_a
+        # 另一 store（同进程）OS 写租约仍 busy，原 owner1 租约不变
+        other = factory(root)
+        try:
+            try:
+                other.acquire_writer(sid, "owner-other-store")
+            except SessionBusy:
+                pass
+            else:
+                raise AssertionError(
+                    f"{backend}: 另一 store 活跃时 acquire 必须 OS busy")
+            assert other.writer_lease(sid) is None
+        finally:
+            other.close()
+        assert lease_a.active and store.writer_lease(sid) is lease_a
+        try:
+            store.acquire_writer(sid, "owner-B")
+        except SessionBusy as exc:
+            assert isinstance(exc, SessionOwnerBusy), (
+                f"{backend}: 同 store 异 owner 应为 SessionBusy 子类")
+            assert "另一个运行实例" in str(exc) and "另一个进程" not in str(exc), exc
+            assert exc.session_id == sid
+        else:
+            raise AssertionError(f"{backend}: 异 owner acquire 必须 busy")
+        assert store.writer_lease(sid) is lease_a
+        try:
+            store.release_writer(sid, "owner-B")
+        except WriterOwnerMismatch as exc:
+            assert isinstance(exc, SessionLeaseError) and isinstance(exc, RuntimeError)
+            assert "owner 不匹配" in str(exc) or "拒绝" in str(exc), exc
+        else:
+            raise AssertionError(f"{backend}: 错 owner release 必须可见报错")
+        assert lease_a.active is True
+        assert store.writer_lease(sid) is lease_a
+        assert lease_is_held(store.sessions_dir, sid) is True
+        for bad in ("", "   ", None):
+            for call in (lambda b=bad: store.acquire_writer(sid, b),
+                         lambda b=bad: store.release_writer(sid, b)):
+                try:
+                    call()
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(
+                        f"{backend}: 空/缺失 owner={bad!r} 必须 fail-visible")
+        store.release_writer(sid, "owner-A")
+        assert lease_a.active is False, "owner 匹配 release 应真释放"
+        assert store.writer_lease(sid) is None
+        assert lease_is_held(store.sessions_dir, sid) is False
+        store.release_writer(sid, "owner-A")   # 再次 release 幂等 no-op
+        store.release_writer(sid, "owner-B")   # 无 active 时任何 owner no-op
+        lease_c = store.acquire_writer(sid, "owner-C")
+        assert lease_c.writer_epoch > epoch, (
+            f"{backend}: 新 owner 取得应递增 writer_epoch")
+        store.release_writer(sid, "owner-C")
+        # SessionStore.close：无条件释放本 store 全部租约并清 owner 记录
+        lease_d = store.acquire_writer(sid, "owner-D")
+        store.close()
+        assert lease_d.active is False
+        assert lease_is_held(store.sessions_dir, sid) is False
+        store2 = factory(root)
+        try:
+            lease_e = store2.acquire_writer(sid, "owner-E")
+            assert lease_e is not None and lease_e.active
+            store2.release_writer(sid, "owner-E")
+        finally:
+            store2.close()
+        assert lease_d.active is False
+    finally:
+        try:
+            store.close()
+        except Exception:                                   # noqa: BLE001
+            pass
+    print(f"✅ [{backend}] owner lease 契约：同 owner 幂等/异 owner busy/"
+          "错 owner release 可见/再 release 幂等/close 清 owner")
+
+
+def test_writer_lease_owner_multithread_atomic(backend: str,
+                                               factory: StoreFactory) -> None:
+    """多线程不同 owner 同时 acquire 空闲 session：恰一个成功，其余 busy
+    （store 侧原子判定——不靠预检/不产生两个 lease）。"""
+    store, _root = _make_store(factory, f"owner_mt_{backend}")
+    try:
+        sid = _seed_session(store, "mt")
+        n = 4
+        barrier = threading.Barrier(n)
+        results: list[tuple[str, object]] = []
+        lock = threading.Lock()
+
+        def _worker(idx: int) -> None:
+            owner = f"thread-owner-{idx}"
+            barrier.wait(timeout=10)
+            try:
+                lease = store.acquire_writer(sid, owner)
+                with lock:
+                    results.append(("ok", (owner, lease)))
+            except SessionBusy as exc:
+                with lock:
+                    results.append(("busy", (owner, type(exc).__name__)))
+
+        threads = [threading.Thread(target=_worker, args=(i,))
+                   for i in range(n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15)
+            assert not t.is_alive(), "多线程 acquire 线程未结束"
+        ok = [x for x in results if x[0] == "ok"]
+        busy = [x for x in results if x[0] == "busy"]
+        assert len(ok) == 1 and len(busy) == n - 1, results
+        winner_owner, winner_lease = ok[0][1]
+        assert store.writer_lease(sid) is winner_lease
+        assert lease_is_held(store.sessions_dir, sid) is True
+        store.release_writer(sid, winner_owner)
+        assert store.writer_lease(sid) is None
+        assert lease_is_held(store.sessions_dir, sid) is False
+    finally:
+        store.close()
+    print(f"✅ [{backend}] 多线程异 owner 原子 acquire：恰 1 成功/其余 busy")
+
+
+def test_ensure_journal_owner_contract(backend: str,
+                                       factory: StoreFactory) -> None:
+    """ensure_session_journal owner 约定（C1）：无 owner fail-visible、同 owner
+    幂等不重取/不增 epoch、不同 owner busy、失败按同 owner 释放清理、带 lease 直用。"""
+    from deeparche.orch.session_journal import ensure_session_journal
+
+    store, _root = _make_store(factory, f"ensure_owner_{backend}")
+    ctx = ContextManager("SYS")
+    ctx2 = ContextManager("SYS")
+    ctx3 = ContextManager("SYS")
+    ctx4 = ContextManager("SYS")
+    try:
+        for bad in (None, "", "   "):
+            try:
+                ensure_session_journal(ctx, store, "ej1", owner_id=bad)
+            except (ValueError, RuntimeError) as exc:
+                assert "owner" in str(exc).lower(), exc
+            else:
+                raise AssertionError(
+                    f"{backend}: 无 owner 需 acquire 必须 fail-visible")
+        assert ctx.event_journal is None
+        assert store.writer_lease("ej1") is None
+        assert lease_is_held(store.sessions_dir, "ej1") is False
+
+        j = ensure_session_journal(ctx, store, "ej1", owner_id="root-X")
+        lease = store.writer_lease("ej1")
+        assert j is not None and lease is not None
+        op = owner_path(store.sessions_dir, "ej1")
+        raw_before = op.read_text(encoding="utf-8")
+        epoch = lease.writer_epoch
+        again = ensure_session_journal(ctx, store, "ej1", owner_id="root-X")
+        assert again is j
+        assert store.writer_lease("ej1") is lease
+        assert lease.writer_epoch == epoch
+        assert op.read_text(encoding="utf-8") == raw_before, (
+            "同 turn/装配重复 ensure 不得重取 OS 锁/改写 writer.json")
+
+        try:
+            ensure_session_journal(ctx2, store, "ej1", owner_id="root-Y")
+        except SessionBusy as exc:
+            assert isinstance(exc, SessionOwnerBusy), (
+                f"{backend}: 同 store 异 owner ensure 应 busy")
+        else:
+            raise AssertionError(f"{backend}: 异 owner ensure 必须 busy")
+        assert ctx2.event_journal is None
+        assert ctx.event_journal is j
+        assert store.writer_lease("ej1") is lease
+
+        def _fail_attach(journal, *, sync=True):
+            raise RuntimeError("attach boom")
+
+        ctx3.attach_event_journal = _fail_attach
+        try:
+            ensure_session_journal(ctx3, store, "ej2", owner_id="root-Z")
+        except RuntimeError as exc:
+            assert "attach boom" in str(exc)
+        else:
+            raise AssertionError(f"{backend}: attach 失败必须抛出")
+        assert ctx3.event_journal is None
+        assert store.writer_lease("ej2") is None, (
+            "ensure 失败清理必须按同 owner 释放新建租约")
+        assert lease_is_held(store.sessions_dir, "ej2") is False
+        # owner 表已清理：不同 owner 可取得 ej2
+        l2 = store.acquire_writer("ej2", "root-W")
+        assert l2 is not None and l2.active
+        store.release_writer("ej2", "root-W")
+
+        l3 = store.acquire_writer("ej3", "root-L")
+        j3 = ensure_session_journal(ctx4, store, "ej3", lease=l3)
+        assert j3 is not None and store.writer_lease("ej3") is l3
+        j3.close()
+        assert store.writer_lease("ej3") is l3, (
+            "带 lease 直用：ensure/journal 成功不释放调用方租约")
+        store.release_writer("ej3", "root-L")
+        j3.close()
+    finally:
+        for c in (ctx, ctx2, ctx3, ctx4):
+            jr = getattr(c, "event_journal", None)
+            if jr is not None:
+                try:
+                    jr.close()
+                except Exception:                           # noqa: BLE001
+                    pass
+        store.close()
+    print(f"✅ [{backend}] ensure owner：无 owner 可见失败/重复幂等不增 epoch/"
+          "异 owner busy/失败同 owner 清理/带 lease 不释放")
 
 
 def test_file_clone_raw_bytes_and_extra_entries() -> None:
@@ -1394,9 +1625,9 @@ def _seed_typed_source(store: SessionStore,
         tool_arguments={"prompt": "x"})]))
     ctx.add_tool_result(
         "c1", "task",
-        '<subagent_result status="ok" session="old-child">done'
-        '</subagent_result>')
-    ctx.append_control("sys_subagent_result", {
+        '<probe_result status="ok" session="old-child">done'
+        '</probe_result>')
+    ctx.append_control("sys_typed_probe", {
         "session_id": "old-child", "subagent_id": "old-child",
         "status": "ok", "depth": 1, "usage": None, "cost": None},
         critical=True)
@@ -1730,7 +1961,7 @@ def test_staged_typed_rewrite(backend: str,
         assert any(event["seq"] == append_seq
                    and event["kind"] == "sys_notice" for event in events)
         control = next(event for event in events
-                       if event["kind"] == "sys_subagent_result")
+                       if event["kind"] == "sys_typed_probe")
         assert control["payload"]["session_id"] == "new-child"
         assert control["payload"]["subagent_id"] == "new-child"
         text = next(
@@ -1740,7 +1971,7 @@ def test_staged_typed_rewrite(backend: str,
                          .get("parts") or [])
             if isinstance(part, dict)
             and isinstance(part.get("tool_result"), str)
-            and "subagent_result" in part["tool_result"])
+            and "probe_result" in part["tool_result"])
         assert 'session="new-child"' in text
         loaded["event_archive"].close()
         detail = store.load_detail(target)
@@ -2095,7 +2326,10 @@ def main() -> None:
     for backend, factory in BACKENDS:
         for fn in (test_protocol_surfaces, test_journal_read_write_roundtrip,
                    test_lifecycle_and_copy, test_list_order_tie_break,
-                   test_writer_lease_port, test_clone_storage_contract,
+                   test_writer_lease_port, test_writer_lease_owner_contract,
+                   test_writer_lease_owner_multithread_atomic,
+                   test_ensure_journal_owner_contract,
+                   test_clone_storage_contract,
                    test_finalize_staged_contract,
                    test_display_projection_indexed_reads,
                    test_event_targets_indexed_reads,

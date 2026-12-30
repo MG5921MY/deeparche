@@ -39,16 +39,37 @@
                                    （config.backups 游标分页为
                                      PageResult[dict, EntityPageMeta]；
                                       input_history 已有 200 条/1MB 硬上限，不分页）
-    session.read / SessionReadHandle -> Layer A durable 只读视图（无 runtime/
-                                   tools/lease/写盘）或 Layer B 已有 runtime 的
-                                   observer 只读连接（live=True/runtime_attached=True；
-                                   复用 Attachment.role=observer、无 lease、不组装
-                                   tools/模型）；durable 仅支持 session.state/show、
-                                   event.snapshot/history/since/detail；live 支持
-                                   现有只读 Harness API；runtime-only durable 读
-                                   read_only_live_unavailable，mutation read_only，
-                                   其余 read_only_unsupported；live observer close
-                                   只释放自身 attachment
+    session.read / SessionReadHandle -> 三档只读连接（字段仅
+                                   session_ref/mode/live/runtime_attached）：
+                                   durable (F,F)、feed-live (T,F)、
+                                   runtime-live (T,T)；durable 仅支持
+                                   session.state/show 与 event.snapshot/
+                                   history/since/detail；feed-live 另支持
+                                   event.follow，runtime-only 读统一
+                                   read_only_live_unavailable（details
+                                   feed_only=True），session.close 仅释放自身
+                                   feed 订阅；runtime-live 复用
+                                   Attachment.role=observer（无 lease、不组装
+                                   tools/模型），支持现有只读 Harness API 与
+                                   event.follow；mutation 统一 read_only；
+                                   event.stream 保持原样（有限/轮询/EventLog 单源）
+    HarnessHost                  -> 进程级共享只读入口（公开导出）：组合方
+                                   创建一个 Host 并显式传给同进程多个
+                                   HarnessService(..., host=shared_host)；
+                                   Host 内含 live feed 注册表（键
+                                   canonical_work_dir + session_id，精确查找、
+                                   不枚举/不跨 root/无公开列表；只定位不授权）；
+                                   未共享 Host 各自隔离并回退 durable；
+                                   运行中 child（background/nested/fork/resume）
+                                   启动即注册 feed + 最小 durable meta/index，
+                                   session.read(child) → (T,F)+event.follow，
+                                   同 Host 已打开 child runtime 仍 (T,T)
+    event.follow / LiveEvent     -> 同进程实时只读事件流（durable 原 EventLog
+                                   seq + ephemeral live_seq/durable_anchor_seq）；
+                                   durable (F,F) 报 read_only_live_unavailable；
+                                   ring/订阅有界，慢消费不阻塞 writer，
+                                   游标过期/缺口 resync_required，generation
+                                   切换 stale_generation；不是 HTTP/SSE/Auth/跨进程
     state.list/read/watch        -> 只读工具持久化的会话 `.state/`（StateRecord/
                                    MetadataView/StateWatch）；与
                                    `session.state`（会话运行态/索引投影）不同；
@@ -119,6 +140,7 @@ from deeparche.product.harness.contracts import (
     HarnessError,
     InputAttachmentRef,
     InputStorageInfo,
+    LiveEvent,
     McpServerInfo,
     MediaBuildInfo,
     MediaCapabilities,
@@ -172,6 +194,7 @@ from deeparche.product.harness.page import (
     SessionPageMeta,
 )
 from deeparche.product.harness.service import HarnessService
+from deeparche.product.host.harness_host import HarnessHost
 from deeparche.product.harness.state_access import (
     StateAccessService,
     StateRecord,
@@ -215,11 +238,13 @@ __all__ = [
     "EventEnvelope",
     "EventPageMeta",
     "HarnessError",
+    "HarnessHost",
     "HarnessService",
     "InputAttachmentRef",
     "InputStorageInfo",
     "InteractionPageMeta",
     "InteractionUnit",
+    "LiveEvent",
     "McpServerInfo",
     "MediaBuildInfo",
     "MediaCapabilities",

@@ -502,7 +502,8 @@ def test_command_registry():
               "/compact", "/config", "/reload"):
         assert n in names, f"缺命令 {n}"
     assert "/persistent" not in names, "迁出命令不应在 api 业务命令"
-    assert "/subagent-cancel" not in names, "迁出命令不应在 api 业务命令"
+    assert "/subagent" not in names and "/subagent-cancel" not in names, \
+        "迁出命令不应在 api 业务命令"
     assert "/resume" not in names, "独立 /resume 命令已移除（/sessions 唯一命名空间）"
     assert "/fork" not in names, "旧 /fork 已移除（/sessions fork）"
     assert "/revert" not in names, "旧 /revert 已移除（/sessions revert）"

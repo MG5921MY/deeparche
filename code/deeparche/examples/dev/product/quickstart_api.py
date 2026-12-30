@@ -78,10 +78,10 @@ def assemble(work_dir: str, provider_name: str | None = None) -> AssemblyConfig:
     """
     # 来源层 `.env` 先就绪——`load_config` 只解析 `${VAR}`、**不自行加载 `.env`**
     # （契约：环境就绪由调用方保证）。漏了这一步 ⇒ 引用得到字面量 `${VAR}`，
-    # 且逐条告警"引用的环境变量 … 未设置"（2026-10-16 修复）。
+    # 且逐条告警"引用的环境变量 … 未设置"。
     load_env(work_dir)
     toml_config = load_config(work_dir)
-    # 会话配置解析（产品公共面——唯一入口；不再拍平配置）
+    # 会话配置解析（产品公共面——唯一入口：resolve_session_config）
     session_defaults = resolve_session_config(toml_config)
     providers = load_providers(toml_config)
     if not providers:
@@ -111,7 +111,8 @@ def assemble(work_dir: str, provider_name: str | None = None) -> AssemblyConfig:
         media_exts=frozenset(),
         tools_cfg=toml_config.get("tools", {}),
         prompts_cfg=toml_config.get("prompts", {}),
-        safety_cfg=toml_config.get("safety", {}),
+        # 遗留必填字段（未使用）：当前权限来源是 permissions.toml + 产品默认安全策略
+        safety_cfg={},
         # 工具面（产品公共面：通用工具 + 约定接线——示例不走沙箱）
         register_tools=lambda reg: register_product_tools(
             reg, work_dir, tools_config=toml_config.get("tools", {})),
@@ -207,8 +208,8 @@ def command_demo(cfg, result, store, messages_log, args) -> None:
 
 def main() -> None:
     print("=== 1. 装配（产品公共面）===")
-    # 配置来源（2026-10-03 两级）：本地级 = ./.deeparche/deeparche.toml，
-    # 用户级 = ~/.deeparche/deeparche.toml（仓库级 ./deeparche.toml 已移除）。
+    # 配置来源（两级、来源唯一）：本地级 = ./.deeparche/deeparche.toml，
+    # 用户级 = ~/.deeparche/deeparche.toml；首个“有配置”的层即来源层。
     real = ((Path.cwd() / ".deeparche" / "deeparche.toml").exists()
             or (Path.home() / ".deeparche" / "deeparche.toml").exists())
     if real:

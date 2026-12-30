@@ -9,7 +9,7 @@
 - `builtin/registry.py` + `builtin/*` = 平台工具管理器/平台通用工具。
 
 职责：在平台通用工具（builtin.register_generic_tools）之上注入产品约定：
-- recall 工具默认记忆目录（<work_dir>/.deeparche/memory）
+- memory 三 scope record backends + memory_docs 文档根（project/global）
 - 文件工具默认 skip_dirs/ignore_files 加入本地级目录（extend 语义——
   用户 skip_dirs_mode=replace 时尊重用户显式覆盖）
 - 工具超预算输出默认落盘目录（<work_dir>/.deeparche/tmp）
@@ -26,11 +26,14 @@ import json
 import os
 import threading
 import warnings
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from deeparche.builtin.limits import ToolLimits
+from deeparche.core.file_lock import FileLock, FileLockError
+from deeparche.core.state import InMemoryStateStore
 from deeparche.product.orch import paths
 
 # 产品内建工具包根（P2 扫描面——product/tools/packs/*/tool.toml；仅一层、
@@ -76,10 +79,6 @@ _LIMIT_SOURCES: dict[str, tuple[str, str]] = {
     "webfetch_allowed_private_hosts": ("webfetch", "allowed_private_hosts"),
     "shell_default_timeout_s": ("shell", "default_timeout_s"),
     "shell_error_detail_chars": ("shell", "error_detail_chars"),
-    "recall_max_hits": ("recall", "max_hits"),
-    "recall_snippet_chars": ("recall", "snippet_chars"),
-    "recall_file_max_bytes": ("recall", "file_max_bytes"),
-    "recall_footer_reserve": ("recall", "footer_reserve"),
     "websearch_timeout_s": ("websearch", "timeout_s"),
     "websearch_max_bytes": ("websearch", "max_bytes"),
     "websearch_max_results": ("websearch", "max_results"),
@@ -102,6 +101,8 @@ _LIMIT_SOURCES: dict[str, tuple[str, str]] = {
     "todo_list_limit": ("todo", "list_limit"),
     "memory_search_limit": ("memory", "search_limit"),
     "memory_snippet_chars": ("memory", "snippet_chars"),
+    "memory_docs_file_max_bytes": ("memory", "file_max_bytes"),
+    "memory_footer_reserve": ("memory", "footer_reserve"),
 }
 
 
@@ -582,6 +583,80 @@ def inspect_builtin_packages() -> list[dict[str, Any]]:
     ]
 
 
+#: record 跨进程锁有界等待（秒；超时可见——不静默跳过）
+_MEMORY_RECORD_LOCK_TIMEOUT_S = 2.0
+#: 按锁文件绝对路径共享的进程内 RLock（同进程多实例先在此串行）
+_MEMORY_RECORD_LOCKS: dict[str, threading.RLock] = {}
+_MEMORY_RECORD_LOCKS_GUARD = threading.Lock()
+
+
+def _memory_record_rlock(lock_path: Path) -> threading.RLock:
+    key = str(lock_path.resolve())
+    with _MEMORY_RECORD_LOCKS_GUARD:
+        lock = _MEMORY_RECORD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _MEMORY_RECORD_LOCKS[key] = lock
+        return lock
+
+
+class _MemoryRecordBackend:
+    """memory record backend（ToolStateStore + 锁 + 原子 RMW 支撑）。
+
+    - session：动态 `store_getter`（`ToolStateStore` 经现有 session getter；
+      None/异常 ⇒ 进程内内存默认，不阻断）；
+    - project/global：固定 `ToolStateStore` + 跨进程 `FileLock` + 进程内
+      RLock（同一锁文件路径共享）+ 有界等待（超时可见）。
+    """
+
+    def __init__(self, *, store: Any = None,
+                 store_getter: Any = None,
+                 lock_path: Path | None = None,
+                 lock_timeout: float = _MEMORY_RECORD_LOCK_TIMEOUT_S) -> None:
+        self._store = store
+        self._store_getter = store_getter
+        self._lock_path = Path(lock_path) if lock_path is not None else None
+        self._lock_timeout = float(lock_timeout)
+        self._memory = InMemoryStateStore()
+        self._thread_lock = threading.Lock()
+
+    def _resolve_store(self) -> Any:
+        if self._store is not None:
+            return self._store
+        if self._store_getter is not None:
+            try:
+                got = self._store_getter()
+            except Exception:                                    # noqa: BLE001
+                got = None
+            if got is not None:
+                return got
+        return self._memory
+
+    def read(self) -> Any | None:
+        return self._resolve_store().read("memory")
+
+    def write(self, data: dict) -> None:
+        self._resolve_store().write("memory", data)
+
+    @contextmanager
+    def locked(self):
+        if self._lock_path is None:
+            with self._thread_lock:
+                yield
+            return
+        with _memory_record_rlock(self._lock_path):
+            lock = FileLock(self._lock_path, timeout=self._lock_timeout)
+            try:
+                lock.acquire()
+            except FileLockError as exc:
+                raise RuntimeError(
+                    f"记忆状态锁获取失败：{self._lock_path}：{exc}") from exc
+            try:
+                yield
+            finally:
+                lock.release()
+
+
 def register_builtin_packages(
         registry: Any, work_dir: str, *,
         policy: Any = None,
@@ -592,10 +667,10 @@ def register_builtin_packages(
         dump_dir: str | None = None,
         limits: ToolLimits | None = None,
         state_getter: Any = None,
-        memory_state_getter: Any = None,
+        memory_backends: Mapping[str, Any] | None = None,
+        memory_doc_roots: Mapping[str, Any] | None = None,
         process_owner: str | None = None,
         permission_rules: Any = None,
-        memory_dir: str | Path | None = None,
         persistent_context_getter: Any = None,
         emit: Any = None,
         strict: bool = False) -> list[str]:
@@ -625,17 +700,17 @@ def register_builtin_packages(
         "dump_dir": dump_dir,
         "limits": limits,
         "state_getter": state_getter,
-        "memory_state_getter": memory_state_getter,
+        "memory_backends": dict(memory_backends or {}),
+        "memory_doc_roots": dict(memory_doc_roots or {}),
         "process_owner": process_owner,
         "permission_rules": permission_rules,
-        "memory_dir": str(memory_dir) if memory_dir is not None else None,
         "persistent_context_getter": persistent_context_getter,
         "emit": emit,
         "text_encodings": text_encodings,
     }
     units = []
     managed = {"file", "shell", "process", "web", "repo_map", "todo",
-               "memory", "recall", "persistent"}
+               "memory", "persistent"}
     for spec in BUILTIN_PACKAGES:
         name = spec.name
         if name not in managed:
@@ -846,7 +921,6 @@ def register_product_tools(
     tools_config: dict | None = None,
     media_exts: frozenset | None = None,
     sandbox_runner: Any = None,
-    memory_dir: str | Path | None = None,
     dump_dir: str | Path | None = None,
     limits: ToolLimits | None = None,
     persistent_context_getter: Any = None,
@@ -868,7 +942,6 @@ def register_product_tools(
         tools_config: 完整 [tools] 普通 dict（产品默认经 product_tools_config 注入）
         media_exts: 媒体扩展名集合（file_read 媒体编码判定）
         sandbox_runner: 沙箱执行器（None = shell 直连）
-        memory_dir: 记忆目录（None = <work_dir>/.deeparche/memory）
         dump_dir: 超预算输出落盘目录（None = 解析 [tools] output_dump_dir
             → 默认 <work_dir>/.deeparche/tmp；空串=禁用）
         limits: 工具默认值（None = 由 [tools] 经 build_tool_limits 构建）
@@ -896,6 +969,8 @@ def register_product_tools(
     # 只有 work_dir/tools_config，没有 context 注入位）。与 persistent 工具
     # 共用**同一活取值器**：延迟绑定，/new /sessions fork /sessions resume 后仍指向当前 context。
     registry.context_getter = persistent_context_getter
+    # pack 注册契约没有注入位：session_view 的当前会话取值器挂在注册表实例
+    registry._session_view_session_id_getter = session_id_getter
 
     root_cfg = dict(tools_config or {})
     global_policy = PolicySpec.from_tools_config(root_cfg)
@@ -924,6 +999,7 @@ def register_product_tools(
 
     # 会话级工具状态接线（**唯一分发点**）：入参只有"当前会话 id"，落点/命名
     # 由 `_state.session_state_getter` 单源决定 ⇒ 各面接线面收窄到一个问题。
+    from deeparche.product.tools._state import ToolStateStore
     todo_state_getter = None
     memory_state_getter = None
     if session_id_getter is not None:
@@ -943,6 +1019,24 @@ def register_product_tools(
         #    运行期按注册表实例取——子代理实例装配自己的注册表时各持一份）
         register_tool_state(registry, "goal", _state_for("goal"))
 
+    # 统一记忆能力包：一次构建/注入 record backends（session/project/global）
+    # 与 memory_docs 文档根（project/global）——builtin 不拼产品路径。
+    project_memory_root = paths.memory_dir(work_dir)
+    global_memory_root = paths.global_memory_dir()
+    memory_backends = {
+        "session": _MemoryRecordBackend(store_getter=memory_state_getter),
+        "project": _MemoryRecordBackend(
+            store=ToolStateStore(project_memory_root, tool="memory"),
+            lock_path=paths.memory_lock_path(work_dir)),
+        "global": _MemoryRecordBackend(
+            store=ToolStateStore(global_memory_root, tool="memory"),
+            lock_path=paths.global_memory_lock_path()),
+    }
+    memory_doc_roots = {
+        "project": paths.memory_docs_dir(work_dir),
+        "global": paths.global_memory_docs_dir(),
+    }
+
     # builtin 逻辑包：统一 PackageAdmissionPlan；禁用包不 build、不占 namespace。
     register_builtin_packages(
         registry, work_dir,
@@ -954,10 +1048,10 @@ def register_product_tools(
         dump_dir=resolved_dump,
         limits=lim,
         state_getter=todo_state_getter,
-        memory_state_getter=memory_state_getter,
+        memory_backends=memory_backends,
+        memory_doc_roots=memory_doc_roots,
         process_owner=process_owner,
         permission_rules=permission_rules,
-        memory_dir=memory_dir or paths.memory_dir(work_dir),
         persistent_context_getter=persistent_context_getter,
         emit=emit,
         strict=strict,

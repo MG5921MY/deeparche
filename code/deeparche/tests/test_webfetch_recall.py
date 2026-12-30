@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """
-内置工具安全套件（2026-08-13 生产就绪）——webfetch SSRF + recall 路径约束。
+内置工具安全套件（2026-08-13 生产就绪）——webfetch SSRF 与请求边界。
 
 覆盖：
 - webfetch._ssrf_check：内网/回环/云元数据/IPv6 回环/多记录任一内网 →
   拒绝；公网 → 放行；解析失败 → 拒绝（fail-closed）
-- recall dir 约束：越界（../、绝对路径指向记忆库外）→ 拒绝；
-  合法子目录 → 正常检索（全库/子目录/两级目录）
+- webfetch 重定向/方法/请求体/编码/重试/取消与 SSRF 策略配置
 
 运行：python tests/test_webfetch_recall.py
 """
@@ -136,10 +135,6 @@ def test_webfetch_redirect_guard():
         raise AssertionError("超过最大跳数必须拒绝")
     print("✅ webfetch redirect：私网/非 http/userinfo/跳数逐跳拒绝")
 
-
-# ============================================================
-# recall dir 路径约束
-# ============================================================
 
 # ============================================================
 # webfetch HTTP 完整能力（本地 loopback server；不依赖外网）
@@ -824,204 +819,6 @@ def test_webfetch_cancellation():
     print("✅ webfetch 取消 → webfetch/cancelled")
 
 
-def _build_memory(tmp: str) -> tuple[str, object]:
-    """构造记忆目录（project/ + timeline/YYYY-MM-DD/）+ 注册 recall 工具。"""
-    from deeparche.core.tools import ToolRegistry
-    import deeparche.builtin.recall_tool as rt
-
-    mem = os.path.join(tmp, "memory")
-    os.makedirs(os.path.join(mem, "project"))
-    os.makedirs(os.path.join(mem, "timeline", "2026-08-13"))
-    Path(mem, "project", "note.md").write_text("教训：路径要校验", encoding="utf-8")
-    Path(mem, "timeline", "2026-08-13", "log.md").write_text("2026-08-13 记录 教训", encoding="utf-8")
-    Path(tmp, "outside.md").write_text("工作区外秘密 教训", encoding="utf-8")
-
-    reg = ToolRegistry()
-    rt.register_recall_tool(reg, mem)
-    return reg.get("recall").fn
-
-
-def test_recall_normal_and_subdir():
-    """正常检索：全库命中 + 子目录过滤 + 总数页脚（max_hits）。"""
-    tmp = tempfile.mkdtemp(prefix="test_recall_")
-    fn = _build_memory(tmp)
-    out_all = fn(query="教训")
-    assert "note.md" in out_all and "log.md" in out_all, out_all
-    assert "outside.md" not in out_all, "记忆库外文件不应被检索"
-    out_sub = fn(query="教训", dir="project")
-    assert "note.md" in out_sub and "log.md" not in out_sub, out_sub
-    # 命中数上限可见页脚（分页：total/本页/剩余/继续 offset）
-    out_cap = fn(query="教训", max_hits=1)
-    assert "共 2 命中——本页 1 条（offset=0）；剩余 1" in out_cap, out_cap
-    assert "继续：offset=1" in out_cap, out_cap
-    out_next = fn(query="教训", max_hits=1, offset=1)
-    assert "本页 1 条（offset=1）" in out_next, out_next
-    assert "已到末尾" in out_next, out_next
-    print("✅ recall 正常检索（全库 + 子目录过滤 + 总数页脚）")
-
-
-def test_recall_dir_traversal_blocked():
-    """dir 越界拒绝：../ 与绝对路径指向记忆库外。"""
-    tmp = tempfile.mkdtemp(prefix="test_recall_")
-    fn = _build_memory(tmp)
-    out1 = fn(query="教训", dir="../..")
-    assert "超出记忆目录" in out1, out1
-    out2 = fn(query="教训", dir=os.path.join(tmp, ".."))
-    assert "超出记忆目录" in out2, out2
-    print("✅ recall 越界 dir 拒绝（../ + 绝对路径）")
-
-
-def _recall_fn(mem, *, limits=None):
-    from deeparche.core.tools import ToolRegistry
-    import deeparche.builtin.recall_tool as rt
-
-    reg = ToolRegistry()
-    rt.register_recall_tool(reg, mem, limits=limits)
-    return reg.get("recall")
-
-
-def test_recall_prunes_hidden_and_git_dirs():
-    """`.git`/隐藏目录不进入遍历（其内部文件不得成为命中）。"""
-    tmp = tempfile.mkdtemp(prefix="test_recall_")
-    mem = Path(tmp) / "memory"
-    (mem / "project").mkdir(parents=True)
-    (mem / ".git").mkdir()
-    (mem / ".git" / "config").write_text("needle in git", encoding="utf-8")
-    (mem / ".hidden").mkdir()
-    (mem / ".hidden" / "secret.md").write_text(
-        "needle in hidden", encoding="utf-8")
-    (mem / "project" / "ok.md").write_text("needle ok", encoding="utf-8")
-    out = _recall_fn(mem).fn(query="needle")
-    assert "ok.md" in out, out
-    assert ".git" not in out and "config" not in out, out
-    assert ".hidden" not in out and "secret.md" not in out, out
-    print("✅ recall 剪枝 .git/隐藏目录")
-
-
-def test_recall_multi_term_uses_earliest_match():
-    """多词片段取所有命中词的最早位置（首词不存在时片段仍对准命中）。"""
-    import dataclasses
-    from deeparche.builtin.limits import ToolLimits
-
-    tmp = tempfile.mkdtemp(prefix="test_recall_")
-    mem = Path(tmp) / "memory"
-    (mem / "project").mkdir(parents=True)
-    content = ("A" * 3000) + "\nsecond_needle here\n" + ("B" * 3000)
-    (mem / "project" / "long.md").write_text(content, encoding="utf-8")
-    limits = dataclasses.replace(ToolLimits(), recall_snippet_chars=120)
-    out = _recall_fn(mem, limits=limits).fn(
-        query="absent_term second_needle")
-    assert "second_needle" in out, out
-    assert "long.md:2]" in out, out
-    print("✅ recall 多词片段取最早命中词（path:line 对准）")
-
-
-def test_recall_output_budget_keeps_footer():
-    """工具级输出预算：命中被裁但总数页脚/续查 offset 完整可见。"""
-    import dataclasses
-    from deeparche.builtin.limits import ToolLimits
-
-    tmp = tempfile.mkdtemp(prefix="test_recall_")
-    mem = Path(tmp) / "memory"
-    (mem / "timeline" / "2026-12-23").mkdir(parents=True)
-    for i in range(60):
-        (mem / "timeline" / "2026-12-23" / f"f{i:02d}.md").write_text(
-            "needle " + ("x" * 300), encoding="utf-8")
-    limits = dataclasses.replace(
-        ToolLimits(), result_budget=1200, recall_footer_reserve=256,
-        recall_snippet_chars=100)
-    out = _recall_fn(mem, limits=limits).fn(query="needle")
-    assert len(out) <= 1200, len(out)
-    assert "共 60 命中" in out, out[:400]
-    assert "继续：offset=" in out, out[-400:]
-    print("✅ recall 输出预算 + 页脚保底（<=1200 字符，续查可见）")
-
-
-def test_recall_skips_large_binary_and_symlink_outside():
-    """单文件上限 / NUL 二进制 / symlink 越界：跳过且不报错。"""
-    import dataclasses
-    from deeparche.builtin.limits import ToolLimits
-
-    tmp = tempfile.mkdtemp(prefix="test_recall_")
-    mem = Path(tmp) / "memory"
-    (mem / "project").mkdir(parents=True)
-    outside = Path(tmp) / "outside.md"
-    outside.write_text("needle outside", encoding="utf-8")
-    (mem / "project" / "ok.md").write_text("needle ok", encoding="utf-8")
-    (mem / "project" / "big.md").write_text(
-        "needle " + ("x" * 500), encoding="utf-8")
-    (mem / "project" / "bin.md").write_bytes(b"needle\x00binary")
-    link = mem / "project" / "link.md"
-    symlink_ok = True
-    try:
-        os.symlink(outside, link)
-    except OSError:
-        symlink_ok = False
-    limits = dataclasses.replace(ToolLimits(), recall_file_max_bytes=200)
-    out = _recall_fn(mem, limits=limits).fn(query="needle")
-    assert "ok.md" in out, out
-    assert "big.md" not in out, out
-    assert "bin.md" not in out, out
-    if symlink_ok:
-        assert "link.md" not in out, "symlink 越界必须跳过"
-        print("✅ recall 跳过超大/NUL 二进制/symlink 越界")
-    else:
-        assert not link.exists() or link.is_symlink()
-        print("✅ recall 跳过超大/NUL 二进制（symlink 用例：当前账户无创建权限，"
-              "按 OS 权限跳过 symlink 断言）")
-
-
-def test_recall_orders_by_matched_terms_and_reports_line():
-    """命中排序：命中词数降序；输出 `[相对路径:行号]`。"""
-    tmp = tempfile.mkdtemp(prefix="test_recall_")
-    mem = Path(tmp) / "memory"
-    (mem / "project").mkdir(parents=True)
-    (mem / "project" / "a.md").write_text("alpha only\n", encoding="utf-8")
-    (mem / "project" / "b.md").write_text(
-        "line1\nalpha beta\n", encoding="utf-8")
-    out = _recall_fn(mem).fn(query="alpha beta")
-    assert out.index("b.md:2]") < out.index("a.md:1]"), out
-    print("✅ recall 命中按词数排序 + path:line")
-
-
-def test_recall_schema_static_and_dir_injected():
-    """模型可见 schema/description 固定；记忆目录由调用方注入（不发现）。"""
-    import dataclasses
-    from deeparche.builtin.limits import ToolLimits
-
-    root1 = Path(tempfile.mkdtemp(prefix="test_recall_")) / "m1"
-    root2 = Path(tempfile.mkdtemp(prefix="test_recall_")) / "m2"
-    for root, marker in ((root1, "first"), (root2, "second")):
-        (root / "project").mkdir(parents=True)
-        (root / "project" / "note.md").write_text(
-            f"{marker} needle", encoding="utf-8")
-    d1 = _recall_fn(root1, limits=ToolLimits())
-    d2 = _recall_fn(root2, limits=dataclasses.replace(
-        ToolLimits(), recall_max_hits=1, recall_snippet_chars=40))
-    d3 = _recall_fn(root2, limits=dataclasses.replace(
-        ToolLimits(), recall_file_max_bytes=1, result_budget=100))
-    assert d1.description == d2.description == d3.description, "工具描述必须固定"
-    assert d1.parameters == d2.parameters == d3.parameters, "工具 schema 必须固定"
-    for field in (d1.description, str(d1.parameters)):
-        assert "m1" not in field and "m2" not in field, field
-    out1 = d1.fn(query="needle")
-    out2 = d2.fn(query="needle")
-    assert "first" in out1 and "second" not in out1, out1
-    assert "second" in out2 and "first" not in out2, out2
-    print("✅ recall schema/description 固定 + memory_dir 调用方注入")
-
-
-def test_recall_no_auto_injection():
-    """注册 recall 只增加工具定义（不产生消息/上下文注入）。"""
-    mem = Path(tempfile.mkdtemp(prefix="test_recall_")) / "memory"
-    (mem / "project").mkdir(parents=True)
-    (mem / "project" / "note.md").write_text("needle", encoding="utf-8")
-    tool = _recall_fn(mem)
-    assert tool.read_only is True
-    assert "needle" not in tool.description
-    print("✅ recall 不自动注入（描述不含记忆正文）")
-
-
 if __name__ == "__main__":
     tests = [
         test_ssrf_internal_blocked,
@@ -1039,15 +836,6 @@ if __name__ == "__main__":
         test_ssrf_policy_invalid_entries_warn_and_drop,
         test_ssrf_policy_dns_failure_fail_closed,
         test_webfetch_cancellation,
-        test_recall_normal_and_subdir,
-        test_recall_dir_traversal_blocked,
-        test_recall_prunes_hidden_and_git_dirs,
-        test_recall_multi_term_uses_earliest_match,
-        test_recall_output_budget_keeps_footer,
-        test_recall_skips_large_binary_and_symlink_outside,
-        test_recall_orders_by_matched_terms_and_reports_line,
-        test_recall_schema_static_and_dir_injected,
-        test_recall_no_auto_injection,
     ]
     failed = 0
     for fn in tests:

@@ -133,7 +133,7 @@ mode = "all"  # primary = 仅主代理；all = 主代理 + 子代理（默认）
 # 完整字段说明（provider/model/prompt_system/prompt_user/fallback/超时/思考/判别型等）
 # 见主配置：
 #   deeparche.example.toml → [model_calls]
-# 本节只说明 agent 级覆盖层级与最小可复制示例，不再复制完整表。
+# 本节只说明 agent 级覆盖层级与最小可复制示例；完整字段见主配置。
 #
 # 覆盖层级：
 #   未提供 [model_calls]             -> 使用全局 [model_calls]。

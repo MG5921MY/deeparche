@@ -19,6 +19,26 @@ Agent   = Harness + LLM
 版本由 Git tag / GitHub Release 表示；本文不固定描述当前版本号。
 PyPI 发布状态以 [PyPI 项目页](https://pypi.org/project/deeparche/) 为准；安装版本以该页和 Git tag 为准。
 
+## 安装
+
+通过 pip 安装，不指定版本号（安装当前最新发布版本）：
+
+```bash
+# 安装产品（产品门面 / 官方 CLI；依赖并自动安装匹配版本的底座）
+pip install deeparche
+
+# 仅安装底座（零约定 harness：core / llm / orch / builtin）
+pip install deeparche-platform
+```
+
+- `deeparche`：产品包（`product/*` + 官方 CLI / 产品门面）；安装时会带上匹配版本的 `deeparche-platform` 底座。
+- `deeparche-platform`：零约定底座（`core` / `llm` / `orch` / `builtin`），供自研 harness、嵌入或教学直接使用，不含产品层。
+- 命令不写版本号，避免每次发布都需要更新 README；具体发行版本以 PyPI 项目页和 Git tag 为准。
+
+## 界面预览
+
+![DeepArche CLI 启动预览](docs/public/assets/cli-startup.png)
+
 ## 不是什么
 
 - 不是通用 Agent 框架竞争产品（不做 LangChain / PydanticAI 方向的平台化竞争）。
@@ -70,12 +90,27 @@ core → llm → orch / builtin → product
 - **审批与安全**：审批端口、权限规则闭包、沙箱、审计；审批缺失时 fail-closed。
 - **会话与恢复**：会话持久化、恢复、检查点与逐轮回滚。
 - **只读会话视图**：`HarnessService.session.read(SessionRef)` 返回
-  `SessionReadHandle`（`read_only`）——同进程已打开 runtime 复用 observer
-  attachment（`live=True`），否则跨进程 durable（`live=False`，WAL 只读已提交
-  视图，不构造 runtime/工具/lease、不写盘）；runtime-only 读返回
-  `read_only_live_unavailable`，mutation 统一 `read_only`；子代理 parent/child
-  按 id 只读且不影响 writer/lease。能力矩阵/跨进程限制/示例见
-  `code/deeparche/CONTRACT.md` 与 `code/deeparche/README.md`。
+  `SessionReadHandle`（`read_only`）——同进程共享 `HarnessHost` 已打开 runtime
+  复用 observer attachment（`live=True`），运行中 child/仅 feed 来源经 Host
+  feed 注册表命中 feed-live `(live=True, runtime_attached=False)`，否则
+  durable（`live=False`，WAL 只读已提交视图，不构造 runtime/工具/lease、不
+  写盘）；三档能力沿用两布尔字段；`HarnessHost` 公开导出为进程级共享只读
+  入口（同进程显式共享，不新增全局单例/不枚举/不跨 root/不授权/无跨进程
+  IPC/HTTP）；runtime-only 读返回 `read_only_live_unavailable`（feed-live 带
+  `feed_only=True`），mutation 统一 `read_only`；child 启动即注册 live feed
+  与最小 durable meta/index（status=running；结束/取消/失败/异常注销且不
+  伪造 completed）；子代理 parent/child 按 id 只读且不影响 writer/lease。
+- **实时事件流 `event.follow` / `LiveEvent`**：`event.follow(handle, *,
+  after_live_seq=0, include_ephemeral=True) -> Iterator[LiveEvent]`（仅
+  live 句柄；durable 报 `read_only_live_unavailable`）；冻结 DTO
+  `LiveEvent(ephemeral, live_seq, kind, payload, event|durable_anchor_seq)`，
+  durable 附原 `EventEnvelope`（EventLog seq 不变），ephemeral 实时事件
+  （`text_delta`/`reasoning_delta`/`tool_progress`/`approval_*`/`turn_status`/
+  `queue_state` 等）带 `durable_anchor_seq` 且不落盘；有界 ring/订阅队列，
+  游标过期/缺口/慢消费 ⇒ `resync_required`，generation 切换 ⇒
+  `stale_generation`，慢订阅不阻塞 writer；`event.stream` 保持原样。
+  能力矩阵/跨进程限制/示例见 `code/deeparche/CONTRACT.md` 与
+  `code/deeparche/README.md`。
 - **工具状态只读访问**：`HarnessService.state.list/read/watch(SessionReadHandle |
   SessionRef)` 只读工具持久化的会话 `.state/`（`StateRecord`/
   `StateNamespacePage`/`StateWatch`）——`list`/`watch` 只给元数据、`read` 返回

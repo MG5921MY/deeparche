@@ -121,7 +121,8 @@ def test_new_creates_event_session():
     st = _store()
     write_event_session(st, "old1", "sys", [{"role": "user", "content": "hi"}])
     spec = SystemPromptSpec.from_sections({"identity": "sys"})
-    ctx = CommandContext(work_dir=str(st.sessions_dir.parent))
+    ctx = CommandContext(work_dir=str(st.sessions_dir.parent),
+                         writer_owner="test-root-owner")
     ctx.session_mgr = st
     ctx.current_session_id = "old1"
     ctx.messages_log = [{"role": "user", "content": "hi"}]
@@ -173,7 +174,8 @@ def test_new_empty_session_spec_resume():
         {"identity": "sys", "environment": "env"},
         order=("environment", "identity"))
     system = spec.render()
-    ctx = CommandContext(work_dir=str(st.sessions_dir.parent))
+    ctx = CommandContext(work_dir=str(st.sessions_dir.parent),
+                         writer_owner="test-root-owner")
     ctx.session_mgr = st
     ctx.current_session_id = ""
     ctx.messages_log = []
@@ -204,7 +206,7 @@ def test_new_empty_session_spec_resume():
     resumed, _loop = rebuild_core(
         loaded, list(loaded.get("transcript") or []), 0,
         loop=ctx.loop, tools=ctx.tools, require_spec=True,
-        session_store=st)
+        owner_id="test-root-owner", session_store=st)
     assert resumed.spec is not None, "resume 后 Context 应保留 spec"
     assert resumed.spec.render() == system, resumed.spec.render()
     assert resumed.turns == [], resumed.turns
@@ -221,7 +223,8 @@ def test_new_bare_context_keeps_no_spec():
     from deeparche.product.orch.actions.base import CommandContext
     from deeparche.product.orch.actions.session import cmd_new
     st = _store()
-    ctx = CommandContext(work_dir=str(st.sessions_dir.parent))
+    ctx = CommandContext(work_dir=str(st.sessions_dir.parent),
+                         writer_owner="test-root-owner")
     ctx.session_mgr = st
     ctx.current_session_id = ""
     ctx.messages_log = []
@@ -382,6 +385,7 @@ def test_corrupt_session_cli_message():
     out: list[str] = []
     fake = SimpleNamespace(
         session_mgr=st, current_session_id="cur",
+        writer_owner="test-root-owner",
         emit=lambda text, level="info": out.append(text))
     cmd_resume(fake, "bad")
     text = "\n".join(out)

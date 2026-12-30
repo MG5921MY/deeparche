@@ -35,9 +35,10 @@ from deeparche.core.atomic import replace_with_retry
 from deeparche.core.file_lock import ensure_lock_byte, try_lock, unlock
 
 __all__ = [
-    "SessionBusy", "SessionLeaseError", "SessionLeaseLost",
+    "SessionBusy", "SessionOwnerBusy", "WriterOwnerMismatch",
+    "SessionLeaseError", "SessionLeaseLost",
     "LeaseOwner", "SessionLease", "locks_dir", "lock_path", "owner_path",
-    "read_owner", "lease_is_held",
+    "read_owner", "lease_is_held", "require_writer_owner",
 ]
 
 #: 中央锁目录名（位于 sessions_dir 根下——不属于任何会话产物集合）。
@@ -105,7 +106,7 @@ class LeaseOwner:
 
 
 class SessionBusy(RuntimeError):
-    """session 已被其他进程以 writable 身份持有。"""
+    """session 已被其他运行实例以 writable 身份持有。"""
 
     def __init__(self, session_id: str, owner: LeaseOwner | None) -> None:
         self.session_id = str(session_id)
@@ -116,8 +117,46 @@ class SessionBusy(RuntimeError):
             detail = (f"pid={owner.pid} host={owner.host or '?'} "
                       f"started_at={owner.started_at or 0:.0f}")
         super().__init__(
-            f"会话 {self.session_id} 正在被另一个进程使用（session busy）："
-            f"{detail}；不自动抢占，请先结束该进程")
+            f"会话 {self.session_id} 正在被另一个运行实例使用（session busy）："
+            f"{detail}；不自动抢占，请先结束该运行实例")
+
+
+class SessionOwnerBusy(SessionBusy):
+    """同 store 内 session 写租约已被另一个 owner 持有。"""
+
+    def __init__(self, session_id: str, owner_id: str,
+                 held_owner: str) -> None:
+        self.session_id = str(session_id)
+        self.owner_id = str(owner_id)
+        self.held_owner = str(held_owner)
+        self.owner = None
+        RuntimeError.__init__(
+            self,
+            f"会话 {self.session_id} 正在被另一个运行实例使用（session busy）："
+            f"本 store 内写租约 owner={self.held_owner!r}（请求 "
+            f"owner={self.owner_id!r}）；不自动抢占，请先结束该运行实例")
+
+
+class WriterOwnerMismatch(SessionLeaseError):
+    """release_writer 的 owner_id 与当前租约持有者不匹配——不释放，可见报错。"""
+
+    def __init__(self, session_id: str, owner_id: str,
+                 held_owner: str) -> None:
+        self.session_id = str(session_id)
+        self.owner_id = str(owner_id)
+        self.held_owner = str(held_owner)
+        super().__init__(
+            f"会话 {self.session_id} 写租约属于 owner={self.held_owner!r}，"
+            f"拒绝由 owner={self.owner_id!r} 释放（owner 不匹配）")
+
+
+def require_writer_owner(owner_id: Any) -> str:
+    """校验并返回显式 owner token（空/缺失 fail-visible）。"""
+    owner = str(owner_id) if owner_id is not None else ""
+    if not owner.strip():
+        raise ValueError(
+            "owner_id 不能为空——会话写租约必须由运行实例显式提供非空 owner token")
+    return owner
 
 
 def locks_dir(sessions_dir: str | Path) -> Path:

@@ -1445,12 +1445,13 @@ class ToolRegistry:
             # M1.3b：长工具/短工具分离有界池——长工具（executes_code /
             # background / 声明式 cancel）占慢池，不饿死短工具。
             _slow_workers = max(1, min(2, max_workers))
-            with ThreadPoolExecutor(
-                    max_workers=max_workers,
-                    thread_name_prefix="tool-fast-") as pool, \
-                    ThreadPoolExecutor(
-                        max_workers=_slow_workers,
-                        thread_name_prefix="tool-slow-") as slow_pool:
+            pool = ThreadPoolExecutor(
+                max_workers=max_workers,
+                thread_name_prefix="tool-fast-")
+            slow_pool = ThreadPoolExecutor(
+                max_workers=_slow_workers,
+                thread_name_prefix="tool-slow-")
+            try:
                 future_to_call = {}
                 future_to_grant = {}
                 future_to_lease = {}
@@ -1500,33 +1501,34 @@ class ToolRegistry:
                         # 每 0.1s 轮询调 tick——pending 审批可能任意时刻到达
                         tick()
                     if cancel_check is not None and cancel_check():
-                        # 取消（2026-08-18）：终止未完成资源（内核杀/回调）
-                        # + 未完成调用补 TOOL_CANCELLED 结果——配对完整
-                        # M1.3a：先撤销全部 active grant，再终止资源。
+                        # 取消（OUT-000883 T2）：复用既有 CallGrant/CallLease
+                        # 单源；不等待 worker、不固定 sleep：
+                        # 1) 撤销全部 active grant；
+                        # 2) 未启动 future 先 cancel 并标记 worker_finished
+                        #    （worker 从未运行，不误标 leaked）；
+                        # 3) lease close_all 清理已登记资源（process 优先）；
+                        #    关闭后迟到的资源登记由 lease 立即回收；
+                        # 4) _cancel_active 兜底既有注册集清理。
                         self.grant_registry.revoke_all("cancelled")
+                        cancelled_before_start = {}
+                        for f in pending:
+                            _cancelled = f.cancel()
+                            cancelled_before_start[f] = _cancelled
+                            if _cancelled:
+                                try:
+                                    future_to_lease[f].worker_finished()
+                                except Exception:  # noqa: BLE001
+                                    pass
                         self.lease_registry.close_all("cancelled")
                         self._cancel_active()
-                        # 注册窗口（2026-08-18 docker 实测）：取消可能早于
-                        # 工具线程注册（docker run 前有镜像 inspect）——等
-                        # 2s 让已启动工具完成注册并运行——第二次取消终止
-                        # （杀 CLI + kill 容器——communicate 快速收敛——
-                        # 不再拖满超时）。**只等不采**：窗口内完成的 future
-                        # 结果不采信（被杀进程返回的是"被杀残值"——非 0
-                        # 退出码字符串——采信会误导模型）——统一补取消
-                        if pending:
-                            wait(pending, timeout=2.0,
-                                 return_when=FIRST_COMPLETED)
-                            self.grant_registry.revoke_all("cancelled")
-                            self.lease_registry.close_all("cancelled")
-                            self._cancel_active()
                         for f in pending:
                             c = future_to_call[f]
-                            # future.cancel() == True ⇒ 未启动（确认无副作用）；
-                            # False ⇒ worker 可能仍存活，诚实记 leaked。
-                            cancelled_before_start = f.cancel()
-                            attempt_status = ("cancelled"
-                                              if cancelled_before_start
-                                              else "leaked")
+                            if cancelled_before_start.get(f):
+                                attempt_status = "cancelled"
+                            elif f.done():
+                                attempt_status = "unknown"
+                            else:
+                                attempt_status = "leaked"
                             if lifecycle is not None:
                                 try:
                                     lifecycle("end", c, future_to_grant[f],
@@ -1602,6 +1604,11 @@ class ToolRegistry:
                             lease.worker_finished()
                             lease.complete()
                             results.append((c["id"], c["name"], f"Error: {exc}", True))
+            finally:
+                # 非阻塞退出：取消/异常路径不得等待未完成 worker；
+                # 已提交但未运行的 future 取消，迟到结果由 grant/lease 栅栏拒绝。
+                pool.shutdown(wait=False, cancel_futures=True)
+                slow_pool.shutdown(wait=False, cancel_futures=True)
             # 按原始顺序排序
             call_id_order = {c["id"]: i for i, c in enumerate(calls)}
             results.sort(key=lambda r: call_id_order.get(r[0], 0))
@@ -1639,16 +1646,11 @@ class ToolRegistry:
         - callable → 调用（工具自实现协作式中断——如子代理 loop.cancel）
         注册集 clear——线程安全的 set 操作原子（GIL）。
 
-        注册窗口（2026-08-18 真实竞态）：取消可能先于工具线程注册
-        （线程调度——Popen 刚创建尚未 add）——注册集为空时短等一次
-        （0.1s——线程启动微秒级——充裕）再遍历——刚启动的工具也能
-        被终止（避免"取消无效——进程漏网"）。
+        注册窗口（2026-08-18 真实竞态）：旧实现靠固定 sleep 等待迟到登记；
+        OUT-000883 T2 起由 CallLease.cancellables 在关闭态立即回收迟到资源，
+        取消路径不再固定 sleep（不阻塞取消结果返回）。
         """
         reg = _batch_state.registry
-        if reg is None:
-            return
-        if not reg:
-            time.sleep(0.1)  # 注册窗口竞态（取消先于工具注册）
         if not reg:
             return
         import subprocess as _sp

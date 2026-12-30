@@ -27,6 +27,7 @@ from deeparche.product.orch.actions.base import (
     current_events,
     rebind_hot_reload,
     rebind_loop_components,
+    require_writer_owner,
     save_session,
 )
 from deeparche.product.orch.actions.helpers import (
@@ -48,11 +49,33 @@ _SESSIONS_USAGE = (
     "[--tree|--flat] [--ids] | resume <main|subagent|all> [<完整id>] "
     "[--detach|--promote] | "
     "show <完整id> [--limit N] | rename <完整id> <名称> | "
+    "tag <完整id> <main|subagent> | "
     "copy [<完整id>] --to <工作区> [--move] | delete <完整id> | "
     "fork [event <user_event_id>] | "
     "revert status | undo [n|all] | "
     "revert <context|both|files> event <user_event_id> | turn <n> | "
     "checkpoint <label>")
+
+
+#: 身份转换共享 helper（/sessions tag 与 resume --promote/--detach 共用单源）。
+_LEGACY_IDENTITY_FIELDS = ("parent", "root", "lineage")
+
+
+def _clean_identity_fields(checkpoint: dict) -> dict:
+    """移除 legacy parent/root/lineage 字段（不修改 checkpoint 其他字段）。"""
+    out = dict(checkpoint or {})
+    for key in _LEGACY_IDENTITY_FIELDS:
+        out.pop(key, None)
+    return out
+
+
+def _identity_tagged_checkpoint(checkpoint: dict, kind: str) -> dict:
+    """按身份标签转换 checkpoint（main→primary / subagent→subagent + 清 legacy）。"""
+    if kind not in ("main", "subagent"):
+        raise ValueError(f"身份标签只允许 main|subagent: {kind!r}")
+    out = _clean_identity_fields(checkpoint)
+    out["agent_type"] = "primary" if kind == "main" else "subagent"
+    return out
 # event = user turn start；turn = 用户轮次；checkpoint = 保存点（与 user
 # turn 标记独立）。
 _RESUME_USAGE = (
@@ -166,6 +189,143 @@ def _sessions_rename(ctx: CommandContext, rest: list[str]) -> CommandResult:
     return CommandResult.ok_result()
 
 
+def _sessions_tag(ctx: CommandContext, rest: list[str]) -> CommandResult:
+    """/sessions tag <完整id> <main|subagent> —— 非切换身份标签转换。
+
+    - 不 switch/不 resume/不写名单/不改 events/成本/快照/名字/其他 roster；
+    - 活跃/持 writer lease 拒绝；acquire writer lease 后读/更新 checkpoint；
+      失败回滚旧 checkpoint（写失败 fail-visible）；
+    - main → agent_type=primary；subagent → agent_type=subagent；两者均清理
+      legacy parent/root/lineage；幂等（checkpoint 等价时不写盘）。
+    """
+    from deeparche.orch.session_lock import SessionBusy
+    from deeparche.product.orch.session_store import session_active
+
+    if len(rest) != 2:
+        ctx.emit("用法：/sessions tag <完整id> <main|subagent>", L_ERR)
+        return CommandResult.user_error("missing_value", "")
+    ref, kind_raw = rest[0].strip(), rest[1].strip().lower()
+    if kind_raw not in ("main", "subagent"):
+        ctx.emit("  身份标签只允许 main|subagent："
+                 f"{rest[1]!r}", L_ERR)
+        return CommandResult.user_error("invalid_choice", "")
+    if ctx.session_mgr is None:
+        ctx.emit("  会话存储不可用", L_ERR)
+        return CommandResult.user_error("unavailable", "")
+    service = SessionService(ctx.session_mgr, work_dir=ctx.work_dir)
+    resolution = service.resolve(ref)
+    if resolution.error:
+        emit_session_ref_error(ctx, resolution, action="修改会话身份标签")
+        return CommandResult.user_error(resolution.error, "")
+    sid = resolution.session_id
+
+    # 活跃/持写租约拒绝（不写任何状态）
+    active = False
+    try:
+        active = bool(session_active(ctx.work_dir, sid))
+    except Exception:                                      # noqa: BLE001
+        active = False
+    held = getattr(ctx.session_mgr, "writer_lease", None)
+    lease_held = bool(held(sid) is not None) if callable(held) else False
+    if active or lease_held:
+        ctx.emit(f"  会话 {sid} 活跃或持写租约，拒绝身份标签修改"
+                 f"（不切换/不写任何状态）", L_ERR)
+        return CommandResult.user_error("session_busy", "")
+
+    # 获取 writer lease（第二写者 busy/异常失败 fail-visible）
+    acquire = getattr(ctx.session_mgr, "acquire_writer", None)
+    if not callable(acquire):
+        ctx.emit("  会话存储不支持写租约申请（无法安全写入 checkpoint）",
+                 L_ERR)
+        return CommandResult.user_error("unavailable", "")
+    try:
+        owner = require_writer_owner(ctx)
+    except RuntimeError as exc:
+        ctx.emit(f"  {exc}", L_ERR)
+        return CommandResult.internal_error("missing_writer_owner", str(exc))
+    try:
+        acquire(sid, owner)
+    except SessionBusy as exc:
+        ctx.emit(f"  {exc}", L_ERR)
+        return CommandResult.user_error("session_busy", "")
+    except Exception as exc:                               # noqa: BLE001
+        ctx.emit(f"  获取写租约失败: {type(exc).__name__}: {exc}", L_ERR)
+        return CommandResult.user_error("write_failed", "")
+    release = getattr(ctx.session_mgr, "release_writer", None)
+
+    def _release() -> None:
+        if callable(release):
+            try:
+                release(sid, owner)
+            except Exception as exc:                       # noqa: BLE001
+                ctx.emit(f"  释放写租约失败: {type(exc).__name__}: {exc}",
+                         L_WARN)
+
+    loader = (getattr(ctx.session_mgr, "load_detail", None)
+              or getattr(ctx.session_mgr, "load_window", None))
+    if not callable(loader):
+        ctx.emit("  会话存储不支持 checkpoint 读取（无法修改身份）", L_ERR)
+        _release()
+        return CommandResult.user_error("unavailable", "")
+    try:
+        loaded = loader(sid)
+    except Exception as exc:                               # noqa: BLE001
+        ctx.emit(f"  读取会话 {sid} 失败: {type(exc).__name__}: {exc}",
+                 L_ERR)
+        _release()
+        return CommandResult.user_error("corrupt_session", "")
+    if not loaded:
+        ctx.emit(f"  会话 {sid} 不存在（或缺少会话数据）", L_ERR)
+        _release()
+        return CommandResult.user_error("not_found", "")
+    old_checkpoint = dict(loaded.get("checkpoint") or {})
+    try:
+        new_checkpoint = _identity_tagged_checkpoint(old_checkpoint, kind_raw)
+    except ValueError as exc:
+        ctx.emit(f"  {exc}", L_ERR)
+        _release()
+        return CommandResult.user_error("invalid_choice", "")
+    kind_shown = "primary" if kind_raw == "main" else "subagent"
+    if new_checkpoint == old_checkpoint:
+        _release()
+        ctx.emit(f"  会话 {sid} 身份已是 {kind_raw}"
+                 f"（agent_kind={kind_shown}；幂等，未修改）", L_DIM)
+        return CommandResult.ok_result()
+    updater = getattr(ctx.session_mgr, "update_checkpoint", None)
+    if not callable(updater):
+        ctx.emit("  会话存储不支持 update_checkpoint（无法修改身份）",
+                 L_ERR)
+        _release()
+        return CommandResult.user_error("unavailable", "")
+
+    def _rollback() -> None:
+        try:
+            updater(sid, old_checkpoint)
+        except Exception as exc:                           # noqa: BLE001
+            ctx.emit(f"  回滚会话 {sid} 旧 checkpoint 失败: "
+                     f"{type(exc).__name__}: {exc}", L_WARN)
+
+    try:
+        updated = updater(sid, new_checkpoint)
+    except Exception as exc:                               # noqa: BLE001
+        _rollback()
+        _release()
+        ctx.emit(f"  会话 {sid} 身份写入失败（已尝试回滚旧 checkpoint）："
+                 f"{type(exc).__name__}: {exc}", L_ERR)
+        return CommandResult.user_error("write_failed", "")
+    if updated is False:
+        _rollback()
+        _release()
+        ctx.emit(f"  会话 {sid} 身份写入失败（已尝试回滚旧 checkpoint）",
+                 L_ERR)
+        return CommandResult.user_error("write_failed", "")
+    _release()
+    ctx.emit(f"  会话 {sid} 身份已标记为: {kind_raw}"
+             f"（agent_kind={kind_shown}；非切换，未改名单/事件/成本/名字）",
+             L_OK)
+    return CommandResult.ok_result()
+
+
 def cmd_sessions(ctx: CommandContext, arg: str) -> CommandResult:
     """/sessions [list|resume|show|rename|copy|delete|fork|revert] —— 唯一会话命名空间。"""
     from deeparche.core.command_grammar import has_unclosed_quote, tokenize
@@ -185,6 +345,8 @@ def cmd_sessions(ctx: CommandContext, arg: str) -> CommandResult:
         return _sessions_show(ctx, rest)
     if sub == "rename":
         return _sessions_rename(ctx, rest)
+    if sub == "tag":
+        return _sessions_tag(ctx, rest)
     if sub == "fork":
         return cmd_sessions_fork(ctx, rest)
     if sub == "revert":
@@ -379,12 +541,19 @@ def _sessions_resume(ctx: CommandContext, rest: list[str]) -> CommandResult:
     from deeparche.orch.session_lock import SessionBusy
     lease = None
     acquired_here = False
+    owner = ""
     acquire = getattr(ctx.session_mgr, "acquire_writer", None)
     if callable(acquire):
+        try:
+            owner = require_writer_owner(ctx)
+        except RuntimeError as exc:
+            ctx.emit(f"  {exc}", L_ERR)
+            return CommandResult.internal_error(
+                "missing_writer_owner", str(exc))
         held = getattr(ctx.session_mgr, "writer_lease", None)
         already = (held(sid) is not None) if callable(held) else False
         try:
-            lease = acquire(sid)
+            lease = acquire(sid, owner)
         except SessionBusy as exc:
             ctx.emit(f"  {exc}", L_ERR)
             return CommandResult.user_error("session_busy", "")
@@ -396,7 +565,7 @@ def _sessions_resume(ctx: CommandContext, rest: list[str]) -> CommandResult:
                 and str(getattr(ctx, "current_session_id", "") or "") != sid):
             release = getattr(ctx.session_mgr, "release_writer", None)
             if callable(release):
-                release(sid)
+                release(sid, owner)
 
     old_checkpoint: dict | None = None
     if detach or promote:
@@ -417,16 +586,11 @@ def _sessions_resume(ctx: CommandContext, rest: list[str]) -> CommandResult:
             return CommandResult.user_error("invalid_choice", "")
         old_checkpoint = dict(checkpoint)
         if detach:
-            checkpoint.pop("parent", None)
-            checkpoint.pop("root", None)
-            checkpoint.pop("lineage", None)
+            checkpoint = _clean_identity_fields(checkpoint)
         if promote:
             # promote 是身份转换：结果必须是 primary 根——旧父子/根/祖先链
             # 不得残留（否则 agent_kind=primary 与 ownership 元数据矛盾）。
-            checkpoint["agent_type"] = "primary"
-            checkpoint.pop("parent", None)
-            checkpoint.pop("root", None)
-            checkpoint.pop("lineage", None)
+            checkpoint = _identity_tagged_checkpoint(checkpoint, "main")
         updater = getattr(ctx.session_mgr, "update_checkpoint", None)
         if not callable(updater):
             ctx.emit("  会话存储不支持 update_checkpoint——无法修改会话元数据",
@@ -715,36 +879,46 @@ def cmd_cost(ctx: CommandContext, arg: str) -> CommandResult:
     if comp is not None and getattr(comp, "max_tokens", 0):
         window = comp.max_tokens
     ctx.emit(ctx.cost_tracker.format_full(context_window=window), L_INFO)
-    # M1.1b：父成本只读派生视图（自身 + 子结果摘要；不写 ledger/不双记）
+    # 成本独立记账（DEC-000130）：父 /cost 仅父自身；child 成本从名单条目 id
+    # + 子会话 cost_data 以独立 owner“子代理（独立记账）”分列，不并入父 total/
+    # 父账本；缺失/legacy/multi-unit 标 partial/unknown；不读旧父事件摘要。
     try:
-        from deeparche.product.orch.cost_view import derive_parent_cost
-        _view = derive_parent_cost(ctx.cost_tracker.to_dict(),
-                                   getattr(ctx.context, "events", ()))
-        if _view["children"] or _view["partial"] or _view["unknown"]:
+        from deeparche.product.orch.cost_view import roster_child_cost_rows
+        mgr = getattr(ctx, "subagent_mgr", None)
+        backend = (getattr(mgr, "_product_subagent_backend", None)
+                   if mgr is not None else None)
+        if backend is None and mgr is not None and callable(
+                getattr(mgr, "roster_entries", None)):
+            backend = mgr
+        roster_entries = []
+        if backend is not None:
+            roster_entries = list(backend.roster_entries(
+                str(getattr(ctx, "current_session_id", "") or "")) or [])
+        rows = roster_child_cost_rows(
+            getattr(ctx, "session_mgr", None), roster_entries)
+        for _row in rows:
             _flags = []
-            if _view["partial"]:
+            if _row["partial"]:
                 _flags.append("partial")
-            if _view["unknown"]:
+            if _row["unknown"]:
                 _flags.append("unknown")
             _suffix = f" [{'/'.join(_flags)}]" if _flags else ""
-            _total_cost = _view["total"].get("cost")
-            _total_txt = (f"{_total_cost:.6f}"
-                          if isinstance(_total_cost, (int, float))
-                          and not isinstance(_total_cost, bool) else "—")
-            ctx.emit(f"  父成本派生（自身+子）: "
-                     f"{_total_txt} / "
-                     f"{_view['total']['usage'].get('input_tokens', 0)} in"
-                     f"{_suffix}", L_DIM)
-            for _c in _view["children"]:
-                _detail = (f" units={_c['unit_costs']}"
-                           if _c["cost"] is None and _c.get("unit_costs")
-                           else "")
-                ctx.emit(f"    child {_c['child_scope_id']} "
-                         f"({_c['status']}): "
-                         f"{_c['cost'] if _c['cost'] is not None else '—'}"
-                         f"{_detail}",
-                         L_DIM)
-    except Exception:  # noqa: BLE001 —— 只读视图失败不阻断 /cost
+            _cost = _row["cost"]
+            _cost_txt = (f"{_cost:.6f}"
+                         if isinstance(_cost, (int, float))
+                         and not isinstance(_cost, bool) else "—")
+            _detail = (f" units={_row['unit_costs']}"
+                       if _cost is None and _row.get("unit_costs") else "")
+            _usage = _row.get("usage") or {}
+            _label = (f"（{_row['label']}）"
+                      if _row.get("label") else "")
+            ctx.emit(
+                f"  子代理（独立记账）: {_row['subagent_id']}{_label}"
+                f" | 成本: {_cost_txt}{_detail}"
+                f" | {_usage.get('input_tokens', 0)} in / "
+                f"{_usage.get('output_tokens', 0)} out{_suffix}",
+                L_DIM)
+    except Exception:  # noqa: BLE001 —— 只读子成本展示失败不阻断 /cost
         pass
     return CommandResult.ok_result()
 
@@ -1387,6 +1561,19 @@ def cmd_new(ctx: CommandContext, arg: str) -> CommandResult:
 
     new_sid = new_session_id()
     old_sid = ctx.current_session_id
+    # 会话切换需要活根运行实例 owner（旧释放/新 pending 后续第一轮同归属）；
+    # 存储具备租约端口时缺失 owner fail-visible（不默认生成兜底）。
+    _owner = ""
+    _mgr = getattr(ctx, "session_mgr", None)
+    _has_lease_port = (callable(getattr(_mgr, "acquire_writer", None))
+                       or callable(getattr(_mgr, "release_writer", None)))
+    if _has_lease_port:
+        try:
+            _owner = require_writer_owner(ctx)
+        except RuntimeError as exc:
+            ctx.emit(f"  {exc}", L_ERR)
+            return CommandResult.internal_error(
+                "missing_writer_owner", str(exc))
 
     # 2026-08-18（提醒审计）：/new 清空上下文是破坏性操作——有历史时
     # 显式确认（非交互环境安全默认拒绝——管道/脚本不误触；确认后原
@@ -1462,13 +1649,12 @@ def cmd_new(ctx: CommandContext, arg: str) -> CommandResult:
     # /sessions resume 同模式）
     new_loop = AgentLoop.copy_from(ctx.loop, context=new_context,
                                    tools=ctx.tools)
-    # 子代理 manager rebind 新 loop（所有权基准/工具视图不变）
-    subagent_mgr = getattr(ctx, "subagent_mgr", None)
-    if subagent_mgr is not None and hasattr(subagent_mgr, "rebind"):
-        subagent_mgr.rebind(new_loop)
+    # 子代理 manager 动态读取当前上下文（components.loop 随后更新；无 rebind）
     # M1.2e：/new 的新 session + 新 root scope；approval owner 重建，
     # 不复用旧 scope 的 service。旧 service close 后旧 loop/context 置空。
     _new_scope = SessionScope(session_id=new_sid)
+    if _owner:
+        _new_scope.own("writer_owner", _owner)
     _rebind_resume_approval(
         old_loop=ctx.loop, old_context=ctx.context,
         context=new_context, loop=new_loop, scope=_new_scope,
@@ -1519,7 +1705,7 @@ def cmd_new(ctx: CommandContext, arg: str) -> CommandResult:
     if old_sid and old_sid != new_sid:
         release_old = getattr(ctx.session_mgr, "release_writer", None)
         if callable(release_old):
-            release_old(old_sid)
+            release_old(old_sid, _owner)
     ctx.emit(f"  已开始新对话: {new_sid} （原会话 {old_sid} 已收口——"
              f"如有内容已保存，/sessions resume main {old_sid} 可回）", L_OK)
     return CommandResult.ok_result()

@@ -171,6 +171,7 @@ def _open_command_ctx(store: FileSessionStore, golden: dict,
         components=components, tools=ToolRegistry(),
         master_tools=ToolRegistry(),
         cost_tracker=CostTracker(pricing=None), session_mgr=store,
+        writer_owner="test-root-owner",
         current_session_id=sid,
         messages_log=turn_dicts(DisplayProjector.project(context.events)))
     ctx._confirm_impl = lambda prompt, command, args: True
@@ -189,7 +190,7 @@ def _restart(store: FileSessionStore, sid: str = "s1"):
     context, loop = rebuild_core(
         loaded, loaded.get("transcript") or [], 0,
         loop=loop, tools=ToolRegistry(), require_spec=True,
-        session_store=store)
+        owner_id="test-root-owner", session_store=store)
     return loaded, context, loop
 
 

@@ -248,6 +248,351 @@ def test_config_init_user_target_lands_in_user_layer():
     print("✅ --init --target user 落在来源层（读写同址——项目零新建）")
 
 
+def _fwd(path: Path) -> str:
+    return str(path).replace("\\", "/")
+
+
+def test_workspace_entries_single_source_and_consumers():
+    """workspace 信任清单只读当前生效配置真源；local 遮蔽 user 全链路。"""
+    from deeparche.tests._test_bootstrap import scoped_user_config
+    from deeparche.tests._config_fixture import write_config
+    from deeparche.product.orch import approval
+    from deeparche.product.orch.workspace_service import WorkspaceService
+    from deeparche.product.orch.workspaces import (
+        add_workspace,
+        entries_for,
+        is_trusted_workspace,
+        match_workspace,
+        require_trusted,
+        resolve_workspace_ref,
+        set_alias,
+    )
+
+    with scoped_user_config(prefix="cfg_auth_ws_home_") as home:
+        user_toml = Path(home) / ".deeparche" / "deeparche.toml"
+        user_toml.parent.mkdir(parents=True, exist_ok=True)
+        root = Path(tempfile.mkdtemp(prefix="cfg_auth_ws_root_"))
+        a, b, c, d = (root / name for name in ("A", "B", "C", "D"))
+        for p in (a, b, c, d):
+            p.mkdir()
+        user_toml.write_text(
+            f'[workspace."{_fwd(a)}"]\nname = "user-A"\n'
+            f'[workspace."{_fwd(b)}"]\nname = "user-B"\n'
+            f'[workspace."{_fwd(c)}"]\nname = "user-C"\n'
+            f'[workspace."{_fwd(d)}"]\nname = "user-D"\n',
+            encoding="utf-8")
+
+        # 无 local 配置 ⇒ 读 user 真源（全部旧条目可见，source=user）
+        entries_b = entries_for(str(b))
+        assert {e.path for e in entries_b} == {
+            os.path.realpath(p) for p in (a, b, c, d)}, entries_b
+        assert {e.source for e in entries_b} == {"user"}, entries_b
+        assert is_trusted_workspace(b)
+
+        # A 本地配置存在 ⇒ local 遮蔽 user；user 的 A/B/C/D 条目全部不可见
+        local_toml = Path(write_config(
+            a, "deeparche.toml",
+            f'[workspace."{_fwd(a)}"]\nname = "local-A"\n',
+            encoding="utf-8"))
+        local_entries = entries_for(str(a))
+        assert [e.path for e in local_entries] == [os.path.realpath(str(a))]
+        assert local_entries[0].name == "local-A"
+        assert local_entries[0].source == "local"
+        assert not any(e.path in {
+            os.path.realpath(str(p)) for p in (b, c, d)}
+            for e in local_entries), "local 下不得读/合并 user 条目"
+
+        # B 仅本地 permissions.toml ⇒ 仍属 local source（遮蔽 user），无条目
+        write_config(b, "permissions.toml", "[permissions]\n")
+        assert resolve_config_source(str(b)).layer == "local"
+        assert entries_for(str(b)) == []
+        assert not is_trusted_workspace(b)
+        assert match_workspace(b) == (None, False)
+
+        # B 仅本地 .env ⇒ 同样 local source；来源层 .env 仍做字段解析
+        (b / ".deeparche" / "permissions.toml").unlink()
+        write_config(b, ".env", "WS_NAME=LocalName\nWS_ALIAS=local-alias\n")
+        (b / ".deeparche" / "deeparche.toml").write_text(
+            f'[workspace."{_fwd(b)}"]\nname = "${{WS_NAME}}"\n'
+            'alias = "${WS_ALIAS}"\n', encoding="utf-8")
+        os.environ["WS_NAME"] = "OsName"
+        try:
+            b_entries = entries_for(str(b))
+        finally:
+            os.environ.pop("WS_NAME", None)
+        assert len(b_entries) == 1 and b_entries[0].name == "LocalName", b_entries
+        assert b_entries[0].alias == "local-alias", b_entries
+        assert b_entries[0].source == "local"
+        # 去掉 B 的本地 toml 条目：B 只剩本地 .env ⇒ local 遮蔽 user 仍生效
+        (b / ".deeparche" / "deeparche.toml").unlink()
+        assert resolve_config_source(str(b)).layer == "local"
+        assert entries_for(str(b)) == [] and not is_trusted_workspace(b)
+
+        # A 本地 add B：只写 A 真源；A 上下文可见 B，但不改 B 信任/用户级
+        user_before = user_toml.read_bytes()
+        entry_b = add_workspace(str(b), name="A-trust-B", work_dir=str(a))
+        assert entry_b.source == "local"
+        assert user_toml.read_bytes() == user_before, "不得写 user 级配置"
+        assert {e.path for e in entries_for(str(a))} == {
+            os.path.realpath(str(a)), os.path.realpath(str(b))}
+        assert entries_for(str(b)) == []
+        assert not is_trusted_workspace(b), "A local 信任 B 不使 B 可打开"
+        refused = require_trusted(str(b), interactive=False)
+        assert not refused.allowed and refused.mode == "refused", refused
+
+        # 消费者随单源：WorkspaceService list/resolve、resolve_workspace_ref、
+        # approval fs:** roots = work_dir ∪ 当前真源条目（不含被遮蔽 user C）
+        svc_a = WorkspaceService(str(a))
+        assert {e.path for e in svc_a.list().entries} == {
+            os.path.realpath(str(a)), os.path.realpath(str(b))}
+        assert svc_a.resolve("A-trust-B").path == os.path.realpath(str(b))
+        assert resolve_workspace_ref(
+            "A-trust-B", work_dir=str(a)).path == os.path.realpath(str(b))
+        from deeparche.core.permission import Resource
+        write_config(
+            a, "permissions.toml",
+            '[permissions]\nrules = [{ action = "read", resource = "fs:**", '
+            'effect = "allow" }]\n')
+        checker = approval.make_checker(str(a), require_approval=True)
+        inside_b = checker("read", [Resource("fs", str(b / "f.txt"))])
+        inside_c = checker("read", [Resource("fs", str(c / "f.txt"))])
+        assert inside_b[0] == "allow", inside_b
+        assert inside_c[0] == "ask" and "工作区外" in inside_c[1], inside_c
+
+        # WorkspaceService 写操作同址：alias/remove 写 A local，不碰 B/user
+        updated = svc_a.update(str(b), "B-alias")
+        assert updated is not None and updated.alias == "B-alias"
+        assert updated.source == "local"
+        assert user_toml.read_bytes() == user_before
+        svc_a.delete(str(b))
+        assert {e.path for e in svc_a.list().entries} == {
+            os.path.realpath(str(a))}
+        assert local_toml.is_file()
+        assert f'"{(str(b).replace(chr(92), "/"))}"' not in \
+            local_toml.read_text(encoding="utf-8")
+
+        # B 自身交互确认加入：写 B local（local 存在）；user 级不变
+        joined = require_trusted(
+            str(b), interactive=True, confirm=lambda _prompt: True)
+        assert joined.allowed and joined.mode == "joined", joined
+        assert joined.entry is not None and joined.entry.source == "local"
+        assert (b / ".deeparche" / "deeparche.toml").is_file()
+        assert user_toml.read_bytes() == user_before, "join 不得写 user"
+        assert is_trusted_workspace(b)
+        assert entries_for(str(b))[0].path == os.path.realpath(str(b))
+
+        # 仅 local permissions.toml 的 D 也按同一规则 join 到 D local
+        write_config(d, "permissions.toml", "[permissions]\n")
+        assert entries_for(str(d)) == [] and not is_trusted_workspace(d)
+        joined_d = require_trusted(
+            str(d), interactive=True, confirm=lambda _prompt: True)
+        assert joined_d.mode == "joined" and joined_d.entry.source == "local"
+        assert (d / ".deeparche" / "deeparche.toml").is_file()
+        assert user_toml.read_bytes() == user_before
+        assert is_trusted_workspace(d)
+    print("✅ workspace entries 单源：local 遮蔽 user / 无 local 读 user / "
+          "消费者全链路 / local .env/permissions 判据 / A 信任不使 B 可开")
+
+
+def test_workspace_writes_same_source_and_creation_point():
+    """workspace add/alias/remove 写当前 work_dir 的 config_write_target。"""
+    from deeparche.tests._test_bootstrap import scoped_user_config
+    from deeparche.tests._config_fixture import write_config
+    from deeparche.product.orch.workspaces import (
+        add_workspace,
+        entries_for,
+        remove_workspace,
+        set_alias,
+    )
+
+    with scoped_user_config(prefix="cfg_auth_write_home_") as home:
+        user_toml = Path(home) / ".deeparche" / "deeparche.toml"
+        root = Path(tempfile.mkdtemp(prefix="cfg_auth_write_root_"))
+        a, b, u = (root / name for name in ("A", "B", "U"))
+        for p in (a, b, u):
+            p.mkdir()
+        # local source via .env only ⇒ 写操作落 local deeparche.toml
+        write_config(a, ".env", "PROBE=1\n")
+        e = add_workspace(str(b), work_dir=str(a))
+        assert e.source == "local"
+        local_toml = a / ".deeparche" / "deeparche.toml"
+        assert local_toml.is_file() and not user_toml.exists()
+        assert [x.path for x in entries_for(str(a))] == [os.path.realpath(str(b))]
+        upd = set_alias(str(b), "B-alias", work_dir=str(a))
+        assert upd.alias == "B-alias" and upd.source == "local"
+        assert not user_toml.exists()
+        res = remove_workspace(str(b), work_dir=str(a))
+        assert res == {"path": os.path.realpath(str(b)), "removed": True}, res
+        assert entries_for(str(a)) == [] and not user_toml.exists()
+
+        # user source（无 local）⇒ add/alias/remove 全写 user；项目零新建
+        e_u = add_workspace(str(u), work_dir=str(u))
+        assert e_u.source == "user"
+        assert user_toml.is_file() and not (u / ".deeparche").exists()
+        assert entries_for(str(u))[0].path == os.path.realpath(str(u))
+        set_alias(str(u), "U-alias", work_dir=str(u))
+        assert entries_for(str(u))[0].alias == "U-alias"
+        assert not (u / ".deeparche").exists()
+        remove_workspace(str(u), work_dir=str(u))
+        assert entries_for(str(u)) == []
+        assert not (u / ".deeparche").exists()
+
+        # 无来源 ⇒ 写 user 创建点（~/.deeparche/deeparche.toml）
+        with scoped_user_config(prefix="cfg_auth_none_home_") as home2:
+            user2 = Path(home2) / ".deeparche" / "deeparche.toml"
+            w = root / "NoSource"
+            w.mkdir()
+            assert resolve_config_source(str(w)).layer == "none"
+            e_none = add_workspace(str(w), work_dir=str(w))
+            assert e_none.source == "user", e_none
+            assert user2.is_file(), "无来源应写 user 创建点"
+            assert not (w / ".deeparche").exists()
+            assert entries_for(str(w))[0].path == os.path.realpath(str(w))
+
+        # 错误可见：未声明条目 alias/remove；local 遮蔽下的 user 条目不可删
+        try:
+            set_alias(str(root / "ghost"), "x", work_dir=str(a))
+            raise AssertionError("未声明 set_alias 必须可见失败")
+        except ValueError as exc:
+            assert "未在当前生效配置真源中声明" in str(exc), exc
+        try:
+            remove_workspace(str(root / "ghost"), work_dir=str(a))
+            raise AssertionError("未声明 remove 必须可见失败")
+        except ValueError as exc:
+            assert "未在当前生效配置真源中声明" in str(exc), exc
+    print("✅ workspace 写同源：local/user/无来源创建点 + 回读一致 + 错误可见")
+
+
+def test_workspace_display_effective_vs_inactive_and_startup():
+    """展示最小一致：生效配置真源 vs 未生效层（被 local 遮蔽，不加载）。"""
+    from deeparche.tests._test_bootstrap import scoped_user_config
+    from deeparche.tests._config_fixture import write_config
+    from deeparche.product.orch.workspaces import (
+        TrustDecision,
+        config_paths,
+        render_trust_display,
+    )
+
+    with scoped_user_config(prefix="cfg_auth_disp_home_") as home:
+        user_toml = Path(home) / ".deeparche" / "deeparche.toml"
+        user_toml.parent.mkdir(parents=True, exist_ok=True)
+        user_toml.write_text("[model]\nmodel = \"m\"\n", encoding="utf-8")
+        root = Path(tempfile.mkdtemp(prefix="cfg_auth_disp_root_"))
+        both = root / "both"
+        both.mkdir()
+        write_config(both, "deeparche.toml", "[model]\nmodel = \"l\"\n")
+        paths = tuple(config_paths(str(both)))
+        assert len(paths) == 6
+        assert [p.tier for p in paths[:3]] == ["本地级"] * 3
+        assert [p.tier for p in paths[3:]] == ["用户级"] * 3
+        assert [p.label for p in paths[:3]] == ["配置", "权限", ".env"]
+        assert [p.name for p in paths[:3]] == [
+            "deeparche.toml", "permissions.toml", ".env"]
+        disp = "\n".join(render_trust_display(
+            TrustDecision(False, "refused", None, paths=paths), detail=False))
+        assert "信任与授权将考虑的位置" in disp
+        assert "仅生效配置真源被加载；未生效层不加载" in disp
+        local_line = next(ln for ln in disp.splitlines()
+                          if ln.strip().startswith("本地级"))
+        user_line = next(ln for ln in disp.splitlines()
+                         if ln.strip().startswith("用户级"))
+        assert "生效配置真源" in local_line, local_line
+        assert "未生效（被本地级遮蔽，不加载）" in user_line, user_line
+        assert "两级" not in disp and "最高" not in disp, disp
+
+        # 只有 user 配置 ⇒ user 生效；local 未生效（无配置，不加载）
+        only_user = root / "only_user"
+        only_user.mkdir()
+        paths_u = tuple(config_paths(str(only_user)))
+        disp_u = "\n".join(render_trust_display(
+            TrustDecision(False, "refused", None, paths=paths_u), detail=False))
+        local_u = next(ln for ln in disp_u.splitlines()
+                       if ln.strip().startswith("本地级"))
+        user_u = next(ln for ln in disp_u.splitlines()
+                      if ln.strip().startswith("用户级"))
+        assert "未生效（无配置，不加载）" in local_u, local_u
+        assert "生效配置真源" in user_u, user_u
+
+        # 只有 local permissions.toml（local source 无 toml）⇒ local 生效；
+        # user 被 local 遮蔽（有文件却未生效）
+        only_local = root / "only_local"
+        only_local.mkdir()
+        write_config(only_local, "permissions.toml", "[permissions]\n")
+        paths_l = tuple(config_paths(str(only_local)))
+        disp_l = "\n".join(render_trust_display(
+            TrustDecision(False, "refused", None, paths=paths_l), detail=False))
+        local_l = next(ln for ln in disp_l.splitlines()
+                       if ln.strip().startswith("本地级"))
+        user_l = next(ln for ln in disp_l.splitlines()
+                      if ln.strip().startswith("用户级"))
+        assert "生效配置真源" in local_l, local_l
+        assert "未生效（被本地级遮蔽，不加载）" in user_l, user_l
+    print("✅ 展示最小一致：生效真源 vs 未生效层（被 local 遮蔽，不加载）"
+          "；config_paths 6 行字段兼容")
+
+
+def test_workspace_single_source_guard():
+    """守卫：禁止生产代码再次读取两份 TOML 合并 workspace 声明。"""
+    import ast
+    import deeparche.product.orch.workspaces as ws_mod
+
+    src_path = Path(ws_mod.__file__)
+    src = src_path.read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    funcs = {n.name: n for n in tree.body
+             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    for retired in ("_layer_tomls", "_layer_entries",
+                    "user_toml_path", "_user_toml_write_target"):
+        assert retired not in funcs, f"双层/旧写 helper 回流：{retired}"
+    for forbidden_text in ("_layer_tomls", "_layer_entries",
+                           "_user_toml_write_target", "still_declared",
+                           "非用户级"):
+        assert forbidden_text not in src, f"workspaces.py 仍含旧语义：{forbidden_text}"
+
+    def _call_names(fn: ast.AST) -> list[str]:
+        names: list[str] = []
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.Call):
+                continue
+            f = node.func
+            if isinstance(f, ast.Name):
+                names.append(f.id)
+            elif isinstance(f, ast.Attribute):
+                names.append(f.attr)
+        return names
+
+    # 模块内只有一处 load_toml 调用，且仅位于 _entries_from_toml
+    load_calls = [n for n in ast.walk(tree)
+                  if isinstance(n, ast.Call)
+                  and isinstance(n.func, ast.Name)
+                  and n.func.id == "load_toml"]
+    assert len(load_calls) == 1, "workspaces.py 不得多处读 TOML"
+    assert "load_toml" in _call_names(funcs["_entries_from_toml"])
+    entries_calls = _call_names(funcs["entries_for"])
+    assert entries_calls.count("resolve_config_source") == 1, entries_calls
+    assert entries_calls.count("_entries_from_toml") == 1, entries_calls
+    for forbidden in ("_layer_tomls", "_layer_entries", "local_config_path",
+                      "find_user_config", "user_config_dir",
+                      "layer_candidates"):
+        assert forbidden not in entries_calls, (forbidden, entries_calls)
+    for name in ("add_workspace", "set_alias", "remove_workspace"):
+        calls = _call_names(funcs[name])
+        assert "config_write_target" in calls, (name, calls)
+        for forbidden in ("local_config_path", "find_user_config",
+                          "user_config_dir", "config_filename",
+                          "layer_candidates", "_layer_tomls",
+                          "_layer_entries", "still_declared"):
+            assert forbidden not in calls, (name, forbidden, calls)
+
+    # 整个产品生产代码不得再出现双层 workspace 合并 helper
+    product_dir = src_path.parents[1]
+    for path in product_dir.rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        assert "_layer_tomls" not in text and "_layer_entries" not in text, path
+    print("✅ 守卫：workspace 声明单源读取（唯一 load_toml + resolve_config_source；"
+          "读写同址；无双层合并回流）")
+
+
 if __name__ == "__main__":
     tests = [
         test_source_read_write_same_workspace,
@@ -256,6 +601,10 @@ if __name__ == "__main__":
         test_source_lines_are_statements_with_precedence,
         test_config_init_from_package_template,
         test_config_init_user_target_lands_in_user_layer,
+        test_workspace_entries_single_source_and_consumers,
+        test_workspace_writes_same_source_and_creation_point,
+        test_workspace_display_effective_vs_inactive_and_startup,
+        test_workspace_single_source_guard,
     ]
     failed = 0
     for fn in tests:

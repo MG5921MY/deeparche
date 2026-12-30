@@ -1005,8 +1005,20 @@ def test_cost_verify_parity_fork_revert_reset_child_compaction_cache():
             child_usage, child_snap, entry_id="child:1",
             owner="subagent:sa-1", turn_id="child-turn",
             event_id="child-evt", step_index=0)
+        # 成本独立记账（阶段3）：child entries 由名单 + 子会话 cost_data
+        # 派生（owner=subagent:<sid>），不再读取 sys_subagent_result。
+        child_cost_data = {
+            "total": {"input_tokens": 123, "output_tokens": 45,
+                      "cache_read_tokens": 20, "calls": 1},
+            "structured": {"entries": [child_entry.to_dict()]},
+        }
         host._subagent_mgr = SimpleNamespace(
-            child_cost_entries=lambda: (child_entry,))
+            _product_subagent_backend=SimpleNamespace(
+                roster_entries=lambda _sid: [{"subagent_id": "sa-1",
+                                              "status": "completed"}]))
+        host.session_mgr = SimpleNamespace(
+            load_window=lambda sid: ({"cost_data": child_cost_data}
+                                     if sid == "sa-1" else None))
         host._model_calls = SimpleNamespace(cost_lines=lambda: {
             "title": {"input_tokens": 10, "output_tokens": 5,
                       "cache_read_tokens": 2, "calls": 1}})

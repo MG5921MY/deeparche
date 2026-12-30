@@ -7,9 +7,9 @@ from typing import Any, Callable, Iterator, Mapping
 
 from deeparche.llm.protocols import register_protocol
 from deeparche.llm.protocols.common import (  # noqa: F401
-    Usage, _CLAUDE_FALLBACK_MAX_TOKENS, _SAMPLING_WIRE,
+    StreamCloser, Usage, _CLAUDE_FALLBACK_MAX_TOKENS, _SAMPLING_WIRE,
     _claude_thinking_tokens, _normalize_anthropic_usage, extract_json,
-    iter_with_close, media_block, parse_compatible_usage,
+    iter_sdk_stream, media_block, parse_compatible_usage,
     parse_responses_usage, placeholder,
 )
 
@@ -108,15 +108,20 @@ def _chat_claude(adapter, messages, tools, capabilities=None,
 
 def _stream_claude(adapter, messages, tools, capabilities=None,
                    response_format=None, *, reasoning=(), timeout=None,
-                   max_retries: int | None = None):
+                   max_retries: int | None = None,
+                   cancel_token=None):
+    if cancel_token is not None and cancel_token.cancelled:
+        return
     client = adapter._stream_client(timeout, max_retries=max_retries)
     # R2 2026-09-16：请求 kwargs 经公共构建（与 _chat_claude 同源）
     kwargs = adapter._kwargs_claude(messages, tools, capabilities,
                                  response_format, stream=True,
                                  reasoning=reasoning, timeout=timeout)
-
+    if cancel_token is not None and cancel_token.cancelled:
+        return
     stream = client.messages.create(**kwargs)
 
+    closer = StreamCloser(stream)
     # usage 分散在事件：message_start 基线（input/cache），message_delta 增量（output）
     usage = Usage()
     finish_reason = ""  # 截断感知（P4）：message_delta.stop_reason
@@ -130,100 +135,111 @@ def _stream_claude(adapter, messages, tools, capabilities=None,
     # 并行工具支持：按 tool_use id 索引（此前单槽 pending 会被并行
     # content_block_start 覆盖丢失——P2 修复）
     pending: dict[str, dict] = {}
-    for event in iter_with_close(stream):
-        etype = event.type
-        if etype == "message_start":
-            base = event.message.usage
-            # 2026-08-17（D1 修复——与非流式同语义统一）：Anthropic
-            # input_tokens 不含缓存——统一"总输入"口径（input =
-            # API.input + read + creation；miss = API.input + creation
-            # ——creation 同价归入非缓存读取组；恒等 input == read +
-            # miss 成立）。or 0：端点可能返回 null（如 mimo claude）
-            _t_in, _c_read, _c_miss, _c_creation = _normalize_anthropic_usage(base)
-            usage.input_tokens = _t_in
-            usage.cache_read_tokens = _c_read
-            usage.cache_miss_tokens = _c_miss
-            usage.cache_write_tokens = _c_creation  # 写缓存档分列（预留）
-        elif etype == "content_block_start":
-            block = event.content_block
-            if block.type == "tool_use":
-                content_produced = True
-                pending[block.id] = {"id": block.id, "name": block.name, "arguments": ""}
-        elif etype == "content_block_delta":
-            delta = event.delta
-            if delta.type == "thinking_delta":
-                content_produced = True
-                yield {"type": "reasoning", "delta": delta.thinking}
-            elif delta.type == "signature_delta":
-                yield {"type": "reasoning_signature",
-                       "thinking_signature": getattr(delta, "signature", "") or None}
-            elif delta.type == "text_delta":
-                content_produced = True
-                yield {"type": "text", "delta": delta.text}
-            elif delta.type == "input_json_delta":
-                # 按 block 关联的 tool_use（delta 无 id——content_block_start 已建槽，
-                # 取最近建槽未完成者；Anthropic 串行流式通常单工具在途）
-                for p in pending.values():
-                    if not p.get("_done"):
-                        p["arguments"] += delta.partial_json
-                        break
-        elif etype == "content_block_stop":
-            # 本块结束：匹配最近未完成的槽（content_block_start 顺序对应）
-            unfinished = [p for p in pending.values() if not p.get("_done")]
-            if unfinished:
-                p = unfinished[0]
-                p["_done"] = True
-                try:
-                    p["arguments"] = json.loads(p["arguments"] or "{}")
-                except json.JSONDecodeError:
-                    p["arguments"] = {}
-                yield {"type": "tool_call_done", "tool_call": {
-                    "id": p["id"], "name": p["name"], "arguments": p["arguments"]}}
-        elif etype == "message_delta":
-            # Anthropic 官方语义：message_delta.usage 是 **cumulative 累计值**
-            # （SDK MessageDeltaUsage 注释："cumulative number of output tokens"）
-            # ——必须赋值取最终值；此前 += 在多 delta 端点会重复累加翻倍
-            dusage = event.usage
-            # 2026-08-17（mimo claude 流式 input 修复——docs/06 实测
-            # 陈旧）：官方语义 delta 的 input 侧与 message_start 基线
-            # **一致（冗余）**；但 mimo 端点**实测**（2026-08-17 直连
-            # SDK 打印）message_start.input_tokens=0——真实 input/
-            # cache_read 只在 message_delta 返回（{input:57,
-            # cache_read:192}——非流式同请求 input=249 对照一致）。
-            # 补收：delta 提供非零 input 侧值则覆盖基线（官方端点
-            # delta 与 start 一致——覆盖无害；mimo 端点 delta 才是
-            # 真实值——此前 input 恒 0：成本/ctx 低估）
-            _d_in = getattr(dusage, "input_tokens", None) or 0
-            if _d_in:
-                _t_in, _d_read, _d_miss, _d_creation = \
-                    _normalize_anthropic_usage(dusage)
-                usage.input_tokens = _t_in
-                usage.cache_read_tokens = _d_read
-                usage.cache_miss_tokens = _d_miss
-                usage.cache_write_tokens = _d_creation  # 写缓存档分列（预留）
-            usage.output_tokens = dusage.output_tokens
-            thinking = _claude_thinking_tokens(dusage)
-            if thinking:
-                usage.reasoning_tokens = thinking
-            # 截断感知（P4）：stop_reason（max_tokens=截断）
-            # 双位置兼容：官方 Anthropic 在 delta.stop_reason（子对象）；
-            # MiMo 兼容端点放顶层 event.stop_reason（实测 2026-08-02 raw）——
-            # SDK 按官方 schema 解析会丢弃顶层字段
-            stop_reason = getattr(event, "stop_reason", None)
-            if not stop_reason:
-                d = getattr(event, "delta", None)
-                stop_reason = getattr(d, "stop_reason", None) if d is not None else None
-            finish_reason = stop_reason or finish_reason
-        elif etype == "message_stop":
-            stop_seen = True
-            # 完成标记校验（2026-08-13）：claude 正常完成必带 stop_reason——
-            # 缺省 = 端点异常（有内容产出时判 error；空回复放行——
-            # 与 compatible 的"空回复放行"判定对齐）
-            if not finish_reason and content_produced:
-                yield {"type": "error", "delta": "Stream ended without "
-                                                 "stop_reason (abnormal completion)"}
+    try:
+        for event in iter_sdk_stream(
+                stream, closer, cancel_token,
+                thread_name="llm-stream-claude"):
+            # 取消即时中断：取消后不再消费/产出任何事件（不伪造成 error/done）
+            if cancel_token is not None and cancel_token.cancelled:
                 return
-            yield {"type": "done", "usage": usage, "finish_reason": finish_reason}
+            etype = event.type
+            if etype == "message_start":
+                base = event.message.usage
+                # 2026-08-17（D1 修复——与非流式同语义统一）：Anthropic
+                # input_tokens 不含缓存——统一"总输入"口径（input =
+                # API.input + read + creation；miss = API.input + creation
+                # ——creation 同价归入非缓存读取组；恒等 input == read +
+                # miss 成立）。or 0：端点可能返回 null（如 mimo claude）
+                _t_in, _c_read, _c_miss, _c_creation = _normalize_anthropic_usage(base)
+                usage.input_tokens = _t_in
+                usage.cache_read_tokens = _c_read
+                usage.cache_miss_tokens = _c_miss
+                usage.cache_write_tokens = _c_creation  # 写缓存档分列（预留）
+            elif etype == "content_block_start":
+                block = event.content_block
+                if block.type == "tool_use":
+                    content_produced = True
+                    pending[block.id] = {"id": block.id, "name": block.name, "arguments": ""}
+            elif etype == "content_block_delta":
+                delta = event.delta
+                if delta.type == "thinking_delta":
+                    content_produced = True
+                    yield {"type": "reasoning", "delta": delta.thinking}
+                elif delta.type == "signature_delta":
+                    yield {"type": "reasoning_signature",
+                           "thinking_signature": getattr(delta, "signature", "") or None}
+                elif delta.type == "text_delta":
+                    content_produced = True
+                    yield {"type": "text", "delta": delta.text}
+                elif delta.type == "input_json_delta":
+                    # 按 block 关联的 tool_use（delta 无 id——content_block_start 已建槽，
+                    # 取最近建槽未完成者；Anthropic 串行流式通常单工具在途）
+                    for p in pending.values():
+                        if not p.get("_done"):
+                            p["arguments"] += delta.partial_json
+                            break
+            elif etype == "content_block_stop":
+                # 本块结束：匹配最近未完成的槽（content_block_start 顺序对应）
+                unfinished = [p for p in pending.values() if not p.get("_done")]
+                if unfinished:
+                    p = unfinished[0]
+                    p["_done"] = True
+                    try:
+                        p["arguments"] = json.loads(p["arguments"] or "{}")
+                    except json.JSONDecodeError:
+                        p["arguments"] = {}
+                    yield {"type": "tool_call_done", "tool_call": {
+                        "id": p["id"], "name": p["name"], "arguments": p["arguments"]}}
+            elif etype == "message_delta":
+                # Anthropic 官方语义：message_delta.usage 是 **cumulative 累计值**
+                # （SDK MessageDeltaUsage 注释："cumulative number of output tokens"）
+                # ——必须赋值取最终值；此前 += 在多 delta 端点会重复累加翻倍
+                dusage = event.usage
+                # 2026-08-17（mimo claude 流式 input 修复——docs/06 实测
+                # 陈旧）：官方语义 delta 的 input 侧与 message_start 基线
+                # **一致（冗余）**；但 mimo 端点**实测**（2026-08-17 直连
+                # SDK 打印）message_start.input_tokens=0——真实 input/
+                # cache_read 只在 message_delta 返回（{input:57,
+                # cache_read:192}——非流式同请求 input=249 对照一致）。
+                # 补收：delta 提供非零 input 侧值则覆盖基线（官方端点
+                # delta 与 start 一致——覆盖无害；mimo 端点 delta 才是
+                # 真实值——此前 input 恒 0：成本/ctx 低估）
+                _d_in = getattr(dusage, "input_tokens", None) or 0
+                if _d_in:
+                    _t_in, _d_read, _d_miss, _d_creation = \
+                        _normalize_anthropic_usage(dusage)
+                    usage.input_tokens = _t_in
+                    usage.cache_read_tokens = _d_read
+                    usage.cache_miss_tokens = _d_miss
+                    usage.cache_write_tokens = _d_creation  # 写缓存档分列（预留）
+                usage.output_tokens = dusage.output_tokens
+                thinking = _claude_thinking_tokens(dusage)
+                if thinking:
+                    usage.reasoning_tokens = thinking
+                # 截断感知（P4）：stop_reason（max_tokens=截断）
+                # 双位置兼容：官方 Anthropic 在 delta.stop_reason（子对象）；
+                # MiMo 兼容端点放顶层 event.stop_reason（实测 2026-08-02 raw）——
+                # SDK 按官方 schema 解析会丢弃顶层字段
+                stop_reason = getattr(event, "stop_reason", None)
+                if not stop_reason:
+                    d = getattr(event, "delta", None)
+                    stop_reason = getattr(d, "stop_reason", None) if d is not None else None
+                finish_reason = stop_reason or finish_reason
+            elif etype == "message_stop":
+                stop_seen = True
+                # 完成标记校验（2026-08-13）：claude 正常完成必带 stop_reason——
+                # 缺省 = 端点异常（有内容产出时判 error；空回复放行——
+                # 与 compatible 的"空回复放行"判定对齐）
+                if not finish_reason and content_produced:
+                    yield {"type": "error", "delta": "Stream ended without "
+                                                     "stop_reason (abnormal completion)"}
+                    return
+                yield {"type": "done", "usage": usage, "finish_reason": finish_reason}
+    finally:
+        if cancel_token is None or not cancel_token.cancelled:
+            closer.close()
+    if cancel_token is not None and cancel_token.cancelled:
+        return
     # 静默断流检测（2026-08-13）：流自然结束但无 message_stop 终态——
     # 有内容产出判 error；空回复放行
     if not stop_seen and content_produced:
@@ -338,10 +354,12 @@ class ClaudeStrategy:
 
     @staticmethod
     def stream(adapter, messages, tools=None, capabilities=None, response_format=None,
-               *, reasoning=(), timeout=None, max_retries=None):
+               *, reasoning=(), timeout=None, max_retries=None,
+               cancel_token=None):
         return _stream_claude(adapter, messages, tools, capabilities,
                               response_format, reasoning=reasoning,
-                              timeout=timeout, max_retries=max_retries)
+                              timeout=timeout, max_retries=max_retries,
+                              cancel_token=cancel_token)
 
     @staticmethod
     def text_block(adapter, text):

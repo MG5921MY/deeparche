@@ -12,6 +12,81 @@
 - 不复制当前模板，不提供当前可粘贴配置片段。
 - 当前行为、当前默认值、当前安全警告只留在 `*.example.toml`。
 
+## 2026-12-30 — session_view 能力配置化与输出预算语义收口
+
+- 类型：added / changed
+- `[tools.session_view]` 从单键 `scope` 扩展为 15 键完整能力配置：`scope`、
+  `list_limit` / `max_list_limit`、`read_limit` / `max_read_limit`、
+  `search_limit` / `max_search_limit`、`max_chars` / `max_chars_limit`、
+  `max_around`、`search_snippet_chars`、`search_scan_units` /
+  `search_timeout_s`、`read_scan_units` / `read_timeout_s`；默认值与范围见
+  当前模板。注册时解析唯一能力配置快照并同时生成 schema 与驱动服务；
+  配置变更经重载生效；未知键/非法类型/越界/互斥关系在注册或重载时
+  fail-visible（不静默回退默认）。
+- `[tools] result_truncate_limit` 语义明确为整数：缺省 50000；正整数=输出
+  字符预算；0=禁用裁剪（不收敛、不报预算不足）；负数、bool 或非整数在
+  注册/重载时 fail-visible。
+- `session_view` 参数按四动作白名单校验（显式传入不适用参数返回
+  `invalid_argument`，不静默忽略或改动作）；`tool_call` block 固定返回
+  `arguments` 与 `arguments_truncated`（超单条内容预算转为有界预览）；
+  `search` 命中移除重复 `unit_anchor`；`read`/`search` 概览保留完整
+  `session`/`workspace` 对象与最小顶层 `session_id`/`workspace_id`，
+  不再重复扁平字段。
+- 当前字段/默认/语义以模板与产品文档为准。
+
+## 2026-12-30 — 新增 session_view 只读会话查看工具
+
+- 类型：added
+- 新增只读会话查看工具 `session_view`（`product:session_view` 产品包）：
+  `list_workspaces` / `list_sessions` / `read` / `search` 四个动作；不写盘、
+  不打开 runtime、不订阅 live。
+- 新增配置 `[tools.session_view] scope`：允许 `self`（默认，仅当前会话）/
+  `workspace`（当前工作区全部当前格式会话）/ `all`（当前执行工作区与当前
+  配置真源 `[workspace]` 声明信任的工作区）；范围只来自当前唯一生效配置
+  真源，模型参数不可覆盖。
+- 会话内容按确定性标签投影（`user` / `assistant_final` /
+  `assistant_partial` / `assistant_step` / `thinking` / `tool_call` /
+  `tool_result` / `tool_error` / `compaction` / `control`）；默认
+  `dialogue` 视图，`full` 或 `labels` 可展开；支持稳定锚点、游标分页、
+  单条截断与字符预算。
+- 边界：只读；不提供跨会话混合检索、写/恢复/删除/分支/回退/压缩、
+  live follow、LLM 摘要、关键词或隐私过滤。
+
+## 2026-12-29 — workspace 信任清单单一真源化与读写同址
+
+- 类型：changed / migration
+- 此前 `[workspace]` 信任清单读取并合并用户级 + 本地级两份
+  `deeparche.toml`（同路径逐字段覆盖）；`/workspace add|remove|rename`
+  固定写用户级，本地级条目 remove 拒绝。
+- 现在只读当前 `work_dir` 的唯一生效配置真源（`resolve_config_source`：
+  local 遮蔽 user；无来源 = DEFAULTS/无声明）的 `[workspace]`；不双读、
+  不合并、不 fallback。local 存在时用户级 `[workspace]` 条目不生效。
+- 写操作统一写当前 `work_dir` 的 `config_write_target`（local 有配置写
+  local，否则 user；无来源写 user 创建点），读写同址并回读校验；移除
+  跨层保留提示与非用户级拒绝逻辑。
+- 不迁移、不别名、不兼容旧用户级条目；需要时在新生效真源重新声明。
+- 展示口径：配置/权限/.env 候选路径只把生效配置真源标为加载，未生效层
+  标注未生效（被 local 遮蔽，不加载）。
+- 当前字段/语义以模板为准。
+
+## 2026-12-29 — 记忆工具统一与 recall 移除
+
+- 类型：removed / added / changed / migration
+- 移除 `recall` 工具与 `[tools.recall]` 配置表；旧键按未知键忽略
+  （不告警、无别名），不做旧键映射。
+- 统一记忆配置为 `[tools.memory]` 四键：`search_limit=10`（0=不限）、
+  `snippet_chars=400`、`file_max_bytes=2MiB`（`memory_docs` 单文档字节上限，
+  0=不限）、`footer_reserve=512`（结果预算页脚保留字符数，<0 按 0；配合
+  `[tools] result_truncate_limit`）。
+- 共享默认 10/400 与旧 recall 默认 50/1000 的差异保留在本历史文件；
+  当前默认/语义以模板为准。
+- memory 文档路径：project/global 的 Markdown 文档根为 `documents/`
+  （project：`.deeparche/memory/documents`；global：
+  `.deeparche/global/memory/documents`）；旧 `.deeparche/memory/{project,
+  timeline}` 文档需用户手工迁移，不自动迁移、不双读。
+- session memory 仍落 `.state/memory.json`（配置面不变）。
+- 说明：历史/迁移原因只留本文件；当前字段/默认/语义只留模板。
+
 ## 2026-12-25 — 新增 [approval].command_confirmation
 
 - 类型：added

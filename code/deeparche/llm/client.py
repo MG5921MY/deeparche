@@ -16,6 +16,7 @@ LLM 客户端——流式事件归一化（SDK 委托后的薄壳）。
 from __future__ import annotations
 
 import json
+import warnings
 from typing import Any, Iterator, Protocol
 
 # ============================================================
@@ -29,6 +30,9 @@ class LLMProtocol(Protocol):
     - stream(messages, tools=None, capabilities=None)：流式对话（AgentLoop 主路径）
     - complete(messages, tools=None, capabilities=None)：非流式（压缩摘要等）
     capabilities 参数必须接受（None = 纯文本语义）；签名不匹配会在第一轮 TypeError。
+    取消契约（T1）：实现若显式声明 `cancel_token` 关键字参数，必须保证取消时
+    有界返回、不产出正常 done、且不把取消转成 provider error；未声明时 AgentLoop
+    以取消竞态包装兜底。
     参考实现：deeparche.llm.client.LLMClient（tests/test_agent_loop.py MockLLM）。
     """
 
@@ -41,6 +45,7 @@ class LLMProtocol(Protocol):
         ...
 
 from deeparche.core.token_estimate import estimate_media_tokens, estimate_tokens
+from deeparche.core.turn_token import accepts_cancel_token, iter_with_cancel
 from deeparche.core.types import StreamEvent, Usage
 from deeparche.llm.adapter import ProtocolAdapter
 from deeparche.llm.constants import DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT_S
@@ -137,7 +142,7 @@ class LLMClient:
 
     def complete(self, messages: list[dict], tools: list[dict] | None = None,
                  capabilities: dict | None = None, format: dict | None = None,
-                 *, max_tokens: int | None = None):
+                 *, max_tokens: int | None = None, cancel_token=None):
         """非流式对话。返回 (content, tool_calls, usage, reasoning_content, finish_reason)。
 
         Args:
@@ -145,15 +150,23 @@ class LLMClient:
             format: 结构化输出（2026-08-03）——response_format dict 透传
                 （三协议均透传——2026-08-17 实测 claude 兼容端点支持；
                 extract_json 客户端校验保留兜底）
+            cancel_token: 可选取消源；仅做调用前/调用后检查（非流式同步 SDK
+                调用没有可中断句柄——不能硬中止在途请求；主对话流式路径不受此限）。
 
         Returns:
             (content, tool_calls, usage, reasoning, finish_reason) 五元组——
             finish_reason 为 "length"（截断）/ "content_filter"（过滤）等时调用方提示
         """
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         if max_tokens is None:
-            return self.adapter.chat(messages, tools, capabilities, format)
-        return self.adapter.chat(messages, tools, capabilities, format,
-                                 max_tokens=max_tokens)
+            result = self.adapter.chat(messages, tools, capabilities, format)
+        else:
+            result = self.adapter.chat(messages, tools, capabilities, format,
+                                       max_tokens=max_tokens)
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+        return result
 
     # ---- 流式 ----
 
@@ -162,6 +175,7 @@ class LLMClient:
                *, reasoning=(), no_response_timeout_s: float | None = None,
                max_retries: int | None = None,
                strict_events: bool = False,
+               cancel_token=None,
                ) -> Iterator[StreamEvent]:
         """流式对话——SDK 流式事件 → StreamEvent（协议无关映射）。
 
@@ -187,11 +201,18 @@ class LLMClient:
             strict_events: 未知 adapter 事件类型转成 `unknown` 事件交付（不再
                 静默忽略）。仅摘要 text 契约使用——由 `collect_stream` 的
                 `reject_unknown_types` fail-closed；默认 False 主对话零变化。
+            cancel_token（T1）：可选取消源（TurnToken/兼容对象）。取消时立即
+                停止消费（不等下一事件/读超时），终止事件流但不产 done/error；
+                已累积文本/usage 由上层既有取消语义处理。支持显式 `cancel_token`
+                的 adapter 直接接收该取消源（协议层主动 close SDK 流）；不支持的
+                adapter 由本层取消竞态包装兜底。
 
         Yields:
             StreamEvent：reasoning、text、tool_call、done、error
             （tool_result 由 loop 产出——不在此层；usage 随 done 携带）
         """
+        if cancel_token is not None and cancel_token.cancelled:
+            return
         # 工具调用增量累积（按 index）
         tool_buffers: dict[int, dict] = {}
         # 输出累积（服务端未返回 usage 时估算成本——如 MiMo responses 流式）
@@ -205,11 +226,26 @@ class LLMClient:
             _extra["timeout"] = float(no_response_timeout_s)
         if max_retries is not None:
             _extra["max_retries"] = int(max_retries)
+        adapter_cancel_aware = (
+            cancel_token is not None
+            and accepts_cancel_token(self.adapter.chat_stream))
+        if adapter_cancel_aware:
+            _extra["cancel_token"] = cancel_token
         _stream_iter = None
+        _wrapped_iter = None
         try:
             _stream_iter = self.adapter.chat_stream(
                 messages, tools, capabilities, format, **_extra)
-            for ev in _stream_iter:
+            if cancel_token is not None and not adapter_cancel_aware:
+                # adapter 未声明取消契约：本层竞态兜底（仍立即退出消费）
+                _wrapped_iter = iter_with_cancel(
+                    _stream_iter, cancel_token,
+                    thread_name="llm-client-stream")
+            else:
+                _wrapped_iter = _stream_iter
+            for ev in _wrapped_iter:
+                if cancel_token is not None and cancel_token.cancelled:
+                    return
                 etype = ev.get("type")
                 if etype == "text":
                     text_buf.append(ev.get("delta", ""))
@@ -239,12 +275,16 @@ class LLMClient:
                     for idx in sorted(tool_buffers.keys()):
                         buf = tool_buffers[idx]
                         if buf.get("id") or buf.get("name"):
+                            if cancel_token is not None and cancel_token.cancelled:
+                                return
                             try:
                                 buf["arguments"] = json.loads(buf["arguments"]) if buf["arguments"] else {}
                             except json.JSONDecodeError:
                                 buf["arguments"] = {}
                             yield StreamEvent(type="tool_call", tool_call=dict(buf))
                     tool_buffers.clear()
+                    if cancel_token is not None and cancel_token.cancelled:
+                        return
                     yield StreamEvent(type="done", usage=_finalize_usage(
                         ev.get("usage"), messages, text_buf, reasoning_buf,
                         capabilities, model=getattr(self.adapter, "model", None)),
@@ -258,20 +298,28 @@ class LLMClient:
                         delta=f"unknown event: {etype}",
                         extra={"event_type": etype})
         except Exception as exc:
+            if cancel_token is not None and cancel_token.cancelled:
+                # 取消触发的 close/abort 异常：归为取消，不伪造成 provider error
+                return
             # SDK 流式中断（连接/协议错误）——转为 error 事件，不向上抛；
             # 附错误分类（崩溃回收的传输层知识——2026-09-14：是否"可判定为
             # 端点拒绝受理"由内核消费；此处只做分类，不做任何回收决策）
             yield StreamEvent(type="error", delta=f"Stream error: {exc}",
                               extra=_classify_llm_exc(exc))
         finally:
-            # 同步中止链：调用方 close 本生成器时，一并关闭 adapter 事件源
+            # 同步中止链：调用方 close 本生成器时，一并关闭事件源
             # （协议生成器的 finally 再 close SDK stream）——不留后台读取。
-            close = getattr(_stream_iter, "close", None)
+            # 注意：本层竞态包装时关闭包装生成器（由 reader 线程安全关闭底层
+            # adapter 生成器），不直接 close 可能正在另一线程执行的源生成器。
+            target = _wrapped_iter if _wrapped_iter is not None else _stream_iter
+            close = getattr(target, "close", None)
             if callable(close):
                 try:
                     close()
-                except Exception:  # noqa: BLE001 —— close 失败不掩盖原异常
-                    pass
+                except Exception as exc:  # noqa: BLE001 —— close 失败可见但不覆盖取消/原异常
+                    warnings.warn(
+                        f"[llm-client] stream close failed: "
+                        f"{type(exc).__name__}: {exc}", RuntimeWarning)
 
 
 def _classify_llm_exc(exc: BaseException) -> dict:

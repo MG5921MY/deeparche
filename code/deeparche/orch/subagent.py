@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import copy
 import threading
+import uuid
 import warnings
 from dataclasses import dataclass, field, is_dataclass, replace as _dc_replace
 from typing import Any, Callable
@@ -109,6 +110,7 @@ from deeparche.orch.subagent_config import (  # noqa: F401
     SubAgentResult,
     _SubagentDeny,
     merge_model_call_sections,
+    normalize_subagent_label,
     parse_subagent_policy,
 )
 from deeparche.orch.subagent_approval import (
@@ -124,8 +126,20 @@ from deeparche.orch.subagent_models import (  # noqa: F401
     # 使"拒绝提示"与"配置说明书"出自**同一函数**（单一实现，不新增平台依赖）
     render_config_snippet,
 )
-from deeparche.orch.subagent_sessions import SubAgentSessionService
+from deeparche.orch.subagent_sessions import (
+    ROSTER_STATE_KEY,
+    ROSTER_TERMINAL_STATUSES,
+    SubAgentRosterService,
+    SubAgentSessionService,
+    validate_roster_data,
+)
+from deeparche.orch.session import new_session_id
 from deeparche.orch.session_assembler import SessionSpec
+from deeparche.orch.session_lock import SessionBusy
+
+#: 持久子代理 id 分配：reserve_sid 冲突时的最大候选尝试次数
+#: （8 次耗尽 fail-visible——不退回顺序 id/root 前缀、不无限循环）
+MAX_ID_ALLOC_ATTEMPTS = 8
 
 
 # ============================================================
@@ -154,7 +168,7 @@ class SubAgentDeps:
     # 回退到底层 clone+policy）。签名 `(cfg, policy, source) -> ToolRegistry`。
     capability_scope_builder: Callable[..., Any] | None = None
     session_mgr: Any = None
-    # 父会话 id（persistent 所有权核对——/sessions resume 后经 set_parent_session_id 跟随）
+    # 父会话 id 静态回退（动态当前上下文经 product 的 session_id_getter 解析）
     parent_session_id: str = ""
     # 后台执行容器（None = 后台不可用）
     background_runner: Any = None
@@ -200,7 +214,7 @@ class SubAgentDeps:
     # orch 只调用**——orch 不解释注册了什么）。
     # 签名 `assembler(registry, *, session_id, context) -> None`：
     #   - registry: **新建的空**注册表——产品把自己那套工具面注册进去；
-    #   - session_id: **本子实例自己的会话 id**（`sub-<父前缀>-N`）——
+    #   - session_id: **本子实例自己的会话 id**（`sub-<12hex>`）——
     #     产品据此绑定"会话级状态"等**实例相关**取值；
     #   - context: **本子实例的** `ContextManager`（子实例上下文绑定；
     #     主实例上下文零触碰）。
@@ -227,12 +241,22 @@ class SubAgentDeps:
     # P3 2026-10-22：会话装配器（orch 协议；唯一实现 product.ProductSessionAssembler）。
     # 缺失 ⇒ 子代理创建 fail-visible（禁止手工装配回退——用户裁决 C）。
     assembler: Any = None
-    # 本 manager 所属会话的**自身** id（P3 2C 授权单源：根=主会话 id；
-    # 嵌套 manager=创建它的子代理 id）。空 ⇒ 回落 parent_session_id（旧调用）。
+    # 本 manager 所属会话的**自身** id（动态当前上下文基准；根=当前主会话
+    # id；嵌套 manager=创建它的子代理 id）。空 ⇒ 回落 parent_session_id。
     session_id: str = ""
-    # 根会话 id（嵌套 id 前缀/展示；空 ⇒ 回落 parent_session_id）
+    # 动态当前上下文 getter（产品 /sessions resume、/new、/agent 切换后
+    # 无需 rebind/重绑补丁；None = 回落到静态 parent_loop/session_id）
+    parent_loop_getter: Callable[[], Any] | None = None
+    session_id_getter: Callable[[], str] | None = None
+    # 根会话 id 动态源（根 manager 当前 root 随主会话切换；嵌套层显式清空
+    # ——固化创建时 computed root。None/空 ⇒ 回落静态 root_session_id）
+    root_session_id_getter: Callable[[], str] | None = None
+    # 名单状态 store 注入（None = manager 私有 InMemoryStateStore——per-scope
+    # 默认不共享全局 store；产品阶段 2 可注入持久化 StateStore）
+    state_getter: Callable[[], Any] | None = None
+    # 根会话 id（静态回退/嵌套固化树根；空 ⇒ 回落当前 parent/session_id）
     root_session_id: str = ""
-    # 祖先链 root..直接父（P3 授权 fail-closed；空 = 旧调用，兼容当前行为）
+    # 祖先链 root..直接父（仅落入 checkpoint 审计元数据；不用于授权）
     lineage: tuple[str, ...] = ()
     # M1.1：父会话 scope（子 scope 的 owner 链；None = 未接入）
     scope: Any = None
@@ -251,9 +275,10 @@ class SubAgentDeps:
     # S3：树级审批单源（root manager 创建；嵌套 manager 原样继承同一实例）。
     # None = 本 manager 为根（__init__ 创建 ApprovalBroker）。
     approval_broker: Any = None
-    # S3：树级 id 分配器（root manager 创建；嵌套原样继承）——非持久
-    # subagent id 必须在**整棵树**唯一，否则跨层可见性/定向控制歧义。
-    id_allocator: Any = None
+    # P1 R2：子代理 live feed 注册 sink（产品注入；鸭子类型
+    # `register(feed, *, work_dir, owner) / unregister(feed)`——orch 不 import
+    # product；嵌套经 dataclasses.replace 原样继承；None = 不注册 Host）
+    live_feed_sink: Any = None
 
     def __post_init__(self) -> None:
         # 归一（构造单点——replace 亦经此）：None 容器 → 空容器（读取面
@@ -383,6 +408,8 @@ class SubAgentAssemblyPayload:
     persist: bool = False
     #: P3 2B：续接事件（None = 全新）；由 SubAgentSessionService 装载。
     restore: Any = None
+    #: 本次 run_subagent/子运行实例的 owner token（子会话写租约归属；每次新枚）。
+    writer_owner: str = ""
 
 
 @dataclass(frozen=True)
@@ -429,19 +456,6 @@ class _DriveState:
     final_content: str | None = None
     # T2 进度快照（2026-10-04——后台任务专用；None = 无进度对象——同步调用）
     progress: Any = None
-
-
-class _SubAgentIdAllocator:
-    """整棵树共享的非持久 subagent id 序列（S3：跨层唯一）。"""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._seq = 0
-
-    def next_id(self) -> str:
-        with self._lock:
-            self._seq += 1
-            return f"subagent-{self._seq}"
 
 
 class SubAgentManagerRef:
@@ -569,7 +583,8 @@ class SubAgentGate:
 
         - max_turns：>=0 整数（0 = 本次不限制）；[subagent] max_turns_max > 0
           时超限拒绝（提示上限）
-        - label：1-64 字符、无控制字符（去空白）→ 返回规范化值
+        - label：1-128 Unicode 字符、无控制字符（去空白；空/纯空白=无标签）
+          → 返回规范化值
         - only_tools：可选字符串数组；缺省 = 不收窄；[] = 空集（本次无工具）
         - exclude_tools：可选字符串数组；缺省/[] = 不追加排除（exclude 胜出）
         - invocation 只允许工具级过滤，不校验“宇宙”（只收紧子代理自带视图，
@@ -588,12 +603,12 @@ class SubAgentGate:
                     f"（[subagent] max_turns_max——如需更大请用户调整配置；0=不限）")
         norm_label = None
         if label is not None:
-            norm_label = str(label).strip()
-            if (not norm_label or len(norm_label) > 64
-                    or any(ord(ch) < 32 for ch in norm_label)):
-                self._raise_deny(
-                    "denied",
-                    "label 非法——须为 1-64 字符且不含控制字符")
+            try:
+                norm_label = normalize_subagent_label(label, allow_none=True)
+            except ValueError as exc:
+                self._raise_deny("denied", f"label 非法——{exc}")
+            if not norm_label:
+                norm_label = None
 
         def _parse_tool_list(value, key: str) -> tuple[str, ...] | None:
             if value is None:
@@ -631,10 +646,12 @@ class SubAgentGate:
                 str(work_dir or ""),
                 getattr(self._deps, "approval_policy_getter", None),
             )
-        return getattr(self._deps.parent_loop, "safety_checker", None)
+        return getattr(self._parent_loop(), "safety_checker", None)
 
     def _phase_gate_and_load(self, subagent_type, subagent_id, persistent,
-                             model, thinking_effort, fresh_id):
+                             model, thinking_effort, fresh_id, *,
+                             owner_id: str = "",
+                             claim_box: dict | None = None):
         """门控+装载段（持久化→装载→模型开关→配额；配额消耗在供应商校验
         之前的原始时序不变）。
 
@@ -657,8 +674,12 @@ class SubAgentGate:
             raise _SubagentDeny(SubAgentResult(
                 status="error", output=_msg, subagent_id="", depth=0,
             ))
-        # 持久化判定（三级第一段：工具参数 > 类型声明；管理器可用性）
-        do_persist = bool(persistent or cfg.persistent)
+        # 持久化判定（工具参数显式 > 类型声明；persistent 默认 true，
+        # 显式 persistent=false 表示一次性——不建会话/不入名单）
+        if persistent is None:
+            do_persist = bool(cfg.persistent)
+        else:
+            do_persist = bool(persistent)
         if persistent and not cfg.persistent:
             # T8（2026-10-06 F9）：被拒 ⇒ 提示里带**可直接粘贴**的配置片段
             self._raise_deny(
@@ -668,6 +689,9 @@ class SubAgentGate:
                  f"或 agents/{cfg.name}/agent.toml 的 [agent] 节开启。\n"
                  + render_config_snippet(
                      f"agents.{cfg.name}", {"persistent": True})))
+        # 名单条目与“会话落盘”解耦：请求持久化（非显式 persistent=false）
+        # 即进入当前名单（即使装配缺 session_mgr 而降级为无状态）。
+        roster_record = bool(do_persist)
         if do_persist and self._deps.session_mgr is None:
             if persistent:
                 # 模型**显式**申请持久化、而装配不支持 ⇒ 拒绝（可感知——申请模式）
@@ -700,19 +724,45 @@ class SubAgentGate:
                                  "subagent", {"allow_model_change": True}))
 
         # 配额校验（软失败语义——对齐 Kilo 权限 deny；顺序：quota→active 锁）
+        # max_total 以当前名单/状态 total_calls 为唯一源（阶段2产品持久化）。
         with self._quota_lock:
-            if self._policy.max_total > 0 and self._total_calls >= self._policy.max_total:
-                self._raise_deny(
-                    "denied",
-                    f"subagent 调用已达会话上限（max_total={self._policy.max_total}）")
-            with self._active_lock:
-                active_count = len(self._active)
-            if self._policy.max_concurrent > 0 and active_count >= self._policy.max_concurrent:
-                self._raise_deny(
-                    "denied",
-                    f"subagent 并发已达上限（max_concurrent={self._policy.max_concurrent}）")
-            self._total_calls += 1
-        return cfg, do_persist, loaded, messages_log
+            with self._roster_lock:
+                _rdata = self._load_roster()
+                _total = int(_rdata.get("total_calls") or 0)
+                if self._policy.max_total > 0 and _total >= self._policy.max_total:
+                    self._raise_deny(
+                        "denied",
+                        f"subagent 调用已达会话上限（max_total={self._policy.max_total}）")
+                with self._active_lock:
+                    active_count = len(self._active)
+                if self._policy.max_concurrent > 0 and active_count >= self._policy.max_concurrent:
+                    self._raise_deny(
+                        "denied",
+                        f"subagent 并发已达上限（max_concurrent={self._policy.max_concurrent}）")
+                # 既有 persistent 目标续接：配额/并发闸通过后、total_calls
+                # 递增与名单保存前，用本次子 owner 作原子占用判定（tmp
+                # owner 不可直接 resume 正在运行的同会话）。
+                if owner_id and loaded is not None and subagent_id:
+                    _mgr = self._deps.session_mgr
+                    _acquire = getattr(_mgr, "acquire_writer", None)
+                    if callable(_acquire):
+                        try:
+                            _acquire(subagent_id, owner_id)
+                        except SessionBusy as exc:
+                            self._raise_deny("error", f"错误: {exc}")
+                        except Exception as exc:                # noqa: BLE001
+                            self._raise_deny("error", f"错误: {exc}")
+                        if claim_box is not None:
+                            claim_box["sid"] = subagent_id
+                # id 分派（续接沿用 / 显式保留 / 持久随机预留 / 非持久随机）：
+                # 放在配额/并发闸之后、名单 total_calls 写入之前——reserve
+                # 耗尽/缺接口 fail-visible 且不留名单脏数据；配额拒绝零消耗。
+                if not subagent_id:
+                    subagent_id = self._allocate_subagent_id(
+                        subagent_id, loaded, do_persist)
+                _rdata["total_calls"] = _total + 1
+                self._save_roster(_rdata)
+        return cfg, do_persist, roster_record, loaded, messages_log, subagent_id
 
     @property
     def allow_model_change(self) -> bool:
@@ -738,8 +788,9 @@ class SubAgentGate:
 
     @property
     def total_calls(self) -> int:
-        """本会话已累计的 subagent 调用次数（配额诊断/展示）。"""
-        return self._total_calls
+        """已消耗总调用数（名单状态 total_calls 单源；含失败/取消——不回收）。"""
+        with self._roster_lock:
+            return int(self._load_roster().get("total_calls") or 0)
 
     def list_types(self) -> list[str]:
         """可用子代理类型名列表（2026-08-03——模型可见清单：subagent 工具
@@ -770,7 +821,7 @@ class SubAgentFactory:
                            subagent_id: str | None = None):
         """③ llm 连接继承 + provider/model 双轨解析 + 档位校验 +
         override 应用（原 729-823 逐字搬移）。"""
-        llm = self._deps.llm_factory() if self._deps.llm_factory else self._deps.parent_loop.llm
+        llm = self._deps.llm_factory() if self._deps.llm_factory else self._parent_loop().llm
         _pa = getattr(llm, "adapter", None)
         _parsed_spec, _parsed_model = self._parse_model_selection(provider, model)
         reject = self._reject_single_model_mismatch(model)
@@ -813,7 +864,8 @@ class SubAgentFactory:
                            only_tools: tuple[str, ...] | None = None,
                            exclude_tools: tuple[str, ...] = (),
                            subagent_id: str = "", restore=None,
-                           persist: bool = False) -> "ChildBuild":
+                           persist: bool = False,
+                           writer_owner: str | None = None) -> "ChildBuild":
         """④ 构造装配负载 → 委托 SessionAssembler（P3 2A）。
 
         本方法只做策略解析（生效 prompts / 模型能力 / 定价 / 审批包装 /
@@ -839,7 +891,7 @@ class SubAgentFactory:
         effective_spec = _parsed_spec or self._deps.active_spec
         _rmodel = getattr(getattr(llm, "adapter", None), "model", None)
         _rcfg = self._model_cfg(_rmodel, spec=effective_spec)
-        _pcap = getattr(self._deps.parent_loop, "capabilities", None) or {}
+        _pcap = getattr(self._parent_loop(), "capabilities", None) or {}
         from deeparche.core.media import media_capabilities
         sub_caps = media_capabilities(
             _rcfg,
@@ -853,9 +905,8 @@ class SubAgentFactory:
         elif self._deps.active_spec is not None and _rmodel:
             _pricing = pricing_for(self._deps.active_spec, _rmodel,
                                    self._deps.cost_presets)
-        _owner = self._deps.session_id or self._deps.parent_session_id
-        root_sid = (self._deps.root_session_id or _owner
-                    or self._deps.parent_session_id)
+        _owner = self._parent_session_id()
+        root_sid = self._root_session_id()
         lineage = tuple(self._deps.lineage or ())
         if _owner and (not lineage or lineage[-1] != _owner):
             lineage = (*lineage, _owner)
@@ -863,6 +914,8 @@ class SubAgentFactory:
         # P-A：先建 late-bound provider——子 scoped builder 用它注册管理族
         # （builtin:subagent 包）；bundle 完成后再构造嵌套 manager 并 bind。
         manager_ref = SubAgentManagerRef(self._policy)
+        _writer_owner = (str(writer_owner or "").strip()
+                         or f"child-{uuid.uuid4().hex}")
         payload = SubAgentAssemblyPayload(
             cfg=cfg, cfg_eff=cfg_eff, prompts=_prompts,
             policy=self._policy, deps=self._deps, llm=llm,
@@ -874,6 +927,7 @@ class SubAgentFactory:
             only_tools=only_tools, exclude_tools=tuple(exclude_tools or ()),
             subagent_manager=manager_ref,
             hooks_enabled=hooks_flag, persist=persist, restore=restore,
+            writer_owner=_writer_owner,
         )
         bundle = assembler.build(SessionSpec(
             session_kind="subagent", session_id=subagent_id,
@@ -892,6 +946,10 @@ class SubAgentFactory:
             _dc_replace(
                 self._deps,
                 parent_loop=bundle.loop,
+                parent_loop_getter=None,
+                session_id_getter=None,
+                root_session_id_getter=None,
+                state_getter=None,
                 parent_registry=bundle.tools,
                 background_runner=bundle.runner,
                 scope=bundle.scope,
@@ -901,9 +959,8 @@ class SubAgentFactory:
                 root_session_id=root_sid,
                 lineage=tuple(lineage),
                 active_spec=effective_spec,
-                # S3：整棵树共享 root broker/id 序列（父只 forward；id 唯一）
+                # S3：整棵树共享 root broker（父只 forward）
                 approval_broker=self._approval_broker,
-                id_allocator=self._id_allocator,
             ),
             _dc_replace(
                 self._policy, depth=self._policy.depth + 1,
@@ -947,8 +1004,8 @@ class SubAgentFactory:
             subagent_manager=SubAgentManagerRef(self._policy))
 
     def _new_subagent_id(self) -> str:
-        """生成唯一子代理标识（S3：树级共享序列——跨层不碰撞）。"""
-        return self._id_allocator.next_id()
+        """生成唯一子代理标识（与持久共用 `sub-<12hex>` 随机生成器）。"""
+        return new_session_id(prefix="sub-")
 
 
 #: build_child_tools 附加在子 scoped registry 上的最终工具策略属性。
@@ -1193,6 +1250,7 @@ class SubAgentDriver:
                 return
             items = list(pend)
             pend.clear()
+        self._roster_sync_steer_pending(subagent_id, [])
         ctx = getattr(sub_loop, "context", None)
         if ctx is None:
             return
@@ -1279,6 +1337,7 @@ class SubAgentDriver:
         st = _DriveState(msg_log=SessionLog(msgs), progress=_prog)
         if _prog is not None:
             _prog.mark("running")
+            self._roster_on_progress(subagent_id, _prog.snapshot())
         # E1（2026-10-05）：记录**本次任务起点**轮索引——残值只导出本次追加
         # 的轮次（续接会话的历史不得被当成本次"部分产出"）；compaction 会
         # 替换 turns ⇒ 消费侧 clamp。
@@ -1314,15 +1373,49 @@ class SubAgentDriver:
             if _info is not None:
                 _info["task_start_turn"] = _start_turn
         # OUT-000251：父回合取消传播到子代理（token 树；不新增取消通道）
-        _parent_token = getattr(
-            getattr(self._deps, "parent_loop", None), "turn_token", None)
+        _parent_token = getattr(self._parent_loop(), "turn_token", None)
         if _parent_token is not None:
             sub_loop.bind_parent_turn_token(_parent_token)
+        # T2（REPORT-001058 2.3）：进入驱动前确定预取消（_cancelled_sids 或
+        # 取消 token）；预取消可直接 retiring（不要求先发 running）。
         try:
-            for ev in sub_loop.run_stream(task):
+            _loop_cred = getattr(sub_loop, "is_cancelled", False)
+            _loop_cancelled = bool(
+                _loop_cred() if callable(_loop_cred) else _loop_cred)
+        except Exception:                           # noqa: BLE001
+            _loop_cancelled = False
+        with self._active_lock:
+            _pre_cancelled = (subagent_id in self._cancelled_sids
+                              or _loop_cancelled)
+        if _pre_cancelled:
+            self._publish_child_turn_status(
+                subagent_id, "retiring", {"cancelling": True})
+            try:
+                sub_loop.cancel()
+            except Exception:                       # noqa: BLE001
+                pass
+        else:
+            self._publish_child_turn_status(
+                subagent_id, "running", {"source": "subagent"})
+            # 并发取消落在检查与发布之间：已取消则不再启动新回合（fresh
+            # token 不继承旧 token 取消；_cancelled_sids 是预取消凭据）。
+            with self._active_lock:
+                _late_pre = subagent_id in self._cancelled_sids
+            if _late_pre:
+                _pre_cancelled = True
+                self._publish_child_turn_status(
+                    subagent_id, "retiring", {"cancelling": True})
+                try:
+                    sub_loop.cancel()
+                except Exception:                   # noqa: BLE001
+                    pass
+        _events = iter(()) if _pre_cancelled else sub_loop.run_stream(task)
+        try:
+            for ev in _events:
                 # T5：投递待发插话（**本线程**调 context.inject ⇒ 与
                 # build_messages 同线程串行——无竞态）
                 self._drain_steers(subagent_id, sub_loop)
+                self._publish_child_stream_event(subagent_id, ev)
                 if ev.type == "confirm_request":
                     self._drive_handle_confirm(
                         sub_loop, subagent_id, ev, confirm_handler,
@@ -1355,11 +1448,34 @@ class SubAgentDriver:
                     # **增量**）⇒ 轮次 +1 + 累加 token（运行中即可见）
                     if st.progress is not None:
                         st.progress.note_turn(getattr(ev, "usage", None))
+                        self._roster_on_progress(subagent_id, st.progress.snapshot())
                 elif ev.type == "done":
                     self._drive_handle_done(st, ev)
         except Exception as exc:
             st.status = "error"
             st.outputs.append(f"子代理执行异常: {exc}")
+        # S3：取消凭据（token 唯一读入口）——run_stream 消费结束/异常处理后
+        # 读取子 loop.is_cancelled；真实取消置 cancelled，provider error/
+        # HookAbortRun 等 abort 保持 error/既有状态。
+        # 注意：TurnTransaction.fail 与 cancel 对称传播 token.cancel
+        # （reason=llm_error/aborted...），故 token.cancelled 为真时还须看
+        # 回合终态是否为 failed——failed=abort（非用户取消），保持既有错误。
+        try:
+            _cancel_cred = getattr(sub_loop, "is_cancelled", False)
+            _is_cancelled = bool(
+                _cancel_cred() if callable(_cancel_cred) else _cancel_cred)
+        except Exception:  # noqa: BLE001 —— 凭据不可读按未取消
+            _is_cancelled = False
+        _txn_failed = False
+        if _is_cancelled:
+            try:
+                _turn_txn = getattr(sub_loop, "_turn_txn", None)
+                _txn_failed = (
+                    str(getattr(_turn_txn, "state", "") or "") == "failed")
+            except Exception:  # noqa: BLE001 —— 终态不可读按未 failed
+                _txn_failed = False
+        if _is_cancelled and not _txn_failed:
+            st.status = "cancelled"
         # PLAN-000500 坐标修正：轮次快照坐标 = 本轮任务 user 事件 seq
         # （不是回合末含控制事件的 seq），与 turn_targets/event fork 同坐标。
         _snap_seq = None
@@ -1396,6 +1512,8 @@ class SubAgentDriver:
             _binder = getattr(_tracker, "bind_last_turn", None)
             if callable(_binder):
                 _binder(_assistant_eid, created_after=_cost_turns_before)
+        # T2（REPORT-001058 2.2/REPORT-001059）：settled 唯一发布点在 `_run`
+        # 持久化/roster 终态确定后；此处不提前发布 settled。
         return self._drive_finalize(subagent_id, st)
 
     def _drive_handle_confirm(
@@ -1486,6 +1604,7 @@ class SubAgentDriver:
             _pa = ev.tool_arguments or {}
             st.progress.note_action(
                 f"{ev.tool_name}({_pa if isinstance(_pa, str) else str(_pa)[:120]})")
+            self._roster_on_progress(st.progress.subagent_id, st.progress.snapshot())
         # 消息收集：assistant 工具调用条目（SessionLog——与主
         # 代理同构——含 reasoning_content——续接 API 配对契约：
         # tool 消息必须前置 tool_calls——每调用一条目）。
@@ -1524,106 +1643,6 @@ class SubAgentDriver:
         st.current_parts = []
         if ev.usage:
             st.usage = ev.usage
-
-    @staticmethod
-    def _entries_from_cost_data(cost_data: Any, owner: str) -> list[Any]:
-        """从 child cost_data（summary 或 child session）取结构化 entries。"""
-        if not isinstance(cost_data, dict):
-            return []
-        from dataclasses import replace
-        from deeparche.llm.pricing import CostEntry
-        out: list[Any] = []
-        structured = cost_data.get("structured")
-        structured = structured if isinstance(structured, dict) else {}
-        for raw in (structured.get("entries") or []):
-            if isinstance(raw, dict):
-                entry = CostEntry.from_dict(raw)
-                if entry is not None:
-                    # child tracker 的 entry_id 从 turn:0:0 等局部序号开始；
-                    # 父视图按 owner 加作用域，兄弟/嵌套 child 才能同时保留。
-                    out.append(replace(
-                        entry, owner=owner,
-                        entry_id=f"{owner}:{entry.entry_id}"))
-        # keepalive 可能在 structured 之外；同样按 owner 作用域。
-        keepalive = cost_data.get("keepalive")
-        keepalive = keepalive if isinstance(keepalive, dict) else {}
-        for raw in (keepalive.get("entries") or []):
-            if isinstance(raw, dict):
-                entry = CostEntry.from_dict(raw)
-                if entry is not None:
-                    out.append(replace(
-                        entry, owner=owner,
-                        entry_id=f"{owner}:{entry.entry_id}"))
-        return out
-
-    def _entries_from_child_session(self, sid: str, owner: str,
-                                    depth: int = 0) -> list[Any]:
-        """child session 详情 → entries；递归收集其 sys child 摘要。"""
-        if (not sid or self._deps.session_mgr is None or depth > 8):
-            return []
-        try:
-            loaded = self._deps.session_mgr.load_window(sid)
-        except Exception:  # noqa: BLE001
-            return []
-        if not isinstance(loaded, dict):
-            return []
-        archive = loaded.get("event_archive")
-        try:
-            out = self._entries_from_cost_data(
-                loaded.get("cost_data"), owner)
-            events = loaded.get("events") or ()
-            for ev in events:
-                raw = ev.to_dict() if hasattr(ev, "to_dict") else ev
-                if not isinstance(raw, dict) \
-                        or raw.get("kind") != "sys_subagent_result":
-                    continue
-                payload = raw.get("payload") or {}
-                nested_sid = str(payload.get("session_id") or "")
-                nested_id = str(payload.get("subagent_id") or nested_sid)
-                nested_owner = (f"subagent:{nested_id}" if nested_id
-                                else "subagent:?")
-                # 递归条件必须独立于 direct summary 是否有 entries：summary
-                # 只含直接 child 自身成本，孙级仍要读 child session。
-                nested = (self._entries_from_child_session(
-                    nested_sid, nested_owner, depth + 1) if nested_sid else [])
-                if not nested:
-                    nested = self._entries_from_cost_data(
-                        payload.get("cost"), nested_owner)
-                out.extend(nested)
-            return out
-        finally:
-            if archive is not None:
-                try:
-                    archive.close()
-                except Exception:       # noqa: BLE001 —— 只读派生路径
-                    pass
-
-    def child_cost_entries(self) -> tuple[Any, ...]:
-        """父视图：从 sys_subagent_result 摘要 + child session 详情派生。
-
-        不持有父 child ledger：`/new` 新 context 自然无旧摘要；`/sessions resume`
-        从父事件摘要重建。运行中/未完成 child 没有摘要 ⇒ 返回空（null/
-        partial），不伪造成本。child session 详情优先；不可读时退回摘要。
-        """
-        ctx = getattr(getattr(self._deps, "parent_loop", None), "context", None)
-        events = getattr(ctx, "events", ()) or () if ctx is not None else ()
-        unique: dict[str, Any] = {}
-        for ev in events:
-            raw = ev.to_dict() if hasattr(ev, "to_dict") else ev
-            if not isinstance(raw, dict) \
-                    or raw.get("kind") != "sys_subagent_result":
-                continue
-            payload = raw.get("payload") or {}
-            sid = str(payload.get("session_id") or "")
-            child_id = str(payload.get("subagent_id") or sid)
-            owner = f"subagent:{child_id}" if child_id else "subagent:?"
-            entries = self._entries_from_child_session(sid, owner)
-            if not entries:
-                entries = self._entries_from_cost_data(
-                    payload.get("cost"), owner)
-            for entry in entries:
-                unique[str(entry.entry_id)] = entry
-        return tuple(unique.values())
 
     def _drive_finalize(self, subagent_id: str, st: "_DriveState") -> SubAgentResult:
         """收尾阶段（R4-3 2026-09-19 提取——行为保持）。
@@ -1693,25 +1712,8 @@ class SubAgentDriver:
             artifacts=_artifacts,
             next_suggestions=None,
         )
-        # M1.1b：父事件流只落**结果摘要**（子 scope id/usage/cost）——
-        # 父成本派生视图的唯一持久来源；父日志不读取子内容流。
-        _parent_ctx = getattr(
-            getattr(self._deps, "parent_loop", None), "context", None)
-        if _parent_ctx is not None and result.child_scope_id:
-            try:
-                _parent_ctx.append_control("sys_subagent_result", {
-                    "child_scope_id": result.child_scope_id,
-                    "session_id": result.session_id or "",
-                    "subagent_id": subagent_id,
-                    "depth": result.depth,
-                    "status": result.status,
-                    "usage": (result.usage.to_dict()
-                              if result.usage is not None else None),
-                    "cost": result.cost,
-                }, critical=True)
-            except Exception as exc:  # noqa: BLE001
-                warnings.warn(f"[subagent] 父结果摘要事件落盘失败: {exc}",
-                              RuntimeWarning, stacklevel=2)
+        # 不再向父事件流发射子结果摘要事件（去父身份/父事件依赖；
+        # 名单状态由 roster backend 维护）。
         return result
 
 
@@ -1735,37 +1737,192 @@ class SubAgentRegistry:
             setattr(object.__getattribute__(self, "_manager"), name, value)
 
     def _allocate_subagent_id(self, subagent_id, loaded, do_persist) -> str:
-        """id 分派：续接沿用 / 显式保留 / 持久递增 / 非持久随机（原 683-708）。"""
+        """id 分派：续接沿用 / 显式保留 / 持久随机预留 / 非持久随机。"""
         if subagent_id and loaded:
-            # 续接：沿用既有会话 id（所有权已核对）
+            # 续接：沿用既有会话 id（名单成员校验由控制协议入口负责）
             pass
         elif subagent_id:
             # 显式指定（后台任务关联用）：保留更符合直觉
             pass
         elif do_persist:
-            # 持久会话 id：父前缀 + 序号，碰撞则递增（reserve 后同进程必然递增）
-            _root = (self._deps.root_session_id or self._deps.session_id
-                     or self._deps.parent_session_id)
-            base = f"sub-{(_root[:8] or 'nosess')}-"
-            n = 1
-            while True:
-                sid = f"{base}{n}"
-                if self._deps.session_mgr is None:
-                    break
-                # reserve_sid 为存储协议契约；缺接口 fail-visible（不再以
-                # 全量 load 探测回退——Phase A 零兼容）。
-                _reserve = getattr(self._deps.session_mgr, "reserve_sid", None)
-                if not callable(_reserve):
-                    raise TypeError(
-                        "SessionStore 必须实现 reserve_sid(session_id)；"
-                        "旧存储不支持 load 探测回退")
-                if _reserve(sid):
-                    break
-                n += 1
-            subagent_id = sid
+            if self._deps.session_mgr is None:
+                # 无会话存储（无状态降级）：仍需唯一管理 id（列表/名单键）
+                return self._new_subagent_id()
+            # reserve_sid 为存储协议契约；缺接口 fail-visible（不再以
+            # 全量 load 探测回退——Phase A 零兼容）。
+            _reserve = getattr(self._deps.session_mgr, "reserve_sid", None)
+            if not callable(_reserve):
+                raise TypeError(
+                    "SessionStore 必须实现 reserve_sid(session_id)；"
+                    "旧存储不支持 load 探测回退")
+            for _ in range(MAX_ID_ALLOC_ATTEMPTS):
+                candidate = new_session_id(prefix="sub-")
+                if _reserve(candidate):
+                    return candidate
+            raise RuntimeError(
+                "无法分配唯一子代理会话 id："
+                f"连续 {MAX_ID_ALLOC_ATTEMPTS} 次 reserve_sid 冲突")
         else:
             subagent_id = self._new_subagent_id()
         return subagent_id
+
+    # ---- P1 R2：child live feed 生命周期/事件发布 ------------------------
+
+    def _create_child_live(self, subagent_id: str,
+                           sub_ctx: Any) -> dict[str, Any]:
+        """创建 child LiveSessionFeed + 绑定子 Context durable 提交观察者。
+
+        此时尚未向 Host 注册（先持久化启动最小 meta/事件，再注册——避免
+        可发现但 durable 不可解析的窗口）。调用方负责 register/close。
+        """
+        from deeparche.orch.service.live_feed import LiveSessionFeed
+
+        feed = LiveSessionFeed(session_id=str(subagent_id), generation=1)
+        live: dict[str, Any] = {
+            "feed": feed,
+            "ctx": sub_ctx,
+            "listener": None,
+            "registered": False,
+            "sink": getattr(self._deps, "live_feed_sink", None),
+        }
+
+        def _listener(ev: Any, _feed: Any = feed) -> None:
+            try:
+                if _feed.closed:
+                    return
+                data = ev.to_dict() if hasattr(ev, "to_dict") else {}
+                if not isinstance(data, dict):
+                    return
+                payload = data.get("payload")
+                _feed.publish_durable(
+                    seq=data.get("seq", getattr(ev, "seq", None)),
+                    kind=str(data.get("kind",
+                                     getattr(ev, "kind", "")) or ""),
+                    payload=payload if isinstance(payload, dict) else {},
+                    event_id=str(data.get("event_id") or ""),
+                    ts=str(data.get("ts") or ""),
+                )
+            except Exception:                          # noqa: BLE001 —— 隔离
+                pass
+
+        add = getattr(sub_ctx, "_add_event_listener", None)
+        if callable(add):
+            try:
+                add(_listener)
+                live["listener"] = _listener
+            except Exception:                          # noqa: BLE001 —— 隔离
+                live["listener"] = None
+        return live
+
+    def _register_child_live(self, live: Any) -> bool:
+        if not isinstance(live, dict):
+            return False
+        feed = live.get("feed")
+        sink = live.get("sink")
+        register = getattr(sink, "register", None)
+        if not callable(register):
+            return False
+        try:
+            ok = bool(register(
+                feed,
+                work_dir=str(getattr(self._deps, "work_dir", "") or ""),
+                owner="subagent"))
+        except Exception as exc:                       # noqa: BLE001 —— 可见告警
+            warnings.warn(
+                f"[subagent] child live feed 注册失败"
+                f"（{getattr(feed, 'session_id', '')}）：{exc}",
+                RuntimeWarning, stacklevel=2)
+            return False
+        live["registered"] = ok
+        return ok
+
+    def _close_child_live(self, live: Any) -> None:
+        if not isinstance(live, dict):
+            return
+        ctx = live.get("ctx")
+        listener = live.get("listener")
+        if listener is not None and ctx is not None:
+            remove = getattr(ctx, "_remove_event_listener", None)
+            if callable(remove):
+                try:
+                    remove(listener)
+                except Exception:                      # noqa: BLE001
+                    pass
+        live["listener"] = None
+        feed = live.get("feed")
+        sink = live.get("sink")
+        if feed is not None:
+            try:
+                if not feed.closed:
+                    feed.close(reason="closed")
+            except Exception:                          # noqa: BLE001
+                pass
+            unregister = getattr(sink, "unregister", None)
+            if callable(unregister):
+                try:
+                    unregister(feed)
+                except Exception:                      # noqa: BLE001
+                    pass
+        live["registered"] = False
+
+    def _publish_child_ephemeral(self, subagent_id: str, kind: str,
+                                 payload: dict | None = None) -> None:
+        with self._active_lock:
+            info = self._active.get(subagent_id)
+            live = info.get("live") if isinstance(info, dict) else None
+        feed = live.get("feed") if isinstance(live, dict) else None
+        if feed is None or getattr(feed, "closed", True):
+            return
+        try:
+            feed.publish_ephemeral(kind, payload or {})
+        except Exception:                              # noqa: BLE001 —— 隔离
+            pass
+
+    _TURN_LIFECYCLE_ALLOWED = {
+        "running": (None,),
+        "retiring": (None, "running"),
+        "settled": (None, "running", "retiring"),
+    }
+
+    def _publish_child_turn_status(self, subagent_id: str, state: str,
+                                   payload: dict | None = None) -> bool:
+        """2.3 子代理 turn_status 受锁单调统一发布入口。
+
+        合法序列：running→settled / running→retiring→settled /
+        retiring→settled（预取消可直接 retiring，不要求 running 为 retiring
+        前置；初始→settled 仅覆盖注册后未发状态即异常的路径）。禁止
+        retiring→running；settled 唯一且之后不再发布 running/retiring；
+        重复取消/重复 settled 幂等忽略。状态迁移与 feed 发布在同一临界区
+        内顺序完成（短锁、非阻塞），保证实时订阅者不见倒退/乱序。
+        """
+        if state not in self._TURN_LIFECYCLE_ALLOWED:
+            return False
+        with self._active_lock:
+            info = self._active.get(subagent_id)
+            if not isinstance(info, dict):
+                return False
+            prev = info.get("turn_lifecycle")
+            if prev not in self._TURN_LIFECYCLE_ALLOWED[state]:
+                return False
+            info["turn_lifecycle"] = state
+            live = info.get("live")
+            feed = live.get("feed") if isinstance(live, dict) else None
+            if feed is None or getattr(feed, "closed", True):
+                return False
+            body = dict(payload or {})
+            body["state"] = state
+            try:
+                feed.publish_ephemeral("turn_status", body)
+            except Exception:                          # noqa: BLE001 —— 隔离
+                return False
+            return True
+
+    def _publish_child_stream_event(self, subagent_id: str, ev: Any) -> None:
+        """子 AgentLoop StreamEvent -> ephemeral（共享事件映射）。"""
+        from deeparche.orch.service.events import ephemeral_from_event
+        mapped = ephemeral_from_event(ev)
+        if mapped is not None:
+            self._publish_child_ephemeral(subagent_id, mapped[0], mapped[1])
 
     def close(self, subagent_id: str) -> None:
         """清理子代理资源（从活跃表移除）。
@@ -1796,6 +1953,7 @@ class SubAgentRegistry:
             # 变成丢数据）；`_bg_progress`/`_bg_sids`/`_bg_labels` 保留
             # （终态查询 `subagent_status(structured=true)` 仍需按 task_id 反查）。
             self._steer_pending.pop(subagent_id, None)
+            self._cancelled_sids.discard(subagent_id)
         # S3：本 child 子树内待决审批先收口（cancelled 经 origin port 写
         # 唯一终态；等待线程被唤醒——不空挂、不留 pending）。
         broker = getattr(self, "_approval_broker", None)
@@ -1842,6 +2000,25 @@ class SubAgentRegistry:
             try:
                 _event_journal.close()
             except Exception:
+                pass
+        # S3 TreeScope：既有清理完成后，幂等关闭子 scope 一次（scope 持有
+        # session_lease closer——按同 owner 释放子租约；closer 失败可见）。
+        _scope = info.get("scope") if info else None
+        if _scope is not None:
+            _close_scope = getattr(_scope, "close", None)
+            if callable(_close_scope):
+                try:
+                    _close_scope()
+                except Exception as scope_exc:          # noqa: BLE001
+                    warnings.warn(
+                        f"[subagent] close 子 scope 失败: {scope_exc}",
+                        RuntimeWarning, stacklevel=2)
+        # P1 R2：child live feed 收口（detach 监听 + close + Host 注销）
+        _live = info.get("live") if info else None
+        if _live is not None:
+            try:
+                self._close_child_live(_live)
+            except Exception:                          # noqa: BLE001
                 pass
 
     def close_all(self) -> int:
@@ -1928,16 +2105,13 @@ class SubAgentManager:
         self._policy = policy
         # 活跃子代理表：subagent_id → {"loop", "context", "depth"}
         self._active: dict[str, dict[str, Any]] = {}
-        # B13：child 成本视图从父 sys_subagent_result + child session 派生；
-        # 不保存第二 ledger（/new 自然无旧；/sessions resume 可从父摘要重建）。
+        # 成本独立记账（DEC-000130）：父不保存 child ledger/子结果摘要；
+        # child 成本由产品从名单+子会话 cost_data 独立展示。
         # 2026-08-14（生产就绪）：_active 读写统一加锁——此前插入/删除无锁、
         # list_active 无锁遍历（并发 pop 期间遍历可 RuntimeError: dictionary
         # changed size during iteration）；配额检查 len 读取也纳入（与
         # _quota_lock 嵌套顺序固定为 quota→active——无死锁路径）
         self._active_lock = threading.Lock()
-        # S3：树级共享 id 分配器（嵌套 manager 原样继承；跨层唯一）。
-        self._id_allocator = (getattr(deps, "id_allocator", None)
-                              or _SubAgentIdAllocator())
         # 后台任务标签（2026-09-10 label 白名单补齐——bg id → label——展示用）
         self._bg_labels: dict[str, str] = {}
         # T2 进度快照（2026-10-04——sid → _SubAgentProgress；**不进会话前缀**）
@@ -1946,21 +2120,29 @@ class SubAgentManager:
         self._bg_sids: dict[str, str] = {}
         # T4 取消残值（2026-10-05——task_id → 部分产出文本；flush 专用）
         self._cancel_residuals: dict[str, str] = {}
+        # T3（2026-12-29）：预启动取消凭据——取消/级联在子 loop.run_stream
+        # 真正启动前到达时保留，_drive 不启动新回合（fresh token 不丢取消）。
+        self._cancelled_sids: set[str] = set()
         # T5 转向/插话待投递队列（2026-10-05——**sid → [message]**；由
         # `steer_background`（调用方线程）入队、`_drive`（子代理线程）出队并
         # `context.inject` ⇒ **loop 侧串行点**——与 `build_messages` 同线程，
         # 一次性通知已事件化，append/投影串行）
         self._steer_pending: dict[str, list[str]] = {}
-        self._total_calls = 0
         self._quota_lock = threading.Lock()
+        # 名单状态（core.state.StateStore 协议；默认本 manager 私有内存——
+        # per-scope/backend，不共享全局 store；注入 getter 可选）
+        from deeparche.core.state import InMemoryStateStore
+        self._own_state_store = InMemoryStateStore()
+        self._state_getter: Callable[[], Any] | None = deps.state_getter
+        self._roster_lock = threading.RLock()
         # S3：树级审批单源（root manager 创建；嵌套原样继承同一 broker）。
         # 旧 `_pending_approvals` 双决策路径已删除——pending/decision 只经
         # broker；origin port 仍是唯一 terminal 写者。
         _broker = getattr(deps, "approval_broker", None)
         if _broker is None:
-            _broker = ApprovalBroker(
-                root_session_id=(deps.root_session_id or deps.session_id
-                                 or deps.parent_session_id))
+            # root 在 register/pending 视图时经 manager._root_session_id() 动态
+            # 解析（构造期不调用 getter——产品装配期 runtime 尚未完成初始化）
+            _broker = ApprovalBroker()
         self._approval_broker = _broker
 
         # 组合化服务（Phase 5——显式依赖注入，零继承；委托经 __getattr__）
@@ -1969,12 +2151,49 @@ class SubAgentManager:
         self._driver = SubAgentDriver(self)
         self._registry_svc = SubAgentRegistry(self)
         self._sessions = SubAgentSessionService(self)
+        self._roster = SubAgentRosterService(self)
         self._background = SubAgentBackgroundService(self)
         self._approval = SubAgentApprovalService(self)
         self._models = SubAgentModelService(self)
         self._services = (self._gate, self._factory, self._driver,
-                          self._registry_svc, self._sessions, self._background,
-                          self._approval, self._models)
+                          self._registry_svc, self._sessions, self._roster,
+                          self._background, self._approval, self._models)
+
+    # ---- 动态当前上下文（无父授权/无重绑补丁） ------------------------
+    def _parent_loop(self) -> Any:
+        getter = self._deps.parent_loop_getter
+        if callable(getter):
+            loop = getter()
+            if loop is not None:
+                return loop
+        return self._deps.parent_loop
+
+    def _parent_session_id(self) -> str:
+        getter = self._deps.session_id_getter
+        if callable(getter):
+            sid = getter()
+            if sid:
+                return str(sid)
+        return str(self._deps.session_id or self._deps.parent_session_id or "")
+
+    def _root_session_id(self) -> str:
+        """当前根会话 id（动态 provenance 单源，非授权依据）。
+
+        解析顺序：root_session_id_getter 非空 → 静态 root_session_id →
+        当前 parent/session_id。根 manager 随主会话切换；嵌套 manager
+        getter=None 且 root_session_id 固化创建时树根。
+        """
+        getter = self._deps.root_session_id_getter
+        if callable(getter):
+            root = getter()
+            if root:
+                return str(root)
+        return str(self._deps.root_session_id
+                   or self._parent_session_id() or "")
+
+    def bind_state_getter(self, getter: Callable[[], Any] | None) -> None:
+        """绑定名单 StateStore getter（注册 API 注入；None = 回落私有内存）。"""
+        self._state_getter = getter
 
 
 
@@ -2038,14 +2257,15 @@ class SubAgentManager:
         label: str | None = None,
         only_tools: list[str] | None = None,
         exclude_tools: list[str] | None = None,
+        # 内部：名单记录模式（sync/background；不属模型参数）
+        _entry_mode: str = "sync",
     ) -> SubAgentResult:
         """执行子代理（同步——spawn+wait 合一，工具即子代理路线）。
 
         流程（2026-08-26 任务F 分段化——语句逐字搬移，副作用顺序保留）：
           ⓪ 创建闸（enabled/max_depth）→ denied 直接返回（不耗配额）
-          ① 审批通道默认 → 门控+装载（_phase_gate_and_load）
-          ② id 分派（_allocate_subagent_id）
-          ③ llm/模型解析（_phase_prepare_llm）
+          ① 审批通道默认 → 门控+装载+id 分派（_phase_gate_and_load）
+          ② llm/模型解析（_phase_prepare_llm）
           ④ 子运行时构建（_phase_build_child）
           ⑤ 续接恢复（_phase_restore_session）
           ⑥ 活跃表注册 → _drive 驱动 → 持久化发布 → finally close
@@ -2069,10 +2289,21 @@ class SubAgentManager:
         # 审批通道默认：恒开启 pending（2026-08-19 用户定稿——不再依赖容器存在性）
         if allow_pending is None:
             allow_pending = True
+        # 本次子运行实例 owner：每次 run_subagent 新枚不可复用（root 一枚；
+        # persistent 再 resume / fork 分支各运行各自新枚）。
+        child_owner = f"child-{uuid.uuid4().hex}"
+        _claim_box: dict = {}
+        _child = None
+        _live = None
+        _start_persisted = False
+        _final_persisted = False
+        _active_registered = False
         try:
-            cfg, do_persist, loaded, messages_log = self._phase_gate_and_load(
-                subagent_type, subagent_id, persistent,
-                model, thinking_effort, fresh_id)
+            cfg, do_persist, roster_record, loaded, messages_log, subagent_id = (
+                self._phase_gate_and_load(
+                    subagent_type, subagent_id, persistent,
+                    model, thinking_effort, fresh_id,
+                    owner_id=child_owner, claim_box=_claim_box))
 
             # 参数校验（max_turns / label / only_tools / exclude_tools——
             # 可感知拒绝；invocation 只做本次视图收窄，不做授权宇宙校验）
@@ -2081,8 +2312,6 @@ class SubAgentManager:
             # invocation 不存储、不跨 resume：续接未重新传参时回到子代理
             # 自身 effective tool policy（无 checkpoint.tools_grant 读取）。
 
-            # id 分派（续接沿用 / 显式保留 / 持久递增 / 非持久随机）
-            subagent_id = self._allocate_subagent_id(subagent_id, loaded, do_persist)
             # 嵌套深度（展示语义——根 manager=0——子=1——孙=2）
             depth = self._policy.depth + 1
 
@@ -2092,7 +2321,8 @@ class SubAgentManager:
                 cfg, llm, hooks, _parsed_spec, _parsed_model,
                 max_turns=max_turns, only_tools=inv_only,
                 exclude_tools=inv_exclude, subagent_id=subagent_id,
-                restore=loaded, persist=do_persist)
+                restore=loaded, persist=do_persist,
+                writer_owner=child_owner)
             system = _child.system
             sub_ctx = _child.context
             sub_loop = _child.loop
@@ -2127,6 +2357,23 @@ class SubAgentManager:
                 # turns_used 与它必须同一把尺
                 _prog.set_max_turns(getattr(sub_loop, "max_turns", 0))
 
+            # P1 R2：启动即创建 child live feed（先挂 durable 监听，暂不注册
+            # Host）；启动最小 durable meta/index + sys_subagent_start 事件
+            # 成功后，再注册到共享 Host（避免可发现但 durable 不可解析窗口）。
+            _live = self._create_child_live(subagent_id, sub_ctx)
+            if do_persist:
+                _start_persisted = bool(self._persist_child_start(
+                    loaded, subagent_id, sub_ctx, system, cfg, sub_tracker))
+                if _start_persisted:
+                    sub_ctx.append_control("sys_subagent_start", {
+                        "subagent_id": subagent_id,
+                        "agent": cfg.name,
+                        "parent": self._parent_session_id(),
+                        "root": self._root_session_id(),
+                        "mode": "resume" if loaded else "fresh",
+                    })
+            self._register_child_live(_live)
+
             # 存储流**活列表**（顺序契约 2026-10-19——与主代理同一契约）：
             # existing + user，随后由 `_drive` 以 `SessionLog(msgs)` **写穿**
             # （工具消息产生即写）⇒ 压缩标记落在**真实压缩点**。
@@ -2146,13 +2393,24 @@ class SubAgentManager:
                                              "sub_manager": sub_manager,
                                              "event_journal": _child.event_journal,
                                              "scope": _child.scope,
+                                             # P1 R2：child live feed 句柄（close 收口）
+                                             "live": _live,
                                              # PLAN-000500 G1：子会话 start 快照
                                              # 基座（persist 与 begin 共用同一 dict）
                                              "snapshot_checkpoint": copy.deepcopy(
                                                  (loaded.get("checkpoint")
                                                   if loaded else {}) or {}),
+                                             # 2.3：受锁单调 turn_status 生命周期
+                                             "turn_lifecycle": None,
                                              "msgs": _msgs}
+            _active_registered = True
+            result: SubAgentResult | None = None
             try:
+                if roster_record:
+                    self._roster_on_start(
+                        subagent_id, cfg, mode=_entry_mode, depth=depth,
+                        max_turns=int(getattr(sub_loop, "max_turns", 0) or 0),
+                        label=norm_label)
                 result = self._drive(subagent_id, task, confirm_handler,
                                      allow_pending, msgs=_msgs)
                 result.label = norm_label  # 结果信封/展示（2026-09-10）
@@ -2160,11 +2418,118 @@ class SubAgentManager:
                 self._persist_child_session(loaded, subagent_id, task, result,
                                             sub_loop, system, cfg, do_persist,
                                             label=norm_label)
+                _final_persisted = True
+                if roster_record:
+                    self._roster_on_finish(
+                        subagent_id, result, label=norm_label,
+                        progress=(_prog.snapshot() if _prog is not None
+                                  else None))
+                # 2.2/REPORT-001059：唯一 settled 发布点在持久化/roster 成功或
+                # 异常终态确定之后（_drive 不再提前发布 settled）。
+                self._publish_child_turn_status(
+                    subagent_id, "settled",
+                    {"status": result.status,
+                     "cancelled": result.status == "cancelled"})
                 return result
+            except Exception as exc:
+                # 终态判定：已持久化 result 终态不被 error/cancelled 覆盖；
+                # 未持久化按 sub_loop.is_cancelled 计算 cancelled/error。
+                if _final_persisted and result is not None:
+                    _settle_status = str(
+                        getattr(result, "status", "") or "error")
+                else:
+                    _settle_status = "error"
+                    try:
+                        _cred = getattr(sub_loop, "is_cancelled", False)
+                        _cancelled = bool(
+                            _cred() if callable(_cred) else _cred)
+                    except Exception:                      # noqa: BLE001
+                        _cancelled = False
+                    if _cancelled:
+                        _settle_status = "cancelled"
+                if result is not None \
+                        and str(getattr(result, "status", "")) \
+                        != _settle_status:
+                    result.status = _settle_status
+                if _start_persisted and not _final_persisted:
+                    try:
+                        self._persist_child_start(
+                            loaded, subagent_id, sub_ctx, system, cfg,
+                            sub_tracker, status=_settle_status)
+                    except Exception as mark_exc:          # noqa: BLE001
+                        warnings.warn(
+                            f"[subagent] 失败路径更新子会话状态失败"
+                            f"（{subagent_id}）：{mark_exc}",
+                            RuntimeWarning, stacklevel=2)
+                if roster_record:
+                    if _final_persisted and result is not None:
+                        _roster_result = result
+                    else:
+                        _roster_result = SubAgentResult(
+                            status=_settle_status,
+                            output=f"子代理执行异常: {exc}",
+                            subagent_id=subagent_id,
+                            depth=depth,
+                            usage=(getattr(result, "usage", None)
+                                   if result is not None else None),
+                            cost=(getattr(result, "cost", None)
+                                  if result is not None else None),
+                            label=norm_label)
+                    try:
+                        self._roster_on_finish(
+                            subagent_id, _roster_result, label=norm_label,
+                            progress=(_prog.snapshot() if _prog is not None
+                                      else None))
+                    except Exception as roster_exc:        # noqa: BLE001
+                        warnings.warn(
+                            f"[subagent] 名单错误写回失败: {roster_exc}",
+                            RuntimeWarning, stacklevel=2)
+                        try:
+                            self._roster_on_error(
+                                subagent_id, f"子代理执行异常: {exc}")
+                        except Exception as roster_exc2:   # noqa: BLE001
+                            warnings.warn(
+                                f"[subagent] 名单错误写回失败: {roster_exc2}",
+                                RuntimeWarning, stacklevel=2)
+                self._publish_child_turn_status(
+                    subagent_id, "settled",
+                    {"status": _settle_status,
+                     "cancelled": _settle_status == "cancelled"})
+                raise
             finally:
                 self.close(subagent_id)
         except _SubagentDeny as deny_exc:
             return deny_exc.result
+        finally:
+            # 失败路径：active/scope 尚未接管时按同 owner 释放预占 claim；
+            # 若子装配已建 scope（scope 持有租约 closer）先幂等 close。
+            if not _active_registered:
+                if _live is not None:
+                    try:
+                        self._close_child_live(_live)
+                    except Exception:                      # noqa: BLE001
+                        pass
+                _scope = (getattr(_child, "scope", None)
+                          if _child is not None else None)
+                if _scope is not None:
+                    try:
+                        _scope.close()
+                    except Exception as scope_exc:      # noqa: BLE001
+                        warnings.warn(
+                            f"[subagent] 失败路径关闭子 scope 失败: {scope_exc}",
+                            RuntimeWarning, stacklevel=2)
+                _claimed = str(_claim_box.get("sid") or "")
+                if _claimed:
+                    _release = getattr(
+                        self._deps.session_mgr, "release_writer", None)
+                    if callable(_release):
+                        try:
+                            _release(_claimed, child_owner)
+                        except Exception as rel_exc:    # noqa: BLE001
+                            warnings.warn(
+                                f"[subagent] 失败路径释放子租约失败"
+                                f"（{_claimed}）: {rel_exc}",
+                                RuntimeWarning, stacklevel=2)
 
 
 
